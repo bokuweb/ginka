@@ -505,6 +505,109 @@ fn spoken(transcript: &[TranscriptPayload]) -> String {
 }
 
 #[test]
+fn a_goal_survives_turns_and_a_daemon_restart_until_cleared() {
+    let mut fixture = Fixture::new();
+    let script = [
+        r#"{"type":"thread.started","thread_id":"goal-thread"}"#,
+        r#"{"type":"item.completed","item":{"id":"i0","item_type":"agent_message","text":{args_json}}}"#,
+        r#"{"id":"1","msg":{"type":"task_complete","last_agent_message":"done"}}"#,
+    ]
+    .join("\n");
+    let session = fixture.start_with("codex", &script, "/goal Ship the parser");
+    let first = spoken(&fixture.wait_for_said(&session, "Ship the parser"));
+    assert!(first.contains("durable goal"), "{first}");
+    assert!(!format!("{:?}", fixture.transcript(&session)).contains("/goal Ship"));
+
+    fixture.restart();
+    assert_eq!(
+        fixture.ask(Request::SendMessage {
+            session: session.clone(),
+            text: "What next?".into(),
+        }),
+        Response::Ack
+    );
+    let second = spoken(&fixture.wait_for_said(&session, "What next?"));
+    assert!(second.contains("durable goal: Ship the parser"), "{second}");
+
+    assert_eq!(
+        fixture.ask(Request::SendMessage {
+            session: session.clone(),
+            text: "/goal done".into(),
+        }),
+        Response::Ack
+    );
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "Report status".into(),
+    });
+    let third = spoken(&fixture.wait_for_said(&session, "Report status"));
+    assert_eq!(
+        third.matches("durable goal: Ship the parser").count(),
+        2,
+        "{third}"
+    );
+}
+
+#[test]
+fn side_questions_start_separate_sessions_and_btw_is_read_only() {
+    let mut fixture = Fixture::new();
+    let script = [
+        r#"{"type":"thread.started","thread_id":"side-thread"}"#,
+        r#"{"type":"item.completed","item":{"id":"i0","item_type":"agent_message","text":{args_json}}}"#,
+        r#"{"id":"1","msg":{"type":"task_complete","last_agent_message":"done"}}"#,
+    ]
+    .join("\n");
+    let main = fixture.start_with("codex", &script, "Investigate the parser");
+    fixture.wait_for_said(&main, "Investigate the parser");
+    let main_before = fixture.transcript(&main);
+
+    let side = match fixture.ask(Request::SendMessage {
+        session: main.clone(),
+        text: "/side Could this use a tokenizer?".into(),
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a side session, got {other:?}"),
+    };
+    assert_ne!(side.id, main);
+    let side_answer = spoken(&fixture.wait_for_said(&side.id, "Could this use a tokenizer?"));
+    assert!(
+        side_answer.contains("Investigate the parser"),
+        "{side_answer}"
+    );
+    assert_eq!(fixture.transcript(&main), main_before);
+
+    let empty_side = match fixture.ask(Request::SendMessage {
+        session: main.clone(),
+        text: "/side".into(),
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected an empty side session, got {other:?}"),
+    };
+    assert_eq!(empty_side.state, SessionState::Idle);
+    assert!(fixture.transcript(&empty_side.id).is_empty());
+    assert_eq!(fixture.transcript(&main), main_before);
+    fixture.ask(Request::SendMessage {
+        session: empty_side.id.clone(),
+        text: "What should I check?".into(),
+    });
+    let empty_side_answer = spoken(&fixture.wait_for_said(&empty_side.id, "What should I check?"));
+    assert!(empty_side_answer.contains("Investigate the parser"));
+    assert_eq!(fixture.transcript(&main), main_before);
+
+    let btw = match fixture.ask(Request::SendMessage {
+        session: main.clone(),
+        text: "/btw What is a token?".into(),
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a btw session, got {other:?}"),
+    };
+    assert_eq!(btw.access_mode, ginka_protocol::AccessMode::ReadOnly);
+    let btw_answer = spoken(&fixture.wait_for_said(&btw.id, "What is a token?"));
+    assert!(btw_answer.contains("--sandbox read-only"), "{btw_answer}");
+    assert_eq!(fixture.transcript(&main), main_before);
+}
+
+#[test]
 fn a_session_records_the_prompt_and_the_agents_answer() {
     let mut fixture = Fixture::new();
     let session = fixture.start(
@@ -1901,8 +2004,9 @@ fn every_agent_is_handed_ginkas_bridge_and_the_servers_the_user_listed() {
     assert!(told.contains("mcp_servers.ginka.args=[\"mcp\"]"), "{told}");
     assert!(
         told.contains(&format!(
-            "mcp_servers.ginka.env={{GINKA_HOME=\"{}\"}}",
-            paths.root().display()
+            "mcp_servers.ginka.env={{GINKA_HOME=\"{}\",GINKA_SESSION=\"{}\"}}",
+            paths.root().display(),
+            session
         )),
         "the bridge is pointed at this daemon's state: {told}"
     );
@@ -3085,4 +3189,128 @@ fn an_acp_permission_request_waits_for_the_reader_and_carries_the_choice_back() 
         response: "Allow".into(),
     });
     fixture.wait_for_said(&session, "[permission:yes]");
+}
+
+#[test]
+fn a_ticket_an_agent_raised_starts_in_its_own_session_once() {
+    let mut fixture = Fixture::new();
+    let answer = [
+        r#"{"type":"system","subtype":"init","session_id":"vendor-1"}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"vendor-1","usage":{"input_tokens":1,"output_tokens":1}}"#,
+    ]
+    .join("\n");
+    let raiser = fixture.start(&answer, "fix the parser");
+    fixture.settle(&raiser);
+
+    let ticket = match fixture.ask(Request::RaiseTicket {
+        workspace: None,
+        from_session: Some(raiser.clone()),
+        title: "Remove the dead retry helper".into(),
+        summary: "Spotted while fixing the parser.".into(),
+        prompt: "Delete retry() in src/net.rs and its tests.".into(),
+    }) {
+        Response::Ticket { ticket } => ticket,
+        other => panic!("expected a ticket, got {other:?}"),
+    };
+    assert_eq!(
+        ticket.workspace, fixture.workspace,
+        "the raiser's workspace"
+    );
+    assert!(fixture.recorder.all().iter().any(|event| matches!(
+        event,
+        DaemonEvent::TicketsChanged { workspace } if workspace == &fixture.workspace
+    )));
+    match fixture.ask(Request::ListTickets {
+        workspace: Some(fixture.workspace.clone()),
+        all: false,
+    }) {
+        Response::Tickets { tickets } => assert_eq!(tickets, vec![ticket.clone()]),
+        other => panic!("expected tickets, got {other:?}"),
+    }
+
+    let started = match fixture.ask(Request::StartTicket {
+        ticket: ticket.id.clone(),
+        agent: None,
+        branch: None,
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a session, got {other:?}"),
+    };
+    assert_ne!(started.id, raiser);
+    assert_eq!(started.agent, "claude", "the raiser's agent picks it up");
+    fixture.settle(&started.id);
+    assert_eq!(
+        fixture.transcript(&started.id).first(),
+        Some(&TranscriptPayload::User {
+            text: "Delete retry() in src/net.rs and its tests.".into()
+        })
+    );
+    match fixture.ask(Request::ListTickets {
+        workspace: None,
+        all: true,
+    }) {
+        Response::Tickets { tickets } => {
+            assert_eq!(tickets[0].session.as_ref(), Some(&started.id));
+        }
+        other => panic!("expected tickets, got {other:?}"),
+    }
+    let again = fixture
+        .service
+        .handle(Request::StartTicket {
+            ticket: ticket.id.clone(),
+            agent: None,
+            branch: None,
+        })
+        .unwrap_err();
+    assert!(
+        again.message.contains("already started"),
+        "{}",
+        again.message
+    );
+}
+
+#[test]
+fn a_message_between_sessions_says_who_sent_it_and_how_to_answer() {
+    let mut fixture = Fixture::new();
+    let answer = [
+        r#"{"type":"system","subtype":"init","session_id":"vendor-1"}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"vendor-1","usage":{"input_tokens":1,"output_tokens":1}}"#,
+    ]
+    .join("\n");
+    let sender = fixture.start(&answer, "review the plan");
+    fixture.settle(&sender);
+    let receiver = fixture.start(&answer, "write the code");
+    fixture.settle(&receiver);
+
+    fixture.ask(Request::MessageSession {
+        from: sender.clone(),
+        to: receiver.clone(),
+        text: "Step 2 is missing a test.".into(),
+    });
+    fixture.settle(&receiver);
+    let transcript = fixture.transcript(&receiver);
+    let said = transcript
+        .iter()
+        .find_map(|entry| match entry {
+            TranscriptPayload::User { text } if text.contains("Step 2") => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the message reached the receiver");
+    assert!(
+        said.contains(&format!("Message from Ginka session {sender}")),
+        "{said}"
+    );
+    assert!(said.contains("ginka_session_send"), "{said}");
+
+    let to_self = fixture
+        .service
+        .handle(Request::MessageSession {
+            from: sender.clone(),
+            to: sender.clone(),
+            text: "hi".into(),
+        })
+        .unwrap_err();
+    assert!(to_self.message.contains("itself"));
 }

@@ -93,7 +93,11 @@ crate later without rewriting their views.
 4 px spacing grid. Radii: window 12, **card 16** (the composer and anything else
 holding a group of controls — a card is an object on the surface and the corner
 is what says so), panel 10, row 9. Chips are rows, not pills: 28 px tall, 9 px
-radius, 12 px type. Navigator default 520 px (resizable 420–720), with a fixed
+radius, 12 px type. Buttons follow the chips: toolkit buttons and fields take
+the row radius, the composer's Send/Stop are 28 px row-radius squares rather
+than circles, and a primary action (Send, Commit, Approve) is the accent at
+90 % with the opaque window colour on it — never a white slab. Markdown table
+headers are an accent tint, like a row, not the toolkit's stock grey. Navigator default 520 px (resizable 420–720), with a fixed
 188 px project rail and a flexible session list shown only for the selected
 project. Right panel
 default 420 px (resizable, collapsible). Terminal dock default 30 % of the centre
@@ -271,7 +275,8 @@ active conversation. With nothing selected, the rail stands alone.
   action is Stop when the draft is empty and Send as soon as a follow-up has been typed;
   that send steers or queues according to the driver's existing policy. The
   attachment button selects several files, and files dropped anywhere on the
-  composer take the same upload path. Pasting an image while the composer has
+  conversation column — transcript or composer — take the same upload path,
+  with an overlay naming the drop while the drag is over it. Pasting an image while the composer has
   focus attaches the clipboard bytes without changing an ordinary text paste.
   Each route uploads into the daemon-owned store and shows removable filename
   chips without putting opaque references into the editable draft. PNG, JPEG,
@@ -280,7 +285,13 @@ active conversation. With nothing selected, the rail stands alone.
   signature rather than the filename, and every other file remains a filename
   chip. An attachment by itself is a sendable prompt; upload errors stay beside
   the chips. `@`
-  file mentions and `/` slash commands have an inline filtered menu. `↩`
+  file mentions and `/` slash commands have an inline filtered menu. Ginka's
+  `/goal` sets a durable objective for the conversation (`/goal done` clears
+  it); `/side [question]` opens a separate connected conversation with a bounded digest
+  of the current one, with or without an opening question; `/btw <question>` opens a brief read-only one. A side conversation
+  can be selected from the conversation chip beside the project chip, while
+  the source transcript stays intact.
+  These commands use the same daemon requests from the window, CLI and MCP. `↩`
   sends, `⇧↩` is a newline; sending while busy enqueues when steering is not
   available. Those pending prompts appear as one compact card immediately
   above the composer, in dispatch order. Each row has a stable daemon-owned
@@ -296,8 +307,17 @@ active conversation. With nothing selected, the rail stands alone.
   emptying it, and a restarted daemon brings it back held.
   Focus is carried by the card's border at the accent's 55%, never by a hard
   ring: an outline at full strength reads as an error state.
+- **Tickets** — work an agent raised with `ginka_ticket_raise` for the shown
+  workspace sits in one card above the queue: per ticket its title, its one-
+  or two-sentence summary, a primary *Start* that runs the ticket's prompt in
+  a new session (on the raising session's agent) and shows it, and a close
+  button that dismisses it. The card follows `tickets_changed` pushes, so a
+  ticket appears while the agent that raised it is still working, and a
+  ticket started or dismissed from another window or `ginka tickets` leaves.
 - **Context bar** — a hairline strip under the composer: the project chip on
-  the left, branch chip on the right. The project is a chip rather than a label
+  the left, branch chip on the right. When a workspace has several
+  conversations, a second chip beside the project switches among them without
+  changing worktrees. The project is a chip rather than a label
   because it is a choice — it opens the same list the sidebar offers, plus
   *New project…* and *Work without a project*, so a chat can be aimed without
   going to the sidebar and a project can be registered from the middle of the
@@ -356,7 +376,7 @@ The diff list separates worktree-only changes from staged changes. The same path
 ### 3.5 Inbox
 
 Built with `--features github`: the e1 GitHub client, mounted as pieces rather
-than as its window. A 380 px list column — the place's header, the
+than as its window. A 360 px list column — the place's header, the
 connections (GitHub, and *Add connection*, which says GitHub is the one there
 is), section chips (Inbox, My PRs, Reviews, Assigned) and e1's list — then e1's
 detail in the centre and its *Ask* pane at the far right while open. e1's own
@@ -370,7 +390,7 @@ every theme change, so a system appearance switch reaches both.
 
 ### 3.6 Notes
 
-A 300 px list of the notes — the chosen project's, or every one — most
+A 360 px list of the notes — the chosen project's, or every one — most
 recently touched first, with a new-note action, and the note being written in
 the centre at 720 px: its title, then its markdown, with *Edit / Preview*
 segments and a two-step delete. Typing saves after a 600 ms pause; there is no
@@ -382,6 +402,65 @@ Appearance (System, Dark, Light), language (System, English, 日本語) and
 notifications (on, off), each
 a segmented control that applies at once and persists to `app.json`, and the
 version with the state directory. Opened from the rail or `⌘,`.
+
+### 3.8 Standalone AWS client
+
+The `aws` binary mounts `aws-views::SqsView` with the same GPUI toolkit and
+`ginka-ui` theme tokens as Ginka. It uses Ginka's transparent titlebar, blurred
+window, 44 px column headers and 13 px type base. A 250 px service rail uses
+the shared active-row colour, icon size and section-label treatment to keep
+SQS selected. Once connected, it places the account, role, region and
+change-login control in a compact footer, as the other clients do. The
+flexible queue column has a 320 px minimum and refreshes and filters by name or
+URL, creates a standard or FIFO queue, and can open a pasted URL without listing
+queues. The queue list uses compact active and hover rows; create and direct-URL
+actions sit below it in a small, labelled footer. Before queues load, the
+flexible main column uses the same centred, unframed 420 px sign-in composition
+as e1, with a themed icon, title, short lead and one primary browser sign-in
+button. First use defaults to AWS Console browser sign-in with an SQS region
+input. It requires AWS CLI 2.32 or later, uses an app-owned profile and cache,
+and can be changed under connection settings. The second method is IAM Identity
+Center: it asks for the organization's start URL, Identity Center region and
+SQS region, then offers browser PKCE or Device Authorization (PKCE initially
+selected). The chosen method and non-secret values are restored from `aws.json`
+on later launches. The connection settings control reveals both methods and
+their requirements without displacing the primary sign-in action.
+The response area shows starting
+progress, a device code when needed, the authorization link, errors, and
+assigned account and role choices. The authorization page opens when the
+selected flow starts. A sole account or role
+is selected automatically. Queue editing and the 500 px detail column appear
+after credentials are obtained; direct queue URL access stays available when
+listing fails. With credentials, account, role, region and a change-login action
+move to the service rail. Changing the login or region clears previous queue
+data. The queue list selects the detail pane.
+The pane groups its overview, queue settings, message composer and received
+messages with subtle borders and muted section labels. It shows the queue URL,
+approximate depth counters on a theme surface, current default delay, visibility timeout, receive wait and message
+retention, editors for
+the 0–900 second queue delay, 0–43,200 second default visibility timeout and
+0–20 second default receive wait, and a 60–1,209,600 second retention editor
+with a second confirmation click and expiry warning, two-step
+purge and queue deletion controls, message composer and received
+messages with two-step delete buttons. Received rows show available system
+metadata beneath the message ID: receive count, locally formatted sent time,
+and the FIFO group ID. Returned custom attributes appear under the body. The
+composer accepts an optional JSON object of String attributes and clears it
+after a successful send. FIFO queues expose message group and deduplication
+fields; standard queues expose an optional 0–900 second send delay
+field, whose empty value uses the queue default. Send, receive, delete and make available again give an
+inline result; a receive hides messages under SQS visibility timeout until the
+timeout expires or the user makes them available again. An optional seconds field
+beside Receive overrides the queue's visibility timeout for one receive; an empty
+field leaves the queue default in effect. A button beside Receive cycles through
+a short poll, a 20-second wait and the queue's default wait. A count field beside
+Receive selects a 1–10 message limit for that request and starts at 10. A separate
+seconds field above the received rows sets the timeout on the row whose
+*Apply visibility* button is pressed; zero makes that row available again.
+All network work runs off the UI thread. Console mode delegates sign-in,
+credential refresh and SQS operations to the AWS CLI within the app-owned
+profile. Identity Center mode obtains temporary role credentials and signs
+SQS requests directly without AWS CLI.
 
 ## 4. Component mapping
 

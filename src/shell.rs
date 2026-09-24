@@ -13,7 +13,9 @@ use crate::surfaces::SurfacePanel;
 use ginka_core::Paths;
 use ginka_core::settings::{self, AppSettings};
 use ginka_protocol::event::DaemonEvent;
-use ginka_protocol::model::{AgentStatus, Attachment, Checkpoint, SessionState, TranscriptEntry};
+use ginka_protocol::model::{
+    AgentStatus, Attachment, Checkpoint, Session, SessionState, TranscriptEntry,
+};
 use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::{ProjectName, SessionId, SubagentStepStatus, TaskStatus, WorkspaceId};
 use ginka_ui::Tokens;
@@ -90,6 +92,8 @@ enum NavigationTarget {
 /// composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Picker {
+    /// Which conversation to show in the selected workspace.
+    Conversation,
     /// Which project — or none at all — the next chat runs in.
     Project,
     /// Which local branch the current workspace has checked out.
@@ -480,6 +484,8 @@ pub struct Shell {
     /// has not been sent. Neither is an error — the window opens on it, and
     /// the first prompt is what turns it into a conversation.
     session: Option<SessionRow>,
+    /// All conversations in the selected workspace, including side questions.
+    workspace_sessions: Vec<Session>,
     /// Every registered project, for the sidebar's headings and the
     /// composer's project chip.
     projects: Vec<ProjectRow>,
@@ -556,6 +562,13 @@ pub struct Shell {
     queue_edit_draft: Option<String>,
     /// Why the most recent queue mutation was refused.
     queue_error: Option<String>,
+    /// The shown workspace's open tickets: work an agent handed over, drawn
+    /// as cards above the composer.
+    tickets: Vec<ginka_protocol::model::Ticket>,
+    /// The ticket being started, so its button cannot be pressed twice.
+    ticket_busy: Option<String>,
+    /// Why the most recent ticket action was refused.
+    ticket_error: Option<String>,
     /// Files already copied into the daemon store for the next ordinary prompt.
     attachments: Vec<ComposerAttachment>,
     /// Full-size annotation dialog for one image attachment.
@@ -950,6 +963,11 @@ impl Shell {
                             .update(cx, |state, cx| state.set_value("", window, cx));
                         this.load_draft(window, cx);
                         this.refresh_queue(cx);
+                        if changed_workspace {
+                            this.tickets.clear();
+                            this.ticket_error = None;
+                        }
+                        this.refresh_tickets(cx);
                         if this.surfaces.read(cx).open_surface()
                             == Some(ginka_ui::surface::Surface::Skills)
                         {
@@ -1158,6 +1176,21 @@ impl Shell {
                                 Ok(())
                             }
                         }
+                        // A card came or went: re-read them if they are
+                        // the shown workspace's.
+                        DaemonEvent::TicketsChanged { workspace } => {
+                            let is_showing = this
+                                .update(cx, |this, _| {
+                                    this.session.as_ref().map(|row| &row.workspace)
+                                        == Some(&workspace)
+                                })
+                                .unwrap_or(false);
+                            if is_showing {
+                                pull_tickets(&this, &link, workspace, cx).await
+                            } else {
+                                Ok(())
+                            }
+                        }
                         // Anything that changes what the sidebar says.
                         DaemonEvent::ProjectsChanged
                         | DaemonEvent::WorkspacesChanged { .. }
@@ -1265,11 +1298,13 @@ impl Shell {
                 this.adopt_terminals(cx);
             }
             this.refresh_queue(cx);
+            this.refresh_tickets(cx);
         });
         Self {
             layout: Layout::from_settings(&settings),
             link,
             transcript: Transcript::new(),
+            workspace_sessions: Vec::new(),
             transcript_of: None,
             transcript_search: None,
             prompt_outline_open: false,
@@ -1300,6 +1335,9 @@ impl Shell {
             editing_prompt: None,
             queue_edit_draft: None,
             queue_error: None,
+            tickets: Vec::new(),
+            ticket_busy: None,
+            ticket_error: None,
             attachments: Vec::new(),
             image_markup: None,
             attachment_busy: false,
@@ -1467,6 +1505,67 @@ impl Shell {
                 .ok();
         })
         .detach();
+    }
+
+    /// Whether the composer can take another attachment right now.
+    fn accepts_attachments(&self) -> bool {
+        self.editing_queued_message.is_none()
+            && ginka_ui::composer::can_accept_attachments(
+                self.attachment_busy,
+                self.session_state == Some(SessionState::AwaitingInput),
+            )
+    }
+
+    /// Make the conversation column a target for files dragged from the OS.
+    ///
+    /// The whole column takes the drop rather than only the composer card, so
+    /// an image let go over the transcript still lands as an attachment. An
+    /// overlay names what will happen while the drag is over the column; it
+    /// only paints then and never blocks the pointer otherwise.
+    fn attachment_drop_target(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        if !self.accepts_attachments() {
+            return content;
+        }
+        let tokens = Tokens::global(cx).clone();
+        div()
+            .relative()
+            .size_full()
+            .child(content)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(0.)
+                    .drag_over::<ExternalPaths>(|this, _, _, _| this.opacity(1.))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                        this.attach_paths(paths.paths().to_vec(), cx);
+                    }))
+                    .p_3()
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .rounded(px(tokens.radius.card))
+                            .border_2()
+                            .border_color(tokens.colors().accent)
+                            .bg(tokens.colors().bg_surface.opacity(0.85))
+                            .child(
+                                Icon::empty()
+                                    .path(ginka_ui::assets::icon::PAPERCLIP)
+                                    .size_6()
+                                    .text_color(tokens.colors().accent),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(tokens.colors().text_primary)
+                                    .child(rust_i18n::t!("composer.attachment.drop").to_string()),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Read local files and copy them into the daemon-owned attachment store.
@@ -1819,6 +1918,8 @@ impl Shell {
         self.editing_queued_message = None;
         self.queue_edit_draft = None;
         self.queue_error = None;
+        self.tickets.clear();
+        self.ticket_error = None;
         self.attachments.clear();
         self.image_markup = None;
         self.surfaces
@@ -3756,6 +3857,82 @@ impl Shell {
         .detach();
     }
 
+    /// Re-read the shown workspace's open tickets.
+    fn refresh_tickets(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+            self.tickets.clear();
+            return;
+        };
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = pull_tickets(&this, &link, workspace, cx).await;
+        })
+        .detach();
+    }
+
+    /// Start a ticket in a new session and show it, the way a fork is shown.
+    fn start_ticket(&mut self, ticket: String, cx: &mut Context<Self>) {
+        if self.ticket_busy.is_some() {
+            return;
+        }
+        self.ticket_busy = Some(ticket.clone());
+        self.ticket_error = None;
+        cx.notify();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let requesting = link.clone();
+            let result = cx
+                .background_spawn(async move { requesting.start_ticket(ticket).await })
+                .await;
+            match result {
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        this.ticket_busy = None;
+                        this.ticket_error = Some(error);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                Ok(session) => {
+                    this.update(cx, |this, cx| {
+                        this.ticket_busy = None;
+                        this.transcript = Transcript::new();
+                        this.transcript_of = None;
+                        this.transcript_search = None;
+                        this.session_state = Some(session.state);
+                        this.checkpoints.clear();
+                        this.rewinding = None;
+                        this.forking = None;
+                        cx.notify();
+                    })
+                    .ok();
+                    if let Ok(Some(showing)) = pull_rows(&this, &link, cx).await
+                        && showing == session.id
+                    {
+                        let _ = pull_transcript(&this, &link, showing, cx).await;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Decide against a ticket; the push that follows takes its card away.
+    fn dismiss_ticket(&mut self, ticket: String, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { link.dismiss_ticket(ticket).await })
+                .await;
+            this.update(cx, |this, cx| {
+                this.ticket_error = result.err();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Put one queued prompt in the composer without losing its normal draft.
     fn edit_queued_message(
         &mut self,
@@ -4153,8 +4330,28 @@ impl Shell {
                 Some(session) => {
                     let sending = link.clone();
                     let text = text.clone();
-                    cx.background_spawn(async move { sending.send_message(&session, text).await })
+                    let result = cx
+                        .background_spawn(async move { sending.send_message(&session, text).await })
                         .await;
+                    this.update(cx, |this, cx| {
+                        match result {
+                            Ok(Some(child)) => {
+                                if let Some(row) = this.session.as_mut() {
+                                    row.select_session(&child);
+                                }
+                                this.workspace_sessions.push(child.clone());
+                                this.transcript = Transcript::new();
+                                this.transcript_of = Some(child.id);
+                                this.transcript_search = None;
+                                this.session_state = Some(child.state);
+                            }
+                            Ok(None) => {}
+                            Err(error) => this.queue_error = Some(error),
+                        }
+                        this.submitted = false;
+                        cx.notify();
+                    })
+                    .ok();
                 }
                 None => {
                     let workspace = row.workspace.clone();
@@ -4180,8 +4377,9 @@ impl Shell {
                         Some(session) => {
                             this.update(cx, |this, cx| {
                                 if let Some(row) = this.session.as_mut() {
-                                    row.session = Some(session.id.clone());
+                                    row.select_session(&session);
                                 }
+                                this.workspace_sessions.push(session.clone());
                                 this.transcript = Transcript::new();
                                 this.transcript_of = Some(session.id);
                                 this.transcript_search = None;
@@ -4694,8 +4892,16 @@ impl Shell {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(div().w(px(160.)).child(Input::new(&self.quick_form.name)))
-                    .child(div().flex_1().child(Input::new(&self.quick_form.body)))
+                    .child(
+                        div()
+                            .w(px(160.))
+                            .child(ginka_ui::field::input(&self.quick_form.name)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(ginka_ui::field::input(&self.quick_form.body)),
+                    )
                     .child(
                         Button::new("quick-save")
                             .compact()
@@ -5186,6 +5392,20 @@ impl Shell {
             can_go_back,
             can_go_forward,
         );
+        if self.workspace_sessions.len() > 1 {
+            entries.extend(self.workspace_sessions.iter().map(|session| {
+                ginka_ui::palette::Entry {
+                    id: format!("conversation:{}", session.id),
+                    label: rust_i18n::t!(
+                        "palette.conversation.switch",
+                        title = session.title.as_deref().unwrap_or(session.id.0.as_str())
+                    )
+                    .to_string(),
+                    hint: Some(session.agent.clone()),
+                    command: ginka_ui::palette::Command::SwitchConversation(session.id.clone()),
+                }
+            }));
+        }
         entries.extend(ginka_ui::palette::quick_command_entries(
             &self.quick_commands,
             self.session.is_some(),
@@ -5334,6 +5554,7 @@ impl Shell {
                 self.sidebar
                     .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
             }
+            Command::SwitchConversation(session) => self.choose_conversation(&session, cx),
         }
         cx.notify();
     }
@@ -5841,7 +6062,7 @@ impl Shell {
                         .w_full()
                         .gap_1()
                         .items_center()
-                        .child(div().flex_1().child(Input::new(&search.query)))
+                        .child(div().flex_1().child(ginka_ui::field::input(&search.query)))
                         .child(
                             div()
                                 .min_w(px(58.))
@@ -6096,9 +6317,9 @@ impl Shell {
                             .px_2p5()
                             .py_1()
                             .rounded(px(tokens.radius.row))
-                            .bg(tokens.colors().accent.opacity(0.9))
+                            .bg(tokens.colors().primary_fill())
                             .text_sm()
-                            .text_color(tokens.colors().bg_window)
+                            .text_color(tokens.colors().bg_window_opaque())
                             .cursor_pointer()
                             .hover(|this| this.bg(tokens.colors().accent))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -6985,7 +7206,7 @@ impl Shell {
                 .background_spawn(async move {
                     let fork = requesting.fork_session(&session, after, agent).await?;
                     if review {
-                        requesting.send_message(&fork.id, prompt).await;
+                        requesting.send_message(&fork.id, prompt).await?;
                     }
                     Ok::<_, String>(fork)
                 })
@@ -7537,6 +7758,108 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The tickets agents raised in this workspace, as cards: what each is,
+    /// why it was raised, and one click to start it in its own session.
+    fn ticket_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.tickets.is_empty() && self.ticket_error.is_none() {
+            return None;
+        }
+        let tokens = Tokens::global(cx).clone();
+        let busy = self.ticket_busy.clone();
+        let cards = self
+            .tickets
+            .iter()
+            .map(|ticket| {
+                let start_id = ticket.id.clone();
+                let dismiss_id = ticket.id.clone();
+                let starting = busy.as_deref() == Some(ticket.id.as_str());
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        div().pt(px(2.)).child(
+                            Icon::new(IconName::SquareTerminal)
+                                .size_3p5()
+                                .text_color(tokens.colors().text_secondary),
+                        ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.colors().text_primary)
+                                    .child(ticket.title.clone()),
+                            )
+                            .when(!ticket.summary.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_secondary)
+                                        .child(ticket.summary.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("ticket-start-{start_id}")))
+                            .primary()
+                            .compact()
+                            .loading(starting)
+                            .disabled(busy.is_some())
+                            .label(rust_i18n::t!("composer.tickets.start").to_string())
+                            .tooltip(rust_i18n::t!("composer.tickets.start_tooltip").to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_ticket(start_id.clone(), cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("ticket-dismiss-{dismiss_id}")))
+                            .ghost()
+                            .compact()
+                            .disabled(starting)
+                            .tooltip(rust_i18n::t!("composer.tickets.dismiss").to_string())
+                            .child(Icon::new(IconName::Close).size_3())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dismiss_ticket(dismiss_id.clone(), cx)
+                            })),
+                    )
+            })
+            .collect::<Vec<_>>();
+        Some(
+            v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .rounded(px(tokens.radius.card))
+                .bg(tokens.colors().bg_surface)
+                .border_1()
+                .border_color(tokens.colors().border_subtle)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.colors().text_secondary)
+                        .child(
+                            rust_i18n::t!("composer.tickets.title", count = self.tickets.len())
+                                .to_string(),
+                        ),
+                )
+                .children(cards)
+                .children(self.ticket_error.clone().map(|error| {
+                    div()
+                        .text_xs()
+                        .text_color(tokens.colors().status_error)
+                        .child(error)
+                }))
+                .into_any_element(),
+        )
+    }
+
     /// The editable FIFO shown above the composer while a turn is active.
     fn queue_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.queued_messages.is_empty() && self.queue_error.is_none() {
@@ -7741,8 +8064,7 @@ impl Shell {
         let tokens = Tokens::global(cx).clone();
         let working = self.is_working();
         let awaiting_input = self.session_state == Some(SessionState::AwaitingInput);
-        let accepts_attachments = self.editing_queued_message.is_none()
-            && ginka_ui::composer::can_accept_attachments(self.attachment_busy, awaiting_input);
+        let accepts_attachments = self.accepts_attachments();
         let primary_action = ginka_ui::composer::primary_action(
             working,
             self.composer.read(cx).value().as_ref(),
@@ -7759,6 +8081,7 @@ impl Shell {
         let compact_chip = self.compact_context_button(cx);
         let new_session = self.new_session_button(cx);
         let queue_panel = self.queue_panel(cx);
+        let ticket_panel = self.ticket_panel(cx);
         let fan_out_panel = self.fan_out_panel(cx);
         let prompt_editing = self.editing_prompt.map(|_| {
             h_flex()
@@ -7872,6 +8195,7 @@ impl Shell {
             .gap_2()
             .children(picker)
             .children(fan_out_panel)
+            .children(ticket_panel)
             .children(queue_panel)
             .child(
                 v_flex()
@@ -7889,16 +8213,12 @@ impl Shell {
                     } else {
                         tokens.colors().border_subtle
                     })
+                    // The drop itself is taken by the whole conversation
+                    // column (see `center`); the card only lights up.
                     .when(accepts_attachments, |this| {
                         this.drag_over::<ExternalPaths>(|this, _, _, cx| {
                             this.border_color(Tokens::global(cx).colors().accent)
-                                .bg(Tokens::global(cx).colors().row_hover())
                         })
-                        .on_drop(cx.listener(
-                            |this, paths: &ExternalPaths, _, cx| {
-                                this.attach_paths(paths.paths().to_vec(), cx);
-                            },
-                        ))
                     })
                     .on_action(cx.listener(Self::paste_attachments))
                     .children((!attachment_chips.is_empty()).then(|| {
@@ -7920,7 +8240,7 @@ impl Shell {
                     }))
                     .children(prompt_editing)
                     .children(queue_editing)
-                    .child(Textarea::new(&self.composer))
+                    .child(Textarea::new(&self.composer).appearance(false))
                     .child(
                         h_flex()
                             .w_full()
@@ -7983,8 +8303,8 @@ impl Shell {
                                     // back into Send for steer-or-queue.
                                     div()
                                         .id("stop")
-                                        .size(px(30.))
-                                        .rounded_full()
+                                        .size(px(28.))
+                                        .rounded(px(tokens.radius.row))
                                         .bg(tokens.colors().bg_raised)
                                         .border_1()
                                         .border_color(tokens.colors().border_strong)
@@ -8008,9 +8328,9 @@ impl Shell {
                                 } else {
                                     div()
                                         .id("send")
-                                        .size(px(30.))
-                                        .rounded_full()
-                                        .bg(tokens.colors().text_primary)
+                                        .size(px(28.))
+                                        .rounded(px(tokens.radius.row))
+                                        .bg(tokens.colors().primary_fill())
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -8022,7 +8342,7 @@ impl Shell {
                                         .child(
                                             Icon::new(IconName::ArrowUp)
                                                 .size_4()
-                                                .text_color(tokens.colors().bg_window),
+                                                .text_color(tokens.colors().bg_window_opaque()),
                                         )
                                         .into_any_element()
                                 },
@@ -8056,6 +8376,24 @@ impl Shell {
         let tokens = Tokens::global(cx);
 
         let rows: Vec<AnyElement> = match picker {
+            Picker::Conversation => self
+                .workspace_sessions
+                .iter()
+                .map(|session| {
+                    let id = session.id.clone();
+                    self.picker_row(
+                        SharedString::from(format!("conversation-option:{}", session.id)),
+                        session
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| session.id.to_string()),
+                        Some(session.agent.clone()),
+                        self.session.as_ref().and_then(|row| row.session.as_ref()) == Some(&id),
+                        cx.listener(move |this, _, _, cx| this.choose_conversation(&id, cx)),
+                        cx,
+                    )
+                })
+                .collect(),
             // Every project, then the two things that are not one: registering
             // another, and deciding to work without any. Both belong here
             // rather than only in the sidebar — this is where the reader is
@@ -8131,13 +8469,33 @@ impl Shell {
                 .iter()
                 .map(|command| {
                     let name = command.name.clone();
+                    let detail = if command.scope == ginka_protocol::CommandScope::BuiltIn {
+                        let (hint, description) = match command.name.as_str() {
+                            "goal" => (
+                                rust_i18n::t!("composer.command.goal.hint").to_string(),
+                                rust_i18n::t!("composer.command.goal.description").to_string(),
+                            ),
+                            "side" => (
+                                rust_i18n::t!("composer.command.side.hint").to_string(),
+                                rust_i18n::t!("composer.command.side.description").to_string(),
+                            ),
+                            "btw" => (
+                                rust_i18n::t!("composer.command.btw.hint").to_string(),
+                                rust_i18n::t!("composer.command.btw.description").to_string(),
+                            ),
+                            _ => (String::new(), command.description.clone()),
+                        };
+                        format!("{hint} · {description}")
+                    } else {
+                        match &command.argument_hint {
+                            Some(hint) => format!("{hint} · {}", command.description),
+                            None => command.description.clone(),
+                        }
+                    };
                     self.picker_row(
                         SharedString::from(format!("command:{}", command.name)),
                         format!("/{}", command.name),
-                        Some(match &command.argument_hint {
-                            Some(hint) => format!("{hint} · {}", command.description),
-                            None => command.description.clone(),
-                        }),
+                        Some(detail),
                         false,
                         cx.listener(move |this, _, window, cx| {
                             this.choose_command(&name.clone(), window, cx)
@@ -8457,7 +8815,7 @@ impl Shell {
                                 .p_2()
                                 .border_b_1()
                                 .border_color(tokens.colors().border_subtle)
-                                .child(Input::new(&self.model_query)),
+                                .child(ginka_ui::field::input(&self.model_query)),
                         )
                         .child(
                             v_flex()
@@ -8691,7 +9049,7 @@ impl Shell {
                         .p_2()
                         .border_b_1()
                         .border_color(tokens.colors().border_subtle)
-                        .child(Input::new(&self.branch_query)),
+                        .child(ginka_ui::field::input(&self.branch_query)),
                 )
                 .children(self.branch_error.clone().map(|error| {
                     div()
@@ -9131,6 +9489,33 @@ impl Shell {
     ) {
         self.picker = None;
         self.start_new_chat(project, window, cx);
+    }
+
+    /// Open a conversation without changing the worktree selected in the sidebar.
+    fn choose_conversation(&mut self, id: &SessionId, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .workspace_sessions
+            .iter()
+            .find(|session| &session.id == id)
+        else {
+            return;
+        };
+        if let Some(row) = self.session.as_mut() {
+            row.select_session(session);
+        }
+        self.transcript = Transcript::new();
+        self.transcript_of = Some(id.clone());
+        self.transcript_search = None;
+        self.session_state = Some(session.state);
+        self.picker = None;
+        let link = self.link.clone();
+        let session_id = id.clone();
+        cx.spawn(async move |this, cx| {
+            pull_transcript(&this, &link, session_id, cx).await.ok();
+        })
+        .detach();
+        self.refresh_queue(cx);
+        cx.notify();
     }
 
     /// Open a picker, or close it if it is the one already open.
@@ -9753,7 +10138,7 @@ impl Shell {
                         .p_4()
                         .gap_3()
                         .rounded(px(tokens.radius.card))
-                        .bg(tokens.colors().bg_raised)
+                        .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
                         .shadow_lg()
@@ -9788,7 +10173,12 @@ impl Shell {
                                 .gap_1()
                                 .children(tool_buttons)
                                 .when(selected_tool == ginka_ui::markup::MarkupTool::Text, |row| {
-                                    row.child(div().ml_2().flex_1().child(Input::new(&text_input)))
+                                    row.child(
+                                        div()
+                                            .ml_2()
+                                            .flex_1()
+                                            .child(ginka_ui::field::input(&text_input)),
+                                    )
                                 })
                                 .child(div().flex_1())
                                 .child(
@@ -9935,7 +10325,7 @@ impl Shell {
                         .p_5()
                         .gap_4()
                         .rounded(px(tokens.radius.card))
-                        .bg(tokens.colors().bg_raised)
+                        .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
                         .shadow_lg()
@@ -9987,7 +10377,12 @@ impl Shell {
                                         .size_4()
                                         .text_color(tokens.colors().text_secondary),
                                 )
-                                .child(div().flex_1().min_w_0().child(Input::new(&dialog.name))),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&dialog.name).appearance(false)),
+                                ),
                         )
                         .child(
                             div()
@@ -10116,7 +10511,7 @@ impl Shell {
                         .p_4()
                         .gap_3()
                         .rounded(px(tokens.radius.card))
-                        .bg(tokens.colors().bg_raised)
+                        .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
                         .shadow_lg()
@@ -10133,8 +10528,8 @@ impl Shell {
                                         .to_string(),
                                 ),
                         )
-                        .child(Input::new(&dialog.id))
-                        .child(Input::new(&dialog.label))
+                        .child(ginka_ui::field::input(&dialog.id))
+                        .child(ginka_ui::field::input(&dialog.label))
                         .child(
                             div()
                                 .text_xs()
@@ -10521,43 +10916,90 @@ impl Shell {
             .items_center()
             .child(
                 h_flex()
-                    .id("project-chip")
-                    .h(px(22.))
-                    .px(px(6.))
-                    .gap(px(5.))
+                    .gap_1()
                     .items_center()
-                    .rounded(px(tokens.radius.row))
-                    .cursor_pointer()
-                    .when(self.picker == Some(Picker::Project), |this| {
-                        this.bg(tokens.colors().row_active())
-                    })
-                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                    .tooltip(|window, cx| {
-                        Tooltip::new(rust_i18n::t!("composer.project.pick").to_string())
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Picker::Project, cx)))
                     .child(
-                        Icon::new(IconName::Folder)
-                            .size_3()
-                            .text_color(tokens.colors().text_muted),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(if chosen {
-                                tokens.colors().text_secondary
-                            } else {
-                                tokens.colors().text_muted
+                        h_flex()
+                            .id("project-chip")
+                            .h(px(22.))
+                            .px(px(6.))
+                            .gap(px(5.))
+                            .items_center()
+                            .rounded(px(tokens.radius.row))
+                            .cursor_pointer()
+                            .when(self.picker == Some(Picker::Project), |this| {
+                                this.bg(tokens.colors().row_active())
                             })
-                            .truncate()
-                            .child(label),
+                            .hover(|this| this.bg(tokens.colors().row_hover()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(rust_i18n::t!("composer.project.pick").to_string())
+                                    .build(window, cx)
+                            })
+                            .on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_picker(Picker::Project, cx)
+                                }),
+                            )
+                            .child(
+                                Icon::new(IconName::Folder)
+                                    .size_3()
+                                    .text_color(tokens.colors().text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(if chosen {
+                                        tokens.colors().text_secondary
+                                    } else {
+                                        tokens.colors().text_muted
+                                    })
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(11.))
+                                    .text_color(tokens.colors().text_muted),
+                            ),
                     )
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .size(px(11.))
-                            .text_color(tokens.colors().text_muted),
-                    ),
+                    .children((self.workspace_sessions.len() > 1).then(|| {
+                        h_flex()
+                            .id("conversation-chip")
+                            .h(px(22.))
+                            .px(px(6.))
+                            .gap(px(5.))
+                            .items_center()
+                            .rounded(px(tokens.radius.row))
+                            .cursor_pointer()
+                            .when(self.picker == Some(Picker::Conversation), |this| {
+                                this.bg(tokens.colors().row_active())
+                            })
+                            .hover(|this| this.bg(tokens.colors().row_hover()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    rust_i18n::t!("composer.conversation.pick").to_string(),
+                                )
+                                .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_picker(Picker::Conversation, cx)
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(tokens.colors().text_secondary)
+                                    .truncate()
+                                    .child(self.session.as_ref().map_or_else(
+                                        || rust_i18n::t!("composer.conversation.pick").to_string(),
+                                        |row| row.title.to_string(),
+                                    )),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(11.))
+                                    .text_color(tokens.colors().text_muted),
+                            )
+                    })),
             )
             .child(
                 h_flex()
@@ -10945,7 +11387,7 @@ impl Shell {
                         this.close_terminal_search(window, cx);
                     }
                 }))
-                .child(div().flex_1().child(Input::new(&search.query)))
+                .child(div().flex_1().child(ginka_ui::field::input(&search.query)))
                 .child(
                     div()
                         .min_w(px(58.))
@@ -11178,16 +11620,17 @@ impl Shell {
                         this.update(cx, |this, cx| this.record_resize(slots, &state, cx));
                     }
                 })
-                .child(
-                    resizable_panel().child(match self.compare_view(cx) {
-                        Some(compare) => compare,
-                        None => v_flex()
+                .child(resizable_panel().child(match self.compare_view(cx) {
+                    Some(compare) => compare,
+                    None => {
+                        let conversation = v_flex()
                             .size_full()
                             .child(self.transcript(selected_text, cx))
                             .child(self.composer(cx))
-                            .into_any_element(),
-                    }),
-                )
+                            .into_any_element();
+                        self.attachment_drop_target(conversation, cx)
+                    }
+                }))
                 .when(dock_open, |this| {
                     this.child(
                         resizable_panel()
@@ -11295,6 +11738,7 @@ async fn pull_rows(
             )
         })
         .map_err(|_| ())?;
+    let requested_workspace = showing.clone();
     let (
         rows,
         projects,
@@ -11303,6 +11747,7 @@ async fn pull_rows(
         plans,
         usage,
         checkpoints,
+        workspace_sessions,
         changes,
         staged_changes,
         comments,
@@ -11329,6 +11774,10 @@ async fn pull_rows(
                 Some(workspace) => listing.checkpoints(workspace).await,
                 None => Vec::new(),
             };
+            let workspace_sessions = match &showing {
+                Some(workspace) => listing.sessions(workspace.clone()).await,
+                None => Vec::new(),
+            };
             let (changes, staged_changes, comments) = match (&showing, wants_changes) {
                 (Some(workspace), true) => (
                     listing
@@ -11353,6 +11802,7 @@ async fn pull_rows(
                 plans,
                 usage,
                 checkpoints,
+                workspace_sessions,
                 changes,
                 staged_changes,
                 comments,
@@ -11370,6 +11820,9 @@ async fn pull_rows(
         this.accounts = accounts;
         this.plans = plans;
         this.checkpoints = checkpoints;
+        if this.session.as_ref().map(|row| &row.workspace) == requested_workspace.as_ref() {
+            this.workspace_sessions = workspace_sessions;
+        }
         if let Some(usage) = usage {
             this.surfaces
                 .update(cx, |surfaces, cx| surfaces.set_usage(usage, cx));
@@ -11397,13 +11850,29 @@ async fn pull_rows(
         // The saved commands follow the project on screen, on the same tick.
         this.refresh_quick_commands(cx);
         match this.sidebar.read(cx).selected_row().cloned() {
-            Some(row) => {
+            Some(mut row) => {
                 this.target_project = Some(ProjectName(row.origin.to_string()));
+                if this.session.as_ref().map(|current| &current.workspace) == Some(&row.workspace)
+                    && let Some(selected) = this
+                        .session
+                        .as_ref()
+                        .and_then(|current| current.session.as_ref())
+                        .and_then(|id| {
+                            this.workspace_sessions
+                                .iter()
+                                .find(|session| &session.id == id)
+                        })
+                {
+                    row.select_session(selected);
+                }
                 this.session = Some(row);
             }
             // Nothing selected is the home screen, which is where a window
             // opens and where "new chat" leaves it.
-            None if this.sidebar.read(cx).selection().is_none() => this.session = None,
+            None if this.sidebar.read(cx).selection().is_none() => {
+                this.session = None;
+                this.workspace_sessions.clear();
+            }
             // Selected but not listed yet: a workspace this window has just
             // made, which the next refresh will name.
             None => {}
@@ -11431,6 +11900,27 @@ async fn pull_transcript(
         .await;
     this.update(cx, |this, cx| this.fold(&session, &entries, cx))
         .map_err(|_| ())
+}
+
+/// Re-read one workspace's open tickets after a push or navigation.
+async fn pull_tickets(
+    this: &WeakEntity<Shell>,
+    link: &Arc<DaemonLink>,
+    workspace: WorkspaceId,
+    cx: &mut AsyncApp,
+) -> Result<(), ()> {
+    let listing = link.clone();
+    let requested = workspace.clone();
+    let tickets = cx
+        .background_spawn(async move { listing.tickets(&requested).await })
+        .await;
+    this.update(cx, |this, cx| {
+        if this.session.as_ref().map(|row| &row.workspace) == Some(&workspace) {
+            this.tickets = tickets;
+            cx.notify();
+        }
+    })
+    .map_err(|_| ())
 }
 
 /// Re-read one session's ordered follow-up queue after a push or navigation.
@@ -11634,7 +12124,7 @@ impl Shell {
                         .w(px(560.))
                         .max_h(px(420.))
                         .rounded(px(tokens.radius.card))
-                        .bg(tokens.colors().bg_raised)
+                        .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
                         .shadow_lg()
@@ -11648,7 +12138,7 @@ impl Shell {
                                 .py_2()
                                 .border_b_1()
                                 .border_color(tokens.colors().border_subtle)
-                                .child(Input::new(&palette.query)),
+                                .child(ginka_ui::field::input(&palette.query)),
                         )
                         .child(
                             v_flex()

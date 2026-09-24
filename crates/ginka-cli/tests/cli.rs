@@ -157,6 +157,46 @@ fn a_project_registered_through_the_daemon_is_visible_to_the_next_command() {
     assert!(listed.contains("git"), "the kind is shown: {listed}");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_account_list_shows_the_latest_headroom_reading() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = Home::new();
+    // Stands in for `codex app-server`: it answers the one question and exits.
+    let codex = home.work.path().join("codex");
+    std::fs::write(
+        &codex,
+        r#"#!/bin/sh
+echo '{"id":2,"result":{"rateLimits":{"planType":"pro","primary":{"usedPercent":42,"windowDurationMins":300}}}}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(home.root()).unwrap();
+    std::fs::write(
+        home.root().join("settings.json"),
+        serde_json::json!({"agents": {"codex": {"program": codex}}}).to_string(),
+    )
+    .unwrap();
+
+    let codex_line = |listed: &str| {
+        listed
+            .lines()
+            .find(|line| line.starts_with("* codex "))
+            .unwrap_or_else(|| panic!("codex is listed: {listed}"))
+            .to_owned()
+    };
+    let unread = codex_line(&home.ok(&["account", "list"]));
+    assert!(!unread.contains('%'), "nothing was read yet: {unread}");
+
+    let read = home.ok(&["account", "refresh", "codex"]);
+    assert!(read.contains("5h 42%"), "{read}");
+
+    let listed = codex_line(&home.ok(&["account", "list"]));
+    assert!(listed.contains("5h 42%"), "{listed}");
+}
+
 #[test]
 fn an_account_selection_is_persistent_and_visible() {
     let home = Home::new();
