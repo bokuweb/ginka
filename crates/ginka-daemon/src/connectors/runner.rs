@@ -8,11 +8,12 @@
 //! What it adds is the thread-to-session bookkeeping, the delivery ledger,
 //! and the two loops that drive them.
 
+use super::host::{Host, unix_now};
 use super::slack::{Envelope, SlackApi, SocketMode, parse_message};
 use crate::hub::Hub;
 use anyhow::{Context, Result, anyhow};
 use ginka_core::Paths;
-use ginka_core::connector::config::{Binding, Progress, SlackSettings, WorktreeMode};
+use ginka_core::connector::config::{Binding, Progress, SlackSettings};
 use ginka_core::connector::decide::{Decision, IgnoreReason, Inbound, Lookup, RateLimiter, decide};
 use ginka_core::connector::deliver::{FooterText, ThreadContext, apply};
 use ginka_core::connector::fold::{Outbound, TurnState};
@@ -28,7 +29,7 @@ use ginka_protocol::model::{
     ChangeSource, ConnectorState, SessionOrigin, SessionState, TranscriptPayload,
 };
 use ginka_protocol::rpc::{Request, Response};
-use ginka_protocol::{ProjectName, SessionId, WorkspaceId};
+use ginka_protocol::{SessionId, WorkspaceId};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
@@ -61,7 +62,7 @@ struct Inner {
     socket: Arc<SocketMode>,
     bot_user: RwLock<Option<String>>,
     hub: Arc<Hub>,
-    service: Arc<Mutex<Service>>,
+    host: Host,
     /// The runner's own connection, for the ledger.
     conn: ledger::Ledger,
     following: Mutex<HashMap<SessionId, Follow>>,
@@ -123,7 +124,7 @@ impl SlackConnector {
             socket,
             bot_user: RwLock::new(None),
             hub,
-            service,
+            host: Host::new(service),
             conn,
             following: Mutex::new(HashMap::new()),
             waiting: Mutex::new(VecDeque::new()),
@@ -291,10 +292,7 @@ impl Inner {
     }
 
     fn ask(&self, request: Request) -> Result<Response> {
-        let mut service = self.service.lock().unwrap_or_else(|e| e.into_inner());
-        service
-            .handle(request)
-            .map_err(|error| anyhow!("{}", error.message))
+        self.host.ask(request)
     }
 
     fn now() -> i64 {
@@ -565,59 +563,8 @@ impl Inner {
             .project
             .clone()
             .ok_or_else(|| anyhow!("the binding names nowhere to run"))?;
-        match binding.worktree {
-            WorktreeMode::Shared => self.project_checkout(&project),
-            WorktreeMode::PerThread => {
-                let branch = format!("slack-{}", inbound.thread.replace('.', "-"));
-                match self.ask(Request::CreateWorkspace {
-                    project: project.clone(),
-                    branch: branch.clone(),
-                    base: None,
-                }) {
-                    Ok(Response::Workspace { workspace }) => Ok(workspace.worktree.workspace_id()),
-                    Ok(other) => anyhow::bail!("unexpected answer: {other:?}"),
-                    // The thread was told to start fresh: its worktree exists.
-                    Err(_) => self.workspace_on_branch(&project, &branch),
-                }
-            }
-        }
-    }
-
-    /// The project's own checkout: the worktree at the project's path, or
-    /// the first one there is.
-    fn project_checkout(&self, project: &ProjectName) -> Result<WorkspaceId> {
-        let path = match self.ask(Request::ListProjects)? {
-            Response::Projects { projects } => projects
-                .into_iter()
-                .find(|found| &found.name == project)
-                .map(|found| found.path),
-            _ => None,
-        };
-        let workspaces = match self.ask(Request::ListWorkspaces {
-            project: Some(project.clone()),
-        })? {
-            Response::Workspaces { workspaces } => workspaces,
-            other => anyhow::bail!("unexpected answer: {other:?}"),
-        };
-        workspaces
-            .iter()
-            .find(|summary| path.as_ref() == Some(&summary.worktree.path))
-            .or_else(|| workspaces.first())
-            .map(|summary| summary.worktree.workspace_id())
-            .ok_or_else(|| anyhow!("project {project} has no worktree to run in"))
-    }
-
-    fn workspace_on_branch(&self, project: &ProjectName, branch: &str) -> Result<WorkspaceId> {
-        match self.ask(Request::ListWorkspaces {
-            project: Some(project.clone()),
-        })? {
-            Response::Workspaces { workspaces } => workspaces
-                .iter()
-                .find(|summary| summary.worktree.branch == branch)
-                .map(|summary| summary.worktree.workspace_id())
-                .ok_or_else(|| anyhow!("could not make or find a worktree on {branch}")),
-            other => anyhow::bail!("unexpected answer: {other:?}"),
-        }
+        let branch = format!("slack-{}", inbound.thread.replace('.', "-"));
+        self.host.workspace_in(&project, binding.worktree, &branch)
     }
 
     /// The prompt for a message: attributed, with its files stored and,
@@ -960,12 +907,4 @@ impl Lookup for View<'_> {
             .conn
             .with(|conn| ledger::seen(conn, SLACK, channel, message).unwrap_or(false))
     }
-}
-
-/// Unix seconds.
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or(0)
 }

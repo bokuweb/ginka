@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 pub struct ConnectorsSettings {
     /// The Slack connector, when the user has written one down at all.
     pub slack: Option<SlackSettings>,
+    /// The GitHub issue trigger, when the user has written one down.
+    pub github: Option<super::github::GithubSettings>,
 }
 
 /// How many turns one sender may start in an hour unless told otherwise.

@@ -171,10 +171,61 @@ pub fn mark_seen(
     Ok(inserted > 0)
 }
 
+/// How far a polling connector has read in one channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    /// When the channel was first polled. Nothing older counts.
+    pub baseline: String,
+    /// Where the next read starts.
+    pub cursor: String,
+}
+
+/// The cursor of a channel, if it has been polled before.
+pub fn cursor(conn: &Connection, connector: &str, channel: &str) -> Result<Option<Cursor>> {
+    Ok(conn
+        .query_row(
+            "SELECT baseline, cursor FROM connector_cursors WHERE connector = ?1 AND channel = ?2",
+            [connector, channel],
+            |row| {
+                Ok(Cursor {
+                    baseline: row.get(0)?,
+                    cursor: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Move a channel's cursor, setting its baseline the first time only.
+pub fn set_cursor(conn: &Connection, connector: &str, channel: &str, at: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO connector_cursors (connector, channel, baseline, cursor)
+         VALUES (?1, ?2, ?3, ?3)
+         ON CONFLICT (connector, channel) DO UPDATE SET cursor = excluded.cursor",
+        [connector, channel, at],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db;
+
+    #[test]
+    fn a_cursor_moves_and_its_baseline_does_not() {
+        let conn = db::open_in_memory().unwrap();
+        assert_eq!(cursor(&conn, "github", "o/r").unwrap(), None);
+        set_cursor(&conn, "github", "o/r", "2027-01-01T00:00:00Z").unwrap();
+        set_cursor(&conn, "github", "o/r", "2027-01-02T00:00:00Z").unwrap();
+        assert_eq!(
+            cursor(&conn, "github", "o/r").unwrap(),
+            Some(Cursor {
+                baseline: "2027-01-01T00:00:00Z".into(),
+                cursor: "2027-01-02T00:00:00Z".into(),
+            })
+        );
+    }
 
     #[test]
     fn a_reply_is_owed_until_it_is_marked_delivered() {

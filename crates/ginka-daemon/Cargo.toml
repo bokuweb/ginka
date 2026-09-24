@@ -24,6 +24,7 @@ base64.workspace = true
 async-net.workspace = true
 async-signal.workspace = true
 async-tungstenite.workspace = true
+chrono.workspace = true
 futures-lite.workspace = true
 futures-util.workspace = true
 serde.workspace = true

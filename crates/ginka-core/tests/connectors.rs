@@ -323,7 +323,7 @@ fn a_connector_nobody_registered_still_says_why_it_is_not_running() {
         Response::Connectors { connectors } => connectors,
         other => panic!("expected connectors, got {other:?}"),
     };
-    assert_eq!(states.len(), 1);
+    assert_eq!(states.len(), 2, "every connector this build knows");
     assert_eq!(states[0].id, "slack");
     assert!(!states[0].enabled);
     assert!(!states[0].connected);
@@ -392,7 +392,7 @@ fn allowing_a_sender_is_written_down_and_the_running_connector_is_told() {
         Response::Connectors { connectors } => connectors,
         other => panic!("expected connectors, got {other:?}"),
     };
-    assert_eq!(states.len(), 1);
+    assert_eq!(states.len(), 2, "every connector this build knows");
     assert!(states[0].connected);
     fixture.ask(Request::TestConnector {
         connector: "slack".into(),

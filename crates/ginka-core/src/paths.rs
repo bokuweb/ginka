@@ -100,6 +100,11 @@ impl Paths {
         self.connectors().join("slack.env")
     }
 
+    /// Exit statuses of scheduled commands, until they are read.
+    pub fn cron(&self) -> PathBuf {
+        self.root.join("cron")
+    }
+
     /// Create every directory Ginka writes into. Idempotent.
     pub fn ensure(&self) -> Result<()> {
         for dir in [

@@ -11,6 +11,7 @@
 //! - [`deliver`] — those outbounds as calls on a [`transport::ChatTransport`]
 //! - [`prompt`] — the one template that attributes a message to its sender
 //! - [`text`] — `mrkdwn`, chunking, control words and verdicts
+//! - [`github`] — the issue trigger's settings and policy (`docs/github-issues.md`)
 //! - [`ledger`] — the delivery ledger and the dedup set, in SQLite
 //!
 //! The Slack adapter in `ginka-daemon` implements the transport and feeds
@@ -20,6 +21,7 @@ pub mod config;
 pub mod decide;
 pub mod deliver;
 pub mod fold;
+pub mod github;
 pub mod ledger;
 pub mod prompt;
 pub mod secrets;
@@ -35,6 +37,10 @@ use ginka_protocol::model::ConnectorState;
 
 /// The Slack connector's id, as it appears in origins and settings.
 pub const SLACK: &str = "slack";
+/// The GitHub issue trigger's id.
+pub const GITHUB: &str = "github";
+/// Every connector this build knows.
+pub const ALL: [&str; 2] = [SLACK, GITHUB];
 
 /// What the daemon can ask of a hosted connector.
 ///
@@ -56,18 +62,31 @@ pub trait ConnectorControl: Send + Sync + 'static {
 /// tokens, or a configuration with problems. What `ListConnectors` answers
 /// for a connector nobody registered.
 pub fn unconfigured_state(id: &str, settings: &ConnectorsSettings) -> ConnectorState {
-    let slack = settings.slack.as_ref();
+    let (enabled, bindings) = match id {
+        GITHUB => match &settings.github {
+            Some(github) => (
+                Some(github.enabled),
+                github.bindings.iter().map(|b| b.to_wire()).collect(),
+            ),
+            None => (None, Vec::new()),
+        },
+        _ => match &settings.slack {
+            Some(slack) => (
+                Some(slack.enabled),
+                slack.bindings.iter().map(Binding::to_wire).collect(),
+            ),
+            None => (None, Vec::new()),
+        },
+    };
     ConnectorState {
         id: id.to_string(),
-        enabled: slack.is_some_and(|slack| slack.enabled),
+        enabled: enabled.unwrap_or(false),
         connected: false,
         since: None,
-        last_error: match slack {
-            None => Some("not configured: no `connectors.slack` in settings.json".to_string()),
-            Some(_) => Some("not running".to_string()),
-        },
-        bindings: slack
-            .map(|slack| slack.bindings.iter().map(Binding::to_wire).collect())
-            .unwrap_or_default(),
+        last_error: Some(match enabled {
+            None => format!("not configured: no `connectors.{id}` in settings.json"),
+            Some(_) => "not running".to_string(),
+        }),
+        bindings,
     }
 }

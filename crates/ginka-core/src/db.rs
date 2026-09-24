@@ -64,6 +64,22 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0014_quick_commands",
         include_str!("../../../db/migrations/0014_quick_commands.sql"),
     ),
+    (
+        "0015_tickets",
+        include_str!("../../../db/migrations/0015_tickets.sql"),
+    ),
+    (
+        "0016_conversation_commands",
+        include_str!("../../../db/migrations/0016_conversation_commands.sql"),
+    ),
+    (
+        "0017_connector_cursors",
+        include_str!("../../../db/migrations/0017_connector_cursors.sql"),
+    ),
+    (
+        "0018_cron_jobs",
+        include_str!("../../../db/migrations/0018_cron_jobs.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

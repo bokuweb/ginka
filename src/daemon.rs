@@ -156,6 +156,20 @@ impl DaemonLink {
         }
     }
 
+    /// List conversations in one workspace, including side conversations.
+    pub async fn sessions(&self, workspace: WorkspaceId) -> Vec<Session> {
+        match self
+            .ask(Request::ListSessions {
+                workspace: Some(workspace),
+                origin: None,
+            })
+            .await
+        {
+            Some(Response::Sessions { sessions }) => sessions,
+            _ => Vec::new(),
+        }
+    }
+
     /// Find stored transcript entries in one workspace.
     pub async fn search_sessions(
         &self,
@@ -870,12 +884,22 @@ impl DaemonLink {
     }
 
     /// Send a follow-up to a running session.
-    pub async fn send_message(&self, session: &SessionId, text: String) {
-        self.ask(Request::SendMessage {
-            session: session.clone(),
-            text,
-        })
-        .await;
+    pub async fn send_message(
+        &self,
+        session: &SessionId,
+        text: String,
+    ) -> Result<Option<Session>, String> {
+        match self
+            .ask_result(Request::SendMessage {
+                session: session.clone(),
+                text,
+            })
+            .await?
+        {
+            Response::Ack => Ok(None),
+            Response::Session { session } => Ok(Some(session)),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
     }
 
     /// Follow-ups waiting behind this session's active turn.
@@ -1206,6 +1230,40 @@ impl DaemonLink {
     /// Forget a note.
     pub async fn remove_note(&self, id: String) {
         self.ask(Request::RemoveNote { id }).await;
+    }
+
+    /// A workspace's open tickets, newest first.
+    pub async fn tickets(&self, workspace: &WorkspaceId) -> Vec<ginka_protocol::model::Ticket> {
+        match self
+            .ask(Request::ListTickets {
+                workspace: Some(workspace.clone()),
+                all: false,
+            })
+            .await
+        {
+            Some(Response::Tickets { tickets }) => tickets,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Start a ticket in a new session; the session, or the daemon's refusal.
+    pub async fn start_ticket(&self, ticket: String) -> Result<Session, String> {
+        match self
+            .ask_result(Request::StartTicket {
+                ticket,
+                agent: None,
+                branch: None,
+            })
+            .await?
+        {
+            Response::Session { session } => Ok(session),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Decide against a ticket.
+    pub async fn dismiss_ticket(&self, ticket: String) -> Result<(), String> {
+        self.git_sync(Request::DismissTicket { ticket }).await
     }
 
     /// Pin or unpin a workspace; the refusal is the daemon's own words.
