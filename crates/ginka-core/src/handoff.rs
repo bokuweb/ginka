@@ -15,7 +15,13 @@
 //! middle, oldest first, because the most recent state of the work is what
 //! the next turn is about. The working tree is not described: the agent can
 //! read it, and it is the one thing that is already true.
+//!
+//! What the digest leaves out is not lost: the daemon still holds the whole
+//! record. An agent that was given Ginka's bridge is told which session to
+//! read and with which tool, so a decision made in a dropped turn can be
+//! looked up rather than guessed at or made again.
 
+use ginka_protocol::SessionId;
 use ginka_protocol::event::{ActivityKind, AgentEvent, TaskItem, TaskStatus};
 use ginka_protocol::model::{TranscriptEntry, TranscriptPayload};
 use std::collections::BTreeSet;
@@ -187,12 +193,22 @@ fn render_turn(turn: &Turn, number: usize, agent: &str) -> String {
     out
 }
 
-fn preface(agent: &str) -> String {
-    format!(
+fn preface(agent: &str, record: Option<&SessionId>) -> String {
+    let mut out = format!(
         "This conversation was moved to you from another agent ({agent}). What follows is a \
          digest of it, oldest first. The working tree already holds the work described; read \
          it rather than redoing it, and continue from the last turn.\n\n"
-    )
+    );
+    if let Some(session) = record {
+        out.push_str(&format!(
+            "The digest is shortened. The full record is session `{session}`: read it with the \
+             `ginka_transcript` tool of the `ginka` MCP server, a page at a time (`limit`, then \
+             `after` set to the last `seq` you were given). Look there when you need a decision, \
+             a reason or a detail the digest leaves out, before guessing or asking the user \
+             again.\n\n"
+        ));
+    }
+    out
 }
 
 /// The digest an agent is handed when a conversation is moved to it.
@@ -203,7 +219,16 @@ fn preface(agent: &str) -> String {
 /// fit, the turns between it and the most recent ones are replaced by one
 /// line saying how many were left out. An empty transcript gives an empty
 /// digest — there is nothing to hand over.
-pub fn digest(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String {
+///
+/// `record` is the session whose transcript the new agent can read in full
+/// over Ginka's bridge. `None` when it has no bridge: pointing an agent at a
+/// tool it was not given is worse than saying nothing.
+pub fn digest(
+    entries: &[TranscriptEntry],
+    agent: &str,
+    budget: usize,
+    record: Option<&SessionId>,
+) -> String {
     let turns = fold(entries);
     if turns.is_empty() {
         return String::new();
@@ -214,7 +239,7 @@ pub fn digest(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String
         .map(|(index, turn)| render_turn(turn, index + 1, agent))
         .collect();
 
-    let preface = preface(agent);
+    let preface = preface(agent, record);
     let total = |kept: &[&str]| -> usize {
         preface.len() + kept.iter().map(|s| s.len() + 1).sum::<usize>()
     };
@@ -317,7 +342,7 @@ mod tests {
             said(6, "Added two."),
             edited(7, "tests/parser.rs"),
         ];
-        let text = digest(&entries, "claude", DEFAULT_BUDGET);
+        let text = digest(&entries, "claude", DEFAULT_BUDGET, None);
         assert!(text.contains("from another agent (claude)"), "{text}");
         assert!(text.contains("User: make the parser stricter"), "{text}");
         // Deltas are folded into one reply, attributed to the agent that
@@ -348,7 +373,7 @@ mod tests {
             ),
         ];
 
-        let text = digest(&entries, "claude", DEFAULT_BUDGET);
+        let text = digest(&entries, "claude", DEFAULT_BUDGET, None);
 
         assert!(text.contains("Tasks:\n"), "{text}");
         assert!(text.contains("- [completed] Inspect transport"), "{text}");
@@ -375,7 +400,7 @@ mod tests {
             tasks(2, serde_json::Value::Array(items)),
         ];
 
-        let text = digest(&entries, "claude", DEFAULT_BUDGET);
+        let text = digest(&entries, "claude", DEFAULT_BUDGET, None);
 
         assert!(
             text.len() <= DEFAULT_BUDGET,
@@ -393,7 +418,7 @@ mod tests {
             entries.push(user(base, &format!("follow-up {turn}")));
             entries.push(said(base + 1, &"x".repeat(400)));
         }
-        let text = digest(&entries, "claude", 3_000);
+        let text = digest(&entries, "claude", 3_000, None);
         assert!(text.len() <= 3_200, "roughly within budget: {}", text.len());
         assert!(
             text.contains("the task itself"),
@@ -419,7 +444,7 @@ mod tests {
             "done ".repeat(200)
         );
         let entries = [user(1, "go"), said(2, &reply)];
-        let text = digest(&entries, "codex", DEFAULT_BUDGET);
+        let text = digest(&entries, "codex", DEFAULT_BUDGET, None);
         assert!(text.contains("plan plan"), "{text}");
         assert!(text.contains("done done"), "{text}");
         assert!(text.contains("characters omitted"), "{text}");
@@ -428,13 +453,33 @@ mod tests {
     #[test]
     fn two_prompts_with_nothing_between_them_are_one_turn() {
         let entries = [user(1, "first"), user(2, "and also"), said(3, "ok")];
-        let text = digest(&entries, "claude", DEFAULT_BUDGET);
+        let text = digest(&entries, "claude", DEFAULT_BUDGET, None);
         assert!(text.contains("## Turn 1"), "{text}");
         assert!(!text.contains("## Turn 2"), "{text}");
     }
 
     #[test]
+    fn a_digest_says_where_the_whole_record_is_only_when_it_can_be_read() {
+        let entries = [user(1, "tidy the parser"), said(2, "Done.")];
+        let record = SessionId("s-42".into());
+
+        let text = digest(&entries, "claude", DEFAULT_BUDGET, Some(&record));
+        assert!(text.contains("session `s-42`"), "{text}");
+        assert!(text.contains("`ginka_transcript`"), "{text}");
+        assert!(text.contains("User: tidy the parser"), "{text}");
+
+        let without = digest(&entries, "claude", DEFAULT_BUDGET, None);
+        assert!(!without.contains("ginka_transcript"), "{without}");
+
+        assert_eq!(
+            digest(&[], "claude", DEFAULT_BUDGET, Some(&record)),
+            "",
+            "an empty record is not worth pointing at"
+        );
+    }
+
+    #[test]
     fn nothing_to_hand_over_is_an_empty_digest() {
-        assert_eq!(digest(&[], "claude", DEFAULT_BUDGET), "");
+        assert_eq!(digest(&[], "claude", DEFAULT_BUDGET, None), "");
     }
 }

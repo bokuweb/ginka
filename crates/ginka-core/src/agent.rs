@@ -12,7 +12,7 @@
 
 use crate::driver::{AgentDriver, CommandSpec, ParseState, SessionSpec};
 use crate::service::EventSink;
-use crate::{checkpoint, session};
+use crate::{checkpoint, session, turn};
 use anyhow::{Context, Result};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufReadExt, StreamExt};
@@ -1081,26 +1081,34 @@ impl Supervisor {
                         running,
                         queued,
                     };
-                    let stored = {
-                        let conn = context.conn.lock().unwrap_or_else(|e| e.into_inner());
-                        session::get(&conn, &session).ok().flatten()
-                    };
+                    // An option or the goal may have changed while this turn
+                    // was running. The queued turn is built from the
+                    // authoritative record rather than from what the previous
+                    // process was told.
                     let mut next_spec = spec.clone();
                     next_spec.prompt = message.text;
-                    // Whatever the first turn was told, this one was not
-                    // forked from anywhere.
-                    next_spec.preamble = None;
-                    // An option change may have landed while this turn was
-                    // running. The queued turn is built from the authoritative
-                    // session row rather than the previous process's flags.
-                    if let Some(stored) = &stored {
-                        next_spec.model = stored.model.clone();
-                        next_spec.reasoning_effort = stored.reasoning_effort.clone();
-                        next_spec.service_tier = stored.service_tier.clone();
-                        next_spec.access_mode = stored.access_mode;
+                    let next = {
+                        let conn = context.conn.lock().unwrap_or_else(|e| e.into_inner());
+                        session::get(&conn, &session)
+                            .and_then(|stored| stored.context("the session is gone"))
+                            .and_then(|stored| {
+                                let spec = turn::apply_record(&conn, &stored, next_spec)?;
+                                Ok((spec, stored.vendor_session_id))
+                            })
+                    };
+                    match next {
+                        Ok((next_spec, vendor)) => {
+                            supervisor.run_turn(session, driver, next_spec, vendor);
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, %session, "could not build the queued turn");
+                            context.set_state(
+                                &session,
+                                SessionState::Failed,
+                                Some("could not read the session for the queued follow-up"),
+                            );
+                        }
                     }
-                    let vendor = stored.and_then(|stored| stored.vendor_session_id);
-                    supervisor.run_turn(session, driver, next_spec, vendor);
                 }
             }
         });

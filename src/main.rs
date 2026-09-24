@@ -16,6 +16,7 @@ mod daemon;
 mod inbox;
 mod lsp;
 mod notes;
+mod schedule;
 mod shell;
 mod sidebar;
 mod surfaces;

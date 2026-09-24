@@ -19,7 +19,7 @@ use ginka_ui::Tokens;
 use ginka_ui::workspace::{AgentState, ProjectRow, SessionRow, session_shortcuts, tree};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{
     Icon, IconName, StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
@@ -66,8 +66,8 @@ pub enum SidebarEvent {
 
 /// Where the window is, as the project rail offers it (`docs/ui.md` §3.2).
 ///
-/// A project is a place; the inbox, the notes and the settings are the
-/// others, each bringing a column of its own. MonoCode's navigation.
+/// A project is a place; the inbox, the notes, the scheduled jobs and the
+/// settings are the others, each bringing a column of its own. MonoCode's navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
     /// A project's sessions and conversations.
@@ -76,6 +76,8 @@ pub enum Place {
     Inbox,
     /// The reader's markdown notes.
     Notes,
+    /// Prompts and commands run by the clock.
+    Schedule,
     /// Appearance and language.
     Settings,
 }
@@ -671,7 +673,7 @@ impl SessionSidebar {
                                 Some(field) => div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&field))
+                                    .child(ginka_ui::field::input(&field))
                                     .into_any_element(),
                                 None => div()
                                     .flex_1()
@@ -1141,6 +1143,13 @@ impl Render for SessionSidebar {
             None,
             cx,
         );
+        let schedule = self.place_row(
+            Place::Schedule,
+            Icon::empty().path(ginka_ui::assets::icon::CLOCK),
+            rust_i18n::t!("nav.schedule").to_string(),
+            None,
+            cx,
+        );
         let settings = self.place_row(
             Place::Settings,
             Icon::new(IconName::Settings),
@@ -1162,7 +1171,15 @@ impl Render for SessionSidebar {
                     .border_r_1()
                     .border_color(border)
                     .child(self.header(cx))
-                    .child(v_flex().px_1p5().pb_1().gap_0p5().child(inbox).child(notes))
+                    .child(
+                        v_flex()
+                            .px_1p5()
+                            .pb_1()
+                            .gap_0p5()
+                            .child(inbox)
+                            .child(notes)
+                            .child(schedule),
+                    )
                     .child(
                         v_flex()
                             .flex_1()
@@ -1203,7 +1220,12 @@ impl Render for SessionSidebar {
                                         .size_3p5()
                                         .text_color(tokens.colors().text_muted),
                                 )
-                                .child(div().flex_1().min_w_0().child(Input::new(&self.search)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(ginka_ui::field::input(&self.search)),
+                                )
                                 .child(
                                     div()
                                         .id("session-status-filter")

@@ -28,6 +28,10 @@ use ginka_protocol::{
 };
 use std::sync::{Arc, Mutex};
 
+/// How often the daemon looks for scheduled jobs that are due. Schedules are
+/// to the minute, so a run starts at most this late.
+const CRON_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long a stopping daemon waits for its connections to flush.
 ///
 /// Bounded: a client that has stopped reading its socket must not be able to
@@ -146,6 +150,18 @@ impl Daemon {
                 .unwrap_or_else(|e| e.into_inner())
                 .register_connector(connector);
         }
+        if settings.connectors.github.is_some() {
+            let connector = crate::connectors::GithubConnector::start(
+                &paths,
+                &settings,
+                hub.clone(),
+                service.clone(),
+            )?;
+            service
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .register_connector(connector);
+        }
         handshake::write(&handshake_path, &handshake)?;
 
         Ok(Self {
@@ -217,14 +233,19 @@ impl Daemon {
             async move {
                 let mut next_sync = std::time::Instant::now() + sync_every;
                 let mut next_status = std::time::Instant::now();
+                let mut next_cron = std::time::Instant::now();
                 loop {
                     let now = std::time::Instant::now();
-                    let wake = next_sync.min(next_status);
+                    let wake = next_sync.min(next_status).min(next_cron);
                     if wake > now {
                         smol::Timer::at(wake).await;
                     }
                     let now = std::time::Instant::now();
                     let (sync, status) = (now >= next_sync, now >= next_status);
+                    let cron = now >= next_cron;
+                    if cron {
+                        next_cron = now + CRON_EVERY;
+                    }
                     if sync {
                         next_sync = now + sync_every;
                     }
@@ -236,6 +257,9 @@ impl Daemon {
                     let service = service.clone();
                     smol::unblock(move || {
                         let mut service = service.lock().unwrap_or_else(|e| e.into_inner());
+                        if cron {
+                            service.tick_cron(chrono::Utc::now().timestamp());
+                        }
                         if sync {
                             service.sync();
                         }

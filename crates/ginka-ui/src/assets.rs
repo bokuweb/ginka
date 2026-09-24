@@ -50,6 +50,10 @@ const ICONS: &[(&str, &str)] = &[
         include_str!("../../../assets/icons/hammer.svg"),
     ),
     (
+        "icons/clock.svg",
+        include_str!("../../../assets/icons/clock.svg"),
+    ),
+    (
         "icons/list-check.svg",
         include_str!("../../../assets/icons/list-check.svg"),
     ),
@@ -92,6 +96,8 @@ pub mod icon {
     pub const GAUGE: &str = "icons/gauge.svg";
     /// Notes, in the project rail.
     pub const NOTEBOOK: &str = "icons/notebook.svg";
+    /// Scheduled jobs, in the project rail.
+    pub const CLOCK: &str = "icons/clock.svg";
     /// A new note.
     pub const FILE_PLUS: &str = "icons/file-plus.svg";
 }
@@ -148,6 +154,7 @@ mod tests {
             icon::LIST_CHECK,
             icon::BUG,
             icon::NOTEBOOK,
+            icon::CLOCK,
             icon::FILE_PLUS,
         ] {
             assert!(

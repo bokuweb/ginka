@@ -561,6 +561,8 @@ pub struct ReviewComment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandScope {
+    /// Built into Ginka and handled by its daemon for every provider.
+    BuiltIn,
     /// Defined in the workspace, so it travels with the code.
     Project,
     /// Defined in the user's own home, so it travels with them.
@@ -1147,4 +1149,201 @@ pub struct QuickCommand {
     pub kind: QuickCommandKind,
     /// The shell command line, or the prompt text.
     pub body: String,
+}
+
+/// Where a scheduled job runs.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum CronScope {
+    /// The project's own checkout.
+    Project { project: ProjectName },
+    /// One workspace.
+    Workspace { workspace: WorkspaceId },
+}
+
+/// How a scheduled job runs.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronVia {
+    /// A prompt, in a new conversation each time.
+    #[default]
+    Chat,
+    /// A shell command, in a terminal.
+    Terminal,
+}
+
+impl CronVia {
+    /// The value stored in SQLite and printed by the CLI.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    /// Read a stored value.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "chat" => Some(Self::Chat),
+            "terminal" => Some(Self::Terminal),
+            _ => None,
+        }
+    }
+}
+
+/// What a scheduled job is, as the reader writes it.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronJobSpec {
+    pub name: String,
+    /// Five cron fields in the daemon's local time, or `@daily` and its like.
+    pub schedule: String,
+    pub scope: CronScope,
+    #[serde(default)]
+    pub via: CronVia,
+    /// The prompt, or the shell command line.
+    pub body: String,
+    /// The driver a prompt runs on.
+    pub agent: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// What the agent may do with nobody watching.
+    #[serde(default)]
+    pub access_mode: crate::provider::AccessMode,
+}
+
+/// A prompt or a command run on a schedule.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronJob {
+    pub id: String,
+    pub spec: CronJobSpec,
+    pub enabled: bool,
+    /// Unix seconds. Absent while paused.
+    pub next_run: Option<i64>,
+    pub last_run: Option<CronRun>,
+}
+
+/// How one run of a scheduled job went.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronRunState {
+    /// Started, and not over yet. An agent waiting on an answer is running.
+    Running,
+    Succeeded,
+    /// It could not start, or ended badly; `detail` says how.
+    Failed,
+    /// The run before it was still going.
+    Skipped,
+    /// The machine was asleep or the daemon was down when it was due.
+    Missed,
+}
+
+impl CronRunState {
+    /// The value stored in SQLite and printed by the CLI.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Missed => "missed",
+        }
+    }
+
+    /// Read a stored value.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "running" => Some(Self::Running),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "skipped" => Some(Self::Skipped),
+            "missed" => Some(Self::Missed),
+            _ => None,
+        }
+    }
+}
+
+/// One run of a scheduled job.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CronRun {
+    pub id: String,
+    pub job: String,
+    /// Unix seconds when it was due, or when it was run by hand.
+    pub at: i64,
+    pub state: CronRunState,
+    pub detail: Option<String>,
+    /// The conversation it started.
+    pub session: Option<SessionId>,
+    /// The terminal it ran in, which closes when the job next runs.
+    pub terminal: Option<TerminalId>,
+    pub ended_at: Option<i64>,
+}
+
+/// Where a ticket is in its short life.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketState {
+    /// Raised and waiting for the reader to start or dismiss it.
+    Open,
+    /// A session was started from it; `Ticket::session` says which.
+    Started,
+    /// The reader, or the agent that raised it, decided against it.
+    Dismissed,
+}
+
+impl TicketState {
+    /// The value stored in SQLite and printed by the CLI.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Started => "started",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    /// Read a stored value.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "open" => Some(Self::Open),
+            "started" => Some(Self::Started),
+            "dismissed" => Some(Self::Dismissed),
+            _ => None,
+        }
+    }
+}
+
+/// A piece of work an agent noticed and handed to the reader rather than
+/// doing in its own session: dead code, a stale doc, a missing test.
+///
+/// The reader sees it as a card and starts it with one click, which runs
+/// `prompt` in a new session — so the work the agent was asked to do stays
+/// the size it was asked to be, and the aside is not lost either.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ticket {
+    pub id: String,
+    /// Where it was raised, and where it runs unless a branch is asked for.
+    pub workspace: WorkspaceId,
+    /// The session that raised it, when an agent did.
+    pub from_session: Option<SessionId>,
+    /// A short imperative, the card's heading.
+    pub title: String,
+    /// One or two sentences for the card: why now, and what it will do.
+    pub summary: String,
+    /// What the new session is told. Self-contained: the session that reads
+    /// it has none of the conversation that raised it.
+    pub prompt: String,
+    pub state: TicketState,
+    /// The session started from it.
+    pub session: Option<SessionId>,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Unix seconds.
+    pub updated_at: i64,
 }

@@ -2,6 +2,8 @@
 
 **Status: implemented, apart from the window.** The domain layer (`ginka-core::connector`), the Slack adapter and runner (`ginka-daemon::connectors`), the settings shape, the session origin, the ledger and the `ginka slack` subcommand are in. What the window does not yet do is draw a connector's state or a session's origin chip; `ginka slack status` is where that is read today. §12 lists where the code departs from the design below, and why.
 
+The GitHub issue trigger is a second connector with its own design, `docs/github-issues.md`.
+
 A *connector* lets a message in a chat platform start, or continue, an agent turn on the user's own machine, and carries the agent's answer back to the thread it came from. Slack is the first platform and the only one this document specifies. The layering is written so that a second platform is a second adapter behind one trait, not a second design.
 
 ## 1. Why this exists, and why it is built the way it is

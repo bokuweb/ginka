@@ -156,6 +156,20 @@ impl DaemonLink {
         }
     }
 
+    /// List conversations in one workspace, including side conversations.
+    pub async fn sessions(&self, workspace: WorkspaceId) -> Vec<Session> {
+        match self
+            .ask(Request::ListSessions {
+                workspace: Some(workspace),
+                origin: None,
+            })
+            .await
+        {
+            Some(Response::Sessions { sessions }) => sessions,
+            _ => Vec::new(),
+        }
+    }
+
     /// Find stored transcript entries in one workspace.
     pub async fn search_sessions(
         &self,
@@ -870,12 +884,22 @@ impl DaemonLink {
     }
 
     /// Send a follow-up to a running session.
-    pub async fn send_message(&self, session: &SessionId, text: String) {
-        self.ask(Request::SendMessage {
-            session: session.clone(),
-            text,
-        })
-        .await;
+    pub async fn send_message(
+        &self,
+        session: &SessionId,
+        text: String,
+    ) -> Result<Option<Session>, String> {
+        match self
+            .ask_result(Request::SendMessage {
+                session: session.clone(),
+                text,
+            })
+            .await?
+        {
+            Response::Ack => Ok(None),
+            Response::Session { session } => Ok(Some(session)),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
     }
 
     /// Follow-ups waiting behind this session's active turn.
@@ -919,6 +943,71 @@ impl DaemonLink {
         {
             Response::FannedOut { started, failed } => Ok((started, failed)),
             other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Every scheduled job, or `None` when the daemon did not answer.
+    pub async fn cron_jobs(&self) -> Option<Vec<ginka_protocol::model::CronJob>> {
+        match self.ask(Request::ListCronJobs).await {
+            Some(Response::CronJobs { jobs }) => Some(jobs),
+            _ => None,
+        }
+    }
+
+    /// A scheduled job's runs, newest first.
+    pub async fn cron_runs(&self, id: String) -> Vec<ginka_protocol::model::CronRun> {
+        match self.ask(Request::CronRuns { id }).await {
+            Some(Response::CronRuns { runs }) => runs,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Save a scheduled job; the refusal is the daemon's own words.
+    pub async fn save_cron_job(
+        &self,
+        id: Option<String>,
+        spec: ginka_protocol::model::CronJobSpec,
+    ) -> Result<ginka_protocol::model::CronJob, String> {
+        match self.ask_result(Request::SaveCronJob { id, spec }).await? {
+            Response::CronJob { job } => Ok(job),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Pause a scheduled job, or let it run again.
+    pub async fn enable_cron_job(&self, id: String, enabled: bool) -> Result<(), String> {
+        self.ask_result(Request::SetCronJobEnabled { id, enabled })
+            .await
+            .map(|_| ())
+    }
+
+    /// Run a scheduled job now.
+    pub async fn run_cron_job(&self, id: String) -> Result<(), String> {
+        self.ask_result(Request::RunCronJob { id })
+            .await
+            .map(|_| ())
+    }
+
+    /// Forget a scheduled job and its history.
+    pub async fn remove_cron_job(&self, id: String) -> Result<(), String> {
+        self.ask_result(Request::RemoveCronJob { id })
+            .await
+            .map(|_| ())
+    }
+
+    /// One conversation, wherever it is.
+    pub async fn find_session(&self, id: &SessionId) -> Option<Session> {
+        match self
+            .ask(Request::ListSessions {
+                workspace: None,
+                origin: None,
+            })
+            .await
+        {
+            Some(Response::Sessions { sessions }) => {
+                sessions.into_iter().find(|session| &session.id == id)
+            }
+            _ => None,
         }
     }
 
@@ -1206,6 +1295,40 @@ impl DaemonLink {
     /// Forget a note.
     pub async fn remove_note(&self, id: String) {
         self.ask(Request::RemoveNote { id }).await;
+    }
+
+    /// A workspace's open tickets, newest first.
+    pub async fn tickets(&self, workspace: &WorkspaceId) -> Vec<ginka_protocol::model::Ticket> {
+        match self
+            .ask(Request::ListTickets {
+                workspace: Some(workspace.clone()),
+                all: false,
+            })
+            .await
+        {
+            Some(Response::Tickets { tickets }) => tickets,
+            _ => Vec::new(),
+        }
+    }
+
+    /// Start a ticket in a new session; the session, or the daemon's refusal.
+    pub async fn start_ticket(&self, ticket: String) -> Result<Session, String> {
+        match self
+            .ask_result(Request::StartTicket {
+                ticket,
+                agent: None,
+                branch: None,
+            })
+            .await?
+        {
+            Response::Session { session } => Ok(session),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Decide against a ticket.
+    pub async fn dismiss_ticket(&self, ticket: String) -> Result<(), String> {
+        self.git_sync(Request::DismissTicket { ticket }).await
     }
 
     /// Pin or unpin a workspace; the refusal is the daemon's own words.

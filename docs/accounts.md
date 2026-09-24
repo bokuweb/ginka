@@ -187,7 +187,8 @@ old one. The composer says so before it happens, the way it does for a provider
 change. The hand-off — seeding the new thread with a digest of the old — is
 `ginka session fork --account` (and `--agent`), which copies the record and
 sends the digest in front of the new thread's first prompt
-(`ginka-core::handoff`, roadmap §4.4). It is a fork rather than a switch of
+(`ginka-core::handoff`, roadmap §4.4), along with where to read the full
+record when the agent has Ginka's MCP bridge. It is a fork rather than a switch of
 the running session, so the original stays where it was.
 
 Starting a chat is where the choice is normally made, and where it costs
