@@ -53,7 +53,8 @@ pub enum Reason {
 }
 
 impl Reason {
-    fn of(row: &SessionRow) -> Self {
+    /// Why `row` is waiting, read from its own state.
+    pub fn of(row: &SessionRow) -> Self {
         if row.status.conflict {
             return Self::Conflict;
         }

@@ -646,9 +646,6 @@ transcript.search.close:
 palette.transcript.find:
   en: Find in conversation
   ja: 会話内を検索
-palette.transcript.find.hint:
-  en: ⌘F
-  ja: ⌘F
 palette.transcript.outline:
   en: Toggle prompt outline
   ja: プロンプト一覧を切り替え
@@ -970,18 +967,9 @@ transcript.thinking:
 transcript.working:
   en: Working…
   ja: 実行中…
-transcript.running:
-  en: "Running %{tool}…"
-  ja: "%{tool} を実行中…"
-transcript.turn:
-  en: "turn %{turn}"
-  ja: "ターン %{turn}"
 transcript.allowed:
-  en: always allowed
+  en: Always allowed
   ja: 許可済み
-transcript.tool:
-  en: tool
-  ja: ツール
 transcript.tasks:
   en: Tasks
   ja: タスク
@@ -2046,9 +2034,6 @@ board.idle:
 board.empty:
   en: Nothing here
   ja: ありません
-board.conflicted:
-  en: Stopped on conflicts
-  ja: コンフリクトで停止中
 aws.title:
   en: AWS · SQS
   ja: AWS · SQS
@@ -2991,3 +2976,60 @@ settings.prices.output:
 settings.prices.invalid:
   en: Name a model and give both prices as numbers
   ja: モデル名と、入力・出力の料金を数字で入れてください
+transcript.work:
+  en: "Worked"
+  ja: "作業しました"
+transcript.work.for:
+  en: "Worked for %{time}"
+  ja: "%{time} 作業"
+transcript.work.step:
+  en: "1 step"
+  ja: "1 ステップ"
+transcript.work.steps:
+  en: "%{count} steps"
+  ja: "%{count} ステップ"
+transcript.work.failed:
+  en: "%{count} failed"
+  ja: "%{count} 件失敗"
+transcript.work.earlier:
+  en: "%{count} earlier steps"
+  ja: "前の %{count} ステップ"
+transcript.step.run:
+  en: "Ran"
+  ja: "実行"
+transcript.step.edit:
+  en: "Edited"
+  ja: "編集"
+transcript.step.search:
+  en: "Searched"
+  ja: "検索"
+transcript.step.thought:
+  en: "Thought"
+  ja: "思考"
+transcript.step.failed:
+  en: "failed"
+  ja: "失敗"
+transcript.files.one:
+  en: "1 file changed"
+  ja: "1 ファイルを変更"
+transcript.files.many:
+  en: "%{count} files changed"
+  ja: "%{count} ファイルを変更"
+transcript.files.more:
+  en: "and %{count} more"
+  ja: "ほか %{count} 件"
+transcript.files.review:
+  en: "Review changes"
+  ja: "変更を確認"
+transcript.rewind.label:
+  en: "Restore"
+  ja: "復元"
+transcript.step.running:
+  en: "Running"
+  ja: "実行中"
+transcript.step.editing:
+  en: "Editing"
+  ja: "編集中"
+transcript.step.searching:
+  en: "Searching"
+  ja: "検索中"

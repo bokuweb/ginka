@@ -63,6 +63,7 @@ pub mod tabs;
 pub mod terminal;
 pub mod theme;
 pub mod transcript;
+pub mod work;
 pub mod workspace;
 
 pub use assets::Assets;
