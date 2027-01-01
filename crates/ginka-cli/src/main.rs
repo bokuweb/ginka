@@ -571,6 +571,19 @@ enum WorkspaceCommand {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Put a workspace aside for a while. It leaves the active list, its
+    /// agent goes on working, and a question, a failure or a message brings
+    /// it back early.
+    Snooze {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// For how long: `30m`, `3h`, `2d`. Without it, until it is woken.
+        #[arg(long = "for", value_name = "TIME", conflicts_with = "off")]
+        for_: Option<String>,
+        /// Wake it now.
+        #[arg(long)]
+        off: bool,
+    },
     /// Pin a workspace so it sorts first.
     Pin {
         /// The workspace id, as shown by `workspace list`.
@@ -769,6 +782,30 @@ enum SettingsCommand {
         /// Forget the executable override and use the driver's default.
         #[arg(long)]
         clear_program: bool,
+    },
+    /// Say what a model costs, in US dollars per million tokens, for the
+    /// turns its vendor does not price. `settings show` lists what was said.
+    Price {
+        /// The model, as `ginka usage` names it.
+        model: String,
+        /// Fresh input tokens.
+        #[arg(long, requires = "output")]
+        input: Option<f64>,
+        /// Output tokens.
+        #[arg(long, requires = "input")]
+        output: Option<f64>,
+        /// Tokens read from the cache; the input price when left out.
+        #[arg(long, requires = "input")]
+        cache_read: Option<f64>,
+        /// Tokens written to the cache; the input price when left out.
+        #[arg(long, requires = "input")]
+        cache_write: Option<f64>,
+        /// Count and price it as this model instead.
+        #[arg(long = "as", value_name = "MODEL", conflicts_with = "input")]
+        same_as: Option<String>,
+        /// Forget what was said about the model.
+        #[arg(long, conflicts_with_all = ["input", "same_as"], required_unless_present_any = ["input", "same_as"])]
+        clear: bool,
     },
     /// Change one top-level setting. The value is JSON — `false`, `7`,
     /// `["codex"]` — and anything that is not is taken as a string.
@@ -1776,6 +1813,18 @@ fn request_for(command: Command) -> Result<Request> {
             workspaces: workspaces.into_iter().map(WorkspaceId).collect(),
             folder: name,
         },
+        Command::Workspace(WorkspaceCommand::Snooze {
+            workspace,
+            for_,
+            off,
+        }) => Request::SnoozeWorkspace {
+            workspace: WorkspaceId(workspace),
+            until: match for_ {
+                _ if off => None,
+                None => Some(ginka_protocol::model::SNOOZED_INDEFINITELY),
+                Some(time) => Some(now() + seconds_in(&time)?),
+            },
+        },
         Command::Workspace(WorkspaceCommand::Pin { workspace, off }) => Request::PinWorkspace {
             workspace: WorkspaceId(workspace),
             pinned: !off,
@@ -2309,6 +2358,26 @@ fn request_for(command: Command) -> Result<Request> {
             },
             program,
             clear_program,
+        },
+        Command::Settings(SettingsCommand::Price {
+            model,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            same_as,
+            clear: _,
+        }) => Request::SetModelPrice {
+            model,
+            price: input
+                .zip(output)
+                .map(|(input, output)| ginka_protocol::model::ModelPrice {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                }),
+            same_as,
         },
         Command::Settings(SettingsCommand::Set { key, value }) => Request::UpdateDaemonSettings {
             key,
@@ -3449,6 +3518,22 @@ fn print_workspaces(workspaces: &[WorkspaceSummary]) {
                 .map(|folder| format!("  [{folder}]"))
                 .unwrap_or_default()
         );
+        if let Some(until) = summary.worktree.snoozed_until {
+            use chrono::TimeZone as _;
+            let until = (until != ginka_protocol::model::SNOOZED_INDEFINITELY)
+                .then(|| chrono::Local.timestamp_opt(until, 0).single())
+                .flatten();
+            match until {
+                Some(at) => println!(
+                    "  {}",
+                    rust_i18n::t!(
+                        "cli.workspace.snoozed_until",
+                        until = at.format("%Y-%m-%d %H:%M").to_string()
+                    )
+                ),
+                None => println!("  {}", rust_i18n::t!("cli.workspace.snoozed")),
+            }
+        }
     }
 }
 
@@ -3927,6 +4012,26 @@ fn age_label(seconds: i64) -> String {
     } else {
         format!("{}d", seconds / 86_400)
     }
+}
+
+/// `90s`, `30m`, `3h`, `2d` or `1w` in seconds.
+fn seconds_in(time: &str) -> Result<i64> {
+    let time = time.trim();
+    let number = time.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match &time[number.len()..] {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => anyhow::bail!("expected a time such as 30m, 3h or 2d, not {time:?}"),
+    };
+    number
+        .parse::<i64>()
+        .ok()
+        .filter(|count| *count > 0)
+        .and_then(|count| count.checked_mul(unit))
+        .with_context(|| format!("expected a time such as 30m, 3h or 2d, not {time:?}"))
 }
 
 /// Unix seconds, for the ages the account list shows.

@@ -194,11 +194,20 @@ impl Shared {
     /// The push is what lets a window show that an agent is thinking the
     /// moment it starts, rather than on whatever tick notices next.
     fn set_state(&self, session: &SessionId, state: SessionState, summary: Option<&str>) {
-        {
+        let woken = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(error) = session::update_state(&conn, session, state, summary, now()) {
                 tracing::error!(%error, session = %session, "could not record a session state");
             }
+            // A workspace put aside comes back when it needs its reader.
+            matches!(state, SessionState::AwaitingInput | SessionState::Failed)
+                .then(|| session::get(&conn, session).ok().flatten())
+                .flatten()
+                .filter(|found| crate::project::wake(&conn, &found.workspace).unwrap_or(false))
+                .and_then(|found| found.workspace.parts().map(|(project, _)| project))
+        };
+        if let Some(project) = woken {
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
         }
         self.events.emit(DaemonEvent::SessionStateChanged {
             session: session.clone(),

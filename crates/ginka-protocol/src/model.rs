@@ -102,6 +102,29 @@ pub struct Worktree {
     /// A project-local sidebar folder; this never changes the filesystem path.
     #[serde(default)]
     pub folder: Option<String>,
+    /// Until when the workspace is put aside, in Unix seconds;
+    /// [`SNOOZED_INDEFINITELY`] until it is woken, absent when it is not.
+    #[serde(default)]
+    pub snoozed_until: Option<i64>,
+}
+
+/// A [`Worktree::snoozed_until`] with no end of its own.
+pub const SNOOZED_INDEFINITELY: i64 = i64::MAX;
+
+/// What the user says a model costs, in US dollars per million tokens.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelPrice {
+    /// Fresh input tokens.
+    pub input: f64,
+    /// Output tokens.
+    pub output: f64,
+    /// Tokens read from the cache; the input price when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    /// Tokens written to the cache; the input price when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
 }
 
 /// An assigned sidebar folder within the project requested by the client.
@@ -1483,6 +1506,7 @@ mod tests {
             pinned: false,
             archived: false,
             folder: None,
+            snoozed_until: None,
         }
     }
 

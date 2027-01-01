@@ -3869,3 +3869,105 @@ fn a_provider_without_earned_resets_says_so() {
         .unwrap_err();
     assert!(error.to_string().contains("no resets"), "{error}");
 }
+
+fn snoozed_until(fixture: &mut Fixture, id: &WorkspaceId) -> Option<i64> {
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let row = workspaces.iter().find(|row| row.id() == *id).unwrap();
+    row.worktree.snoozed_until
+}
+
+#[test]
+fn a_workspace_put_aside_comes_back_when_its_time_has_come() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let id = new_workspace(&mut fixture, &project, "topic").unwrap().id();
+    let snooze = |until| Request::SnoozeWorkspace {
+        workspace: id.clone(),
+        until,
+    };
+    assert!(
+        fixture.service.handle(snooze(Some(1_000))).is_err(),
+        "gone by"
+    );
+
+    let later = i64::from(u32::MAX);
+    fixture.ask(snooze(Some(later)));
+    assert_eq!(snoozed_until(&mut fixture, &id), Some(later));
+    fixture.recorder.taken();
+    fixture.service.wake_due(later - 1);
+    assert!(fixture.recorder.taken().is_empty());
+    fixture.service.wake_due(later);
+    assert_eq!(
+        fixture.recorder.taken(),
+        [DaemonEvent::WorkspacesChanged { project }]
+    );
+    assert_eq!(snoozed_until(&mut fixture, &id), None);
+
+    fixture.ask(snooze(Some(ginka_protocol::model::SNOOZED_INDEFINITELY)));
+    fixture.service.wake_due(later);
+    assert!(snoozed_until(&mut fixture, &id).is_some());
+    fixture.ask(snooze(None));
+    assert_eq!(snoozed_until(&mut fixture, &id), None);
+}
+
+#[test]
+fn prompts_put_aside_come_back_newest_first() {
+    let mut fixture = Fixture::new();
+    let stash = |text: &str| Request::StashPrompt { text: text.into() };
+    assert!(fixture.service.handle(stash("  ")).is_err());
+    fixture.ask(stash("first"));
+    fixture.ask(stash("second"));
+    for expected in ["second", "first", ""] {
+        assert_eq!(
+            fixture.ask(Request::TakeStashedPrompt),
+            Response::Draft {
+                text: expected.into()
+            }
+        );
+    }
+}
+
+#[test]
+fn a_models_price_is_kept_until_it_is_forgotten() {
+    let mut fixture = Fixture::new();
+    let price = ginka_protocol::model::ModelPrice {
+        input: 3.0,
+        output: 15.0,
+        cache_read: None,
+        cache_write: None,
+    };
+    let set = |price, same_as: Option<&str>| Request::SetModelPrice {
+        model: "orbit-2".into(),
+        price,
+        same_as: same_as.map(str::to_string),
+    };
+    let said = |fixture: &mut Fixture| {
+        let Response::DaemonSettings { json } = fixture.ask(Request::DaemonSettings) else {
+            panic!("expected settings")
+        };
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        (
+            value["model_prices"].clone(),
+            value["model_aliases"].clone(),
+        )
+    };
+    fixture.ask(set(Some(price), None));
+    assert_eq!(said(&mut fixture).0["orbit-2"]["output"], 15.0);
+    fixture.ask(set(None, Some("gpt-5")));
+    let (prices, aliases) = said(&mut fixture);
+    assert_eq!(prices, serde_json::json!({}));
+    assert_eq!(aliases, serde_json::json!({"orbit-2": "gpt-5"}));
+    fixture.ask(set(None, None));
+    assert_eq!(said(&mut fixture).1, serde_json::json!({}));
+
+    let negative = ginka_protocol::model::ModelPrice {
+        input: -1.0,
+        ..price
+    };
+    assert!(fixture.service.handle(set(Some(negative), None)).is_err());
+    assert!(fixture.service.handle(set(None, Some("orbit-2"))).is_err());
+}

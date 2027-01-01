@@ -58,7 +58,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Edit an earlier prompt | **Done.** |
 | Attach files; paste images; `@` paths | **Done.** |
 | `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: quoting a selection. |
-| Prompt stash; recall sent prompts with Up | **Missing.** |
+| Prompt stash; recall sent prompts with Up | **Done**, *new*. |
 | Suggested next prompt | **Missing.** |
 | Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider, no saved per-project approvals. |
 | Questions, approvals and plans as cards | **Done.** No files on an answer. |
@@ -73,7 +73,8 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | --- | --- |
 | Projects, scratch threads, worktrees, one prompt to several models | **Done.** |
 | Search, pin, groups, archive | **Done** (folders are the groups). |
-| Settle and snooze, with automatic rules | **Missing.** Archive is the nearest. |
+| Snooze, woken early by a question, an error or a message | **Done**, *new*: for an hour, three, until tomorrow, next Monday or woken; the CLI takes any length. |
+| Settle, by hand and by rule | **Partial**: archiving is the same act by hand; no automatic rules. |
 | Move a thread to another project | **Missing.** |
 | Side-by-side threads, pop-out windows | **Partial**: compare view; no pop-out. |
 | Subagents shown and steered | **Partial**: Claude's are shown. |
@@ -117,7 +118,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | T3 Code | Ginka |
 | --- | --- |
 | Tokens and cost by model, project and day, from the vendors' logs | **Done.** |
-| Custom prices, model mapping, model filters | **Missing.** |
+| Custom prices, model mapping, model filters | **Done**, *new*: `settings price`, and Settings; mapping from the CLI. No filters. |
 | Rebindable shortcuts | **Done.** |
 | Custom and imported themes, CSS, background images | **Partial**: light and dark. |
 | Keep awake while agents work | **Done.** |
@@ -133,12 +134,10 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 What is left that is cheap and changes daily use most:
 
-1. Snooze and settle.
-2. Prompt stash, and recalling sent prompts.
-3. Custom prices and model mapping in Reports.
-4. Approvals remembered per project.
-5. More ACP agents, each with a recorded transport test.
-6. `/goal` that continues until it is met.
+1. `/goal` that continues until it is met.
+2. Approvals remembered per project.
+3. More ACP agents, each with a recorded transport test.
+4. Archiving by rule: idle for a week, or its pull request merged.
 
 Each of the large ones — remote clients, workflows, devices, several
 repositories per project — is a milestone and needs its own design.

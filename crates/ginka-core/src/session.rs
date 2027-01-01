@@ -621,6 +621,26 @@ pub fn set_draft(conn: &Connection, workspace: &WorkspaceId, text: &str, now: i6
     Ok(())
 }
 
+/// Put a prompt aside.
+pub fn stash(conn: &Connection, text: &str, now: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO prompt_stash (text, stashed_at) VALUES (?1, ?2)",
+        rusqlite::params![text, now],
+    )?;
+    Ok(())
+}
+
+/// Take back the prompt put aside last.
+pub fn take_stashed(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "DELETE FROM prompt_stash WHERE id = (SELECT max(id) FROM prompt_stash) RETURNING text",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 /// How many turns a session has already completed.
 ///
 /// Each turn is its own process, so a driver's own counter restarts every

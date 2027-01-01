@@ -2696,3 +2696,67 @@ surface.git.select_file:
 surface.git.needs_selection:
   en: Select at least one changed file, or clear the selection.
   ja: 変更されたファイルを1件以上選択するか、選択を解除してください。
+
+snooze.hours:
+  en: "For %{hours} h"
+  ja: "%{hours} 時間"
+snooze.tomorrow:
+  en: Until tomorrow, 9:00
+  ja: 明日の 9:00 まで
+snooze.next_week:
+  en: Until next Monday, 9:00
+  ja: 来週月曜の 9:00 まで
+snooze.until_woken:
+  en: Until I wake it
+  ja: 自分で戻すまで
+sidebar.snoozed:
+  en: "Snoozed (%{count})"
+  ja: "スヌーズ中（%{count}）"
+sidebar.snoozed_until:
+  en: "Snoozed · %{until}"
+  ja: "スヌーズ中・%{until}"
+sidebar.action.snooze:
+  en: Snooze…
+  ja: スヌーズ…
+sidebar.action.wake:
+  en: Wake
+  ja: スヌーズを解除
+palette.row.snooze:
+  en: "Snooze this workspace: %{how_long}"
+  ja: "このワークスペースをスヌーズ: %{how_long}"
+palette.row.wake:
+  en: Wake this workspace
+  ja: このワークスペースのスヌーズを解除
+cli.workspace.snoozed:
+  en: snoozed until it is woken
+  ja: スヌーズ中（解除するまで）
+cli.workspace.snoozed_until:
+  en: "snoozed until %{until}"
+  ja: "スヌーズ中（%{until} まで）"
+composer.stash.kept:
+  en: "Prompt put aside — the same keys in an empty box bring it back"
+  ja: プロンプトを取り置きました（入力欄が空のとき同じキーで戻せます）
+composer.stash.empty:
+  en: No prompt is put aside
+  ja: 取り置いたプロンプトはありません
+palette.stash:
+  en: Put this prompt aside, or bring one back
+  ja: プロンプトを取り置く・取り置きを戻す
+settings.prices:
+  en: Model prices
+  ja: モデルの料金
+settings.prices.note:
+  en: "US dollars per million tokens, for the models the public table does not know or prices differently. What a vendor reports itself is kept."
+  ja: 100 万トークンあたりの米ドル。公開料金表にない、または実際と違うモデルに使います。ベンダー自身が報告した金額はそのまま使います。
+settings.prices.model:
+  en: Model
+  ja: モデル
+settings.prices.input:
+  en: Input $
+  ja: 入力 $
+settings.prices.output:
+  en: Output $
+  ja: 出力 $
+settings.prices.invalid:
+  en: Name a model and give both prices as numbers
+  ja: モデル名と、入力・出力の料金を数字で入れてください

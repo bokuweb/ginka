@@ -18,6 +18,10 @@ pub enum Entry {
     Folder(ProjectName, String),
     /// A live session row.
     Row(usize),
+    /// The heading of the rows put aside, which opens and closes them.
+    SnoozedHeading,
+    /// A row put aside, while the section is open.
+    Snoozed(usize),
     /// The archived section's heading, which opens and closes it.
     ArchivedHeading,
     /// An archived row, while the section is open.
@@ -92,13 +96,30 @@ pub fn entries_with_folders(
     entries
 }
 
+/// Put the rows that are put aside after the active ones, above the archive.
+pub fn with_snoozed(mut entries: Vec<Entry>, snoozed: &[usize], open: bool) -> Vec<Entry> {
+    if snoozed.is_empty() {
+        return entries;
+    }
+    let at = entries
+        .iter()
+        .position(|entry| *entry == Entry::ArchivedHeading)
+        .unwrap_or(entries.len());
+    let rows = open.then(|| snoozed.iter().map(|index| Entry::Snoozed(*index)));
+    entries.splice(
+        at..at,
+        std::iter::once(Entry::SnoozedHeading).chain(rows.into_iter().flatten()),
+    );
+    entries
+}
+
 /// Row indices in displayed order, including archives only while visible.
 /// Headings and footnotes cannot become batch-selection targets.
 pub fn row_indices(entries: &[Entry]) -> Vec<usize> {
     entries
         .iter()
         .filter_map(|entry| match entry {
-            Entry::Row(index) | Entry::Archived(index) => Some(*index),
+            Entry::Row(index) | Entry::Snoozed(index) | Entry::Archived(index) => Some(*index),
             _ => None,
         })
         .collect()
@@ -293,6 +314,28 @@ mod tests {
                 Entry::ArchivedFoot,
             ]
         );
+    }
+
+    #[test]
+    fn rows_put_aside_sit_between_the_active_and_the_archived() {
+        let active = || entries(&[group("comet", &[0])], false, &[2], false);
+        assert_eq!(with_snoozed(active(), &[], true), active());
+        assert_eq!(
+            with_snoozed(active(), &[1], true),
+            [
+                Entry::Row(0),
+                Entry::SnoozedHeading,
+                Entry::Snoozed(1),
+                Entry::ArchivedHeading
+            ]
+        );
+        let closed = with_snoozed(
+            entries(&[group("comet", &[0])], false, &[], false),
+            &[1],
+            false,
+        );
+        assert_eq!(closed, [Entry::Row(0), Entry::SnoozedHeading]);
+        assert_eq!(row_indices(&closed), [0]);
     }
 
     #[test]

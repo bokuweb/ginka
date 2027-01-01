@@ -130,6 +130,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0030_reset_credits",
         include_str!("../../../db/migrations/0030_reset_credits.sql"),
     ),
+    (
+        "0031_workspace_snooze",
+        include_str!("../../../db/migrations/0031_workspace_snooze.sql"),
+    ),
+    (
+        "0032_prompt_stash",
+        include_str!("../../../db/migrations/0032_prompt_stash.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

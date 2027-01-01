@@ -63,6 +63,8 @@ pub enum Command {
     IndexWorkspace,
     /// Choose files for the next prompt.
     AttachFiles,
+    /// Put the prompt being written aside, or bring the last one back.
+    StashPrompt,
     /// Find persisted text in the open conversation.
     FindTranscript,
     /// Show or hide the open conversation's prompt outline.
@@ -105,6 +107,10 @@ pub enum RowAction {
     Folder,
     /// Pin or unpin the selected workspace.
     TogglePin,
+    /// Put the selected workspace aside for a while.
+    Snooze(crate::snooze::SnoozeFor),
+    /// Bring the selected workspace back from being put aside.
+    Wake,
     /// Move the selected workspace to the archived section.
     Archive,
     /// Hand the selected workspace's merge conflicts to an agent.
@@ -159,6 +165,16 @@ pub fn row_entries(row: Option<&SessionRow>) -> Vec<Entry> {
         },
         RowAction::TogglePin,
     ));
+    if row.snoozed_until.is_some() {
+        entries.push(entry("wake", "palette.row.wake", RowAction::Wake));
+    } else {
+        entries.extend(crate::snooze::SnoozeFor::CHOICES.map(|choice| Entry {
+            id: format!("row:snooze:{choice:?}"),
+            label: rust_i18n::t!("palette.row.snooze", how_long = choice.label()).to_string(),
+            hint: None,
+            command: Command::Row(RowAction::Snooze(choice)),
+        }));
+    }
     entries.push(entry("archive", "palette.row.archive", RowAction::Archive));
     entries
 }
@@ -571,6 +587,12 @@ pub fn entries(
         label: rust_i18n::t!("palette.composer.attach").to_string(),
         hint: None,
         command: Command::AttachFiles,
+    });
+    all.push(Entry {
+        id: "composer:stash".into(),
+        label: rust_i18n::t!("palette.stash").to_string(),
+        hint: None,
+        command: Command::StashPrompt,
     });
     if let Some(indexed) = workspace_indexed {
         all.push(Entry {

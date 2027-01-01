@@ -320,6 +320,11 @@ pub struct DaemonSettings {
     /// Fetch the public rate table, at most daily, to price the turns a
     /// vendor does not (§3.3 N13). Off, costs are only what vendors report.
     pub fetch_rates: bool,
+    /// What the user says models cost, by model id, for the turns no vendor
+    /// prices. Wins over the public table.
+    pub model_prices: BTreeMap<String, ginka_protocol::model::ModelPrice>,
+    /// Models counted and priced as another, by model id.
+    pub model_aliases: BTreeMap<String, String>,
     /// Read Claude Code's and Codex's own session logs for what agents run
     /// outside Ginka spent, so Reports covers the whole plan. Read only.
     pub scan_vendor_logs: bool,
@@ -447,6 +452,8 @@ impl Default for DaemonSettings {
             keep_awake: true,
             resume_after_limit: true,
             fetch_rates: true,
+            model_prices: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
             scan_vendor_logs: true,
             disabled_providers: Vec::new(),
             agents: BTreeMap::new(),

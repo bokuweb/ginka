@@ -1812,6 +1812,50 @@ impl DaemonLink {
         .map(|_| ())
     }
 
+    /// Put a workspace aside until a time, or wake it.
+    pub async fn snooze_workspace(
+        &self,
+        workspace: &WorkspaceId,
+        until: Option<i64>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SnoozeWorkspace {
+            workspace: workspace.clone(),
+            until,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Put a prompt aside, to be taken back in any conversation.
+    pub async fn stash_prompt(&self, text: String) -> Result<(), String> {
+        self.ask_result(Request::StashPrompt { text })
+            .await
+            .map(|_| ())
+    }
+
+    /// Take back the prompt put aside last; empty when there is none.
+    pub async fn take_stashed_prompt(&self) -> Result<String, String> {
+        match self.ask_result(Request::TakeStashedPrompt).await? {
+            Response::Draft { text } => Ok(text),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Say what a model costs; no price forgets what was said.
+    pub async fn set_model_price(
+        &self,
+        model: String,
+        price: Option<ginka_protocol::model::ModelPrice>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetModelPrice {
+            model,
+            price,
+            same_as: None,
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// Archive a workspace, or bring it back.
     pub async fn archive_workspace(
         &self,

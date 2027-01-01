@@ -6,6 +6,7 @@ publish.workspace = true
 description = "Ginka's design tokens, assets and view models"
 
 [dependencies]
+chrono.workspace = true
 bgpui-kit.workspace = true
 base64.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

@@ -803,6 +803,72 @@ fn manual_compaction_refuses_a_provider_without_an_explicit_operation() {
 }
 
 #[test]
+fn a_question_or_a_message_wakes_a_workspace_put_aside() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with(
+        "response-agent",
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"curious-1"}"#,
+            "GINKA_ASK First?",
+            "#read",
+            "GINKA_ASK Second?",
+            "#read",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"curious-1"}"#,
+        ]
+        .join("\n"),
+        "ask me things",
+    );
+    fixture.wait_for_state(&session, SessionState::AwaitingInput);
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let workspace = workspaces
+        .iter()
+        .find(|row| {
+            row.session
+                .as_ref()
+                .is_some_and(|found| found.id == session)
+        })
+        .unwrap()
+        .id();
+    let snooze = Request::SnoozeWorkspace {
+        workspace: workspace.clone(),
+        until: Some(ginka_protocol::model::SNOOZED_INDEFINITELY),
+    };
+    let snoozed = |fixture: &mut Fixture| {
+        let Response::Workspaces { workspaces } =
+            fixture.ask(Request::ListWorkspaces { project: None })
+        else {
+            panic!("expected workspaces")
+        };
+        let row = workspaces.iter().find(|row| row.id() == workspace).unwrap();
+        row.worktree.snoozed_until.is_some()
+    };
+    fixture.ask(snooze.clone());
+    assert!(snoozed(&mut fixture));
+    fixture.ask(Request::RespondToAgent {
+        session: session.clone(),
+        request_id: "ask-1".into(),
+        response: "yes".into(),
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while snoozed(&mut fixture) {
+        assert!(std::time::Instant::now() < deadline, "the question woke it");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    fixture.ask(snooze);
+    assert!(snoozed(&mut fixture));
+    fixture.ask(Request::QueueMessage {
+        session,
+        text: "and then this".into(),
+    });
+    assert!(!snoozed(&mut fixture), "a message woke it");
+}
+
+#[test]
 fn a_response_is_delivered_only_to_the_request_the_agent_is_waiting_on() {
     let mut fixture = Fixture::new();
     let session = fixture.start_with(

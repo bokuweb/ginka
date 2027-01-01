@@ -94,7 +94,7 @@ pub fn list_projects(conn: &Connection) -> Result<Vec<Project>> {
 /// Every worktree stored for `project`, pinned ones first.
 pub fn list_worktrees(conn: &Connection, project: &ProjectName) -> Result<Vec<Worktree>> {
     let mut statement = conn.prepare(
-        "SELECT project_name, name, branch, path, head, pinned, archived, folder
+        "SELECT project_name, name, branch, path, head, pinned, archived, folder, snoozed_until
          FROM worktrees
          WHERE project_name = ?1
          ORDER BY archived, pinned DESC, name",
@@ -109,6 +109,7 @@ pub fn list_worktrees(conn: &Connection, project: &ProjectName) -> Result<Vec<Wo
             pinned: row.get(5)?,
             archived: row.get(6)?,
             folder: row.get(7)?,
+            snoozed_until: row.get(8)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -131,6 +132,44 @@ pub fn find_worktree(conn: &Connection, workspace: &WorkspaceId) -> Result<Optio
     Ok(list_worktrees(conn, &project)?
         .into_iter()
         .find(|worktree| worktree.name == name))
+}
+
+/// Put a workspace aside until `until`, or wake it. Returns whether a row
+/// was affected.
+pub fn set_snooze(conn: &Connection, workspace: &WorkspaceId, until: Option<i64>) -> Result<bool> {
+    let Some((project, name)) = workspace.parts() else {
+        return Ok(false);
+    };
+    let updated = conn.execute(
+        "UPDATE worktrees SET snoozed_until = ?1 WHERE project_name = ?2 AND name = ?3",
+        rusqlite::params![until, project.0, name],
+    )?;
+    Ok(updated > 0)
+}
+
+/// Wake a workspace that is put aside; true when it was.
+pub fn wake(conn: &Connection, workspace: &WorkspaceId) -> Result<bool> {
+    let Some((project, name)) = workspace.parts() else {
+        return Ok(false);
+    };
+    let woken = conn.execute(
+        "UPDATE worktrees SET snoozed_until = NULL
+          WHERE project_name = ?1 AND name = ?2 AND snoozed_until IS NOT NULL",
+        rusqlite::params![project.0, name],
+    )?;
+    Ok(woken > 0)
+}
+
+/// Wake every workspace whose time has come, and say in which projects.
+pub fn wake_due(conn: &Connection, now: i64) -> Result<Vec<ProjectName>> {
+    let mut statement = conn.prepare(
+        "UPDATE worktrees SET snoozed_until = NULL
+          WHERE snoozed_until <= ?1 RETURNING project_name",
+    )?;
+    let woken = statement
+        .query_map([now], |row| row.get(0).map(ProjectName))?
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+    Ok(woken.into_iter().collect())
 }
 
 /// Pin or unpin a workspace. Returns whether a row was affected.

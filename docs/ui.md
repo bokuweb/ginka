@@ -211,6 +211,11 @@ active conversation. With nothing selected, the rail stands alone.
      A workspace is named after the branch it was cut on, so this line appears
      when an agent has checked out something else inside the worktree — which
      is exactly when it matters.
+- **Snoozed rows** — *Snooze…* in the row menu turns the menu into the times to
+  choose from (`ginka_ui::snooze`); each is a palette entry too. The rows leave
+  the list, the board and keyboard stepping for a closed section above
+  *Archived*, opened by a search that matches them. Each says when it comes
+  back, and its menu offers *Wake*.
 - **Workspace folders** — keyboard-focusable chevron headings scoped to the selected project. Collapsing hides unpinned active members and saves the exact project/label preference in `app.json`; pinned and archived rows remain visible in their own sections. Search temporarily opens matching folders without changing that preference; clearing search restores it. Collapse controls are disabled during search. Pinned rows lead the list, followed by ungrouped rows and folders in lexical name order. The row menu and palette offer *Move to folder…*: a searchable picker lists existing folders, including archived-only destinations, plus *Ungrouped* and *New folder…*. A new name opens a focused inline field that saves with Enter and cancels on blur or Escape. Picker actions remain distinct from real folders with the same translated label. Folder names participate in search; headings do not take a session number. Archive and restore retain the label. A Select workspaces button opens keyboard-focusable row toggles; Shift-click selects an inclusive range in displayed order. The selection count and Move to folder, Pin, Unpin, Archive and Restore buttons apply atomic metadata changes to up to 256 rows. Pin and Unpin set an explicit state for every target, including mixed selections; they preserve folder labels, archive state and git identity. Archive and Restore likewise set an explicit state without changing files, git identity, pins, folder labels or conversations. Expanded archived rows have the same keyboard selection controls and inline folder picker as active rows; collapsing the archive section drops its hidden selections. Selection is separate from the open conversation and drops hidden rows. The picker freezes its targets and cancels if any target disappears, is filtered out, or the project changes.
 - **Archived section** — collapsible header, one-line rows (glyph, title, age).
   Archive is durable workspace metadata: restoring a row returns it to its
@@ -368,6 +373,11 @@ active conversation. With nothing selected, the rail stands alone.
   emptying it, and a restarted daemon brings it back held.
   Focus is carried by the card's border at the accent's 55%, never by a hard
   ring: an outline at full strength reads as an error state.
+- **Prompts put aside and recalled** — `⌘S` (`stash_prompt` in the keymap) puts
+  the prompt aside, attachments named in it, and in an empty composer brings
+  the last one back; a notice says which happened. ↑ and ↓ step through the
+  conversation's sent prompts only from an empty composer or while an unedited
+  recalled one is shown; otherwise they move the caret.
 - **Tickets** — work an agent raised with `ginka_ticket_raise` for the shown
   workspace sits in one card above the queue: per ticket its title, its one-
   or two-sentence summary, a primary *Start* that runs the ticket's prompt in
@@ -539,6 +549,8 @@ an immediate enable/disable control. Edit path opens a focused executable field;
 Save applies the trimmed path, Use automatic clears the override, and errors stay
 beside the field. The daemon owns these settings; the window, CLI and MCP use the
 same request to set or clear an executable override.
+The Model prices section lists what the user said models cost, each with
+Delete, and takes a model with its input and output price.
 The Logins section lists every Claude and Codex login: label and provider, who
 it is with its headroom, and its directory. Each row carries only what applies
 to it — Sign in, Share conversations, Spend a reset, Remove — and the last two

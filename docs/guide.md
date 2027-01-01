@@ -58,6 +58,12 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Usage limits.** A turn a usage limit refused holds the queue and resumes
   by itself once the window resets; the queue says when. Near a limit, the
   account chip names a login with more room.
+- **Put a prompt aside** with ⌘S (Ctrl+S on Linux); the same keys in an empty
+  composer bring the last one back, in any conversation. ↑ and ↓ in an empty
+  composer go through the prompts you sent in this one.
+- **Snooze** a workspace from its row menu to clear it from the list for a
+  while. Its agent goes on working, and it comes back early if the agent asks
+  something or fails, or when you send it a message.
 
 ## Reviewing the work
 

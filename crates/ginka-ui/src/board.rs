@@ -62,8 +62,8 @@ impl Column {
     }
 }
 
-/// The board's rows, grouped by column in drawing order, archived ones left
-/// out and each column keeping the order it was given — the daemon's, which
+/// The board's rows, grouped by column in drawing order, archived and
+/// snoozed ones left out and each column keeping the order it was given — the daemon's, which
 /// already puts recent work first. `project` narrows it to one project.
 pub fn columns<'a>(
     rows: &'a [SessionRow],
@@ -74,7 +74,10 @@ pub fn columns<'a>(
         .map(|column| (*column, Vec::new()))
         .collect();
     for row in rows {
-        if row.archived || project.is_some_and(|project| row.origin.as_ref() != project) {
+        if row.archived
+            || row.snoozed_until.is_some()
+            || project.is_some_and(|project| row.origin.as_ref() != project)
+        {
             continue;
         }
         let column = Column::of(row);

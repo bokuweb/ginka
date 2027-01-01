@@ -46,6 +46,7 @@ Manage workspaces, which are git worktrees
 - `ginka workspace checkout` — Check a branch out in a workspace. The workspace keeps its id (`ginka workspace checkout <WORKSPACE> <BRANCH>`)
 - `ginka workspace merge` — Merge a workspace's branch into another — by default the branch the project is on. A conflict is aborted and named (`ginka workspace merge <WORKSPACE>`)
 - `ginka workspace index` — Build zvec-grep's index for a workspace, here in this terminal, so agents started in it get semantic search. Needs `zg` on PATH (`ginka workspace index <WORKSPACE>`)
+- `ginka workspace snooze` — Put a workspace aside (`ginka workspace snooze <WORKSPACE> [--for 3h]`). Without `--for` it stays aside until woken; `--off` wakes it. Its agent goes on working, and a question, a failure or a message wakes it early
 - `ginka workspace pin` — Pin a workspace so it sorts first (`ginka workspace pin <WORKSPACE>`)
 - `ginka workspace pin-many` — Pin 1–256 project-local workspaces atomically (`ginka workspace pin-many <PROJECT> <WORKSPACE>... [--off]`). Use `--off` to unpin every target; archived rows are accepted and invalid targets reject the whole batch.
 - `ginka workspace folders` — List a project's assigned folders, sorted by exact label, with active and archived membership counts (`ginka workspace folders <PROJECT>`). Includes archived-only folders; empty folders disappear when their last member is cleared.
@@ -346,6 +347,7 @@ The daemon's settings: show them, or change one
 - `ginka settings show` — Print the daemon's settings as JSON, environment values hidden
 - `ginka settings providers` — List shipped providers, their enabled state and executable overrides
 - `ginka settings provider` — Configure a provider for future turns (`ginka settings provider <PROVIDER> [--enable | --disable] [--program <PATH> | --clear-program]`)
+- `ginka settings price` — Say what a model costs, in US dollars per million tokens, for the turns its vendor does not price (`ginka settings price <MODEL> --input 3 --output 15 [--cache-read 0.3] [--cache-write 3.75]`). `--as <MODEL>` counts it as another model instead; `--clear` forgets what was said
 - `ginka settings set` — Change one top-level setting. The value is JSON — `false`, `7`, `["codex"]` — and anything that is not is taken as a string (`ginka settings set <KEY> <VALUE>`)
 
 ## `ginka terminal`

@@ -31,6 +31,14 @@ Notable changes, newest first.
   place, with a digest of what was said.
 - Codex conversations fork with the agent's memory intact, as Claude's do.
 
+### Organizing and writing
+- A workspace can be snoozed from its row menu, the palette, `ginka workspace
+  snooze` or MCP. A question, a failure or a message brings it back early.
+- `⌘S` in the composer puts the prompt aside, and brings it back into an
+  empty one, in any conversation. ↑ in an empty composer recalls sent prompts.
+- A model's price can be set in Settings or with `ginka settings price`,
+  which can also count one model as another.
+
 ## 0.2.0 — 2026-10-05
 
 ### Agents and sessions

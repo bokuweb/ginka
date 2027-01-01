@@ -37,6 +37,7 @@ pub const ACTIONS: &[&str] = &[
     "navigate_forward",
     "open_settings",
     "open_board",
+    "stash_prompt",
 ];
 
 /// One entry of the file.

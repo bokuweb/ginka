@@ -1155,6 +1155,82 @@ impl Service {
                 self.events.emit(DaemonEvent::WorkspacesChanged { project });
                 Ok(Response::Ack)
             }
+            Request::SnoozeWorkspace { workspace, until } => {
+                if until.is_some_and(|until| until <= now()) {
+                    return Err(RpcError::failed(
+                        "a workspace is put aside until a time to come",
+                    ));
+                }
+                if !project::set_snooze(&self.conn(), &workspace, until).map_err(failed)? {
+                    return Err(RpcError::not_found(format!(
+                        "no workspace named {workspace}"
+                    )));
+                }
+                if let Some((project, _)) = workspace.parts() {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+                Ok(Response::Ack)
+            }
+            Request::StashPrompt { text } => {
+                if text.trim().is_empty() {
+                    return Err(RpcError::failed("there is no prompt to put aside"));
+                }
+                session::stash(&self.conn(), &text, now()).map_err(failed)?;
+                Ok(Response::Ack)
+            }
+            Request::TakeStashedPrompt => Ok(Response::Draft {
+                text: session::take_stashed(&self.conn())
+                    .map_err(failed)?
+                    .unwrap_or_default(),
+            }),
+            Request::SetModelPrice {
+                model,
+                price,
+                same_as,
+            } => {
+                let model = model.trim().to_string();
+                let same_as = same_as.map(|other| other.trim().to_string());
+                if model.is_empty() {
+                    return Err(RpcError::failed("name a model"));
+                }
+                if price.is_some() && same_as.is_some() {
+                    return Err(RpcError::failed(
+                        "a model counted as another takes its price from it",
+                    ));
+                }
+                if let Some(price) = &price {
+                    let given = [
+                        Some(price.input),
+                        Some(price.output),
+                        price.cache_read,
+                        price.cache_write,
+                    ];
+                    if given
+                        .into_iter()
+                        .flatten()
+                        .any(|cost| !cost.is_finite() || cost < 0.0)
+                    {
+                        return Err(RpcError::failed("a price is zero or more dollars"));
+                    }
+                }
+                if same_as
+                    .as_ref()
+                    .is_some_and(|other| other.is_empty() || *other == model)
+                {
+                    return Err(RpcError::failed("name another model to count it as"));
+                }
+                let mut settings = self.settings.clone();
+                settings.model_prices.remove(&model);
+                settings.model_aliases.remove(&model);
+                if let Some(price) = price {
+                    settings.model_prices.insert(model, price);
+                } else if let Some(other) = same_as {
+                    settings.model_aliases.insert(model, other);
+                }
+                crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+                self.take_settings(settings);
+                Ok(Response::Ack)
+            }
             Request::PinWorkspace { workspace, pinned } => {
                 if !project::set_pinned(&self.conn(), &workspace, pinned).map_err(failed)? {
                     return Err(RpcError::not_found(format!(
@@ -1385,7 +1461,12 @@ impl Service {
                 }
                 Ok(Response::Ack)
             }
-            Request::SendMessage { session, text } => self.send_message(&session, text),
+            Request::SendMessage { session, text } => {
+                let workspace = self.session(&session)?.workspace;
+                let sent = self.send_message(&session, text)?;
+                self.wake_workspace(&workspace);
+                Ok(sent)
+            }
             Request::QueuedMessages { session } => {
                 self.session(&session)?;
                 Ok(Response::QueuedMessages {
@@ -1396,7 +1477,8 @@ impl Service {
                 })
             }
             Request::QueueMessage { session, text } => {
-                self.session(&session)?;
+                let workspace = self.session(&session)?.workspace;
+                self.wake_workspace(&workspace);
                 if self.sessions.would_wait(&session) {
                     let text = self.expand_attachments(&text);
                     self.sessions.enqueue(&session, text).map_err(failed)?;
@@ -2081,9 +2163,10 @@ impl Service {
                 let days = days.unwrap_or(30);
                 // Read before the connection is held: it asks the database too.
                 let folders = self.project_folders();
+                let rates = self.rates_with_own();
                 let conn = self.conn();
-                let report = crate::usage::report(&conn, days, self.rates.as_ref(), &folders)
-                    .map_err(failed)?;
+                let report =
+                    crate::usage::report(&conn, days, rates.as_ref(), &folders).map_err(failed)?;
                 Ok(Response::Usage {
                     by_day: report.by_day,
                     by_agent: report.by_agent,
@@ -2736,6 +2819,7 @@ impl Service {
         origin: Option<SessionOrigin>,
     ) -> Result<Response, RpcError> {
         use crate::conversation_commands::Command;
+        self.wake_workspace(&workspace);
         // `/plan` on a new conversation: the conversation keeps the mode it
         // was asked for, and only this first turn runs read-only.
         let mut first_turn = None;
@@ -4684,6 +4768,41 @@ impl Service {
             .as_ref()
             .is_none_or(|rates| rates.is_empty() || rates.is_stale(now));
         due.then(|| self.paths.rates_cache())
+    }
+
+    /// The public rate table with the user's own prices over it; `None` when
+    /// there is neither.
+    fn rates_with_own(&self) -> Option<crate::usage::RateTable> {
+        let (prices, aliases) = (&self.settings.model_prices, &self.settings.model_aliases);
+        if prices.is_empty() && aliases.is_empty() {
+            return self.rates.clone();
+        }
+        let table = self
+            .rates
+            .clone()
+            .unwrap_or_else(|| crate::usage::RateTable::empty(0));
+        Some(table.with_own(prices, aliases))
+    }
+
+    /// Bring back the workspaces whose snooze has run out.
+    pub fn wake_due(&self, now: i64) {
+        let woken = project::wake_due(&self.conn(), now);
+        match woken {
+            Ok(projects) => {
+                for project in projects {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not wake snoozed workspaces"),
+        }
+    }
+
+    /// A message into a workspace put aside brings it back.
+    fn wake_workspace(&self, workspace: &WorkspaceId) {
+        let woken = project::wake(&self.conn(), workspace);
+        if let (Ok(true), Some((project, _))) = (woken, workspace.parts()) {
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
+        }
     }
 
     /// Use this rate table from now on.

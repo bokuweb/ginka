@@ -26,6 +26,50 @@ pub fn toggles(json: &str) -> Vec<(&'static str, bool)> {
         .collect()
 }
 
+/// What the user said models cost, as `(model, what was said)` in model
+/// order: `$3 in · $15 out`, or the model one is counted as.
+pub fn model_prices(json: &str) -> Vec<(String, String)> {
+    let Ok(settings) = serde_json::from_str::<Prices>(json) else {
+        return Vec::new();
+    };
+    let prices = settings.model_prices.into_iter().map(|(model, price)| {
+        let mut said = format!("${} in · ${} out", price.input, price.output);
+        for (cost, what) in [
+            (price.cache_read, "cached"),
+            (price.cache_write, "cache write"),
+        ] {
+            if let Some(cost) = cost {
+                said.push_str(&format!(" · ${cost} {what}"));
+            }
+        }
+        (model, said)
+    });
+    let aliases = settings
+        .model_aliases
+        .into_iter()
+        .map(|(model, other)| (model, format!("= {other}")));
+    let mut said: Vec<_> = prices.chain(aliases).collect();
+    said.sort();
+    said
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct Prices {
+    model_prices: std::collections::BTreeMap<String, ginka_protocol::model::ModelPrice>,
+    model_aliases: std::collections::BTreeMap<String, String>,
+}
+
+/// A price as it was typed: dollars per million tokens, with or without the
+/// dollar sign.
+pub fn price(text: &str) -> Option<f64> {
+    text.trim()
+        .trim_start_matches('$')
+        .parse()
+        .ok()
+        .filter(|cost: &f64| cost.is_finite() && *cost >= 0.0)
+}
+
 /// The `UpdateDaemonSettings` value that sets a switch.
 pub fn value(on: bool) -> String {
     on.to_string()
@@ -34,6 +78,26 @@ pub fn value(on: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prices_read_back_as_they_were_set() {
+        let json = r#"{"port": 0,
+            "model_prices": {"orbit-2": {"input": 3.0, "output": 15.0, "cache_read": 0.3}},
+            "model_aliases": {"orbit-1": "gpt-5"}}"#;
+        assert_eq!(
+            model_prices(json),
+            [
+                ("orbit-1".to_string(), "= gpt-5".to_string()),
+                (
+                    "orbit-2".to_string(),
+                    "$3 in · $15 out · $0.3 cached".to_string()
+                ),
+            ]
+        );
+        assert_eq!(price(" $2.5"), Some(2.5));
+        assert_eq!(price("-1"), None);
+        assert_eq!(price("free"), None);
+    }
 
     #[test]
     fn the_offered_switches_are_read_in_order() {

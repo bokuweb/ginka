@@ -75,7 +75,8 @@ actions!(
         NextSession,
         PreviousSession,
         CloseAllTabs,
-        OpenBoard
+        OpenBoard,
+        StashPrompt
     ]
 );
 
@@ -129,6 +130,14 @@ struct QuickForm {
     kind: ginka_protocol::model::QuickCommandKind,
     /// For the project on screen rather than for every project.
     project_only: bool,
+    error: Option<String>,
+}
+
+/// The settings page's form for a model's price.
+struct PriceForm {
+    model: Entity<InputState>,
+    input: Entity<InputState>,
+    output: Entity<InputState>,
     error: Option<String>,
 }
 
@@ -198,6 +207,7 @@ pub fn apply_keymap(cx: &mut App, overrides: &[ginka_ui::keymap::Override]) {
                 Some("navigate_forward") => KeyBinding::new(keys, NavigateForward, context),
                 Some("open_settings") => KeyBinding::new(keys, OpenSettings, context),
                 Some("open_board") => KeyBinding::new(keys, OpenBoard, context),
+                Some("stash_prompt") => KeyBinding::new(keys, StashPrompt, Some("Composer")),
                 // `ginka_ui::keymap::parse` refused anything else.
                 Some(_) => KeyBinding::new(keys, gpui::NoAction, context),
             }
@@ -212,6 +222,10 @@ pub fn apply_keymap(cx: &mut App, overrides: &[ginka_ui::keymap::Override]) {
 /// this app already has.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-s", StashPrompt, Some("Composer")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-s", StashPrompt, Some("Composer")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-b", ToggleSidebar, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -861,6 +875,12 @@ pub struct Shell {
     quick_menu_open: bool,
     /// The settings page's new-quick-command form.
     quick_form: QuickForm,
+    price_form: PriceForm,
+    /// What the user said models cost, as the settings page lists it.
+    model_prices: Vec<(String, String)>,
+    /// Which sent prompt the composer is showing, counted back from the
+    /// newest, and its text: once edited, it is a draft like any other.
+    recalled: Option<(usize, String)>,
     /// The scheduled jobs of the project on screen.
     cron_jobs: Vec<ginka_protocol::model::CronJob>,
     /// The job whose run history is open, and its firings, newest first.
@@ -921,6 +941,16 @@ impl Shell {
             }),
             kind: ginka_protocol::model::QuickCommandKind::Shell,
             project_only: true,
+            error: None,
+        };
+        let price_field = |key: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let placeholder = rust_i18n::t!(key).to_string();
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let price_form = PriceForm {
+            model: price_field("settings.prices.model", window, cx),
+            input: price_field("settings.prices.input", window, cx),
+            output: price_field("settings.prices.output", window, cx),
             error: None,
         };
         let cron_form = CronForm {
@@ -1324,6 +1354,14 @@ impl Shell {
                             (this.link.clone(), workspace.clone(), *pinned);
                         this.after_row_change(
                             async move { link.pin_workspace(&workspace, pinned).await },
+                            cx,
+                        );
+                    }
+                    SidebarEvent::Snooze { workspace, until } => {
+                        let (link, workspace, until) =
+                            (this.link.clone(), workspace.clone(), *until);
+                        this.after_row_change(
+                            async move { link.snooze_workspace(&workspace, until).await },
                             cx,
                         );
                     }
@@ -2052,6 +2090,9 @@ impl Shell {
             quick_commands: Vec::new(),
             quick_menu_open: false,
             quick_form,
+            price_form,
+            model_prices: Vec::new(),
+            recalled: None,
             cron_jobs: Vec::new(),
             cron_history: None,
             cron_form,
@@ -6020,6 +6061,7 @@ impl Shell {
                 .await;
             this.update(cx, |this, cx| {
                 this.daemon_toggles = ginka_ui::daemon_settings::toggles(&json);
+                this.model_prices = ginka_ui::daemon_settings::model_prices(&json);
                 cx.notify();
             })
             .ok();
@@ -6135,6 +6177,7 @@ impl Shell {
             .into_any_element();
         let quick_section = self.quick_settings(cx);
         let logins_section = self.logins_settings(cx);
+        let prices_section = self.prices_settings(cx);
         let cron_section = self.cron_settings(cx);
         // MonoCode's Settings → MCP, read-only: what each agent CLI is
         // configured with beside what Ginka hands it.
@@ -6598,6 +6641,7 @@ impl Shell {
                             .child(quick_section)
                             .child(provider_section)
                             .child(logins_section)
+                            .child(prices_section)
                             .child(daemon_section)
                             .child(mcp_section)
                             .child(cron_section),
@@ -8122,6 +8166,7 @@ impl Shell {
             }
             Command::IndexWorkspace => self.index_workspace(window, cx),
             Command::AttachFiles => self.choose_attachments(window, cx),
+            Command::StashPrompt => self.on_stash_prompt(&StashPrompt, window, cx),
             Command::FindTranscript => self.on_find_transcript(&FindTranscript, window, cx),
             Command::TogglePromptOutline => {
                 self.prompt_outline_open = !self.prompt_outline_open;
@@ -11652,7 +11697,19 @@ impl Shell {
                             this.border_color(Tokens::global(cx).colors().accent)
                         })
                     })
+                    .key_context("Composer")
                     .on_action(cx.listener(Self::paste_attachments))
+                    .on_action(cx.listener(Self::on_stash_prompt))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::MoveUp, window, cx| {
+                            this.recall_prompt(true, window, cx);
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::MoveDown, window, cx| {
+                            this.recall_prompt(false, window, cx);
+                        },
+                    ))
                     .children((!attachment_chips.is_empty()).then(|| {
                         h_flex()
                             .w_full()
@@ -12997,6 +13054,257 @@ impl Shell {
                 }
             }
         }
+    }
+
+    /// Show a sent prompt in the composer: the one before with `back`, the
+    /// one after without. Only from an empty box, or while what is in it is
+    /// still a prompt brought back; otherwise the key moves the caret.
+    fn recall_prompt(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        let at = match &self.recalled {
+            Some((at, shown)) if *shown == text => Some(*at),
+            _ if text.is_empty() => None,
+            _ => return,
+        };
+        if self.picker.is_some()
+            || self.editing_prompt.is_some()
+            || self.editing_queued_message.is_some()
+        {
+            return;
+        }
+        let outline = self.transcript.prompt_outline();
+        let sent = outline.len();
+        let next = ginka_ui::composer::recall(sent, at, back);
+        if next == at {
+            return;
+        }
+        cx.stop_propagation();
+        self.recalled = next.and_then(|next| {
+            self.transcript
+                .prompt_outline()
+                .nth(sent - 1 - next)
+                .map(|(_, prompt)| (next, prompt.to_string()))
+        });
+        let shown = self
+            .recalled
+            .as_ref()
+            .map(|(_, prompt)| prompt.clone())
+            .unwrap_or_default();
+        self.composer
+            .update(cx, |state, cx| state.set_value(shown, window, cx));
+        cx.notify();
+    }
+
+    /// Put the prompt being written aside, or bring the last one back into
+    /// an empty composer. The daemon keeps them, for any conversation.
+    fn on_stash_prompt(&mut self, _: &StashPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attachment_busy
+            || self.editing_prompt.is_some()
+            || self.editing_queued_message.is_some()
+        {
+            return;
+        }
+        let draft = self.composer.read(cx).value().to_string();
+        let references = self
+            .attachments
+            .iter()
+            .map(|attachment| attachment.attachment.reference.as_str())
+            .collect::<Vec<_>>();
+        let writing = ginka_ui::composer::submission(&draft, &references);
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let taking = writing.is_none();
+            let done = cx
+                .background_spawn(async move {
+                    match writing {
+                        Some(text) => link.stash_prompt(text).await.map(|_| String::new()),
+                        None => link.take_stashed_prompt().await,
+                    }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let text = match done {
+                    Ok(text) => text,
+                    Err(error) => return this.show_notice(error, cx),
+                };
+                if taking && text.is_empty() {
+                    let none = rust_i18n::t!("composer.stash.empty").to_string();
+                    return this.show_notice(none, cx);
+                }
+                // What was typed while the daemon answered is not written over.
+                if this.composer.read(cx).value().as_ref() != draft {
+                    if taking {
+                        let text = format!("{}\n\n{text}", this.composer.read(cx).value());
+                        this.composer
+                            .update(cx, |state, cx| state.set_value(text, window, cx));
+                    }
+                    return;
+                }
+                this.composer
+                    .update(cx, |state, cx| state.set_value(text, window, cx));
+                this.composer_changed(window, cx);
+                if !taking {
+                    this.attachments.clear();
+                    this.show_notice(rust_i18n::t!("composer.stash.kept").to_string(), cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Keep or forget what a model costs.
+    fn set_model_price(
+        &mut self,
+        model: String,
+        price: Option<ginka_protocol::model::ModelPrice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clear = price.is_some();
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (set, json) = cx
+                .background_spawn(async move {
+                    let set = link.set_model_price(model, price).await;
+                    (set, link.daemon_settings().await)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.model_prices = ginka_ui::daemon_settings::model_prices(&json);
+                this.price_form.error = set.err();
+                if clear && this.price_form.error.is_none() {
+                    let form = &this.price_form;
+                    for field in [&form.model, &form.input, &form.output] {
+                        field.update(cx, |state, cx| state.set_value("", window, cx));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Settings → Model prices: what the user set, and a form for another.
+    fn prices_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Tokens::global(cx).clone();
+        let rows = self
+            .model_prices
+            .iter()
+            .map(|(model, said)| {
+                let forgotten = model.clone();
+                h_flex()
+                    .w_full()
+                    .py_1p5()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(tokens.colors().border_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(tokens.colors().text_primary)
+                            .truncate()
+                            .child(model.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_secondary)
+                            .child(said.clone()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("price-remove-{model}")))
+                            .ghost()
+                            .compact()
+                            .label(rust_i18n::t!("notes.remove").to_string())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_model_price(forgotten.clone(), None, window, cx);
+                            })),
+                    )
+            })
+            .collect::<Vec<_>>();
+        v_flex()
+            .w_full()
+            .pt_5()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.prices").to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.prices.note").to_string()),
+            )
+            .children(rows)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(ginka_ui::field::input(&self.price_form.model)),
+                    )
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .child(ginka_ui::field::input(&self.price_form.input)),
+                    )
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .child(ginka_ui::field::input(&self.price_form.output)),
+                    )
+                    .child(
+                        Button::new("price-add")
+                            .label(rust_i18n::t!("settings.quick.add").to_string())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let read = |field: &Entity<InputState>| {
+                                    field.read(cx).value().trim().to_string()
+                                };
+                                let form = &this.price_form;
+                                let model = read(&form.model);
+                                let price = ginka_ui::daemon_settings::price;
+                                let costs =
+                                    price(&read(&form.input)).zip(price(&read(&form.output)));
+                                match costs {
+                                    Some((input, output)) if !model.is_empty() => {
+                                        let price = ginka_protocol::model::ModelPrice {
+                                            input,
+                                            output,
+                                            cache_read: None,
+                                            cache_write: None,
+                                        };
+                                        this.set_model_price(model, Some(price), window, cx);
+                                    }
+                                    _ => {
+                                        this.price_form.error = Some(
+                                            rust_i18n::t!("settings.prices.invalid").to_string(),
+                                        );
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    ),
+            )
+            .children(self.price_form.error.clone().map(|error| {
+                div()
+                    .text_xs()
+                    .text_color(tokens.colors().status_error)
+                    .child(error)
+            }))
+            .into_any_element()
     }
 
     /// Put a chosen command into the prompt in place of what was typed.

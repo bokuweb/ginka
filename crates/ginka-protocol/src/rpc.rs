@@ -112,6 +112,35 @@ pub enum Request {
         /// Same name rules as `SetWorkspaceFolder`; blank or `None` clears it.
         folder: Option<String>,
     },
+    /// Put a workspace aside until a time, or wake it. Its agent goes on
+    /// working; a question, a failure or a message wakes it early.
+    SnoozeWorkspace {
+        /// The workspace to put aside or wake.
+        workspace: WorkspaceId,
+        /// Unix seconds still to come, or
+        /// [`crate::model::SNOOZED_INDEFINITELY`]; absent wakes it.
+        until: Option<i64>,
+    },
+    /// Put a prompt aside, to be taken back in any conversation.
+    StashPrompt {
+        /// The prompt as it would have been sent, attachments named in it.
+        text: String,
+    },
+    /// Take back the prompt put aside last. Answered with
+    /// [`Response::Draft`], empty when nothing is put aside.
+    TakeStashedPrompt,
+    /// Say what a model costs, or whose usage it counts as, for the turns
+    /// its vendor does not price. With neither, forget what was said.
+    SetModelPrice {
+        /// The model, as usage reports name it.
+        model: String,
+        /// Its price.
+        #[serde(default)]
+        price: Option<crate::model::ModelPrice>,
+        /// The model it is counted and priced as.
+        #[serde(default)]
+        same_as: Option<String>,
+    },
     /// Pin or unpin a workspace.
     PinWorkspace {
         /// The workspace to pin or unpin.

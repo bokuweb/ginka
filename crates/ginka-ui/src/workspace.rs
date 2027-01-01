@@ -387,6 +387,9 @@ pub struct SessionRow {
     pub folder: Option<String>,
     /// Kept at the top of its project's list, in a section of its own.
     pub pinned: bool,
+    /// Until when the row is put aside, in Unix seconds; see
+    /// [`ginka_protocol::model::Worktree::snoozed_until`].
+    pub snoozed_until: Option<i64>,
     /// Follow-ups waiting in the session's queue, shown beside the status.
     pub queued: u32,
     /// Whether semantic search is ready for agents started in this worktree.
@@ -481,6 +484,7 @@ impl SessionRow {
             archived: summary.worktree.archived,
             folder: summary.worktree.folder.clone(),
             pinned: summary.worktree.pinned,
+            snoozed_until: summary.worktree.snoozed_until,
             queued: summary.queued,
             indexed: summary.indexed,
             pull_request: summary.pull_request.clone(),
@@ -578,6 +582,7 @@ impl SessionRow {
             archived,
             folder: None,
             pinned: false,
+            snoozed_until: None,
             queued: 0,
             indexed: false,
             pull_request: None,
@@ -761,7 +766,7 @@ pub fn visible_sessions_with_folders(
 ) -> Vec<WorkspaceId> {
     let mut visible = rows
         .iter()
-        .filter(|row| !row.archived)
+        .filter(|row| !row.archived && row.snoozed_until.is_none())
         .filter(|row| {
             !query.trim().is_empty()
                 || row.pinned
@@ -1169,6 +1174,7 @@ mod tests {
                 pinned: false,
                 archived: false,
                 folder: None,
+                snoozed_until: None,
             },
             status: BranchStatus::default(),
             session,

@@ -471,6 +471,10 @@ fn fold(spent: &[Spent], grouping: &Grouping<'_>, rates: Option<&RateTable>) -> 
         let Some(label) = grouping.label(session) else {
             continue;
         };
+        let label = match (grouping, rates) {
+            (Grouping::Model, Some(rates)) => rates.counted_as(&label).to_string(),
+            _ => label,
+        };
         let cost = session
             .totals
             .cost_usd

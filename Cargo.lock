@@ -3025,6 +3025,7 @@ dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
  "bgpui-kit",
+ "chrono",
  "ginka-core",
  "ginka-protocol",
  "gpui",

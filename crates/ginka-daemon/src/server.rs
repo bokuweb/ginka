@@ -380,6 +380,7 @@ impl Daemon {
                             }
                             if cron {
                                 service.resume_limited_queues(chrono_now());
+                                service.wake_due(chrono_now());
                                 service.take_due_cron_now()
                             } else {
                                 Vec::new()

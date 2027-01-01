@@ -51,6 +51,19 @@ pub fn submission(draft: &str, attachment_references: &[&str]) -> Option<String>
     }
 }
 
+/// Which sent prompt the arrow keys show next, counted back from the newest.
+///
+/// `at` is the one on screen, `None` for an empty box. Going back stops at
+/// the oldest; coming forward past the newest empties the box again.
+pub fn recall(sent: usize, at: Option<usize>, back: bool) -> Option<usize> {
+    match (at, back) {
+        (None, true) => (sent > 0).then_some(0),
+        (None, false) => None,
+        (Some(at), true) => Some((at + 1).min(sent.saturating_sub(1))),
+        (Some(at), false) => at.checked_sub(1),
+    }
+}
+
 /// Append one message to a draft as a Markdown blockquote.
 ///
 /// Line endings are normalized before quoting, blank lines remain part of the
@@ -87,6 +100,17 @@ pub fn append_quote(draft: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_arrows_walk_the_sent_prompts_and_come_back_to_an_empty_box() {
+        assert_eq!(recall(0, None, true), None, "nothing was sent");
+        assert_eq!(recall(2, None, true), Some(0));
+        assert_eq!(recall(2, Some(0), true), Some(1));
+        assert_eq!(recall(2, Some(1), true), Some(1), "the oldest is the end");
+        assert_eq!(recall(2, Some(1), false), Some(0));
+        assert_eq!(recall(2, Some(0), false), None);
+        assert_eq!(recall(2, None, false), None);
+    }
 
     #[test]
     fn typing_during_a_turn_replaces_stop_with_send() {

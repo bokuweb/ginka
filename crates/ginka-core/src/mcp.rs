@@ -143,6 +143,19 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "ginka_workspace_snooze",
+            description: "Put a workspace aside for some hours, or until it is woken when `hours` is omitted. Its agent goes on working; a question, a failure or a message brings it back early. `wake` brings it back now.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "hours": {"type": "number", "exclusiveMinimum": 0},
+                    "wake": {"type": "boolean"},
+                },
+                "required": ["workspace"],
+            }),
+        },
+        Tool {
             name: "ginka_workspace_status",
             description: "Say in one line what the work in your workspace is doing or waiting on (\"tests green, writing docs\", \"blocked: need API key\"); the person watching sees it under the workspace in Ginka's sidebar. Omit `workspace` to mean the one you are running in; omit `note` to clear it.",
             schema: json!({
@@ -1168,6 +1181,20 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
         "ginka_workspace_archive" => Request::ArchiveWorkspace {
             workspace: WorkspaceId(text("workspace")?),
             archived: !flag("restore"),
+        },
+        "ginka_workspace_snooze" => Request::SnoozeWorkspace {
+            workspace: WorkspaceId(text("workspace")?),
+            until: match arguments.get("hours") {
+                _ if flag("wake") => None,
+                None => Some(ginka_protocol::model::SNOOZED_INDEFINITELY),
+                Some(hours) => {
+                    let hours = hours
+                        .as_f64()
+                        .filter(|hours| *hours > 0.0)
+                        .ok_or_else(|| anyhow!("hours must be a number above zero"))?;
+                    Some(chrono::Utc::now().timestamp() + (hours * 3_600.0).ceil() as i64)
+                }
+            },
         },
         "ginka_workspace_status" => {
             let workspace = maybe("workspace").map(WorkspaceId);
