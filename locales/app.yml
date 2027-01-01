@@ -8,18 +8,60 @@ _version: 2
 sidebar.projects:
   en: Projects
   ja: プロジェクト
-sidebar.workspace:
-  en: Workspace
-  ja: ワークスペース
 sidebar.sessions.empty:
-  en: No sessions in this project
-  ja: このプロジェクトにはセッションがありません
+  en: No conversations yet
+  ja: 会話はまだありません
 sidebar.sessions.search:
-  en: Search conversations…
-  ja: 会話を検索…
+  en: Search
+  ja: 検索
 sidebar.sessions.no_match:
   en: No conversations match this search
   ja: 一致する会話はありません
+sidebar.search.clear:
+  en: Clear search
+  ja: 検索を消去
+sidebar.filter:
+  en: "Showing: %{status}"
+  ja: "表示: %{status}"
+sidebar.project.expand:
+  en: Show this project's conversations
+  ja: このプロジェクトの会話を表示
+sidebar.project.collapse:
+  en: Hide this project's conversations
+  ja: このプロジェクトの会話を隠す
+home.pick_up:
+  en: Pick up where you left off
+  ja: 続きから
+home.pick_up.subtitle:
+  en: Most recent first.
+  ja: 新しい順に表示します。
+home.needs_you.subtitle:
+  en: Questions, failures and conflicts.
+  ja: 質問、失敗、コンフリクトが集まります。
+home.reason.asked:
+  en: Asked you a question
+  ja: 質問があります
+home.reason.failed:
+  en: Run failed
+  ja: 実行に失敗しました
+home.reason.conflict:
+  en: Stopped on conflicts
+  ja: コンフリクトで停止中
+home.reason.review:
+  en: Finished, ready to review
+  ja: 完了、レビュー待ち
+home.reason.done:
+  en: Finished
+  ja: 完了
+home.action.answer:
+  en: Answer
+  ja: 回答
+home.action.review:
+  en: Review
+  ja: 確認
+home.action.open:
+  en: Open
+  ja: 開く
 sidebar.archived:
   en: Archived
   ja: アーカイブ
@@ -128,8 +170,11 @@ status.attention:
   ja: 要対応
 
 composer.placeholder:
-  en: Do anything…
-  ja: なんでもどうぞ…
+  en: Describe a task — / for commands, @ for files
+  ja: 作業内容を入力 — / でコマンド、@ でファイル
+composer.send:
+  en: Send
+  ja: 送信
 composer.no_agent:
   en: No agent
   ja: エージェントなし
@@ -608,27 +653,30 @@ home.greeting:
 home.greeting.project:
   en: "What shall we build in %{project}?"
   ja: "%{project} で何を作りますか？"
+home.subtitle:
+  en: Describe the outcome you want. An agent works on it in a worktree.
+  ja: 欲しい結果を書いてください。エージェントがワークツリーで作業します。
 home.starter.explore:
-  en: Explore and understand the code
-  ja: コードを探索して理解する
+  en: Explain how this code works
+  ja: コードの仕組みを説明
 home.starter.explore.prompt:
   en: "Explore this codebase and explain how it is put together."
   ja: "このコードベースを調べて、どう構成されているか説明して。"
 home.starter.build:
-  en: Build a feature, app or tool
-  ja: 新しい機能、アプリ、ツールを作成
+  en: Build a new feature
+  ja: 新しい機能を作る
 home.starter.build.prompt:
   en: "Add this feature: "
   ja: "次の機能を追加して: "
 home.starter.review:
-  en: Review the code and suggest changes
-  ja: コードをレビューして変更を提案
+  en: Review the changes here
+  ja: ここの変更をレビュー
 home.starter.review.prompt:
   en: "Review the changes in this worktree and suggest what to improve."
   ja: "このワークツリーの変更をレビューして、改善点を提案して。"
 home.starter.fix:
-  en: Fix a problem or an error
-  ja: 問題やエラーを修正
+  en: Fix an error
+  ja: エラーを直す
 home.starter.fix.prompt:
   en: "Fix this error: "
   ja: "次のエラーを直して: "
@@ -1342,8 +1390,8 @@ surface.reports.no_rates:
   en: "Costs are only what vendors report; the public rate table has not been fetched yet."
   ja: "コストはベンダーが報告した分だけです。公開レート表はまだ取得していません。"
 home.setup.title:
-  en: Before the first prompt
-  ja: 最初のプロンプトの前に
+  en: Finish setting up
+  ja: セットアップを完了する
 home.setup.install:
   en: "Install a coding agent — none of %{agents} is on this machine's PATH. Ginka starts whichever one is there."
   ja: "コーディングエージェントをインストールしてください。%{agents} のどれも PATH にありません。入っているものを Ginka が起動します。"
@@ -1351,8 +1399,8 @@ home.setup.sign_in:
   en: "Sign in to %{agent}: run `ginka account login %{id}` in a terminal."
   ja: "%{agent} にサインインしてください: ターミナルで `ginka account login %{id}` を実行します。"
 home.setup.project:
-  en: Add a project — a repository or a folder — for agents to work in.
-  ja: エージェントが作業するプロジェクト（リポジトリかフォルダ）を追加してください。
+  en: Choose the repository or folder agents will work in.
+  ja: エージェントが作業するリポジトリかフォルダを選んでください。
 home.setup.project.add:
   en: Add project…
   ja: プロジェクトを追加…
@@ -2703,8 +2751,8 @@ sidebar.folder.ungrouped:
   ja: 分類なし
 
 sidebar.selection.start:
-  en: Select workspaces
-  ja: ワークスペースを選択
+  en: Select
+  ja: 選択
 sidebar.selection.done:
   en: Done selecting
   ja: 選択を終了

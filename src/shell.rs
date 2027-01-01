@@ -18,9 +18,7 @@ use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::{ProjectName, SessionId, SubagentStepStatus, TaskStatus, WorkspaceId};
 use ginka_ui::Tokens;
 use ginka_ui::home;
-use ginka_ui::layout::{
-    HEADER_HEIGHT, Layout, PROJECT_RAIL_WIDTH, Panel, TRAFFIC_LIGHT_INSET, navigator_width,
-};
+use ginka_ui::layout::{HEADER_HEIGHT, Layout, Panel, SIDEBAR_RANGE, TRAFFIC_LIGHT_INSET};
 use ginka_ui::navigation::NavigationHistory;
 use ginka_ui::transcript::{
     Activity, Applied, Block as TranscriptBlock, Reveal, Transcript, head_of,
@@ -369,13 +367,21 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// the body size. Reading is what this column is for.
 const TRANSCRIPT_MEASURE: f32 = 720.;
 
-/// The size conversation text is set in: the sidebar's row titles, set in the
-/// secondary colour the same way, so the conversation reads at the density
-/// and weight of the rest of the window.
-const PROSE_SIZE: f32 = 11.5;
+/// The composer card's own side padding.
+const COMPOSER_INSET: f32 = 14.;
 
-/// The line height conversation text is set on, 1.6 of its size.
-const PROSE_LINE: f32 = 18.5;
+/// Where the draft's first letter falls inside the composer: the card's
+/// border and padding, then the field's own. The home screen's question and
+/// starters take the same inset, so all three share one left edge.
+const DRAFT_INSET: f32 = COMPOSER_INSET + 11.;
+
+/// The size conversation text is set in. A step above everything around it,
+/// and in the primary colour: the answer is what the window is for, and the
+/// controls are quiet so that it can be the loudest thing on the surface.
+const PROSE_SIZE: f32 = 13.5;
+
+/// The line height conversation text is set on, 1.63 of its size.
+const PROSE_LINE: f32 = 22.;
 
 /// How narrow the centre column may get before the panels beside it give
 /// way.
@@ -1010,10 +1016,12 @@ impl Shell {
         });
         let muted = settings.muted_projects.clone();
         let collapsed_folders = settings.collapsed_workspace_folders.clone();
+        let collapsed_projects = settings.collapsed_projects.clone();
         let sidebar = cx.new(|cx| {
             let mut sidebar = SessionSidebar::new(rows, sidebar_search.clone(), local_paths);
             sidebar.set_muted(muted, cx);
             sidebar.set_collapsed_folders(collapsed_folders, cx);
+            sidebar.set_collapsed_projects(collapsed_projects, cx);
             sidebar
         });
         let surfaces = cx.new(|cx| SurfacePanel::new(window, cx, local_paths));
@@ -1325,6 +1333,14 @@ impl Shell {
                         this.settings
                             .collapsed_workspace_folders
                             .set_collapsed(project, folder, *collapsed);
+                        this.save_settings();
+                    }
+                    SidebarEvent::ProjectVisibility { project, collapsed } => {
+                        if *collapsed {
+                            this.settings.collapsed_projects.insert(project.0.clone());
+                        } else {
+                            this.settings.collapsed_projects.remove(&project.0);
+                        }
                         this.save_settings();
                     }
                     SidebarEvent::PinMany {
@@ -3263,16 +3279,24 @@ impl Shell {
             .into_any_element()
     }
 
-    /// The project the next prompt would run in, as the window says it.
-    fn project_label(&self) -> Option<SharedString> {
+    /// The project on screen, by its immutable name: the open conversation's,
+    /// or the one the next chat would run in.
+    fn project_key(&self) -> Option<String> {
         self.session
             .as_ref()
-            .map(|row| row.origin.clone())
+            .map(|row| row.origin.to_string())
             .or_else(|| {
                 self.target_project
                     .as_ref()
-                    .map(|project| SharedString::from(project.0.clone()))
+                    .map(|project| project.0.clone())
             })
+    }
+
+    /// What that project is called, which is the reader's name for it when
+    /// they gave it one.
+    fn project_label(&self, cx: &App) -> Option<SharedString> {
+        self.project_key()
+            .map(|project| self.sidebar.read(cx).project_title(&project))
     }
 
     /// Which agent the next prompt would start.
@@ -4178,7 +4202,7 @@ impl Shell {
                 .ghost()
                 .small()
                 .icon(Icon::empty().path(ginka_ui::assets::icon::SQUARE_PEN))
-                .label(rust_i18n::t!("transcript.edit").to_string())
+                .accessibility_label(rust_i18n::t!("transcript.edit").to_string())
                 .tooltip(rust_i18n::t!("transcript.edit.tooltip").to_string())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.edit_prompt(seq, text.clone(), window, cx)
@@ -4208,7 +4232,7 @@ impl Shell {
                     .ghost()
                     .small()
                     .icon(IconName::Copy)
-                    .label(rust_i18n::t!("transcript.copy").to_string())
+                    .accessibility_label(rust_i18n::t!("transcript.copy").to_string())
                     .tooltip(rust_i18n::t!("transcript.copy.tooltip").to_string())
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
@@ -4219,7 +4243,7 @@ impl Shell {
                     .ghost()
                     .small()
                     .icon(Icon::empty().path(ginka_ui::assets::icon::QUOTE))
-                    .label(rust_i18n::t!("transcript.quote").to_string())
+                    .accessibility_label(rust_i18n::t!("transcript.quote").to_string())
                     .tooltip(rust_i18n::t!("transcript.quote.tooltip").to_string())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let selection = TextSelection::selected_text(window, cx);
@@ -8372,7 +8396,8 @@ impl Shell {
             .flex_shrink_0()
             .h(HEADER_HEIGHT)
             .pl(TRAFFIC_LIGHT_INSET)
-            .gap_3()
+            .pr_2()
+            .gap_1()
             .items_center()
             .child(self.panel_toggle(
                 Panel::Sidebar,
@@ -8380,6 +8405,17 @@ impl Shell {
                 IconName::PanelLeftOpen,
                 cx,
             ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .pl_1()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(Tokens::global(cx).colors().text_primary)
+                    .truncate()
+                    .child("Ginka"),
+            )
             .child(
                 Button::new("navigation-back")
                     .ghost()
@@ -8416,20 +8452,24 @@ impl Shell {
         // listeners, and a borrow of the theme held across that is a borrow
         // held across the whole strip.
         let tokens = Tokens::global(cx).clone();
-        let muted = tokens.colors().text_muted;
         let secondary = tokens.colors().text_secondary;
         let primary = tokens.colors().text_primary;
         let leading = !self.layout.is_open(Panel::Sidebar);
         let session = self.session.clone();
-        // The conversation names itself; without one the project it would run
-        // in does. With neither, nothing: an empty window is not an error, and
-        // a placeholder title would be the only thing claiming otherwise.
-        let title: Option<SharedString> = session
-            .as_ref()
-            .map(|session| session.title.clone())
-            .or_else(|| self.project_label());
-        let origin: Option<SharedString> = session.as_ref().map(|session| session.origin.clone());
-        let glyph = session.as_ref().map(|session| session.agent.glyph());
+        // Where this is, then what it is: the project, and the conversation in
+        // it. With neither, nothing: an empty window is not an error, and a
+        // placeholder title would be the only thing claiming otherwise.
+        let project = self.project_label(cx);
+        let mark = self
+            .project_key()
+            .zip(project.as_ref())
+            .map(|(name, label)| ginka_ui::chrome::project_mark(&name, label, cx));
+        let title: Option<SharedString> = match &session {
+            Some(session) => Some(session.title.clone()),
+            None => project
+                .is_some()
+                .then(|| rust_i18n::t!("tabs.new").to_string().into()),
+        };
         // Only when the centre column is the leading one, which is the one
         // arrangement where the traffic lights sit over it.
         let sidebar_toggle = leading.then(|| {
@@ -8463,7 +8503,9 @@ impl Shell {
             IconName::PanelRightOpen,
             cx,
         );
-        let has_tabs = !self.tabs.is_empty();
+        // One conversation is named by the breadcrumb; a strip earns its place
+        // when there is a second one to switch to.
+        let has_tabs = self.tabs.tabs().len() > 1;
         let attempts = self.session.as_ref().map_or(0, |row| {
             ginka_ui::fan_out::siblings(self.sidebar.read(cx).rows(), row).len()
         });
@@ -8497,17 +8539,29 @@ impl Shell {
                         .gap_2()
                         .items_center()
                         .overflow_hidden()
-                        .children(glyph.map(|glyph| glyph.size_4().text_color(secondary)))
-                        .children(title.map(|title| {
+                        .text_size(px(13.5))
+                        .children(mark)
+                        .children(project.map(|project| {
                             div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(primary)
+                                .flex_shrink_0()
+                                .max_w(px(180.))
+                                .text_color(secondary)
                                 .truncate()
-                                .child(title)
+                                .child(project)
                         }))
-                        .children(origin.map(|origin| {
-                            div().text_xs().text_color(muted).truncate().child(origin)
+                        .children(title.map(|title| {
+                            h_flex()
+                                .min_w_0()
+                                .gap_2()
+                                .child(div().text_color(tokens.colors().text_muted).child("/"))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .font_medium()
+                                        .text_color(primary)
+                                        .truncate()
+                                        .child(title),
+                                )
                         })),
                 )
             })
@@ -8524,17 +8578,8 @@ impl Shell {
         self.draggable(strip, cx)
     }
 
-    /// The conversation, folded from the daemon's event stream — or the home
-    /// screen, when there is not one yet.
-    ///
-    /// An empty column is the ordinary way this window opens, so it is a front
-    /// door rather than an apology. Once a prompt is away the scrolling column
-    /// takes over even before the first word arrives, because that is where
-    /// the activity line lives and "working" is what the reader needs to see.
+    /// The conversation, folded from the daemon's event stream.
     fn transcript(&self, selected_text: Option<String>, cx: &mut Context<Self>) -> AnyElement {
-        if self.transcript.is_empty() && !self.is_working() {
-            return self.home(cx);
-        }
         let scroller = list(
             self.transcript_list.clone(),
             cx.processor(|this, index: usize, _window, cx| this.transcript_item(index, cx)),
@@ -8776,9 +8821,13 @@ impl Shell {
         Some(
             v_flex()
                 .w_full()
-                .border_b_1()
-                .border_color(tokens.colors().border_subtle)
-                .bg(tokens.colors().bg_surface)
+                // A strip only while it holds the list; closed, it is one quiet
+                // button over the conversation.
+                .when(open, |this| {
+                    this.border_b_1()
+                        .border_color(tokens.colors().border_subtle)
+                        .bg(tokens.colors().bg_surface)
+                })
                 .child(
                     h_flex().w_full().h(px(34.)).px_3().justify_end().child(
                         Button::new("toggle-prompt-outline")
@@ -8909,12 +8958,6 @@ impl Shell {
         )
     }
 
-    /// The home screen: what the centre column asks before there is a
-    /// conversation in it. `docs/ui.md` §3.3.
-    ///
-    /// One question, naming the project the answer would run in, over four
-    /// starters. Choosing one fills the composer rather than sending it: the
-    /// starter is the first half of a sentence the reader finishes.
     /// What still stands between this machine and a first prompt
     /// (`ginka_ui::home::setup_steps`): an agent that can run, and a project
     /// to run it in. Nothing once both are there.
@@ -8948,6 +8991,7 @@ impl Shell {
                         rust_i18n::t!("home.setup.project").to_string(),
                         Some(
                             Button::new("setup-add-project")
+                                .primary()
                                 .compact()
                                 .label(rust_i18n::t!("home.setup.project.add").to_string())
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -8996,8 +9040,9 @@ impl Shell {
                         .border_color(tokens.colors().border_subtle)
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(tokens.colors().text_muted)
+                                .text_sm()
+                                .font_medium()
+                                .text_color(tokens.colors().text_primary)
                                 .child(rust_i18n::t!("home.setup.title").to_string()),
                         )
                         .children(rows),
@@ -9006,87 +9051,342 @@ impl Shell {
         )
     }
 
+    /// Whether the centre column is the home screen rather than a
+    /// conversation. Once a prompt is away the conversation takes over even
+    /// before the first word, because that is where the activity line lives.
+    fn shows_home(&self) -> bool {
+        // A conversation that is still being read is not an empty one: asking
+        // "what shall we build" over it would be a flash of the wrong screen.
+        let unread = !self.start_fresh
+            && self
+                .session
+                .as_ref()
+                .and_then(|row| row.session.as_ref())
+                .is_some_and(|session| self.transcript_of.as_ref() != Some(session));
+        self.transcript.is_empty() && !self.is_working() && !unread
+    }
+
+    /// The home screen: what the centre column asks before there is a
+    /// conversation in it. `docs/ui.md` §3.3.
+    ///
+    /// One question, naming the project the answer would run in, with the
+    /// composer directly under it and the starters under that: the question,
+    /// the place to answer it, and ways to begin the answer, in that order.
+    /// It scrolls, so a short window can still reach all three.
     fn home(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
-        let project = self.project_label();
-        let starters = home::starters();
-
-        v_flex()
-            .id("home")
-            .flex_1()
-            .px_8()
-            .py_6()
-            .gap(px(28.))
-            .items_center()
-            .justify_center()
+        let project = self.project_label(cx);
+        let heading = v_flex()
+            .w_full()
+            .max_w(px(TRANSCRIPT_MEASURE))
+            .mx_auto()
+            .px_4()
+            .pb_2()
+            .gap_2()
+            .text_center()
             .child(
                 div()
                     .text_size(px(30.))
-                    .line_height(px(40.))
+                    .line_height(px(38.))
+                    .font_semibold()
                     .text_color(tokens.colors().text_primary)
                     .child(home::greeting(project.as_deref())),
             )
-            .children(self.setup_card(cx))
             .child(
-                h_flex()
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(22.))
+                    .text_color(tokens.colors().text_secondary)
+                    .child(rust_i18n::t!("home.subtitle").to_string()),
+            );
+        let setup = self.setup_card(cx);
+        let composer = self.composer(cx).into_any_element();
+        let question = self.question_form_view(cx);
+        // A reader with work under way is offered that work; the starters are
+        // for the one who has none yet, or who has just opened a worktree.
+        let below = self
+            .home_returning(&tokens, cx)
+            .unwrap_or_else(|| self.home_starters(&tokens, cx));
+
+        div()
+            .id("home")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
                     .w_full()
-                    .max_w(px(TRANSCRIPT_MEASURE))
-                    // The composer's own padding, so the cards line up with
-                    // the box the reader types into rather than sitting a
-                    // hair wider than it.
-                    .px_4()
-                    .gap_3()
-                    .items_stretch()
-                    .children(starters.into_iter().map(|starter| {
-                        let prompt = starter.prompt.clone();
-                        v_flex()
-                            .id(SharedString::from(format!("starter:{}", starter.id)))
-                            .flex_1()
-                            // Without this the four labels' min-content widths
-                            // add up to more than the measure and push the row
-                            // wider than the composer under it. They wrap
-                            // instead.
-                            .min_w(px(0.))
-                            // At least this tall, and taller when a narrow
-                            // column wraps a label onto a fourth line.
-                            .min_h(px(104.))
-                            .p_3()
-                            .gap_2()
-                            .rounded(px(tokens.radius.card))
-                            .bg(tokens.colors().bg_surface)
-                            .border_1()
-                            .border_color(tokens.colors().border_subtle)
-                            .cursor_pointer()
-                            .hover(|this| this.border_color(tokens.colors().border_strong))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.use_starter(prompt.clone(), window, cx)
-                            }))
-                            .child(
-                                Icon::empty()
-                                    .path(starter.icon)
-                                    .size_4()
-                                    .text_color(tokens.colors().accent),
-                            )
-                            .child(div().flex_1())
+                    .min_h(relative(1.))
+                    .justify_center()
+                    .py_8()
+                    .gap_5()
+                    .child(heading)
+                    .children(setup.map(|card| h_flex().w_full().justify_center().child(card)))
+                    .children(question)
+                    .child(composer)
+                    .child(below),
+            )
+            .into_any_element()
+    }
+
+    /// What is waiting on the reader and where they left off, in two cards
+    /// under the composer. `None` with nothing to return to, or with a
+    /// conversation already open — this is a way in, not a dashboard.
+    fn home_returning(&self, tokens: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.session.is_some() {
+            return None;
+        }
+        let rows = self.sidebar.read(cx).rows().to_vec();
+        let returning = home::returning(&rows);
+        if returning.is_empty() {
+            return None;
+        }
+        let cards = [
+            (
+                "needs-you",
+                rust_i18n::t!("board.needs_you").to_string(),
+                rust_i18n::t!("home.needs_you.subtitle").to_string(),
+                returning.needs_you,
+            ),
+            (
+                "pick-up",
+                rust_i18n::t!("home.pick_up").to_string(),
+                rust_i18n::t!("home.pick_up.subtitle").to_string(),
+                returning.pick_up,
+            ),
+        ]
+        .into_iter()
+        .filter(|(_, _, _, (listed, _))| !listed.is_empty())
+        .map(|(id, title, subtitle, (listed, total))| {
+            let rows: Vec<AnyElement> = listed
+                .into_iter()
+                .map(|(row, reason)| self.home_row(id, row, reason, tokens, cx))
+                .collect();
+            v_flex()
+                .flex_1()
+                .flex_basis(px(300.))
+                .min_w_0()
+                .px_4()
+                .pt_3p5()
+                .pb_1()
+                .rounded(px(tokens.radius.card))
+                .bg(tokens.colors().bg_surface)
+                .border_1()
+                .border_color(tokens.colors().border_subtle)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .pb_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_semibold()
+                                        .text_color(tokens.colors().text_primary)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(tokens.colors().text_muted)
+                                .child(total.to_string()),
+                        ),
+                )
+                .children(rows)
+        })
+        .collect::<Vec<_>>();
+        Some(
+            h_flex()
+                .w_full()
+                .max_w(px(TRANSCRIPT_MEASURE))
+                .mx_auto()
+                .px_4()
+                .gap_3()
+                .items_start()
+                .flex_wrap()
+                .children(cards)
+                .into_any_element(),
+        )
+    }
+
+    /// One conversation on a home card: whose it is, why it is here, and the
+    /// verb for what to do about it. The whole row opens it; the button says
+    /// what opening it is for.
+    fn home_row(
+        &self,
+        card: &'static str,
+        row: &SessionRow,
+        reason: home::Reason,
+        tokens: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let workspace = row.workspace.clone();
+        let project = self.sidebar.read(cx).project_title(&row.origin);
+        let age = row.age.clone();
+        let waiting = card == "needs-you";
+        let note = match reason {
+            home::Reason::Failed | home::Reason::Conflict => tokens.colors().status_error,
+            home::Reason::Asked => tokens.colors().status_attention,
+            home::Reason::Review => tokens.colors().status_done,
+            home::Reason::Done => tokens.colors().text_muted,
+        };
+        let open = cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            this.sidebar
+                .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
+            cx.notify();
+        });
+        h_flex()
+            .id(SharedString::from(format!(
+                "home-{card}:{}",
+                row.workspace.0
+            )))
+            .w_full()
+            .py_2p5()
+            .gap_3()
+            .items_center()
+            .border_t_1()
+            .border_color(tokens.colors().border_subtle)
+            .cursor_pointer()
+            .child(ginka_ui::chrome::project_mark(&row.origin, &project, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_medium()
+                            .text_color(tokens.colors().text_primary)
+                            .truncate()
+                            .child(row.title.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_1()
+                            .text_xs()
+                            .child(div().flex_shrink_0().text_color(note).child(reason.label()))
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .line_height(px(18.))
-                                    .text_color(tokens.colors().text_secondary)
-                                    .child(starter.label),
-                            )
-                    })),
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(tokens.colors().text_muted)
+                                    .child(format!("· {project} · {age}")),
+                            ),
+                    ),
             )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(tokens.colors().text_primary)
+                    .bg(if waiting {
+                        tokens.colors().row_active()
+                    } else {
+                        tokens.colors().row_hover()
+                    })
+                    .child(reason.action()),
+            )
+            .hover(|this| this.opacity(0.85))
+            .on_click(open)
+            .into_any_element()
+    }
+
+    /// The ways to begin an answer, under the composer: quiet rows, two
+    /// across, so the card above them stays the only object on the screen.
+    /// Choosing one fills the composer rather than sending it — a starter is
+    /// the first half of a sentence the reader finishes.
+    fn home_starters(&self, tokens: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let starters = home::starters();
+        let rows = starters.chunks(2).map(|pair| {
+            h_flex()
+                .w_full()
+                .gap_1()
+                .children(pair.iter().map(|starter| {
+                    let prompt = starter.prompt.clone();
+                    h_flex()
+                        .id(SharedString::from(format!("starter:{}", starter.id)))
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(px(36.))
+                        .px(px(DRAFT_INSET))
+                        .gap(px(10.))
+                        .items_center()
+                        .rounded(px(tokens.radius.row))
+                        .cursor_pointer()
+                        .text_color(tokens.colors().text_secondary)
+                        .hover(|this| {
+                            this.bg(tokens.colors().row_hover())
+                                .text_color(tokens.colors().text_primary)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.use_starter(prompt.clone(), window, cx)
+                        }))
+                        .child(
+                            Icon::empty()
+                                .path(starter.icon)
+                                .size_4()
+                                .flex_shrink_0()
+                                .text_color(tokens.colors().text_muted),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .child(starter.label.clone()),
+                        )
+                        .into_any_element()
+                }))
+                .into_any_element()
+        });
+        let rows: Vec<AnyElement> = rows.collect();
+        v_flex()
+            .w_full()
+            .max_w(px(TRANSCRIPT_MEASURE))
+            .mx_auto()
+            .px_4()
+            .gap_1()
+            .children(rows)
             // A conversation begun in a terminal is carried on here rather
             // than started again: offered wherever there is a folder to look in.
-            .when(self.session.is_some(), |home| {
-                home.child(
-                    Button::new("home-resume-cli")
-                        .ghost()
-                        .small()
-                        .icon(IconName::SquareTerminal)
-                        .label(rust_i18n::t!("resume.home").to_string())
-                        .on_click(cx.listener(|this, _, window, cx| this.open_resume(window, cx))),
+            .when(self.session.is_some(), |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        // Less the button's own padding, so its icon falls in
+                        // the starters' column of icons.
+                        .pl(px(DRAFT_INSET - 7.))
+                        .pt_2()
+                        .child(
+                            Button::new("home-resume-cli")
+                                .ghost()
+                                .small()
+                                .icon(IconName::SquareTerminal)
+                                .label(rust_i18n::t!("resume.home").to_string())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_resume(window, cx)),
+                                ),
+                        ),
                 )
             })
             .into_any_element()
@@ -9213,7 +9513,7 @@ impl Shell {
                             .text_sm()
                             .text_color(tokens.colors().bg_window_opaque())
                             .cursor_pointer()
-                            .hover(|this| this.bg(tokens.colors().accent))
+                            .hover(|this| this.bg(tokens.colors().primary_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 // English, because this one is read by the
                                 // agent rather than by the user: the label
@@ -9797,14 +10097,13 @@ impl Shell {
                             .max_w(px(TRANSCRIPT_MEASURE * 0.8))
                             .px(px(13.))
                             .py(px(9.))
-                            .rounded(px(tokens.radius.panel + 1.))
-                            // Tinted rather than another grey box: the reader's
-                            // own words are the one thing on screen that is not
-                            // the agent's.
+                            .rounded(px(tokens.radius.card))
+                            // A quiet lift of the surface: its place on the
+                            // right already says whose words these are.
                             .bg(tokens.colors().row_active())
                             .text_size(px(PROSE_SIZE))
                             .line_height(px(PROSE_LINE))
-                            .text_color(tokens.colors().text_secondary)
+                            .text_color(tokens.colors().text_primary)
                             .child(text.clone()),
                     )
                     .child(
@@ -9838,9 +10137,10 @@ impl Shell {
                     .group(message_group(index))
                     .text_size(px(PROSE_SIZE))
                     .line_height(px(PROSE_LINE))
-                    .text_color(tokens.colors().text_secondary)
+                    .text_color(tokens.colors().text_primary)
                     .children((!formatted.is_empty()).then(|| {
                         TextView::markdown(("assistant", index), linked.markdown.clone())
+                            .style(ginka_ui::chrome::answer_style(cx))
                             .selectable(true)
                             .on_link_click(move |href, event, window, cx| {
                                 if event.is_right_click() {
@@ -10565,6 +10865,7 @@ impl Shell {
                             .text_color(tokens.colors().text_secondary)
                             .child(
                                 TextView::markdown(("compare-answer", index), answer)
+                                    .style(ginka_ui::chrome::answer_style(cx))
                                     .selectable(true),
                             )
                             .into_any_element(),
@@ -11643,6 +11944,10 @@ impl Shell {
             self.composer.read(cx).value().as_ref(),
             !awaiting_input && !self.attachments.is_empty(),
         );
+        let ready = ginka_ui::composer::ready_to_send(
+            self.composer.read(cx).value().as_ref(),
+            !awaiting_input && !self.attachments.is_empty(),
+        );
         let picker = self.picker_panel(cx);
         let model_chip = self.model_chip_button(cx);
         let effort_chip = self.reasoning_effort_chip_button(cx);
@@ -11773,9 +12078,10 @@ impl Shell {
             .child(
                 v_flex()
                     .w_full()
-                    .px(px(14.))
-                    .py(px(9.))
-                    .gap(px(7.))
+                    .px(px(COMPOSER_INSET))
+                    .pt(px(12.))
+                    .pb(px(8.))
+                    .gap(px(10.))
                     .rounded(px(tokens.radius.card))
                     .bg(tokens.colors().bg_surface)
                     .border_1()
@@ -11825,7 +12131,11 @@ impl Shell {
                     }))
                     .children(prompt_editing)
                     .children(queue_editing)
-                    .child(Textarea::new(&self.composer).appearance(false))
+                    .child(
+                        Textarea::new(&self.composer)
+                            .appearance(false)
+                            .text_size(px(PROSE_SIZE)),
+                    )
                     .child(
                         h_flex()
                             .w_full()
@@ -11881,7 +12191,7 @@ impl Shell {
                                     .flex_wrap()
                                     .justify_end()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_0p5()
                                     .children(model_chip)
                                     .children(effort_chip)
                                     .children(tier_chip)
@@ -11899,8 +12209,9 @@ impl Shell {
                                             // back into Send for steer-or-queue.
                                             div()
                                                 .id("stop")
+                                                .ml_1p5()
                                                 .size(px(28.))
-                                                .rounded(px(tokens.radius.row))
+                                                .rounded_full()
                                                 .bg(tokens.colors().bg_raised)
                                                 .border_1()
                                                 .border_color(tokens.colors().border_strong)
@@ -11928,23 +12239,39 @@ impl Shell {
                                         } else {
                                             div()
                                                 .id("send")
+                                                .ml_1p5()
                                                 .size(px(28.))
-                                                .rounded(px(tokens.radius.row))
-                                                .bg(tokens.colors().primary_fill())
+                                                .rounded_full()
+                                                .bg(if ready {
+                                                    tokens.colors().primary_fill()
+                                                } else {
+                                                    tokens.colors().row_active()
+                                                })
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|this| this.bg(tokens.colors().accent))
+                                                .when(ready, |this| {
+                                                    this.cursor_pointer().hover(|this| {
+                                                        this.bg(tokens.colors().primary_hover())
+                                                    })
+                                                })
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new(
+                                                        rust_i18n::t!("composer.send").to_string(),
+                                                    )
+                                                    .build(window, cx)
+                                                })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.submit(window, cx)
                                                 }))
                                                 .child(
                                                     Icon::new(IconName::ArrowUp)
                                                         .size_4()
-                                                        .text_color(
-                                                            tokens.colors().bg_window_opaque(),
-                                                        ),
+                                                        .text_color(if ready {
+                                                            tokens.colors().bg_window_opaque()
+                                                        } else {
+                                                            tokens.colors().text_muted
+                                                        }),
                                                 )
                                                 .into_any_element()
                                         },
@@ -13139,6 +13466,8 @@ impl Shell {
     /// Two things, both of which have to be cheap: keep the draft, so leaving
     /// does not lose it, and offer files while a mention is being typed.
     fn composer_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // Send is lit by what is in the draft, with a workspace or without.
+        cx.notify();
         let text = self.composer.read(cx).value().to_string();
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
             return;
@@ -13730,13 +14059,9 @@ impl Shell {
                     .gap(px(6.))
                     .items_center()
                     .rounded(px(tokens.radius.row))
-                    .bg(if open {
-                        tokens.colors().row_active()
-                    } else {
-                        tokens.colors().row_hover()
-                    })
+                    .when(open, |this| this.bg(tokens.colors().row_active()))
                     .cursor_pointer()
-                    .hover(|this| this.bg(tokens.colors().row_active()))
+                    .hover(|this| this.bg(tokens.colors().row_hover()))
                     .when(!open, |this| {
                         this.tooltip(|window, cx| {
                             Tooltip::new(rust_i18n::t!("composer.access.pick").to_string())
@@ -13996,9 +14321,8 @@ impl Shell {
                 .gap(px(6.))
                 .items_center()
                 .rounded(px(tokens.radius.row))
-                .bg(tokens.colors().row_hover())
                 .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_active()))
+                .hover(|this| this.bg(tokens.colors().row_hover()))
                 .tooltip(|window, cx| {
                     Tooltip::new(rust_i18n::t!("composer.account.pick").to_string())
                         .build(window, cx)
@@ -14083,7 +14407,6 @@ impl Shell {
                 .gap(px(6.))
                 .items_center()
                 .rounded(px(tokens.radius.row))
-                .bg(tokens.colors().row_hover())
                 .text_size(px(12.))
                 .text_color(if exhausted {
                     tokens.colors().status_attention
@@ -14091,7 +14414,7 @@ impl Shell {
                     tokens.colors().text_secondary
                 })
                 .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_active()))
+                .hover(|this| this.bg(tokens.colors().row_hover()))
                 .tooltip(|window, cx| {
                     Tooltip::new(rust_i18n::t!("composer.usage.refresh").to_string())
                         .build(window, cx)
@@ -15021,9 +15344,8 @@ impl Shell {
                     .gap(px(6.))
                     .items_center()
                     .rounded(px(tokens.radius.row))
-                    .bg(tokens.colors().row_hover())
                     .cursor_pointer()
-                    .hover(|this| this.bg(tokens.colors().row_active()))
+                    .hover(|this| this.bg(tokens.colors().row_hover()))
                     .when(self.picker == Some(Picker::Model), |this| {
                         this.bg(tokens.colors().row_active())
                     })
@@ -15110,9 +15432,8 @@ impl Shell {
                 .gap(px(6.))
                 .items_center()
                 .rounded(px(tokens.radius.row))
-                .bg(tokens.colors().row_hover())
                 .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_active()))
+                .hover(|this| this.bg(tokens.colors().row_hover()))
                 .on_click(
                     cx.listener(|this, _, _, cx| this.toggle_picker(Picker::ReasoningEffort, cx)),
                 )
@@ -15156,9 +15477,8 @@ impl Shell {
                 .gap(px(6.))
                 .items_center()
                 .rounded(px(tokens.radius.row))
-                .bg(tokens.colors().row_hover())
                 .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_active()))
+                .hover(|this| this.bg(tokens.colors().row_hover()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Picker::ServiceTier, cx)))
                 .child(
                     div()
@@ -15222,7 +15542,7 @@ impl Shell {
             .gap(px(6.))
             .items_center()
             .rounded(px(tokens.radius.row))
-            .bg(tokens.colors().row_hover())
+            .hover(|this| this.bg(tokens.colors().row_hover()))
             .children(
                 self.session
                     .as_ref()
@@ -15291,9 +15611,9 @@ impl Shell {
     fn context_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::global(cx).clone();
         let label = self
-            .project_label()
+            .project_label(cx)
             .unwrap_or_else(|| rust_i18n::t!("composer.context.project").to_string().into());
-        let chosen = self.project_label().is_some();
+        let chosen = self.project_label(cx).is_some();
         let branch = self
             .session
             .as_ref()
@@ -15389,7 +15709,7 @@ impl Shell {
                             .h(px(22.))
                             .px(px(6.))
                             .rounded(px(tokens.radius.row))
-                            .text_size(px(11.))
+                            .xsmall()
                             .text_color(index_colour)
                             .tooltip(self.index_error.clone().map_or_else(
                                 || {
@@ -15406,7 +15726,7 @@ impl Shell {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.index_workspace(window, cx)),
                             )
-                            .child(index_label)
+                            .child(div().text_size(px(11.)).child(index_label))
                     }))
                     .child(
                         h_flex()
@@ -16009,12 +16329,19 @@ impl Shell {
                 .child(resizable_panel().child(match self.compare_view(cx) {
                     Some(compare) => compare,
                     None => {
-                        let conversation = v_flex()
-                            .size_full()
-                            .child(self.transcript(selected_text, cx))
-                            .children(self.question_form_view(cx))
-                            .child(self.composer(cx))
-                            .into_any_element();
+                        // An empty column is the ordinary way this window
+                        // opens, so it is a front door with the composer at
+                        // its centre rather than a blank over a foot-bar.
+                        let conversation = if self.shows_home() {
+                            self.home(cx)
+                        } else {
+                            v_flex()
+                                .size_full()
+                                .child(self.transcript(selected_text, cx))
+                                .children(self.question_form_view(cx))
+                                .child(self.composer(cx))
+                                .into_any_element()
+                        };
                         self.attachment_drop_target(conversation, cx)
                     }
                 }))
@@ -16358,8 +16685,14 @@ async fn pull_transcript(
             }
         })
         .await;
-    this.update(cx, |this, cx| this.fold(&session, &entries, cx))
-        .map_err(|_| ())
+    this.update(cx, |this, cx| {
+        // The reader may have moved on while this was being read; folding it
+        // in would put one conversation's words under another's name.
+        if this.session.as_ref().and_then(|row| row.session.as_ref()) == Some(&session) {
+            this.fold(&session, &entries, cx);
+        }
+    })
+    .map_err(|_| ())
 }
 
 /// Re-read one workspace's open tickets after a push or navigation.
@@ -16463,27 +16796,19 @@ impl Render for Shell {
         let right_open = shown(Panel::RightPanel) && in_workspace;
         let sidebar_motion = self.panel_motion.current(&Panel::Sidebar, now);
         let right_motion = self.panel_motion.current(&Panel::RightPanel, now);
-        let project_selected = self.sidebar.read(cx).has_project_selection();
-        let sidebar_width = navigator_width(project_selected, self.layout.size(Panel::Sidebar));
-        let sidebar_range = if project_selected {
-            px(420.)..px(720.)
-        } else {
-            PROJECT_RAIL_WIDTH..PROJECT_RAIL_WIDTH
-        };
+        let sidebar_width = self.layout.size(Panel::Sidebar);
         let right_width = self.layout.size(Panel::RightPanel);
         // Only a workspace has a right panel to fill the window with.
         let maximized = self.surfaces_maximized && right_open;
         // Built before the column chain: both headers bind listeners, and the
         // chain's own closures hold `self` while they run.
-        // Over the rail only: the rail keeps a header's height free for it,
-        // and the workspace list beside it runs to the top of the window
-        // instead of leaving that strip empty.
+        // The sidebar keeps a header's height free for this strip.
         let window_controls = sidebar_open.then(|| {
             div()
                 .absolute()
                 .top_0()
                 .left_0()
-                .w(PROJECT_RAIL_WIDTH)
+                .w_full()
                 .child(self.window_controls(cx))
                 .into_any_element()
         });
@@ -16572,12 +16897,12 @@ impl Render for Shell {
                                 this.child(
                                     resizable_panel()
                                         .size(sidebar_width)
-                                        .size_range(sidebar_range)
+                                        .size_range(SIDEBAR_RANGE)
                                         .child(
                                             // The column runs to the top of the
                                             // window and carries the window's own
-                                            // controls in the rail's top strip,
-                                            // over the rail's own background.
+                                            // controls in its top strip, over
+                                            // its own background.
                                             panel_entrance(
                                                 div()
                                                     .relative()
@@ -16601,12 +16926,11 @@ impl Render for Shell {
                                         div()
                                             .size_full()
                                             .overflow_hidden()
-                                            // A second coat of the window's
-                                            // colour, the way e1 paints its
-                                            // conversation column: text is read
-                                            // here, and the desktop through the
-                                            // glass is noise under it.
-                                            .bg(tokens.colors().bg_window)
+                                            // Text is read here, so the glass
+                                            // gets a second coat: the desktop
+                                            // still colours it, but no longer
+                                            // moves under the words.
+                                            .bg(tokens.colors().reading())
                                             .child(main),
                                     ),
                             )

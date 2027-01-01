@@ -18,6 +18,14 @@ pub fn primary_action(working: bool, draft: &str, has_attachments: bool) -> Prim
     }
 }
 
+/// Whether pressing Send would send anything.
+///
+/// The button is drawn filled only when it would: an accent that is always lit
+/// says nothing about whether there is a message to send.
+pub fn ready_to_send(draft: &str, has_attachments: bool) -> bool {
+    !draft.trim().is_empty() || has_attachments
+}
+
 /// Whether the composer can accept another attachment intake request.
 ///
 /// Uploads are serialized so an older completion cannot overwrite a newer
@@ -122,6 +130,14 @@ mod tests {
         );
         assert_eq!(primary_action(true, "", true), PrimaryAction::Send);
         assert_eq!(primary_action(false, "", false), PrimaryAction::Send);
+    }
+
+    #[test]
+    fn send_lights_up_only_when_there_is_something_to_send() {
+        assert!(!ready_to_send("", false));
+        assert!(!ready_to_send("  \n", false));
+        assert!(ready_to_send("fix the build", false));
+        assert!(ready_to_send("", true));
     }
 
     #[test]

@@ -9,6 +9,10 @@
 //! second line when it says something the title does not — which is when an
 //! agent has checked out something else inside the worktree.
 //!
+//! One column holds all of it. The project the next chat belongs to is
+//! outlined with its rows, so "where am I" is answered by a shape around a
+//! group rather than by a second list beside the first.
+//!
 //! The headings are themselves selectable, because a project is something the
 //! reader picks *before* there is a conversation: choosing one and then "new
 //! chat" is how a chat is started in it, and a heading that could only be read
@@ -17,16 +21,26 @@
 use ginka_protocol::{ProjectName, PullRequestState, SessionId, WorkspaceId};
 use ginka_ui::Tokens;
 use ginka_ui::folders::{Destination, Selection};
-use ginka_ui::workspace::{AgentState, ProjectRow, SessionRow, tree};
+use ginka_ui::workspace::{AgentState, ProjectRow, SessionRow};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::{
     Disableable as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    spinner::Spinner, v_flex,
 };
+
+/// Hover groups for the two kinds of row: a row's `…` shows while the pointer
+/// is on it and while its menu is open. The
+/// palette offers the same actions, so nothing is reachable by hover alone.
+const PROJECT_ROW: &str = "project-row";
+const SESSION_ROW: &str = "session-row";
+
+/// The size a name is set in, whatever it names: a place, a project or a
+/// conversation. Weight and colour tell them apart, not size.
+const NAME_SIZE: f32 = 13.;
 
 /// A translated picker label paired with an unambiguous action.
 #[derive(Clone)]
@@ -83,6 +97,13 @@ pub enum SidebarEvent {
         /// Exact folder label.
         folder: String,
         /// Whether unpinned active members are hidden outside search.
+        collapsed: bool,
+    },
+    /// Persist whether a project is closed to its heading.
+    ProjectVisibility {
+        /// Immutable project name.
+        project: ProjectName,
+        /// Whether its rows are hidden outside a search.
         collapsed: bool,
     },
     /// Set one pin state for a project-local selection atomically.
@@ -168,7 +189,7 @@ pub enum SidebarEvent {
         project: ProjectName,
         until: Option<i64>,
     },
-    /// Put a project at another place in the rail.
+    /// Put a project at another place in the sidebar.
     MoveProject {
         project: ProjectName,
         index: u32,
@@ -183,7 +204,7 @@ enum Removal {
     Session(SessionId),
 }
 
-/// Where the window is, as the project rail offers it (`docs/ui.md` §3.2).
+/// Where the window is, as the sidebar offers it (`docs/ui.md` §3.2).
 ///
 /// A project is a place; the inbox, the notes and the settings are the
 /// others, each bringing a column of its own. MonoCode's navigation.
@@ -228,6 +249,8 @@ pub struct SessionSidebar {
     /// Whether the open row menu is offering snooze times.
     snoozing: bool,
     collapsed_folders: ginka_core::settings::CollapsedWorkspaceFolders,
+    /// Projects closed to their heading, by name.
+    collapsed_projects: std::collections::BTreeSet<String>,
     /// The session list, virtualized (`AGENTS.md` rule 5): only the rows
     /// near the screen are laid out, however many sessions there are.
     session_list: ListState,
@@ -271,7 +294,7 @@ pub struct SessionSidebar {
     /// The row whose actions are open: MonoCode's session menu, drawn under
     /// the row rather than floating, so the list stays one column.
     menu_for: Option<WorkspaceId>,
-    /// The project whose menu is open in the rail.
+    /// The project whose menu is open in the sidebar.
     project_menu_for: Option<ProjectName>,
     /// The project being renamed, and the field its name is typed in.
     labelling: Option<(ProjectName, Entity<InputState>)>,
@@ -299,10 +322,11 @@ impl SessionSidebar {
             selected: None,
             selected_project: None,
             unlisted: 0,
-            archived_open: true,
+            archived_open: false,
             snoozed_open: false,
             snoozing: false,
             collapsed_folders: Default::default(),
+            collapsed_projects: Default::default(),
             session_list: ListState::new(0, ListAlignment::Top, px(600.)),
             entries: Vec::new(),
             row_order: Vec::new(),
@@ -339,6 +363,76 @@ impl SessionSidebar {
     ) {
         self.collapsed_folders = folders;
         cx.notify();
+    }
+
+    /// Restore which projects are closed from the app's settings.
+    pub fn set_collapsed_projects(
+        &mut self,
+        projects: std::collections::BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.collapsed_projects = projects;
+        cx.notify();
+    }
+
+    /// Close a project to its heading, or open it, and have that remembered.
+    fn set_project_collapsed(
+        &mut self,
+        project: &ProjectName,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if collapsed {
+            self.collapsed_projects.insert(project.0.clone())
+        } else {
+            self.collapsed_projects.remove(&project.0)
+        };
+        if changed {
+            cx.emit(SidebarEvent::ProjectVisibility {
+                project: project.clone(),
+                collapsed,
+            });
+            cx.notify();
+        }
+    }
+
+    /// What the list shows right now, which is also what the keyboard steps
+    /// through (`ginka_ui::session_list`).
+    fn listing(&self) -> ginka_ui::session_list::Listing<'_> {
+        ginka_ui::session_list::Listing {
+            projects: &self.projects,
+            rows: &self.rows,
+            selected: self.selected_project.as_ref(),
+            query: &self.search_query,
+            status: self.status,
+            archived_open: self.archived_open,
+            snoozed_open: self.snoozed_open,
+            folders: &self.collapsed_folders,
+            closed: &self.collapsed_projects,
+        }
+    }
+
+    /// What a project is called: the reader's name for it, or its key.
+    pub fn project_title(&self, project: &str) -> SharedString {
+        self.projects
+            .iter()
+            .find(|row| row.name.0 == project)
+            .map(|row| row.label.clone())
+            .unwrap_or_else(|| project.to_string().into())
+    }
+
+    /// The listed rows a batch may hold: the selected project's own.
+    fn batch_order(&self) -> Vec<WorkspaceId> {
+        self.selected_project
+            .as_ref()
+            .map(|project| ginka_ui::folders::within(project, &self.row_order))
+            .unwrap_or_default()
+    }
+
+    /// Whether `row` is one the current batch may pick up.
+    fn in_batch_project(&self, row: &WorkspaceId) -> bool {
+        row.parts()
+            .is_some_and(|(project, _)| Some(&project) == self.selected_project.as_ref())
     }
 
     /// Apply the current conversation query from the search input.
@@ -448,11 +542,6 @@ impl SessionSidebar {
         self.selected_project.as_ref()
     }
 
-    /// Whether the contextual sessions column should be visible.
-    pub fn has_project_selection(&self) -> bool {
-        self.selected_project.is_some() && self.place == Place::Workspace
-    }
-
     /// Which place the window is showing.
     pub fn place(&self) -> Place {
         self.place
@@ -481,14 +570,13 @@ impl SessionSidebar {
         cx.emit(SidebarEvent::Open(place));
     }
 
-    /// One of the fixed places in the rail: an icon and a word, lit while it
+    /// One of the fixed places in the sidebar: an icon and a word, lit while it
     /// is the one on screen.
     fn place_row(
         &self,
         place: Place,
         icon: Icon,
         label: String,
-        hint: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx);
@@ -496,16 +584,18 @@ impl SessionSidebar {
         h_flex()
             .id(SharedString::from(format!("place:{place:?}")))
             .w_full()
-            .px_2p5()
-            .py_1p5()
-            .gap_2()
+            .px_2()
+            .h(px(30.))
+            .gap_2p5()
             .items_center()
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
             .when(on, |this| this.bg(tokens.colors().row_active()))
-            .hover(|this| this.bg(tokens.colors().row_hover()))
+            .when(!on, |this| {
+                this.hover(|this| this.bg(tokens.colors().row_hover()))
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.open(place, cx)))
-            .child(icon.size_3p5().text_color(if on {
+            .child(icon.size_4().text_color(if on {
                 tokens.colors().text_primary
             } else {
                 tokens.colors().text_muted
@@ -513,23 +603,13 @@ impl SessionSidebar {
             .child(
                 div()
                     .flex_1()
-                    .text_sm()
-                    .text_color(if on {
-                        tokens.colors().text_primary
-                    } else {
-                        tokens.colors().text_secondary
-                    })
+                    .text_size(px(NAME_SIZE))
+                    .text_color(tokens.colors().text_primary)
                     .child(label),
             )
             .when(place == Place::Inbox && self.inbox_unread, |this| {
                 this.child(div().size(px(7.)).rounded_full().bg(tokens.colors().accent))
             })
-            .children(hint.map(|hint| {
-                div()
-                    .text_xs()
-                    .text_color(tokens.colors().text_muted)
-                    .child(hint)
-            }))
     }
 
     /// The rows as they stand, for the palette to offer.
@@ -554,21 +634,7 @@ impl SessionSidebar {
     /// Select the conversation after (or before) the selected one in the
     /// list as it is shown — filtered and sorted — wrapping at the ends.
     pub fn select_adjacent(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(project) = self.selected_project.clone() else {
-            return;
-        };
-        let rows: Vec<SessionRow> = self
-            .rows
-            .iter()
-            .filter(|row| self.status.admits(row.state))
-            .cloned()
-            .collect();
-        let visible = ginka_ui::workspace::visible_sessions_with_folders(
-            &rows,
-            &project,
-            &self.search_query,
-            &self.collapsed_folders,
-        );
+        let visible = self.listing().live();
         if let Some(next) =
             ginka_ui::workspace::adjacent_session(&visible, self.selected.as_ref(), forward)
         {
@@ -576,27 +642,10 @@ impl SessionSidebar {
         }
     }
 
-    /// Select one of the first nine rows currently visible in the session list.
+    /// Select one of the first nine conversations the list shows. Only rows on
+    /// screen have a number: a chord must never pick one the reader cannot see.
     pub fn select_shortcut(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(project) = self.selected_project.as_ref() else {
-            return;
-        };
-        // The rows the list shows, which the status filter narrows too: a
-        // chord must never pick a row the reader cannot see.
-        let rows: Vec<SessionRow> = self
-            .rows
-            .iter()
-            .filter(|row| self.status.admits(row.state))
-            .cloned()
-            .collect();
-        let Some(workspace) = ginka_ui::workspace::session_shortcuts_with_folders(
-            &rows,
-            project,
-            &self.search_query,
-            &self.collapsed_folders,
-        )
-        .get(index)
-        .cloned() else {
+        let Some(workspace) = self.listing().shortcut(index) else {
             return;
         };
         self.select_workspace(&workspace, cx);
@@ -638,6 +687,7 @@ impl SessionSidebar {
     /// Pick a project, and nothing in it.
     pub fn select_project(&mut self, project: ProjectName, cx: &mut Context<Self>) {
         self.place = Place::Workspace;
+        self.set_project_collapsed(&project, false, cx);
         self.aim_at(Some(project), cx);
         cx.emit(SidebarEvent::ProjectSelected);
     }
@@ -658,93 +708,86 @@ impl SessionSidebar {
         cx.notify();
     }
 
-    /// The app's own header: what this is, and the two things a header is
-    /// for — finding a workspace, and making one.
-    /// The front door for a conversation.
+    /// Finding a conversation, narrowing the list, picking several rows and
+    /// starting a new chat: one line, with no box around it.
     ///
-    /// Above the list rather than beside the composer: starting a new one is
-    /// the first thing a reader does with this window, and a control they have
-    /// to find inside the last conversation is a control they do not find.
-    fn new_chat(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx);
-        // Inset by the search field's own margin and set a step below it, so
-        // the row's hover reads as a row of the list and not as a band welded
-        // to the field above; the icon lines up with the search glyph.
-        div().w_full().px_2().pt_1p5().child(
-            h_flex()
-                .id("new-chat")
-                .w_full()
-                .px_2()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .rounded(px(tokens.radius.row))
-                .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_hover()))
-                .child(
-                    Icon::empty()
-                        .path(ginka_ui::assets::icon::SQUARE_PEN)
-                        .size_4()
-                        .text_color(tokens.colors().text_secondary),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(tokens.colors().text_primary)
-                        .child(rust_i18n::t!("sidebar.new_chat").to_string()),
-                )
-                .on_click(cx.listener(|_, _, _, cx| {
-                    cx.emit(SidebarEvent::NewChatRequested);
-                })),
-        )
-    }
-
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx);
+    /// It is the first thing in the column because a new conversation is the
+    /// first thing a reader does here, and a control they have to find inside
+    /// the last conversation is a control they do not find.
+    fn search_row(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tokens = Tokens::global(cx).clone();
+        let focused = self
+            .search
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let filtering = self.status != ginka_ui::workspace::StatusFilter::All;
         h_flex()
-            .w_full()
-            .px_3()
-            .py_2p5()
-            .gap_2()
+            .h(px(36.))
+            .mx_2()
+            .pl_2()
+            .pr_1()
+            .gap_1()
             .items_center()
+            .rounded(px(tokens.radius.row))
+            .border_1()
+            // Nothing around it at rest; focus is what draws the field.
+            .border_color(if focused {
+                tokens.colors().accent.opacity(0.55)
+            } else {
+                gpui::transparent_black()
+            })
             .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(tokens.colors().text_primary)
-                    .child("ginka"),
-            )
-            .child(
-                Icon::new(IconName::ChevronDown)
-                    .size_3()
+                Icon::new(IconName::Search)
+                    .size_4()
+                    .flex_shrink_0()
                     .text_color(tokens.colors().text_muted),
             )
-            .child(div().flex_1())
             .child(
                 div()
-                    .id("focus-session-search")
-                    .p_1()
-                    .rounded(px(tokens.radius.control()))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size_4()
-                            .text_color(tokens.colors().text_muted),
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.search).appearance(false)),
+            )
+            .when(!self.search_query.is_empty(), |this| {
+                this.child(
+                    Button::new("clear-session-search")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .tooltip(rust_i18n::t!("sidebar.search.clear").to_string())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search
+                                .update(cx, |search, cx| search.set_value("", window, cx));
+                        })),
+                )
+            })
+            .child(
+                Button::new("session-status-filter")
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path(ginka_ui::assets::icon::FILTER))
+                    .selected(filtering)
+                    // Named only while it hides something: a list that is
+                    // shorter than it should be has to say why.
+                    .when(filtering, |this| this.label(self.status.label()))
+                    .tooltip(
+                        rust_i18n::t!("sidebar.filter", status = self.status.label()).to_string(),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.search.read(cx).focus_handle(cx).focus(window, cx);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.status = this.status.next();
+                        cx.notify();
                     })),
             )
+            .when(self.selected_project.is_some(), |this| {
+                this.child(self.selection_toggle(cx))
+            })
             .child(
-                div()
-                    .id("header-new-chat")
-                    .cursor_pointer()
-                    .child(
-                        Icon::new(IconName::Plus)
-                            .size_4()
-                            .text_color(tokens.colors().text_secondary),
-                    )
+                Button::new("new-chat")
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path(ginka_ui::assets::icon::SQUARE_PEN))
+                    .tooltip(rust_i18n::t!("sidebar.new_chat").to_string())
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.emit(SidebarEvent::NewChatRequested);
                     })),
@@ -800,13 +843,16 @@ impl SessionSidebar {
         label: SharedString,
         index: usize,
         count: usize,
+        sessions: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
-        // The project rail and the session list are separate navigation
-        // levels, so both stay selected while a conversation is open.
-        let selected =
-            self.place == Place::Workspace && self.selected_project.as_ref() == Some(&project);
+        // Lit only while the project itself is what is on screen. With one of
+        // its conversations open the row is lit instead, and the outline
+        // around the group says which project that is.
+        let selected = self.place == Place::Workspace
+            && self.selected.is_none()
+            && self.selected_project.as_ref() == Some(&project);
         if let Some((_, field)) = self
             .labelling
             .as_ref()
@@ -963,63 +1009,74 @@ impl SessionSidebar {
             )
             .into_any_element()
         });
-        let toggle = project.clone();
         v_flex()
             .w_full()
-            .child(self.project_row(project, label, selected, menu, toggle, cx))
+            .child(self.project_row(project, label, selected, sessions, menu, cx))
             .into_any_element()
     }
 
-    /// The rail's row for one project, with the ⋯ that opens its menu.
+    /// One project's heading: its square, its name, and — closed — how many
+    /// conversations are behind it.
     fn project_row(
         &self,
         project: ProjectName,
         label: SharedString,
         selected: bool,
+        sessions: usize,
         menu: Option<AnyElement>,
-        toggle: ProjectName,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
         let menu_open = menu.is_some();
+        let collapsed = self.listing().is_closed(&project.0);
+        let narrowed = self.listing().is_narrowed();
+        let (toggle, fold) = (project.clone(), project.clone());
         h_flex()
             .id(SharedString::from(format!("project:{}", project.0)))
+            .group(PROJECT_ROW)
             .w_full()
-            .px_2p5()
-            .py_1p5()
+            .pl_2()
+            .pr_1()
+            .h(px(32.))
             .gap_2()
             .items_center()
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
             .when(selected, |this| this.bg(tokens.colors().row_active()))
-            .hover(|this| this.bg(tokens.colors().row_hover()))
-            .on_click(cx.listener(move |this, _, _, cx| this.select_project(project.clone(), cx)))
-            .child(
-                Icon::new(IconName::Folder)
-                    .size_3p5()
-                    .text_color(tokens.colors().text_muted),
-            )
+            .when(!selected, |this| {
+                this.hover(|this| this.bg(tokens.colors().row_hover()))
+            })
+            .child(ginka_ui::chrome::project_mark(&project.0, &label, cx))
             .child(
                 div()
                     .flex_1()
-                    .text_sm()
-                    .text_color(if selected {
-                        tokens.colors().text_primary
-                    } else {
-                        tokens.colors().text_secondary
-                    })
+                    .min_w_0()
+                    .text_size(px(NAME_SIZE))
+                    .font_medium()
+                    .text_color(tokens.colors().text_primary)
                     .truncate()
                     .child(label),
             )
+            .when(collapsed && sessions > 0, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.colors().text_muted)
+                        .child(sessions.to_string()),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.select_project(project.clone(), cx)))
             .child(
                 div()
                     .id(SharedString::from(format!("project-menu:{}", toggle.0)))
                     .flex_shrink_0()
-                    .px_0p5()
+                    .p_1()
                     .rounded(px(tokens.radius.control()))
-                    .text_xs()
-                    .text_color(tokens.colors().text_muted)
                     .cursor_pointer()
+                    .when(!menu_open, |this| {
+                        this.opacity(0.)
+                            .group_hover(PROJECT_ROW, |this| this.opacity(1.))
+                    })
                     .when(menu_open, |this| this.bg(tokens.colors().row_active()))
                     .hover(|this| this.bg(tokens.colors().row_active()))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1038,9 +1095,35 @@ impl SessionSidebar {
                     )
                     .children(menu),
             )
+            .child(
+                Button::new(SharedString::from(format!("project-fold:{}", fold.0)))
+                    .ghost()
+                    .xsmall()
+                    .disabled(narrowed)
+                    .icon(
+                        Icon::new(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .text_color(tokens.colors().text_muted),
+                    )
+                    .tooltip(
+                        rust_i18n::t!(if collapsed {
+                            "sidebar.project.expand"
+                        } else {
+                            "sidebar.project.collapse"
+                        })
+                        .to_string(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_project_collapsed(&fold, !collapsed, cx);
+                    })),
+            )
     }
 
-    /// Start renaming a project in the rail, with its name in a focused field.
+    /// Start renaming a project in the sidebar, with its name in a focused field.
     fn start_labelling(
         &mut self,
         project: ProjectName,
@@ -1074,42 +1157,6 @@ impl SessionSidebar {
         cx.notify();
     }
 
-    /// Header for the session list beside the project rail.
-    fn workspace_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx).clone();
-        h_flex()
-            .w_full()
-            .h(px(44.))
-            .px_3()
-            .items_center()
-            .border_b_1()
-            .border_color(tokens.colors().border_subtle)
-            .child(
-                div()
-                    .flex_1()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(tokens.colors().text_primary)
-                    .child(rust_i18n::t!("sidebar.workspace").to_string()),
-            )
-            .child(
-                div()
-                    .id("workspace-new-chat")
-                    .p_1()
-                    .rounded(px(tokens.radius.control()))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                    .child(
-                        Icon::new(IconName::Plus)
-                            .size_4()
-                            .text_color(tokens.colors().text_secondary),
-                    )
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(SidebarEvent::NewChatRequested);
-                    })),
-            )
-    }
-
     /// The status pill, or the relative time when nothing is running.
     fn status(&self, row: &SessionRow, cx: &App) -> impl IntoElement {
         let tokens = Tokens::global(cx);
@@ -1123,8 +1170,14 @@ impl SessionSidebar {
             .gap_1p5()
             .items_center()
             .when_some(row.state.label(), |this, label| {
-                this.child(div().size_1p5().rounded_full().bg(color))
-                    .child(div().text_xs().text_color(color).child(label))
+                // A turning ring is running; a dot beside a word is waiting.
+                // The shape tells them apart as well as the colour (§6.4).
+                if row.state == AgentState::Working {
+                    this.child(Spinner::new().xsmall().color(color))
+                } else {
+                    this.child(div().size_1p5().rounded_full().bg(color))
+                        .child(div().text_xs().text_color(color).child(label))
+                }
             })
             .when(row.state.label().is_none(), |this| {
                 this.child(
@@ -1197,7 +1250,10 @@ impl SessionSidebar {
         let folder_controls = self.folder_controls(row, cx);
         let tokens = Tokens::global(cx);
         let selected = self.selected.as_ref() == Some(&row.workspace);
-        let branch = row.branch_worth_showing();
+        // The branch is a second line on the row being read, and nowhere else:
+        // on every row it is a list of slugs between the titles.
+        let branch = selected && row.branch_worth_showing();
+        let divergence = row.divergence().filter(|_| selected);
         let workspace = row.workspace.clone();
         let rename_field = self
             .renaming
@@ -1215,44 +1271,43 @@ impl SessionSidebar {
         let check_workspace = row.workspace.clone();
         let checked = self.batch.contains(&row.workspace);
 
-        v_flex()
-            .w_full()
-            // Indented under the project heading: the indent is what says
-            // these belong to it. Padding on the outside rather than a margin
-            // on the row, so the row is the column's width less the indent
-            // instead of the column's width pushed right past its edge.
-            .pl_3()
-            .child(
-                v_flex()
-                    .id(("session", index))
-                    .w_full()
-                    .px_2p5()
-                    .py_1p5()
-                    .gap_0p5()
-                    .rounded(px(tokens.radius.row))
-                    .when(selected || checked, |this| {
-                        this.bg(tokens.colors().row_active())
-                    })
-                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        if event.modifiers().shift && this.selected_project.is_some() {
-                            this.batch.range(&workspace, &this.row_order);
-                            this.selecting = true;
-                            cx.notify();
-                        } else if this.selecting {
-                            this.batch.toggle(&workspace);
-                            cx.notify();
-                        } else {
-                            this.batch = Selection::default();
-                            this.select_workspace(&workspace, cx);
-                        }
-                    }))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .when(self.selecting, |this| {
+        v_flex().w_full().child(
+            v_flex()
+                .id(("session", index))
+                .group(SESSION_ROW)
+                .w_full()
+                .pl_2p5()
+                .pr_2()
+                .py(px(7.))
+                .gap_0p5()
+                .rounded(px(tokens.radius.row))
+                .when(selected || checked, |this| {
+                    this.bg(tokens.colors().row_active())
+                })
+                .when(!selected && !checked, |this| {
+                    this.hover(|this| this.bg(tokens.colors().row_hover()))
+                })
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.modifiers().shift && this.in_batch_project(&workspace) {
+                        this.batch.range(&workspace, &this.batch_order());
+                        this.selecting = true;
+                        cx.notify();
+                    } else if this.selecting && this.in_batch_project(&workspace) {
+                        this.batch.toggle(&workspace);
+                        cx.notify();
+                    } else {
+                        this.batch = Selection::default();
+                        this.select_workspace(&workspace, cx);
+                    }
+                }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .when(
+                            self.selecting && self.in_batch_project(&row.workspace),
+                            |this| {
                                 this.child(
                                     Button::new(("workspace-check", index))
                                         .ghost()
@@ -1276,177 +1331,203 @@ impl SessionSidebar {
                                             cx.notify();
                                         })),
                                 )
-                            })
-                            .child(row.agent.glyph().size_3p5().text_color(if selected {
-                                tokens.colors().text_secondary
-                            } else {
-                                tokens.colors().text_muted
-                            }))
-                            .child(match rename_field {
-                                Some(field) => div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(ginka_ui::field::input(&field))
-                                    .into_any_element(),
-                                None => div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .when(selected, |this| this.font_medium())
-                                    .text_color(if selected {
-                                        tokens.colors().text_primary
-                                    } else {
-                                        tokens.colors().text_secondary
-                                    })
-                                    .truncate()
-                                    .child(row.title.clone())
-                                    .into_any_element(),
-                            })
-                            .when(self.seen.is_unseen(row, self.selected.as_ref()), |this| {
-                                // A word, not a dot: "new" is not said by
-                                // colour alone (§6.4).
-                                this.child(
+                            },
+                        )
+                        .child(match rename_field {
+                            Some(field) => div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(ginka_ui::field::input(&field))
+                                .into_any_element(),
+                            None => div()
+                                .flex_1()
+                                .text_size(px(NAME_SIZE))
+                                .when(selected, |this| this.font_medium())
+                                .text_color(if selected {
+                                    tokens.colors().text_primary
+                                } else {
+                                    tokens.colors().text_secondary
+                                })
+                                .truncate()
+                                .child(row.title.clone())
+                                .into_any_element(),
+                        })
+                        .when(self.seen.is_unseen(row, self.selected.as_ref()), |this| {
+                            // A word, not a dot: "new" is not said by
+                            // colour alone (§6.4).
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded(px(tokens.radius.control()))
+                                    .bg(tokens.colors().accent.opacity(0.18))
+                                    .text_xs()
+                                    .text_color(tokens.colors().accent)
+                                    .child(rust_i18n::t!("sidebar.unseen").to_string()),
+                            )
+                        })
+                        .children(self.pull_request_mark(index, row, cx))
+                        .when(row.pinned, |this| {
+                            this.child(
+                                Icon::new(IconName::StarFill)
+                                    .size_3()
+                                    .text_color(tokens.colors().text_muted),
+                            )
+                        })
+                        .when(row.queued > 0, |this| {
+                            // How much is waiting, in a word and a number,
+                            // so a held queue is findable from the list.
+                            this.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(tokens.radius.control()))
+                                    .bg(tokens.colors().row_active())
+                                    .text_xs()
+                                    .text_color(tokens.colors().text_secondary)
+                                    .child(
+                                        rust_i18n::t!("sidebar.queued", count = row.queued)
+                                            .to_string(),
+                                    ),
+                            )
+                        })
+                        .when(row.status.conflict, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(tokens.colors().status_error)
+                                    .child("!"),
+                            )
+                        })
+                        .when(row.status.dirty && !row.status.conflict, |this| {
+                            // An unlabelled ring: there is no room for the
+                            // word, and "there are changes here" is the whole
+                            // message. Hollow, so it is not the filled dot
+                            // that means an agent is waiting.
+                            this.child(
+                                div()
+                                    .size(px(7.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(tokens.colors().text_muted),
+                            )
+                        })
+                        .child(self.status(row, cx))
+                        // Who is on it, in the vendor's own colour — the only
+                        // colour a quiet row has. Under the pointer the same
+                        // square is the row's menu.
+                        .child(
+                            div()
+                                .id(("session-menu", index))
+                                .relative()
+                                .size(px(18.))
+                                .flex_shrink_0()
+                                .rounded(px(tokens.radius.control()))
+                                .cursor_pointer()
+                                .when(menu_open, |this| this.bg(tokens.colors().row_active()))
+                                .hover(|this| this.bg(tokens.colors().row_active()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.snoozing = false;
+                                    this.menu_for = (this.menu_for.as_ref()
+                                        != Some(&menu_workspace))
+                                    .then(|| menu_workspace.clone());
+                                    cx.notify();
+                                }))
+                                .child(
                                     div()
-                                        .flex_shrink_0()
-                                        .px_1()
-                                        .rounded(px(tokens.radius.control()))
-                                        .bg(tokens.colors().accent.opacity(0.18))
-                                        .text_xs()
-                                        .text_color(tokens.colors().accent)
-                                        .child(rust_i18n::t!("sidebar.unseen").to_string()),
+                                        .absolute()
+                                        .top(px(2.))
+                                        .left(px(2.))
+                                        .when(menu_open, |this| this.opacity(0.))
+                                        .group_hover(SESSION_ROW, |this| this.opacity(0.))
+                                        .child(
+                                            row.agent.logo().size(px(14.)).text_color(
+                                                row.agent
+                                                    .brand_color()
+                                                    .unwrap_or(tokens.colors().text_secondary),
+                                            ),
+                                        ),
                                 )
-                            })
-                            .children(self.pull_request_mark(index, row, cx))
-                            .when(row.pinned, |this| {
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.))
+                                        .left(px(2.))
+                                        .when(!menu_open, |this| this.opacity(0.))
+                                        .group_hover(SESSION_ROW, |this| this.opacity(1.))
+                                        .child(
+                                            Icon::new(IconName::Ellipsis)
+                                                .size(px(14.))
+                                                .text_color(tokens.colors().text_secondary),
+                                        ),
+                                )
+                                .children(actions),
+                        ),
+                )
+                .when(branch || divergence.is_some(), |this| {
+                    this.child(
+                        h_flex()
+                            .w_full()
+                            .gap_1p5()
+                            .items_center()
+                            .when(branch, |this| {
                                 this.child(
-                                    Icon::new(IconName::StarFill)
+                                    Icon::empty()
+                                        .path(ginka_ui::assets::icon::GIT_BRANCH)
                                         .size_3()
                                         .text_color(tokens.colors().text_muted),
                                 )
-                            })
-                            .when(row.queued > 0, |this| {
-                                // How much is waiting, in a word and a number,
-                                // so a held queue is findable from the list.
-                                this.child(
+                                .child(
                                     div()
-                                        .px_1()
-                                        .rounded(px(tokens.radius.control()))
-                                        .bg(tokens.colors().row_active())
-                                        .text_xs()
-                                        .text_color(tokens.colors().text_secondary)
-                                        .child(
-                                            rust_i18n::t!("sidebar.queued", count = row.queued)
-                                                .to_string(),
-                                        ),
-                                )
-                            })
-                            .child(self.status(row, cx))
-                            .child(
-                                div()
-                                    .id(("session-menu", index))
-                                    .flex_shrink_0()
-                                    .px_0p5()
-                                    .rounded(px(tokens.radius.control()))
-                                    .cursor_pointer()
-                                    .when(menu_open, |this| this.bg(tokens.colors().row_active()))
-                                    .hover(|this| this.bg(tokens.colors().row_active()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.snoozing = false;
-                                        this.menu_for = (this.menu_for.as_ref()
-                                            != Some(&menu_workspace))
-                                        .then(|| menu_workspace.clone());
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::Ellipsis)
-                                            .size_3p5()
-                                            .text_color(tokens.colors().text_muted),
-                                    )
-                                    .children(actions),
-                            ),
-                    )
-                    .when(branch || row.status.dirty || row.status.conflict, |this| {
-                        this.child(
-                            h_flex()
-                                .w_full()
-                                .gap_1p5()
-                                .items_center()
-                                .when(branch, |this| {
-                                    this.child(
-                                        Icon::empty()
-                                            .path(ginka_ui::assets::icon::GIT_BRANCH)
-                                            .size_3()
-                                            .text_color(tokens.colors().text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_xs()
-                                            .text_color(tokens.colors().text_muted)
-                                            // Paths and branches carry their meaning in
-                                            // the tail, so the head is what gets
-                                            // dropped.
-                                            .truncate()
-                                            .child(row.branch.clone()),
-                                    )
-                                })
-                                .when(!branch, |this| this.child(div().flex_1()))
-                                .when(row.status.conflict, |this| {
-                                    this.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(tokens.colors().status_error)
-                                            .child("!"),
-                                    )
-                                })
-                                .when(row.status.dirty && !row.status.conflict, |this| {
-                                    // An unlabelled dot: the sidebar has no room for
-                                    // the word, and "there are changes here" is the
-                                    // whole message.
-                                    this.child(
-                                        div()
-                                            .size_1p5()
-                                            .rounded_full()
-                                            .bg(tokens.colors().status_attention),
-                                    )
-                                })
-                                .children(row.divergence().map(|summary| {
-                                    div()
+                                        .flex_1()
                                         .text_xs()
                                         .text_color(tokens.colors().text_muted)
-                                        .child(summary)
-                                })),
-                        )
-                    })
-                    .children(folder_controls)
-                    .children(row.snoozed_until.map(|until| {
-                        div()
-                            .text_xs()
-                            .text_color(tokens.colors().text_muted)
-                            .child(
-                                rust_i18n::t!(
-                                    "sidebar.snoozed_until",
-                                    until =
-                                        ginka_ui::snooze::until_label(until, chrono::Local::now())
+                                        // Paths and branches carry their meaning in
+                                        // the tail, so the head is what gets
+                                        // dropped.
+                                        .truncate()
+                                        .child(row.branch.clone()),
                                 )
-                                .to_string(),
+                            })
+                            .when(!branch, |this| this.child(div().flex_1()))
+                            .children(divergence.map(|summary| {
+                                div()
+                                    .text_xs()
+                                    .text_color(tokens.colors().text_muted)
+                                    .child(summary)
+                            })),
+                    )
+                })
+                .children(folder_controls)
+                .children(row.snoozed_until.map(|until| {
+                    div()
+                        .text_xs()
+                        .text_color(tokens.colors().text_muted)
+                        .child(
+                            rust_i18n::t!(
+                                "sidebar.snoozed_until",
+                                until = ginka_ui::snooze::until_label(until, chrono::Local::now())
                             )
-                    }))
-                    .map(|this| match note_field {
-                        Some(field) => this.child(ginka_ui::field::input(&field)),
-                        None => this.children(row.status_note.clone().map(|note| {
-                            // What the agent says it is doing, in its own
-                            // words; the title says what it was asked.
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .italic()
-                                .text_color(tokens.colors().text_muted)
-                                .truncate()
-                                .child(note)
-                        })),
-                    }),
-            )
+                            .to_string(),
+                        )
+                }))
+                .map(|this| match note_field {
+                    Some(field) => this.child(ginka_ui::field::input(&field)),
+                    None => this.children(row.status_note.clone().map(|note| {
+                        // What the agent says it is doing, in its own
+                        // words; the title says what it was asked.
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .italic()
+                            .text_color(tokens.colors().text_muted)
+                            .truncate()
+                            .child(note)
+                    })),
+                }),
+        )
     }
 
     /// Start renaming a conversation, with its title in a focused field.
@@ -1487,7 +1568,7 @@ impl SessionSidebar {
         cx.notify();
     }
 
-    /// Where the selected project stands in the rail, for the palette.
+    /// Where the selected project stands in the sidebar, for the palette.
     pub fn selected_project_place(&self) -> Option<ginka_ui::palette::ProjectPlace> {
         let selected = self.selected_project()?;
         let index = self
@@ -1640,7 +1721,7 @@ impl SessionSidebar {
     /// Submit only the frozen, still-visible target set.
     fn submit_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
         let targets = std::mem::take(&mut self.folder_targets);
-        if !ginka_ui::folders::valid_targets(&targets, &self.row_order) {
+        if !ginka_ui::folders::valid_targets(&targets, &self.batch_order()) {
             return;
         }
         if targets.len() == 1 {
@@ -1659,38 +1740,43 @@ impl SessionSidebar {
         self.selecting = false;
     }
 
+    /// Turns selecting several rows on and off, beside the filter: it is a mode
+    /// of the whole list, not a row of it.
+    fn selection_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        Button::new("select-workspaces")
+            .ghost()
+            .small()
+            .icon(Icon::empty().path(ginka_ui::assets::icon::LIST_CHECK))
+            .selected(self.selecting)
+            .tooltip(
+                rust_i18n::t!(if self.selecting {
+                    "sidebar.selection.done"
+                } else {
+                    "sidebar.selection.start"
+                })
+                .to_string(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.selecting = !this.selecting;
+                this.batch = Selection::default();
+                if let Some(workspace) = &this.selected {
+                    this.batch.anchor(workspace);
+                }
+                this.folder_picker = None;
+                this.foldering = None;
+                this.folder_targets.clear();
+                cx.notify();
+            }))
+    }
+
     fn batch_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let targets = self.batch.targets(&self.row_order);
+        let targets = self.batch.targets(&self.batch_order());
         let count = targets.len();
         h_flex()
-            .px_2()
+            .px_3()
+            .pb_1()
             .gap_1()
             .flex_wrap()
-            .child(
-                Button::new("select-workspaces")
-                    .ghost()
-                    .small()
-                    .disabled(self.selected_project.is_none())
-                    .label(
-                        rust_i18n::t!(if self.selecting {
-                            "sidebar.selection.done"
-                        } else {
-                            "sidebar.selection.start"
-                        })
-                        .to_string(),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selecting = !this.selecting;
-                        this.batch = Selection::default();
-                        if let Some(workspace) = &this.selected {
-                            this.batch.anchor(workspace);
-                        }
-                        this.folder_picker = None;
-                        this.foldering = None;
-                        this.folder_targets.clear();
-                        cx.notify();
-                    })),
-            )
             .when(self.selecting, |this| {
                 this.child(
                     div()
@@ -1714,7 +1800,10 @@ impl SessionSidebar {
                         })
                         .to_string(),
                     )
-                    .disabled(!ginka_ui::folders::valid_targets(&targets, &self.row_order))
+                    .disabled(!ginka_ui::folders::valid_targets(
+                        &targets,
+                        &self.batch_order(),
+                    ))
                     .tooltip(
                         rust_i18n::t!(if pinned {
                             "sidebar.selection.pin"
@@ -1725,7 +1814,7 @@ impl SessionSidebar {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // Recheck the visible selection when activating a rendered control.
-                        if !ginka_ui::folders::valid_targets(&targets, &this.row_order) {
+                        if !ginka_ui::folders::valid_targets(&targets, &this.batch_order()) {
                             return;
                         }
                         if let Some((project, _)) = targets.first().and_then(WorkspaceId::parts) {
@@ -1760,7 +1849,10 @@ impl SessionSidebar {
                         })
                         .to_string(),
                     )
-                    .disabled(!ginka_ui::folders::valid_targets(&targets, &self.row_order))
+                    .disabled(!ginka_ui::folders::valid_targets(
+                        &targets,
+                        &self.batch_order(),
+                    ))
                     .tooltip(
                         rust_i18n::t!(if archived {
                             "sidebar.selection.archive"
@@ -1771,7 +1863,7 @@ impl SessionSidebar {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // Recheck the visible selection when activating a rendered control.
-                        if !ginka_ui::folders::valid_targets(&targets, &this.row_order) {
+                        if !ginka_ui::folders::valid_targets(&targets, &this.batch_order()) {
                             return;
                         }
                         if let Some((project, _)) = targets.first().and_then(WorkspaceId::parts) {
@@ -1794,7 +1886,10 @@ impl SessionSidebar {
                         .ghost()
                         .small()
                         .label(rust_i18n::t!("sidebar.action.folder").to_string())
-                        .disabled(!ginka_ui::folders::valid_targets(&targets, &self.row_order))
+                        .disabled(!ginka_ui::folders::valid_targets(
+                            &targets,
+                            &self.batch_order(),
+                        ))
                         .tooltip(rust_i18n::t!("sidebar.selection.limit").to_string())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             if let Some(first) = targets.first() {
@@ -2170,6 +2265,54 @@ impl SessionSidebar {
         self.snoozing = false;
     }
 
+    /// One item in its place: a group's rows share an inset, and the selected
+    /// project's run is drawn inside one outline. Each item draws its own
+    /// slice of that outline, so a virtualized list can show any part of it.
+    fn framed_entry(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let item = self.session_entry(index, cx);
+        let tokens = Tokens::global(cx);
+        let radius = px(tokens.radius.card);
+        let border = tokens.colors().border_strong;
+        let outlined = self
+            .selected_project
+            .as_ref()
+            .and_then(|project| ginka_ui::session_list::group_span(&self.entries, project))
+            .filter(|span| span.contains(&index));
+        let heading = matches!(
+            self.entries.get(index),
+            Some(ginka_ui::session_list::Entry::Project(..))
+        );
+        let Some(span) = outlined else {
+            return div()
+                .w_full()
+                // The outline's hairline, kept clear, so selecting a project
+                // does not move a single row sideways.
+                .px(px(5.))
+                .when(heading, |this| this.pt_2())
+                .child(item)
+                .into_any_element();
+        };
+        div()
+            .w_full()
+            .when(index == span.start, |this| this.pt_2())
+            .child(
+                div()
+                    .w_full()
+                    .px_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(border)
+                    .when(index == span.start, |this| {
+                        this.pt_1().border_t_1().rounded_t(radius)
+                    })
+                    .when(index + 1 == span.end, |this| {
+                        this.pb_0p5().border_b_1().rounded_b(radius)
+                    })
+                    .child(item),
+            )
+            .into_any_element()
+    }
+
     /// One item of the session list (`ginka_ui::session_list::Entry`).
     fn session_entry(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         use ginka_ui::session_list::Entry;
@@ -2178,7 +2321,19 @@ impl SessionSidebar {
         };
         let item = div().w_full().pb_0p5();
         match entry {
-            Entry::Project(name) => {
+            Entry::Empty => {
+                let tokens = Tokens::global(cx);
+                item.child(
+                    div()
+                        .px_2p5()
+                        .py_1p5()
+                        .text_xs()
+                        .text_color(tokens.colors().text_muted)
+                        .child(rust_i18n::t!("sidebar.sessions.empty").to_string()),
+                )
+                .into_any_element()
+            }
+            Entry::Project(name, sessions) => {
                 let position = self
                     .projects
                     .iter()
@@ -2190,7 +2345,7 @@ impl SessionSidebar {
                     .map(|project| project.label.clone())
                     .unwrap_or_else(|| name.0.clone().into());
                 let count = self.projects.len();
-                item.child(self.project_header(name, label, position, count, cx))
+                item.child(self.project_header(name, label, position, count, sessions, cx))
                     .into_any_element()
             }
             Entry::Folder(project, name) => {
@@ -2266,12 +2421,12 @@ impl SessionSidebar {
                 }
                 None => item.into_any_element(),
             },
-            Entry::SnoozedHeading => item
+            Entry::SnoozedHeading(count) => item
                 .pt_2()
                 .child(
                     self.section_header(
-                        "snoozed-header",
-                        rust_i18n::t!("sidebar.snoozed", count = self.snoozed_count()).to_string(),
+                        ("snoozed-header", index).into(),
+                        rust_i18n::t!("sidebar.snoozed", count = count).to_string(),
                         self.snoozed_open,
                         cx,
                     )
@@ -2291,7 +2446,7 @@ impl SessionSidebar {
                 .pt_2()
                 .child(
                     self.section_header(
-                        "archived-header",
+                        "archived-header".into(),
                         rust_i18n::t!("sidebar.archived").to_string(),
                         self.archived_open,
                         cx,
@@ -2311,34 +2466,8 @@ impl SessionSidebar {
         }
     }
 
-    /// How many workspaces of the project in view are put aside.
-    fn snoozed_count(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|row| self.shows_snoozed(row))
-            .count()
-    }
-
-    /// Whether `row` belongs in the section of rows put aside.
-    fn shows_snoozed(&self, row: &SessionRow) -> bool {
-        !row.archived
-            && row.snoozed_until.is_some()
-            && ginka_ui::workspace::session_matches(row, &self.search_query)
-            && self.selected_project.as_ref().is_none_or(|selected| {
-                row.workspace
-                    .parts()
-                    .is_some_and(|(project, _)| &project == selected)
-            })
-    }
-
     /// A section's heading, with the chevron that says whether it is open.
-    fn section_header(
-        &self,
-        id: &'static str,
-        label: String,
-        open: bool,
-        cx: &App,
-    ) -> Stateful<Div> {
+    fn section_header(&self, id: ElementId, label: String, open: bool, cx: &App) -> Stateful<Div> {
         let tokens = Tokens::global(cx);
         h_flex()
             .id(id)
@@ -2430,6 +2559,7 @@ impl SessionSidebar {
             .child(
                 h_flex()
                     .id(("archived", index))
+                    .group(SESSION_ROW)
                     .w_full()
                     .px_2p5()
                     .py_1p5()
@@ -2439,40 +2569,43 @@ impl SessionSidebar {
                     .when(checked, |this| this.bg(tokens.colors().row_active()))
                     .hover(|this| this.bg(tokens.colors().row_hover()))
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        if event.modifiers().shift && this.selected_project.is_some() {
-                            this.batch.range(&workspace, &this.row_order);
+                        if event.modifiers().shift && this.in_batch_project(&workspace) {
+                            this.batch.range(&workspace, &this.batch_order());
                             this.selecting = true;
                             cx.notify();
-                        } else if this.selecting {
+                        } else if this.selecting && this.in_batch_project(&workspace) {
                             this.batch.toggle(&workspace);
                             cx.notify();
                         }
                     }))
-                    .when(self.selecting, |this| {
-                        this.child(
-                            Button::new(("workspace-check", index))
-                                .ghost()
-                                .small()
-                                .selected(checked)
-                                .label(if checked { "✓" } else { "□" })
-                                .accessibility_label(
-                                    rust_i18n::t!(
-                                        if checked {
-                                            "sidebar.selection.uncheck"
-                                        } else {
-                                            "sidebar.selection.check"
-                                        },
-                                        name = row.title.to_string()
+                    .when(
+                        self.selecting && self.in_batch_project(&row.workspace),
+                        |this| {
+                            this.child(
+                                Button::new(("workspace-check", index))
+                                    .ghost()
+                                    .small()
+                                    .selected(checked)
+                                    .label(if checked { "✓" } else { "□" })
+                                    .accessibility_label(
+                                        rust_i18n::t!(
+                                            if checked {
+                                                "sidebar.selection.uncheck"
+                                            } else {
+                                                "sidebar.selection.check"
+                                            },
+                                            name = row.title.to_string()
+                                        )
+                                        .to_string(),
                                     )
-                                    .to_string(),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.batch.toggle(&check_workspace);
-                                    cx.notify();
-                                })),
-                        )
-                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.batch.toggle(&check_workspace);
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         Icon::new(IconName::Inbox)
                             .size_3p5()
@@ -2484,7 +2617,7 @@ impl SessionSidebar {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(px(NAME_SIZE))
                                     .text_color(tokens.colors().text_secondary)
                                     .truncate()
                                     .child(row.title.clone()),
@@ -2509,6 +2642,8 @@ impl SessionSidebar {
                         let workspace = row.workspace.clone();
                         div()
                             .id(("restore", index))
+                            .opacity(0.)
+                            .group_hover(SESSION_ROW, |this| this.opacity(1.))
                             .px_2()
                             .py_0p5()
                             .rounded(px(tokens.radius.control()))
@@ -2532,6 +2667,10 @@ impl SessionSidebar {
                         let armed = self.removing == Some(Removal::Workspace(workspace.clone()));
                         div()
                             .id(("delete", index))
+                            .when(!armed, |this| {
+                                this.opacity(0.)
+                                    .group_hover(SESSION_ROW, |this| this.opacity(1.))
+                            })
                             .px_2()
                             .py_0p5()
                             .rounded(px(tokens.radius.control()))
@@ -2582,8 +2721,10 @@ impl SessionSidebar {
 
     /// The plan label `docs/ui.md` §3.2 reserves: the login in use, and its
     /// headroom under it. The device line stands in until a login is known.
-    fn footer(&self, cx: &App) -> impl IntoElement {
-        let tokens = Tokens::global(cx);
+    fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tokens = Tokens::global(cx).clone();
+        let light = tokens.colors().light();
+        let settings_open = self.place == Place::Settings;
         let (title, detail) = match &self.account {
             Some((label, headroom)) => (
                 label.clone(),
@@ -2598,17 +2739,18 @@ impl SessionSidebar {
         };
         h_flex()
             .w_full()
-            .px_3()
-            .py_2p5()
-            .gap_2p5()
+            .pl_3()
+            .pr_2()
+            .py_2()
+            .gap_2()
             .items_center()
             .border_t_1()
             .border_color(tokens.colors().border_subtle)
             .child(
                 div()
-                    .size_7()
+                    .size_6()
                     .rounded_full()
-                    .bg(tokens.colors().accent.opacity(0.25))
+                    .bg(tokens.colors().row_active())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2619,6 +2761,7 @@ impl SessionSidebar {
             .child(
                 v_flex()
                     .flex_1()
+                    .min_w_0()
                     .child(
                         div()
                             .text_sm()
@@ -2635,86 +2778,41 @@ impl SessionSidebar {
                             .child(detail),
                     ),
             )
+            // The theme is changed often enough, and seen at once, that it has
+            // a button of its own: a moon while it is light, a sun while it is
+            // dark, the way the switch it makes reads.
+            .child(
+                Button::new("appearance-toggle")
+                    .ghost()
+                    .small()
+                    .icon(if light { IconName::Moon } else { IconName::Sun })
+                    .tooltip(rust_i18n::t!("palette.appearance.toggle").to_string())
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ToggleAppearance))),
+            )
+            .child(
+                Button::new("open-settings")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings)
+                    .selected(settings_open)
+                    .tooltip(format!(
+                        "{} {}",
+                        rust_i18n::t!("nav.settings"),
+                        if cfg!(target_os = "macos") {
+                            "⌘,"
+                        } else {
+                            "Ctrl ,"
+                        }
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.open(Place::Settings, cx))),
+            )
     }
 }
 
 impl Render for SessionSidebar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::global(cx).clone();
-        let border = tokens.colors().border_subtle;
-        let sidebar_bg = tokens.colors().bg_sidebar;
-
-        let mut active: Vec<(usize, SessionRow)> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| !row.archived && row.snoozed_until.is_none())
-            .filter(|(_, row)| self.status.admits(row.state))
-            .filter(|(_, row)| ginka_ui::workspace::session_matches(row, &self.search_query))
-            .map(|(index, row)| (index, row.clone()))
-            .collect();
-        // Share the folder and attention order with keyboard navigation;
-        // equal ranks keep their insertion order.
-        active.sort_by(|(_, left), (_, right)| left.compare_list(right));
-        // Grouped under their projects, which is also what orders the projects:
-        // the one with an agent working in it rises the way a row does.
-        let active_rows: Vec<SessionRow> = active.iter().map(|(_, row)| row.clone()).collect();
-        let mut groups = tree(&self.projects, &active_rows)
-            .into_iter()
-            .map(|mut group| {
-                // `tree` numbers rows within what it was given; a row element
-                // is keyed by the index it has in the flat list.
-                group.rows = group
-                    .rows
-                    .into_iter()
-                    .map(|(within, row)| (active[within].0, row))
-                    .collect();
-                group
-            })
-            .collect::<Vec<_>>();
-        if let Some(project) = &self.selected_project {
-            groups.retain(|group| &group.name == project);
-        }
-
-        let selected_project_name = self.selected_project.clone();
-        let archived: Vec<(usize, SessionRow)> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.archived)
-            .filter(|(_, row)| ginka_ui::workspace::session_matches(row, &self.search_query))
-            .filter(|(_, row)| {
-                selected_project_name.as_ref().is_none_or(|selected| {
-                    row.workspace
-                        .parts()
-                        .is_some_and(|(project, _)| &project == selected)
-                })
-            })
-            .map(|(index, row)| (index, row.clone()))
-            .collect();
-        let archived_count = archived.len();
-        let snoozed: Vec<usize> = (0..self.rows.len())
-            .filter(|index| self.shows_snoozed(&self.rows[*index]))
-            .collect();
-        let no_matching_sessions = groups.iter().all(|group| group.rows.is_empty())
-            && archived_count == 0
-            && snoozed.is_empty();
-        let headings = !(selected_project_name.is_some() && self.place == Place::Workspace);
-        let archived_indices: Vec<usize> = archived.iter().map(|(index, _)| *index).collect();
-        let entries = ginka_ui::session_list::entries_with_folders(
-            &groups,
-            headings,
-            &archived_indices,
-            self.archived_open,
-            &self.collapsed_folders,
-            !self.search_query.trim().is_empty(),
-        );
-        let entries = ginka_ui::session_list::with_snoozed(
-            entries,
-            &snoozed,
-            // A search that finds only these should show them.
-            self.snoozed_open || !self.search_query.trim().is_empty(),
-        );
+        let entries = self.listing().entries();
         if let Some(from) = ginka_ui::session_list::first_difference(&self.entries, &entries) {
             let old = self.entries.len();
             self.session_list.splice(from..old, entries.len() - from);
@@ -2725,9 +2823,14 @@ impl Render for SessionSidebar {
             .into_iter()
             .filter_map(|index| self.rows.get(index).map(|row| row.workspace.clone()))
             .collect();
-        self.batch.retain(&order);
+        let batch_order = self
+            .selected_project
+            .as_ref()
+            .map(|project| ginka_ui::folders::within(project, &order))
+            .unwrap_or_default();
+        self.batch.retain(&batch_order);
         if !self.folder_targets.is_empty()
-            && !ginka_ui::folders::valid_targets(&self.folder_targets, &order)
+            && !ginka_ui::folders::valid_targets(&self.folder_targets, &batch_order)
         {
             self.folder_picker = None;
             self.foldering = None;
@@ -2736,7 +2839,7 @@ impl Render for SessionSidebar {
         if order != self.row_order {
             if !self.row_order.is_empty() {
                 let now = std::time::Instant::now();
-                for (workspace, direction) in ginka_ui::motion::moved(&self.row_order, &order) {
+                for (workspace, direction) in ginka_ui::motion::moved(&self.batch_order(), &order) {
                     self.moves += 1;
                     self.moving.insert(workspace, (direction, now, self.moves));
                 }
@@ -2747,237 +2850,67 @@ impl Render for SessionSidebar {
             .retain(|_, (_, started, _)| started.elapsed() < ginka_ui::motion::REORDER);
         self.entries = entries;
 
-        let project_rows = self.projects.clone();
-        let selected_project = selected_project_name.is_some() && self.place == Place::Workspace;
-        let settings_hint = if cfg!(target_os = "macos") {
-            "⌘,"
-        } else {
-            "Ctrl ,"
-        };
-        let board = self.place_row(
-            Place::Board,
-            Icon::empty().path(ginka_ui::assets::icon::BOARD),
-            rust_i18n::t!("nav.board").to_string(),
-            None,
-            cx,
-        );
-        let inbox = self.place_row(
-            Place::Inbox,
-            Icon::new(IconName::Inbox),
-            rust_i18n::t!("nav.inbox").to_string(),
-            None,
-            cx,
-        );
-        let notes = self.place_row(
-            Place::Notes,
-            Icon::empty().path(ginka_ui::assets::icon::NOTEBOOK),
-            rust_i18n::t!("nav.notes").to_string(),
-            None,
-            cx,
-        );
-        let settings = self.place_row(
-            Place::Settings,
-            Icon::new(IconName::Settings),
-            rust_i18n::t!("nav.settings").to_string(),
-            Some(settings_hint),
-            cx,
-        );
+        let no_projects = self.projects.is_empty();
+        let no_match = self.entries.is_empty() && !no_projects;
+        let places = [
+            (
+                Place::Board,
+                Icon::empty().path(ginka_ui::assets::icon::BOARD),
+                rust_i18n::t!("nav.board").to_string(),
+            ),
+            (
+                Place::Inbox,
+                Icon::new(IconName::Inbox),
+                rust_i18n::t!("nav.inbox").to_string(),
+            ),
+            (
+                Place::Notes,
+                Icon::empty().path(ginka_ui::assets::icon::NOTEBOOK),
+                rust_i18n::t!("nav.notes").to_string(),
+            ),
+        ]
+        .map(|(place, icon, label)| self.place_row(place, icon, label, cx).into_any_element());
 
-        // The theme is changed often enough, and seen at once, that it has a
-        // button of its own beside Settings: a moon while it is light, a sun
-        // while it is dark, the way the switch it makes reads.
-        let light = tokens.colors().light();
-        let appearance_toggle = div()
-            .id("appearance-toggle")
-            .flex_shrink_0()
-            .p_1p5()
-            .rounded(px(tokens.radius.control()))
-            .cursor_pointer()
-            .hover(|this| this.bg(tokens.colors().row_hover()))
-            .tooltip(|window, cx| {
-                gpui_component::tooltip::Tooltip::new(
-                    rust_i18n::t!("palette.appearance.toggle").to_string(),
-                )
-                .build(window, cx)
-            })
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ToggleAppearance)))
-            .child(
-                Icon::new(if light { IconName::Moon } else { IconName::Sun })
-                    .size_3p5()
-                    .text_color(tokens.colors().text_muted),
-            );
-
-        h_flex()
+        v_flex()
             .size_full()
+            // Kept free for the window's own controls, which the shell lays
+            // over this strip.
+            .pt(ginka_ui::layout::HEADER_HEIGHT)
+            .bg(tokens.colors().bg_sidebar)
             .border_r_1()
-            .border_color(border)
+            .border_color(tokens.colors().border_subtle)
+            .child(self.search_row(window, cx))
+            .child(v_flex().px_2().pt_1().gap_0p5().children(places))
+            .child(div().px_2().child(self.projects_section(cx)))
+            .when(self.selecting, |this| this.child(self.batch_actions(cx)))
+            .when(no_projects, |this| this.child(self.no_projects(cx)))
+            .when(no_match, |this| {
+                this.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .text_xs()
+                        .text_color(tokens.colors().text_muted)
+                        .child(rust_i18n::t!("sidebar.sessions.no_match").to_string()),
+                )
+            })
             .child(
-                v_flex()
-                    .w(ginka_ui::layout::PROJECT_RAIL_WIDTH)
-                    .h_full()
-                    .flex_shrink_0()
-                    // Kept free for the window's own controls, which the
-                    // shell lays over this strip.
-                    .pt(ginka_ui::layout::HEADER_HEIGHT)
-                    .bg(sidebar_bg)
-                    .border_r_1()
-                    .border_color(border)
-                    .child(self.header(cx))
+                div()
+                    .id("session-list")
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(3.))
                     .child(
-                        v_flex()
-                            .px_1p5()
-                            .pb_1()
-                            .gap_0p5()
-                            .child(board)
-                            .child(inbox)
-                            .child(notes),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .px_1p5()
-                            .gap_0p5()
-                            .overflow_y_scrollbar()
-                            .child(self.projects_section(cx))
-                            .when(project_rows.is_empty(), |this| {
-                                this.child(self.no_projects(cx))
-                            })
-                            .children({
-                                let count = project_rows.len();
-                                project_rows
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(index, project)| {
-                                        self.project_header(
-                                            project.name,
-                                            project.label,
-                                            index,
-                                            count,
-                                            cx,
-                                        )
-                                        .into_any_element()
-                                    })
-                                    .collect::<Vec<_>>()
+                        list(
+                            self.session_list.clone(),
+                            cx.processor(|this, index: usize, _window, cx| {
+                                this.framed_entry(index, cx)
                             }),
-                    )
-                    .child(
-                        h_flex()
-                            .px_1p5()
-                            .py_1p5()
-                            .gap_1()
-                            .items_center()
-                            .child(div().flex_1().min_w_0().child(settings))
-                            .child(appearance_toggle),
+                        )
+                        .size_full(),
                     ),
             )
-            .when(selected_project, |this| {
-                this.child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .bg(tokens.colors().bg_window.opacity(0.34))
-                        .child(self.workspace_header(cx))
-                        .child(
-                            h_flex()
-                                .h(px(36.))
-                                .mx_2()
-                                .mt_2()
-                                .px_2()
-                                .gap_2()
-                                .items_center()
-                                .rounded(px(tokens.radius.control()))
-                                .bg(tokens.colors().row_hover())
-                                .child(
-                                    Icon::new(IconName::Search)
-                                        .size_3p5()
-                                        .text_color(tokens.colors().text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(ginka_ui::field::input(&self.search)),
-                                )
-                                .child(
-                                    div()
-                                        .id("session-status-filter")
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(tokens.radius.control()))
-                                        .cursor_pointer()
-                                        .when(
-                                            self.status != ginka_ui::workspace::StatusFilter::All,
-                                            |this| this.bg(tokens.colors().row_active()),
-                                        )
-                                        .hover(|this| this.bg(tokens.colors().row_active()))
-                                        .text_xs()
-                                        .text_color(tokens.colors().text_secondary)
-                                        .child(self.status.label())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.status = this.status.next();
-                                            cx.notify();
-                                        })),
-                                )
-                                .when(!self.search_query.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .id("clear-session-search")
-                                            .p_1()
-                                            .rounded(px(tokens.radius.control()))
-                                            .cursor_pointer()
-                                            .hover(|this| this.bg(tokens.colors().row_active()))
-                                            .child(
-                                                Icon::new(IconName::Close)
-                                                    .size_3()
-                                                    .text_color(tokens.colors().text_muted),
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.search.update(cx, |search, cx| {
-                                                    search.set_value("", window, cx)
-                                                });
-                                            })),
-                                    )
-                                }),
-                        )
-                        .child(self.batch_actions(cx))
-                        .child(self.new_chat(cx))
-                        .child(
-                            v_flex()
-                                .id("session-list")
-                                .flex_1()
-                                .min_h_0()
-                                .px_1p5()
-                                .when(no_matching_sessions, |this| {
-                                    this.child(
-                                        div()
-                                            .px_3()
-                                            .py_2()
-                                            .text_xs()
-                                            .text_color(tokens.colors().text_muted)
-                                            .child(if self.search_query.trim().is_empty() {
-                                                rust_i18n::t!("sidebar.sessions.empty").to_string()
-                                            } else {
-                                                rust_i18n::t!("sidebar.sessions.no_match")
-                                                    .to_string()
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    list(
-                                        self.session_list.clone(),
-                                        cx.processor(|this, index: usize, _window, cx| {
-                                            this.session_entry(index, cx)
-                                        }),
-                                    )
-                                    .flex_1()
-                                    .size_full(),
-                                ),
-                        )
-                        .child(self.footer(cx)),
-                )
-            })
+            .child(self.footer(cx))
     }
 }
 

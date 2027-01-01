@@ -5350,7 +5350,7 @@ impl Render for SurfacePanel {
         }
         let tokens = Tokens::global(cx);
         let border = tokens.colors().border_subtle;
-        let surface_bg = tokens.colors().bg_window;
+        let surface_bg = tokens.colors().reading();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(browser) = self
             .browser_workspace

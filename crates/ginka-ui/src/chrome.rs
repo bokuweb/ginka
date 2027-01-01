@@ -6,9 +6,60 @@ use crate::Tokens;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Div, ElementId, InteractiveElement as _, ParentElement as _, SharedString, Stateful,
-    Styled as _, div, px,
+    StyleRefinement, Styled as _, div, px,
 };
-use gpui_component::{Icon, IconName, Sizable as _, h_flex};
+use gpui_component::text::TextViewStyle;
+use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+
+/// A project's square: its initials in its own colour on a wash of it, the
+/// same beside its heading, in the breadcrumb and on the home screen.
+pub fn project_mark(name: &str, label: &str, cx: &App) -> Div {
+    let tokens = Tokens::global(cx);
+    let tint = tokens.colors().project_tint(name);
+    let letters = crate::workspace::monogram(label);
+    div()
+        .size(px(18.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(tokens.radius.row - 1.))
+        .bg(tint.opacity(0.18))
+        .text_size(px(if letters.chars().count() > 1 {
+            8.5
+        } else {
+            10.
+        }))
+        .line_height(px(18.))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(tint)
+        .child(letters)
+}
+
+/// How an agent's markdown is set: tables ruled by a hairline under each row
+/// with no box, no column lines and no fill, so a table reads as part of the
+/// answer rather than as a widget dropped into it.
+pub fn answer_style(cx: &App) -> TextViewStyle {
+    let theme = cx.theme();
+    let plain = StyleRefinement::default;
+    TextViewStyle {
+        highlight_theme: theme.highlight_theme.clone(),
+        is_dark: theme.is_dark(),
+        inline_code: gpui::HighlightStyle {
+            background_color: Some(Tokens::global(cx).colors().code_bg),
+            ..Default::default()
+        },
+        ..TextViewStyle::default()
+    }
+    .table(
+        plain()
+            .bg(gpui::transparent_black())
+            .border_0()
+            .rounded(px(0.)),
+    )
+    .table_head(plain().font_weight(gpui::FontWeight::SEMIBOLD))
+    .table_cell(plain().border_r_0().pl(px(0.)).pr(px(16.)).py(px(7.)))
+}
 
 /// How tall a tab is.
 pub const TAB_HEIGHT: f32 = 26.;

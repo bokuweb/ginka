@@ -131,6 +131,10 @@ const ICONS: &[(&str, &str)] = &[
         include_str!("../../../assets/icons/git-pull-request-closed.svg"),
     ),
     (
+        "icons/filter.svg",
+        include_str!("../../../assets/icons/filter.svg"),
+    ),
+    (
         "icons/board.svg",
         include_str!("../../../assets/icons/board.svg"),
     ),
@@ -176,13 +180,15 @@ pub mod icon {
     pub const COMPASS: &str = "icons/compass.svg";
     /// The "build" starter.
     pub const HAMMER: &str = "icons/hammer.svg";
+    /// Three lines, each shorter: narrowing the session list.
+    pub const FILTER: &str = "icons/filter.svg";
     /// The "review" starter.
     pub const LIST_CHECK: &str = "icons/list-check.svg";
     /// The "fix" starter.
     pub const BUG: &str = "icons/bug.svg";
     /// The Reports surface: how close each login is to its wall.
     pub const GAUGE: &str = "icons/gauge.svg";
-    /// Notes, in the project rail.
+    /// Notes, in the sidebar.
     pub const NOTEBOOK: &str = "icons/notebook.svg";
     /// A new note.
     pub const FILE_PLUS: &str = "icons/file-plus.svg";
@@ -201,7 +207,7 @@ pub mod icon {
     pub const GIT_MERGE: &str = "icons/git-merge.svg";
     /// A pull request closed without merging.
     pub const GIT_PULL_REQUEST_CLOSED: &str = "icons/git-pull-request-closed.svg";
-    /// The agents board, in the project rail: three columns of cards.
+    /// The agents board, in the sidebar: three columns of cards.
     pub const BOARD: &str = "icons/board.svg";
 }
 
