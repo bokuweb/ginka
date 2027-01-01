@@ -1973,8 +1973,10 @@ fn a_workspace_pull_request_reaches_the_listing_and_is_pushed_only_when_it_chang
         other => panic!("expected a workspace, got {other:?}"),
     };
     let id = workspace.id();
-    // The fixture's repository has no remote, so the poller would not ask.
-    assert!(fixture.service.pull_request_plan().is_empty());
+    // Asked about even though the repository had no remote when it was added:
+    // it may have been given one since.
+    let plan = fixture.service.pull_request_plan();
+    assert!(plan[0].branches.iter().any(|(planned, _)| *planned == id));
     fixture.recorder.taken();
 
     let pushed = |fixture: &mut Fixture| -> Vec<DaemonEvent> {
@@ -1989,6 +1991,7 @@ fn a_workspace_pull_request_reaches_the_listing_and_is_pushed_only_when_it_chang
         number: 7,
         url: "https://github.com/o/r/pull/7".into(),
         state: PullRequestState::Open,
+        closed_at: None,
     };
     fixture
         .service
@@ -3912,6 +3915,113 @@ fn a_workspace_put_aside_comes_back_when_its_time_has_come() {
     assert!(snoozed_until(&mut fixture, &id).is_some());
     fixture.ask(snooze(None));
     assert_eq!(snoozed_until(&mut fixture, &id), None);
+}
+
+/// Turn an archiving rule on and run it at `now`; whether `id` is archived.
+fn archived_at(fixture: &mut Fixture, id: &WorkspaceId, now: i64) -> bool {
+    fixture.service.archive_due(now);
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let row = workspaces.iter().find(|row| row.id() == *id).unwrap();
+    row.worktree.archived
+}
+
+const DAY: i64 = 24 * 60 * 60;
+
+#[test]
+fn an_idle_workspace_is_archived_only_by_a_rule_and_only_when_done_with() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let id = new_workspace(&mut fixture, &project, "topic").unwrap().id();
+    let other = new_workspace(&mut fixture, &project, "pinned")
+        .unwrap()
+        .id();
+    let snoozed = new_workspace(&mut fixture, &project, "snoozed")
+        .unwrap()
+        .id();
+    fixture.ask(Request::PinWorkspace {
+        workspace: other.clone(),
+        pinned: true,
+    });
+    fixture.ask(Request::SnoozeWorkspace {
+        workspace: snoozed.clone(),
+        until: Some(ginka_protocol::model::SNOOZED_INDEFINITELY),
+    });
+    let now = chrono::Utc::now().timestamp();
+    assert!(!archived_at(&mut fixture, &id, now + 400 * DAY), "off");
+
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "archive_idle_days".into(),
+        value: "7".into(),
+    });
+    assert!(!archived_at(&mut fixture, &id, now + 6 * DAY));
+    fixture.recorder.taken();
+    assert!(archived_at(&mut fixture, &id, now + 8 * DAY));
+    assert_eq!(
+        fixture.recorder.taken(),
+        [DaemonEvent::WorkspacesChanged {
+            project: project.clone()
+        }]
+    );
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let archived: Vec<_> = workspaces
+        .iter()
+        .filter(|row| row.worktree.archived)
+        .map(|row| row.id())
+        .collect();
+    assert_eq!(
+        archived,
+        [id],
+        "not the checkout, a pinned or a snoozed one"
+    );
+}
+
+#[test]
+fn a_closed_pull_request_archives_once_and_not_what_came_after_it() {
+    use ginka_protocol::model::{PullRequest, PullRequestState};
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let id = new_workspace(&mut fixture, &project, "topic").unwrap().id();
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "archive_closed_pull_requests".into(),
+        value: "true".into(),
+    });
+    let now = chrono::Utc::now().timestamp();
+    let found = |fixture: &mut Fixture, state, closed_at| {
+        fixture.service.set_pull_requests(vec![(
+            id.clone(),
+            Some(PullRequest {
+                number: 7,
+                url: "https://github.com/o/r/pull/7".into(),
+                state,
+                closed_at,
+            }),
+        )]);
+    };
+    // One on a branch of the same name, over before the workspace was made.
+    found(&mut fixture, PullRequestState::Merged, Some(now - DAY));
+    assert!(!archived_at(&mut fixture, &id, now + DAY));
+    found(&mut fixture, PullRequestState::Open, None);
+    assert!(!archived_at(&mut fixture, &id, now + DAY));
+
+    found(&mut fixture, PullRequestState::Merged, Some(now + 60));
+    assert!(!archived_at(&mut fixture, &id, now + 120), "still in use");
+    assert!(archived_at(&mut fixture, &id, now + 2 * 60 * 60));
+
+    // Brought back by hand after that, it stays.
+    found(&mut fixture, PullRequestState::Merged, Some(now - 1));
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: id.clone(),
+        archived: false,
+    });
+    assert!(!archived_at(&mut fixture, &id, now + 30 * DAY));
 }
 
 #[test]

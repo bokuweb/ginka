@@ -554,6 +554,8 @@ an immediate enable/disable control. Edit path opens a focused executable field;
 Save applies the trimmed path, Use automatic clears the override, and errors stay
 beside the field. The daemon owns these settings; the window, CLI and MCP use the
 same request to set or clear an executable override.
+The Daemon section offers the archiving rules with its switches: the idle days
+as *Off*, 7, 14 and 30, plus whatever the CLI set.
 The Always allowed section lists what the user allowed for good, with its
 project and agent, and *Ask again* to take each back.
 The Model prices section lists what the user said models cost, each with

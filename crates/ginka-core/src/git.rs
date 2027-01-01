@@ -1233,7 +1233,7 @@ pub fn pull_requests(repo: &Path) -> Result<Vec<(String, PullRequest)>> {
             "--limit",
             "200",
             "--json",
-            "number,url,state,isDraft,headRefName,isCrossRepository",
+            "number,url,state,isDraft,headRefName,isCrossRepository,closedAt",
         ])
         .stdin(Stdio::null())
         .output()
@@ -1257,6 +1257,8 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<(String, PullRequest)>> {
         head_ref_name: String,
         #[serde(default)]
         is_cross_repository: bool,
+        #[serde(default)]
+        closed_at: Option<String>,
     }
     let listed: Vec<Listed> = serde_json::from_str(json).context("reading gh's pull requests")?;
     Ok(listed
@@ -1274,6 +1276,11 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<(String, PullRequest)>> {
                 number: listed.number,
                 url: listed.url,
                 state,
+                // Merging closes it too, and the host dates both here.
+                closed_at: listed
+                    .closed_at
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+                    .map(|at| at.timestamp()),
             };
             Some((listed.head_ref_name, pull_request))
         })
@@ -1495,6 +1502,7 @@ pub mod tests {
             number,
             url: format!("u{number}"),
             state,
+            closed_at: None,
         };
         let listed = vec![
             ("x".to_string(), pr(9, PullRequestState::Closed)),

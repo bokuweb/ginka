@@ -2308,18 +2308,6 @@ impl SessionSidebar {
                     .into_any_element(),
                 None => item.into_any_element(),
             },
-            Entry::ArchivedFoot => {
-                let tokens = Tokens::global(cx);
-                item.child(
-                    div()
-                        .px_2p5()
-                        .py_1p5()
-                        .text_xs()
-                        .text_color(tokens.colors().text_muted)
-                        .child(rust_i18n::t!("sidebar.show_more", count = 25).to_string()),
-                )
-                .into_any_element()
-            }
         }
     }
 

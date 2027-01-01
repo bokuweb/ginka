@@ -959,6 +959,7 @@ impl Service {
                             number,
                             url: url.clone(),
                             state,
+                            closed_at: None,
                         };
                         service.note_pull_request(worktree.workspace_id(), Some(pull_request));
                     }
@@ -4837,7 +4838,42 @@ impl Service {
         }
     }
 
-    /// A message into a workspace put aside brings it back.
+    /// Archive the workspaces the user's rules say are done with.
+    pub fn archive_due(&self, now: i64) {
+        use ginka_protocol::model::PullRequestState;
+        let days = i64::from(self.settings.archive_idle_days);
+        let idle_since = (days > 0).then(|| now - days * 24 * 60 * 60);
+        let closed = if self.settings.archive_closed_pull_requests {
+            self.pull_requests
+                .iter()
+                .filter(|(_, found)| {
+                    matches!(
+                        found.state,
+                        PullRequestState::Merged | PullRequestState::Closed
+                    )
+                })
+                .filter_map(|(workspace, found)| Some((workspace.clone(), found.closed_at?)))
+                .collect()
+        } else {
+            Default::default()
+        };
+        match project::archive_due(&self.conn(), now, idle_since, &closed) {
+            Ok(archived) => {
+                let projects: std::collections::BTreeSet<_> = archived
+                    .iter()
+                    .inspect(|workspace| tracing::info!(%workspace, "archived by rule"))
+                    .filter_map(|workspace| Some(workspace.parts()?.0))
+                    .collect();
+                for project in projects {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not archive by rule"),
+        }
+    }
+
+    /// A message into a workspace put aside, or archived by a rule, brings it
+    /// back.
     fn wake_workspace(&self, workspace: &WorkspaceId) {
         let woken = project::wake(&self.conn(), workspace);
         if let (Ok(true), Some((project, _))) = (woken, workspace.parts()) {
@@ -5521,8 +5557,8 @@ impl Service {
     /// The projects whose pull requests the poller should read: each one's
     /// root and the branch every workspace in it is on.
     ///
-    /// A plain folder, or a repository known to have no remote, has nothing
-    /// to ask GitHub about.
+    /// A plain folder has nothing to ask GitHub about. Whether a repository
+    /// has a remote is the poller's to look up, outside the service's lock.
     pub fn pull_request_plan(&self) -> Vec<PullRequestPlan> {
         let Ok(projects) = self.projects() else {
             return Vec::new();
@@ -5530,7 +5566,6 @@ impl Service {
         projects
             .into_iter()
             .filter(|project| project.kind == ginka_protocol::ProjectKind::Git)
-            .filter(|project| project.has_origin != Some(false))
             .filter_map(|project| {
                 let worktrees = project::list_worktrees(&self.conn(), &project.name).ok()?;
                 let branches = worktrees

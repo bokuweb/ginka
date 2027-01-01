@@ -35,9 +35,6 @@ sidebar.empty.add:
 sidebar.empty.hint:
   en: ginka project add .
   ja: ginka project add .
-sidebar.show_more:
-  en: "Show %{count} more"
-  ja: "他 %{count} 件を表示"
 sidebar.footer.device:
   en: Local
   ja: ローカル
@@ -2487,6 +2484,21 @@ settings.daemon.resume_after_limit:
 settings.daemon.resume_after_limit.help:
   en: Holds the queue when a turn hits a limit with a known reset time, and lets it go then.
   ja: リセット時刻が分かる上限に当たったらキューを止め、リセット時に再開します。
+settings.daemon.archive_idle_days:
+  en: Archive idle workspaces
+  ja: 使っていないワークスペースをアーカイブする
+settings.daemon.archive_idle_days.help:
+  en: After this many days without activity. Files and conversations are kept, and a message brings it back. Pinned, snoozed and scheduled ones stay.
+  ja: この日数のあいだ動きがなければアーカイブします。ファイルと会話は残り、メッセージを送ると戻ります。ピン留め・スヌーズ中・予約ジョブのあるものは対象外です。
+settings.daemon.archive_closed_pull_requests:
+  en: Archive when the pull request is merged or closed
+  ja: PR がマージ・クローズされたらアーカイブする
+settings.daemon.archive_closed_pull_requests.help:
+  en: Once the workspace has been quiet for an hour.
+  ja: ワークスペースに1時間動きがなければアーカイブします。
+settings.daemon.days:
+  en: "%{days} days"
+  ja: "%{days} 日"
 settings.daemon.fetch_rates:
   en: Fetch the public rate table
   ja: 公開料金表を取得する

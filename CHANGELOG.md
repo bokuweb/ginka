@@ -48,6 +48,13 @@ Notable changes, newest first.
   `ginka approval` list what was allowed and take it back.
 - Choosing a conversation in the sidebar shows it at once. It used to stay
   empty until the next refresh, up to fifteen seconds later.
+- Workspaces can be archived by rule: after a number of idle days, or once
+  their pull request is merged or closed and they have been quiet for an hour.
+  Both are off until turned on in Settings → Daemon. A message brings such a
+  workspace back.
+- Pull requests are found for a project whose `origin` was added after the
+  project was.
+- The Archived section no longer ends in a *Show 25 more* that did nothing.
 
 ## 0.2.0 — 2026-10-05
 

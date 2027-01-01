@@ -317,6 +317,12 @@ pub struct DaemonSettings {
     /// let it go once the window resets (MonoCode's auto-resume). The held
     /// queue shows when it will resume, and holding it by hand cancels that.
     pub resume_after_limit: bool,
+    /// Archive a workspace nothing has happened in for this many days; 0
+    /// leaves that to the user. A message brings it back.
+    pub archive_idle_days: u32,
+    /// Archive a workspace once its pull request is merged or closed and it
+    /// has been quiet for an hour. A message brings it back.
+    pub archive_closed_pull_requests: bool,
     /// Fetch the public rate table, at most daily, to price the turns a
     /// vendor does not (§3.3 N13). Off, costs are only what vendors report.
     pub fetch_rates: bool,
@@ -451,6 +457,8 @@ impl Default for DaemonSettings {
             checkpoint_limit: 200,
             keep_awake: true,
             resume_after_limit: true,
+            archive_idle_days: 0,
+            archive_closed_pull_requests: false,
             fetch_rates: true,
             model_prices: BTreeMap::new(),
             model_aliases: BTreeMap::new(),

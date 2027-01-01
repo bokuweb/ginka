@@ -679,6 +679,9 @@ pub struct Shell {
     mcp_servers: Vec<ginka_protocol::model::McpServerEntry>,
     /// The daemon's on/off settings the page offers, as last read.
     daemon_toggles: Vec<(&'static str, bool)>,
+    /// After how many idle days the daemon archives a workspace, and the
+    /// choices for it; absent until read.
+    idle_days: Option<(u32, Vec<u32>)>,
     /// The last update check's answer, and whether one is on its way.
     agent_updates: Option<Vec<ginka_protocol::model::AgentUpdate>>,
     checking_updates: bool,
@@ -2006,6 +2009,7 @@ impl Shell {
             provider_settings: Vec::new(),
             mcp_servers: Vec::new(),
             daemon_toggles: Vec::new(),
+            idle_days: None,
             agent_updates: None,
             checking_updates: false,
             provider_program: None,
@@ -6081,6 +6085,7 @@ impl Shell {
                     this.approvals = approvals;
                 }
                 this.daemon_toggles = ginka_ui::daemon_settings::toggles(&json);
+                this.idle_days = ginka_ui::daemon_settings::idle_days(&json);
                 this.model_prices = ginka_ui::daemon_settings::model_prices(&json);
                 cx.notify();
             })
@@ -6092,13 +6097,15 @@ impl Shell {
     /// Flip one of the daemon's settings, then read them back: what the page
     /// shows is what the daemon took, and a refusal says why.
     fn set_daemon_toggle(&mut self, key: &'static str, on: bool, cx: &mut Context<Self>) {
+        self.set_daemon_setting(key, ginka_ui::daemon_settings::value(on), cx);
+    }
+
+    /// Change one of the daemon's settings to `value`, in JSON.
+    fn set_daemon_setting(&mut self, key: &'static str, value: String, cx: &mut Context<Self>) {
         let link = self.link.clone();
         cx.spawn(async move |this, cx| {
             let set = cx
-                .background_spawn(async move {
-                    link.update_daemon_setting(key, ginka_ui::daemon_settings::value(on))
-                        .await
-                })
+                .background_spawn(async move { link.update_daemon_setting(key, value).await })
                 .await;
             this.update(cx, |this, cx| {
                 if let Err(error) = set {
@@ -6286,6 +6293,35 @@ impl Shell {
                     })
             }))
             .child(self.mcp_add_form(cx));
+        // One of the daemon's settings: what it is, what it does, its control.
+        let daemon_row = |key: &str, control: gpui::Div| {
+            h_flex()
+                .w_full()
+                .py_1()
+                .gap_3()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(tokens.colors().text_primary)
+                                .child(rust_i18n::t!(format!("settings.daemon.{key}")).to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.colors().text_muted)
+                                .child(
+                                    rust_i18n::t!(format!("settings.daemon.{key}.help"))
+                                        .to_string(),
+                                ),
+                        ),
+                )
+                .child(control)
+        };
         // The daemon's own switches, the ones `ginka settings set` flips.
         let daemon_section = v_flex()
             .w_full()
@@ -6298,6 +6334,28 @@ impl Shell {
                     .text_color(tokens.colors().text_muted)
                     .child(rust_i18n::t!("settings.daemon").to_string()),
             )
+            .children(self.idle_days.as_ref().map(|(now, choices)| {
+                let control = h_flex()
+                    .p_0p5()
+                    .gap_0p5()
+                    .rounded(px(tokens.radius.row))
+                    .bg(tokens.colors().bg_surface)
+                    .children(choices.iter().map(|&days| {
+                        choice(
+                            format!("daemon:archive_idle_days:{days}"),
+                            if days == 0 {
+                                rust_i18n::t!("settings.off").to_string()
+                            } else {
+                                rust_i18n::t!("settings.daemon.days", days = days).to_string()
+                            },
+                            *now == days,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_daemon_setting("archive_idle_days", days.to_string(), cx);
+                        }))
+                    }));
+                daemon_row("archive_idle_days", control)
+            }))
             .children(self.daemon_toggles.iter().map(|&(key, on)| {
                 let control = h_flex()
                     .p_0p5()
@@ -6322,34 +6380,7 @@ impl Shell {
                                 ))
                             }),
                     );
-                h_flex()
-                    .w_full()
-                    .py_1()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(tokens.colors().text_primary)
-                                    .child(
-                                        rust_i18n::t!(format!("settings.daemon.{key}")).to_string(),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(tokens.colors().text_muted)
-                                    .child(
-                                        rust_i18n::t!(format!("settings.daemon.{key}.help"))
-                                            .to_string(),
-                                    ),
-                            ),
-                    )
-                    .child(control)
+                daemon_row(key, control)
             }));
         let provider_section = v_flex()
             .w_full()

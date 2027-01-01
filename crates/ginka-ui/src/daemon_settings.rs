@@ -6,7 +6,8 @@
 //! is expected to flip; the rest stay a CLI concern.
 
 /// The switches the settings page offers, in the order it lists them.
-pub const TOGGLES: [&str; 4] = [
+pub const TOGGLES: [&str; 5] = [
+    "archive_closed_pull_requests",
     "keep_awake",
     "resume_after_limit",
     "fetch_rates",
@@ -24,6 +25,19 @@ pub fn toggles(json: &str) -> Vec<(&'static str, bool)> {
         .into_iter()
         .filter_map(|key| fields.get(key)?.as_bool().map(|on| (key, on)))
         .collect()
+}
+
+/// The choices for archiving idle workspaces, in days; 0 is never. One set
+/// from the CLI is offered too, so the page shows what is in force.
+pub fn idle_days(json: &str) -> Option<(u32, Vec<u32>)> {
+    let settings: serde_json::Value = serde_json::from_str(json).ok()?;
+    let now = u32::try_from(settings.get("archive_idle_days")?.as_u64()?).ok()?;
+    let mut choices = vec![0, 7, 14, 30];
+    if !choices.contains(&now) {
+        choices.push(now);
+        choices.sort_unstable();
+    }
+    Some((now, choices))
 }
 
 /// What the user said models cost, as `(model, what was said)` in model
@@ -78,6 +92,20 @@ pub fn value(on: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_idle_days_in_force_are_always_a_choice() {
+        let days = |json| idle_days(json);
+        assert_eq!(
+            days(r#"{"archive_idle_days": 7}"#),
+            Some((7, vec![0, 7, 14, 30]))
+        );
+        assert_eq!(
+            days(r#"{"archive_idle_days": 10}"#),
+            Some((10, vec![0, 7, 10, 14, 30]))
+        );
+        assert_eq!(days("{}"), None, "a daemon that has no such setting");
+    }
 
     #[test]
     fn prices_read_back_as_they_were_set() {

@@ -75,7 +75,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Projects, scratch threads, worktrees, one prompt to several models | **Done.** |
 | Search, pin, groups, archive | **Done** (folders are the groups). |
 | Snooze, woken early by a question, an error or a message | **Done**, *new*: for an hour, three, until tomorrow, next Monday or woken; the CLI takes any length. |
-| Settle, by hand and by rule | **Partial**: archiving is the same act by hand; no automatic rules. |
+| Settle, by hand and by rule | **Done** as archiving; the rules are *new*: idle for a number of days, or its pull request merged or closed. Off until turned on, where T3 Code's are on. No exception per thread other than a pin. |
 | Move a thread to another project | **Missing.** |
 | Side-by-side threads, pop-out windows | **Partial**: compare view; no pop-out. |
 | Subagents shown and steered | **Partial**: Claude's are shown. |
@@ -136,7 +136,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 What is left that is cheap and changes daily use most:
 
 1. More ACP agents, each with a recorded transport test.
-2. Archiving by rule: idle for a week, or its pull request merged.
+2. Worktree cleanup rules, which delete files and so need their own care.
 
 Each of the large ones — remote clients, workflows, devices, several
 repositories per project — is a milestone and needs its own design.

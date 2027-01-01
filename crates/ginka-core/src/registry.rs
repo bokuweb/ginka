@@ -215,8 +215,8 @@ pub fn sync_worktrees(conn: &Connection, project: &Project) -> Result<SyncReport
             }
             None => {
                 conn.execute(
-                    "INSERT INTO worktrees (project_name, name, branch, path, head) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO worktrees (project_name, name, branch, path, head, active_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
                     rusqlite::params![
                         project.name.0,
                         unique_name(&branch, &known),

@@ -282,6 +282,7 @@ fn a_workspace_pull_request_is_pushed_with_its_state_and_its_absence() {
             number: 12,
             url: "https://github.com/o/r/pull/12".into(),
             state: PullRequestState::Merged,
+            closed_at: None,
         }),
     };
     assert_eq!(

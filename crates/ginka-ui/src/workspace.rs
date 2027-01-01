@@ -909,6 +909,7 @@ mod tests {
             number: 12,
             url: "https://github.com/o/r/pull/12".into(),
             state: PullRequestState::Merged,
+            closed_at: None,
         });
         let row = SessionRow::from_summary(&summary, 1_000_000);
         assert_eq!(row.pull_request_icon(), Some(icon::GIT_MERGE));

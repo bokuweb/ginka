@@ -134,6 +134,10 @@ async fn poll_pull_requests(service: &Arc<Mutex<Service>>) {
             .unwrap_or_else(|e| e.into_inner())
             .pull_request_plan();
         for plan in plans {
+            // Asked each time: a remote is often added after the project was.
+            if !ginka_core::git::has_origin(&plan.root) {
+                continue;
+            }
             let listed = match ginka_core::git::pull_requests(&plan.root) {
                 Ok(listed) => listed,
                 Err(error) => {
@@ -381,6 +385,7 @@ impl Daemon {
                             if cron {
                                 service.resume_limited_queues(chrono_now());
                                 service.wake_due(chrono_now());
+                                service.archive_due(chrono_now());
                                 service.take_due_cron_now()
                             } else {
                                 Vec::new()

@@ -198,6 +198,9 @@ pub struct PullRequest {
     pub url: String,
     /// Where it stands on the host.
     pub state: PullRequestState,
+    /// When it was merged or closed, in Unix seconds, when the host said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
 }
 
 /// One agent conversation, scoped to one workspace and one driver.

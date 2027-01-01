@@ -26,8 +26,6 @@ pub enum Entry {
     ArchivedHeading,
     /// An archived row, while the section is open.
     Archived(usize),
-    /// The note under an open archived section.
-    ArchivedFoot,
 }
 
 /// Lay the list out: each group's heading (when `headings`) and rows, then
@@ -90,7 +88,6 @@ pub fn entries_with_folders(
         entries.push(Entry::ArchivedHeading);
         if archived_open {
             entries.extend(archived.iter().map(|index| Entry::Archived(*index)));
-            entries.push(Entry::ArchivedFoot);
         }
     }
     entries
@@ -311,7 +308,6 @@ mod tests {
                 Entry::ArchivedHeading,
                 Entry::Archived(3),
                 Entry::Archived(4),
-                Entry::ArchivedFoot,
             ]
         );
     }
@@ -384,7 +380,7 @@ mod tests {
             selection.targets(&visible),
             [ids[0].clone(), ids[2].clone()]
         );
-        assert!(row_indices(&[Entry::ArchivedHeading, Entry::ArchivedFoot]).is_empty());
+        assert!(row_indices(&[Entry::ArchivedHeading]).is_empty());
     }
 
     #[test]

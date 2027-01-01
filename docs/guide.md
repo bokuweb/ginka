@@ -68,6 +68,11 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
   Only the very same command goes ahead unasked, in that project, for that
   agent, and never in a read-only turn. Take it back in Settings → Always
   allowed.
+- **Archive by rule** in Settings → Daemon, or with `ginka settings set
+  archive_idle_days 7` and `archive_closed_pull_requests true`. Only the list
+  changes: files and conversations stay, and a message brings a workspace back.
+  Pinned, snoozed and scheduled ones, those with an agent at work, and a
+  project's own checkout are left alone.
 - **Snooze** a workspace from its row menu to clear it from the list for a
   while. Its agent goes on working, and it comes back early if the agent asks
   something or fails, or when you send it a message.

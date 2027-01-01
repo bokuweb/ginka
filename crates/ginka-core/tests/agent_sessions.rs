@@ -868,6 +868,75 @@ fn manual_compaction_refuses_a_provider_without_an_explicit_operation() {
 }
 
 #[test]
+fn a_message_brings_back_what_a_rule_archived_but_not_what_the_user_did() {
+    let mut fixture = Fixture::new();
+    // The fixture works in the project's own checkout, which no rule touches.
+    let workspace = match fixture.ask(Request::CreateWorkspace {
+        project: fixture.workspace.parts().unwrap().0,
+        branch: "topic".into(),
+        base: None,
+    }) {
+        Response::Workspace { workspace } => workspace.id(),
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    fixture.workspace = workspace.clone();
+    let reply = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"v-1"}"#;
+    let asking = [
+        r#"{"type":"system","subtype":"init","session_id":"v-1"}"#,
+        "GINKA_ASK Which?",
+        "#read",
+        reply,
+    ]
+    .join("\n");
+    let session = fixture.start_with("response-agent", &asking, "begin");
+    fixture.wait_for_state(&session, SessionState::AwaitingInput);
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "archive_idle_days".into(),
+        value: "7".into(),
+    });
+    let archived = |fixture: &mut Fixture| {
+        let Response::Workspaces { workspaces } =
+            fixture.ask(Request::ListWorkspaces { project: None })
+        else {
+            panic!("expected workspaces")
+        };
+        let row = workspaces.iter().find(|row| row.id() == workspace).unwrap();
+        row.worktree.archived
+    };
+    let later = chrono::Utc::now().timestamp() + 8 * 24 * 60 * 60;
+    fixture.service.archive_due(later);
+    assert!(
+        !archived(&mut fixture),
+        "its agent is waiting for an answer"
+    );
+
+    fixture.ask(Request::RespondToAgent {
+        session: session.clone(),
+        request_id: "ask-1".into(),
+        response: "yes".into(),
+    });
+    fixture.wait_for_state(&session, SessionState::Finished);
+    fixture.service.archive_due(later);
+    assert!(archived(&mut fixture));
+
+    std::fs::write(&fixture.script, reply).unwrap();
+    let message = Request::SendMessage {
+        session: session.clone(),
+        text: "one more thing".into(),
+    };
+    fixture.ask(message.clone());
+    assert!(!archived(&mut fixture));
+
+    fixture.wait_for_state(&session, SessionState::Finished);
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: workspace.clone(),
+        archived: true,
+    });
+    fixture.ask(message);
+    assert!(archived(&mut fixture), "the user's own choice stands");
+}
+
+#[test]
 fn a_question_or_a_message_wakes_a_workspace_put_aside() {
     let mut fixture = Fixture::new();
     let session = fixture.start_with(
