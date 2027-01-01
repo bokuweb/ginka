@@ -1841,6 +1841,24 @@ impl DaemonLink {
         }
     }
 
+    /// What agents may always do without asking, in every project.
+    pub async fn approvals(&self) -> Result<Vec<ginka_protocol::model::StandingApproval>, String> {
+        match self
+            .ask_result(Request::ListApprovals { project: None })
+            .await?
+        {
+            Response::Approvals { approvals } => Ok(approvals),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Take one of them back.
+    pub async fn forget_approval(&self, id: i64) -> Result<(), String> {
+        self.ask_result(Request::ForgetApproval { id })
+            .await
+            .map(|_| ())
+    }
+
     /// Say what a model costs; no price forgets what was said.
     pub async fn set_model_price(
         &self,

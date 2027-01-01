@@ -278,6 +278,9 @@ impl ParseState {
     }
 }
 
+/// The choice that lets what a card asks go ahead once.
+pub const ALLOW: &str = "Allow";
+
 /// One vendor's CLI, normalized.
 pub trait AgentDriver: Send + Sync + 'static {
     /// The stable id used in the protocol and stored on sessions.
@@ -412,6 +415,14 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// while still accepting a response to a question it opened.
     fn supports_responses(&self) -> bool {
         false
+    }
+
+    /// What a request asks to do, when it is something the user can allow for
+    /// good: an exact command, or one of Ginka's own tools. `None` keeps the
+    /// card to its own choices. Answering such a request with [`ALLOW`] lets
+    /// it go ahead once.
+    fn standing_request(&self, _request_id: &str) -> Option<crate::approval::Subject> {
+        None
     }
 
     /// Encode one answer for the transport's live input stream.

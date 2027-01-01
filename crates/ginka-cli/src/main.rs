@@ -58,6 +58,9 @@ enum Command {
     /// Manage workspaces, which are git worktrees.
     #[command(subcommand)]
     Workspace(WorkspaceCommand),
+    /// What agents may always do in a project without asking.
+    #[command(subcommand)]
+    Approval(ApprovalCommand),
     /// Report which agent CLIs this machine has, and whether they are usable.
     Agents {
         /// Also ask npm whether a newer release of each is out, and print
@@ -756,6 +759,21 @@ enum QuickCommand {
         workspace: String,
         /// The quick command's id, as shown by `quick list`.
         id: String,
+    },
+}
+
+/// `ginka approval …`.
+#[derive(Subcommand)]
+enum ApprovalCommand {
+    /// List what agents may always do without asking.
+    List {
+        /// Only this project's.
+        project: Option<String>,
+    },
+    /// Take one back; the agent asks again next time.
+    Forget {
+        /// The id `approval list` shows.
+        id: i64,
     },
 }
 
@@ -2682,6 +2700,10 @@ fn request_for(command: Command) -> Result<Request> {
             limit: None,
         },
 
+        Command::Approval(ApprovalCommand::List { project }) => Request::ListApprovals {
+            project: project.map(ProjectName),
+        },
+        Command::Approval(ApprovalCommand::Forget { id }) => Request::ForgetApproval { id },
         Command::Checkpoint(CheckpointCommand::List { workspace }) => Request::ListCheckpoints {
             workspace: WorkspaceId(workspace),
         },
@@ -3289,6 +3311,14 @@ fn print(response: Response, patch: bool) {
             }
         }
         Response::Draft { text } => println!("{text}"),
+        Response::Approvals { approvals } => {
+            for one in approvals {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    one.id, one.project, one.agent, one.subject
+                );
+            }
+        }
         // The reference and nothing else, so it can be interpolated straight
         // into the next command.
         Response::Attachment { attachment } => println!("{}", attachment.reference),
@@ -4284,6 +4314,9 @@ mod ginka_cli_format {
             },
             // Said out loud rather than dropped: a shape this build does not
             // know is how a vendor's format change first shows up.
+            AgentEvent::PreApproved { request } => {
+                format!("-- always allowed here: {} --", request.replace('\n', " "))
+            }
             AgentEvent::Unsupported { shape } => format!("-- not understood: {shape} --"),
             // Nothing a transcript reader needs to see.
             AgentEvent::Commands { .. }

@@ -60,7 +60,8 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: quoting a selection. |
 | Prompt stash; recall sent prompts with Up | **Done**, *new*. |
 | Suggested next prompt | **Missing.** |
-| Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider, no saved per-project approvals. |
+| Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |
+| An approval remembered for the project, and taken back | **Done** for Claude and Codex, *new*, and wider: an exact command as well as Ginka's own tools. |
 | Questions, approvals and plans as cards | **Done.** No files on an answer. |
 | Activity log with diffs, zen mode, LaTeX | **Partial**: activity and diffs. |
 | HTML visuals and MCP apps inline | **Missing.** |
@@ -134,9 +135,8 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 What is left that is cheap and changes daily use most:
 
-1. Approvals remembered per project.
-2. More ACP agents, each with a recorded transport test.
-3. Archiving by rule: idle for a week, or its pull request merged.
+1. More ACP agents, each with a recorded transport test.
+2. Archiving by rule: idle for a week, or its pull request merged.
 
 Each of the large ones — remote clients, workflows, devices, several
 repositories per project — is a milestone and needs its own design.

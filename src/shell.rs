@@ -878,6 +878,8 @@ pub struct Shell {
     price_form: PriceForm,
     /// What the user said models cost, as the settings page lists it.
     model_prices: Vec<(String, String)>,
+    /// What agents may always do without asking, as Settings lists it.
+    approvals: Vec<ginka_protocol::model::StandingApproval>,
     /// Which sent prompt the composer is showing, counted back from the
     /// newest, and its text: once edited, it is a draft like any other.
     recalled: Option<(usize, String)>,
@@ -1580,6 +1582,18 @@ impl Shell {
                             .update(cx, |state, cx| state.set_value("", window, cx));
                         this.load_draft(window, cx);
                         this.refresh_queue(cx);
+                        // Read now: left to the next refresh, a conversation
+                        // opens empty and stays so for up to its interval.
+                        let opened = this.session.as_ref().and_then(|row| row.session.clone());
+                        if let Some(opened) = opened {
+                            let link = this.link.clone();
+                            cx.spawn(async move |this, cx| {
+                                if pull_transcript(&this, &link, opened, cx).await.is_ok() {
+                                    pull_rows(&this, &link, cx).await.ok();
+                                }
+                            })
+                            .detach();
+                        }
                         if changed_workspace {
                             this.tickets.clear();
                             this.ticket_error = None;
@@ -2092,6 +2106,7 @@ impl Shell {
             quick_form,
             price_form,
             model_prices: Vec::new(),
+            approvals: Vec::new(),
             recalled: None,
             cron_jobs: Vec::new(),
             cron_history: None,
@@ -6056,10 +6071,15 @@ impl Shell {
     fn refresh_daemon_toggles(&mut self, cx: &mut Context<Self>) {
         let link = self.link.clone();
         cx.spawn(async move |this, cx| {
-            let json = cx
-                .background_spawn(async move { link.daemon_settings().await })
+            let (json, approvals) = cx
+                .background_spawn(
+                    async move { (link.daemon_settings().await, link.approvals().await) },
+                )
                 .await;
             this.update(cx, |this, cx| {
+                if let Ok(approvals) = approvals {
+                    this.approvals = approvals;
+                }
                 this.daemon_toggles = ginka_ui::daemon_settings::toggles(&json);
                 this.model_prices = ginka_ui::daemon_settings::model_prices(&json);
                 cx.notify();
@@ -6178,6 +6198,7 @@ impl Shell {
         let quick_section = self.quick_settings(cx);
         let logins_section = self.logins_settings(cx);
         let prices_section = self.prices_settings(cx);
+        let approvals_section = self.approvals_settings(cx);
         let cron_section = self.cron_settings(cx);
         // MonoCode's Settings → MCP, read-only: what each agent CLI is
         // configured with beside what Ginka hands it.
@@ -6641,6 +6662,7 @@ impl Shell {
                             .child(quick_section)
                             .child(provider_section)
                             .child(logins_section)
+                            .child(approvals_section)
                             .child(prices_section)
                             .child(daemon_section)
                             .child(mcp_section)
@@ -10975,6 +10997,8 @@ impl Shell {
                             .text_color(tokens.colors().text_secondary)
                             .child(if name.is_empty() {
                                 rust_i18n::t!("transcript.tool").to_string()
+                            } else if name == ginka_ui::transcript::ALLOWED {
+                                rust_i18n::t!("transcript.allowed").to_string()
                             } else {
                                 name.to_string()
                             }),
@@ -10989,7 +11013,7 @@ impl Shell {
                             .child(input.to_string()),
                     ),
             )
-            .children(output.map(|output| {
+            .children(output.filter(|output| !output.is_empty()).map(|output| {
                 div()
                     .w_full()
                     .px_3()
@@ -13185,6 +13209,89 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// Take back something an agent may always do, and read what is left.
+    fn forget_approval(&mut self, id: i64, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let left = cx
+                .background_spawn(async move {
+                    // One that is already gone is as good as forgotten.
+                    link.forget_approval(id).await.ok();
+                    link.approvals().await
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Ok(left) = left {
+                    this.approvals = left;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Settings → Always allowed: what the reader said agents need not ask
+    /// about again, each with the way to take it back.
+    fn approvals_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Tokens::global(cx).clone();
+        let rows = self
+            .approvals
+            .iter()
+            .map(|one| {
+                let id = one.id;
+                h_flex()
+                    .w_full()
+                    .py_1p5()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(tokens.colors().border_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(tokens.colors().text_primary)
+                            .child(one.subject.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_secondary)
+                            .child(format!("{} · {}", one.project, one.agent)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("approval-forget-{id}")))
+                            .ghost()
+                            .compact()
+                            .label(rust_i18n::t!("settings.approvals.forget").to_string())
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.forget_approval(id, cx)),
+                            ),
+                    )
+            })
+            .collect::<Vec<_>>();
+        v_flex()
+            .w_full()
+            .pt_5()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.approvals").to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.approvals.note").to_string()),
+            )
+            .children(rows)
+            .into_any_element()
     }
 
     /// Settings → Model prices: what the user set, and a form for another.

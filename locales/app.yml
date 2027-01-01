@@ -847,6 +847,9 @@ transcript.running:
 transcript.turn:
   en: "turn %{turn}"
   ja: "ターン %{turn}"
+transcript.allowed:
+  en: always allowed
+  ja: 許可済み
 transcript.tool:
   en: tool
   ja: ツール
@@ -2742,6 +2745,15 @@ composer.stash.empty:
 palette.stash:
   en: Put this prompt aside, or bring one back
   ja: プロンプトを取り置く・取り置きを戻す
+settings.approvals:
+  en: Always allowed
+  ja: 常に許可
+settings.approvals.note:
+  en: "What you chose “Always allow in this project” for. Each holds for exactly that command, one project and one agent."
+  ja: 「Always allow in this project」を選んだもの。まったく同じコマンド、そのプロジェクト、そのエージェントにだけ効きます。
+settings.approvals.forget:
+  en: Ask again
+  ja: 次から確認
 settings.prices:
   en: Model prices
   ja: モデルの料金

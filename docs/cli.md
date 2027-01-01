@@ -347,6 +347,8 @@ The daemon's settings: show them, or change one
 - `ginka settings show` — Print the daemon's settings as JSON, environment values hidden
 - `ginka settings providers` — List shipped providers, their enabled state and executable overrides
 - `ginka settings provider` — Configure a provider for future turns (`ginka settings provider <PROVIDER> [--enable | --disable] [--program <PATH> | --clear-program]`)
+- `ginka approval list` — What agents may always do without asking, by project (`ginka approval list [PROJECT]`)
+- `ginka approval forget` — Take one back; the agent asks again next time (`ginka approval forget <ID>`)
 - `ginka settings price` — Say what a model costs, in US dollars per million tokens, for the turns its vendor does not price (`ginka settings price <MODEL> --input 3 --output 15 [--cache-read 0.3] [--cache-write 3.75]`). `--as <MODEL>` counts it as another model instead; `--clear` forgets what was said
 - `ginka settings set` — Change one top-level setting. The value is JSON — `false`, `7`, `["codex"]` — and anything that is not is taken as a string (`ginka settings set <KEY> <VALUE>`)
 

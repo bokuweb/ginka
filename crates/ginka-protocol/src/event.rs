@@ -131,6 +131,12 @@ pub enum AgentEvent {
         /// A human-readable description of the operation awaiting approval.
         request: String,
     },
+    /// The agent asked to do something the user had already said it may
+    /// always do in this project, and was told to go ahead.
+    PreApproved {
+        /// What it asked, as the card would have said it.
+        request: String,
+    },
     /// A steered message reached the running turn.
     SteerAccepted,
     /// It did not, and the caller has to fall back to the queue.

@@ -129,6 +129,17 @@ pub enum Request {
     /// Take back the prompt put aside last. Answered with
     /// [`Response::Draft`], empty when nothing is put aside.
     TakeStashedPrompt,
+    /// List what agents may always do without asking.
+    ListApprovals {
+        /// Only this project's.
+        #[serde(default)]
+        project: Option<ProjectName>,
+    },
+    /// Take back something an agent may always do. It asks again next time.
+    ForgetApproval {
+        /// The approval's id.
+        id: i64,
+    },
     /// Say what a model costs, or whose usage it counts as, for the turns
     /// its vendor does not price. With neither, forget what was said.
     SetModelPrice {
@@ -1667,6 +1678,11 @@ pub enum Response {
     AttachmentImage {
         /// The image; `None` when the reference is missing, unsafe, oversized or not an image.
         image: Option<crate::model::FileImage>,
+    },
+    /// Answers [`Request::ListApprovals`].
+    Approvals {
+        /// By project, oldest first.
+        approvals: Vec<crate::model::StandingApproval>,
     },
     /// Answers [`Request::ComposerDraft`].
     Draft {

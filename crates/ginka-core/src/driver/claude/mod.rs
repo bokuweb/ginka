@@ -280,6 +280,10 @@ impl AgentDriver for ClaudeDriver {
         true
     }
 
+    fn standing_request(&self, request_id: &str) -> Option<crate::approval::Subject> {
+        control::standing(request_id)
+    }
+
     /// `request_id` is the card [`control::request`] made.
     fn encode_response(&self, request_id: &str, response: &str) -> Option<String> {
         control::response(request_id, response)

@@ -412,6 +412,35 @@ pub struct TranscriptEntry {
     pub payload: TranscriptPayload,
 }
 
+/// What a [`StandingApproval`] lets an agent do.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// Run one command, exactly as written.
+    Command,
+    /// Call one of Ginka's own tools.
+    Tool,
+}
+
+/// Something the user said an agent may always do in a project.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandingApproval {
+    /// What `ForgetApproval` takes.
+    pub id: i64,
+    /// The project it holds in.
+    pub project: crate::ids::ProjectName,
+    /// The provider id of the agent it holds for.
+    pub agent: String,
+    /// What kind of thing was allowed.
+    pub kind: ApprovalKind,
+    /// The command as the agent sent it, or the tool's name.
+    pub subject: String,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
 /// Who produced a transcript entry.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

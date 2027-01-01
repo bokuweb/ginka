@@ -260,6 +260,10 @@ pub enum Block {
     },
 }
 
+/// The name on the tool row that says an ask was answered by something the
+/// reader had allowed for good.
+pub const ALLOWED: &str = "always allowed";
+
 /// What applying an entry did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Applied {
@@ -704,6 +708,20 @@ impl Transcript {
             // is how a vendor's format change first reaches a reader (R6).
             AgentEvent::Unsupported { shape } => {
                 self.append_text(&format!("(not understood: {shape})"))
+            }
+            // Said once, quietly, among the tools it let run.
+            AgentEvent::PreApproved { request } => {
+                self.blocks.push(Block::Tool {
+                    id: String::new(),
+                    name: ALLOWED.to_string(),
+                    input: request
+                        .split_once('\n')
+                        .map_or(request.as_str(), |(_, what)| what)
+                        .to_string(),
+                    output: Some(String::new()),
+                    is_error: false,
+                });
+                Some(self.blocks.len() - 1)
             }
             AgentEvent::TurnStarted {
                 provider,
@@ -1198,6 +1216,23 @@ pub fn head_of(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ask_allowed_for_good_is_a_finished_row_not_a_card() {
+        let mut transcript = Transcript::new();
+        transcript.extend(&[agent(
+            1,
+            AgentEvent::PreApproved {
+                request: "Claude wants to use Bash:\ncargo test".into(),
+            },
+        )]);
+        assert!(matches!(
+            &transcript.blocks()[0],
+            Block::Tool { name, input, output: Some(_), .. }
+                if name == ALLOWED && input == "cargo test"
+        ));
+        assert_eq!(transcript.open_questions(), None);
+    }
 
     #[test]
     fn a_transcript_can_start_partway_and_still_find_its_positions() {

@@ -9,6 +9,7 @@
 pub mod account;
 pub mod agent;
 pub mod agent_updates;
+pub mod approval;
 pub mod attachment;
 pub mod attribution;
 pub mod blob;

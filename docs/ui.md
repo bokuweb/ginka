@@ -375,6 +375,9 @@ active conversation. With nothing selected, the rail stands alone.
   emptying it, and a restarted daemon brings it back held.
   Focus is carried by the card's border at the accent's 55%, never by a hard
   ring: an outline at full strength reads as an error state.
+- **Allowing for good** — a card for an exact command, or one of Ginka's own
+  tools, offers *Always allow in this project* before *Deny*. An ask answered
+  that way later shows as a tool row named *always allowed*, not a card.
 - **Prompts put aside and recalled** — `⌘S` (`stash_prompt` in the keymap) puts
   the prompt aside, attachments named in it, and in an empty composer brings
   the last one back; a notice says which happened. ↑ and ↓ step through the
@@ -551,6 +554,8 @@ an immediate enable/disable control. Edit path opens a focused executable field;
 Save applies the trimmed path, Use automatic clears the override, and errors stay
 beside the field. The daemon owns these settings; the window, CLI and MCP use the
 same request to set or clear an executable override.
+The Always allowed section lists what the user allowed for good, with its
+project and agent, and *Ask again* to take each back.
 The Model prices section lists what the user said models cost, each with
 Delete, and takes a model with its input and output price.
 The Logins section lists every Claude and Codex login: label and provider, who

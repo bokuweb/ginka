@@ -64,6 +64,10 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Set a goal** with `/goal <what you want>`: the agent goes on, turn after
   turn, until it says the goal is met or asks for you, for at most twenty turns.
   Stop or `/goal pause` holds it, `/goal resume` goes on, `/goal done` forgets it.
+- **Allow a command for good** with *Always allow in this project* on its card.
+  Only the very same command goes ahead unasked, in that project, for that
+  agent, and never in a read-only turn. Take it back in Settings → Always
+  allowed.
 - **Snooze** a workspace from its row menu to clear it from the list for a
   while. Its agent goes on working, and it comes back early if the agent asks
   something or fails, or when you send it a message.

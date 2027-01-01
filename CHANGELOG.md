@@ -42,6 +42,12 @@ Notable changes, newest first.
   met or that it needs you, for at most twenty turns. `/goal pause`, or Stop,
   holds it and `/goal resume` goes on. A goal set before this waits for
   `/goal resume`.
+- An approval card for a command, or for one of Ginka's own tools, offers
+  *Always allow in this project*. It holds for exactly that command, that
+  project and that agent (Claude or Codex). Settings → Always allowed and
+  `ginka approval` list what was allowed and take it back.
+- Choosing a conversation in the sidebar shows it at once. It used to stay
+  empty until the next refresh, up to fifteen seconds later.
 
 ## 0.2.0 — 2026-10-05
 

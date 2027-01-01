@@ -415,6 +415,10 @@ impl AgentDriver for CodexDriver {
         !self.exec
     }
 
+    fn standing_request(&self, request_id: &str) -> Option<crate::approval::Subject> {
+        crate::driver::codex_app::standing(request_id)
+    }
+
     /// `request_id` is the card `codex_app` made for the server's request.
     fn encode_response(&self, request_id: &str, response: &str) -> Option<String> {
         crate::driver::codex_app::response(request_id, response)

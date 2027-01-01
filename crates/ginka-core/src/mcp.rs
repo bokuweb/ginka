@@ -1382,7 +1382,15 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
         "ginka_session_respond" => Request::RespondToAgent {
             session: SessionId(text("session")?),
             request_id: text("request_id")?,
-            response: text("response")?,
+            response: {
+                let response = text("response")?;
+                // An agent holds this tool; what is allowed for good is for
+                // the user to say.
+                if response.trim() == crate::approval::ALWAYS {
+                    return Err(anyhow!("only the user can allow something for good"));
+                }
+                response
+            },
         },
         "ginka_session_options" => Request::UpdateSessionOptions {
             session: SessionId(text("session")?),

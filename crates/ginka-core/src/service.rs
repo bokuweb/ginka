@@ -1178,6 +1178,15 @@ impl Service {
                 session::stash(&self.conn(), &text, now()).map_err(failed)?;
                 Ok(Response::Ack)
             }
+            Request::ListApprovals { project } => Ok(Response::Approvals {
+                approvals: crate::approval::list(&self.conn(), project.as_ref()).map_err(failed)?,
+            }),
+            Request::ForgetApproval { id } => {
+                if !crate::approval::forget(&self.conn(), id).map_err(failed)? {
+                    return Err(RpcError::not_found(format!("no approval with id {id}")));
+                }
+                Ok(Response::Ack)
+            }
             Request::TakeStashedPrompt => Ok(Response::Draft {
                 text: session::take_stashed(&self.conn())
                     .map_err(failed)?

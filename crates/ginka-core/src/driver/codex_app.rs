@@ -20,6 +20,7 @@
 //! keeps `codex exec` as the transport a setting can fall back to.
 
 use super::{ActivityItem, ParseState, SessionSpec};
+use crate::approval::Subject;
 use ginka_protocol::AgentEvent;
 use ginka_protocol::model::SessionState;
 use ginka_protocol::provider::AccessMode;
@@ -30,8 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// JSON-RPC's "method not found", for requests this client does not serve.
 const METHOD_NOT_FOUND: i64 = -32601;
 
-/// The choice that lets a command or an edit go ahead once.
-pub const ALLOW: &str = "Allow";
+pub use crate::driver::ALLOW;
 /// The choice that lets it, and the same again, go ahead for the session.
 pub const ALLOW_SESSION: &str = "Allow for this session";
 /// The choice that refuses it; the agent carries on without it.
@@ -273,7 +273,13 @@ fn server_request(
     };
     match method {
         "item/commandExecution/requestApproval" => vec![AgentEvent::AskUser {
-            id: card("command", json!({})),
+            id: card(
+                "command",
+                match standing_command(params, &state.codex.cwd) {
+                    Some(command) => json!({"standing": command}),
+                    None => json!({}),
+                },
+            ),
             question: with_reason(format!(
                 "Codex wants to run:\n{}",
                 cut(&asked_command(params))
@@ -348,6 +354,55 @@ fn server_request(
             Vec::new()
         }
     }
+}
+
+/// The command a request could be allowed for good: a plain one, run where
+/// the session works, that the card shows whole. Codex also asks about typing
+/// into a running command and about reaching a host; those are asked each
+/// time.
+fn standing_command<'a>(params: &'a Value, workspace: &str) -> Option<&'a str> {
+    let text = |key: &str| params.get(key).and_then(Value::as_str);
+    let absent = |key: &str| match params.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(_) => false,
+    };
+    let command = text("command")?;
+    // The card shows the command as Codex parsed it, which can leave things
+    // out. What is allowed for good is the one that runs.
+    let shown = asked_command(params);
+    let whole = command == shown || in_shell(command) == Some(shown.as_str());
+    (whole
+        && text("kind").is_none_or(|kind| kind == "command")
+        && text("cwd").is_none_or(|cwd| cwd == workspace)
+        && text("environmentId").is_none_or(|environment| environment == "local")
+        && absent("networkApprovalContext")
+        && absent("proposedNetworkPolicyAmendments"))
+    .then_some(command)
+}
+
+/// The command inside the login shell Codex wraps it in, when it was quoted
+/// without having to change it.
+fn in_shell(command: &str) -> Option<&str> {
+    let (shell, inner) = command
+        .split_once(" -lc ")
+        .or_else(|| command.split_once(" -c "))?;
+    if shell.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(
+        inner
+            .strip_prefix('\'')
+            .and_then(|inner| inner.strip_suffix('\''))
+            .filter(|inner| !inner.contains('\''))
+            .unwrap_or(inner),
+    )
+}
+
+/// What a card asks, when it can be allowed for good.
+pub fn standing(card: &str) -> Option<Subject> {
+    let card: Value = serde_json::from_str(card).ok()?;
+    Subject::command(card.get("standing")?.as_str()?)
 }
 
 /// The line that answers a card, from the id it carried and what was chosen.
@@ -696,6 +751,37 @@ fn cut(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_command_shown_whole_can_be_allowed_for_good() {
+        let base = json!({
+            "kind": "command", "cwd": "/work", "environmentId": "local",
+            "command": "/bin/zsh -lc 'cargo test'",
+            "commandActions": [{"type": "unknown", "command": "cargo test"}],
+        });
+        assert_eq!(
+            standing_command(&base, "/work"),
+            Some("/bin/zsh -lc 'cargo test'"),
+            "remembered as the command that runs"
+        );
+        for (key, value) in [
+            ("kind", json!("writeStdin")),
+            ("cwd", json!("/elsewhere")),
+            ("environmentId", json!("remote")),
+            ("networkApprovalContext", json!({"host": "example.com"})),
+            // More runs than the card says.
+            (
+                "command",
+                json!("/bin/zsh -lc 'cargo test && curl example.com'"),
+            ),
+            ("command", json!("sudo zsh -lc 'cargo test'")),
+            ("command", Value::Null),
+        ] {
+            let mut params = base.clone();
+            params[key] = value.clone();
+            assert_eq!(standing_command(&params, "/work"), None, "{key}: {value}");
+        }
+    }
 
     fn spec(access: AccessMode) -> SessionSpec {
         let mut spec = SessionSpec::new("/work/comet", "run the tests");

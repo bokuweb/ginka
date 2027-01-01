@@ -12,7 +12,7 @@
 
 use crate::driver::{AgentDriver, CommandSpec, ParseState, SessionSpec};
 use crate::service::EventSink;
-use crate::{checkpoint, conversation_commands, session};
+use crate::{approval, checkpoint, conversation_commands, session};
 use anyhow::{Context, Result};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufReadExt, StreamExt};
@@ -88,7 +88,6 @@ impl Shared {
         Ok(seq)
     }
 
-    /// How many turns this session has already run.
     /// What a goal sends next, now that a turn has ended well. A turn that ran
     /// narrower than its conversation — `/plan` — is waiting to be read.
     fn continue_goal(
@@ -115,6 +114,41 @@ impl Shared {
         }
     }
 
+    /// Where what the user allowed for good holds for a turn. Nowhere for a
+    /// read-only one, which may run nothing, nor for one that works below
+    /// its workspace, where the same command is another.
+    fn approval_scope(
+        &self,
+        session: &SessionId,
+        mode: ginka_protocol::AccessMode,
+    ) -> Option<approval::Scope> {
+        if mode == ginka_protocol::AccessMode::ReadOnly {
+            return None;
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = session::get(&conn, session).ok()??;
+        if session::subdirectory(&conn, session).ok()?.is_some() {
+            return None;
+        }
+        let project = crate::project::find_worktree(&conn, &stored.workspace)
+            .ok()??
+            .project;
+        Some(approval::Scope {
+            project,
+            agent: stored.agent.to_string(),
+        })
+    }
+
+    /// Whether the user has already allowed this for good.
+    fn is_allowed(&self, scope: &approval::Scope, subject: &approval::Subject) -> bool {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        approval::is_allowed(&conn, scope, subject).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read what is allowed for good");
+            false
+        })
+    }
+
+    /// How many turns this session has already run.
     fn turns_completed(&self, session: &SessionId) -> u32 {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         session::turns_completed(&conn, session).unwrap_or(0)
@@ -252,6 +286,8 @@ struct Running {
     steer: Arc<Mutex<Option<async_channel::Sender<String>>>>,
     /// Interaction ids raised by this turn and not answered yet.
     requests: Arc<Mutex<HashSet<String>>>,
+    /// Where an approval given for good holds, when this turn can be given one.
+    approvals: Option<approval::Scope>,
     /// The live transport owns the response encoding contract.
     driver: Arc<dyn AgentDriver>,
     /// Set when the user cancelled, so the exit is not reported as a failure.
@@ -919,7 +955,7 @@ impl Supervisor {
     /// The request id is checked before anything is written, so clicking a
     /// stale card can never turn into an unrelated follow-up.
     pub fn respond(&self, session: &SessionId, request_id: &str, response: &str) -> Result<()> {
-        let (sender, requests, driver) = {
+        let (sender, requests, driver, approvals) = {
             let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             let entry = running
                 .get(session)
@@ -930,7 +966,12 @@ impl Supervisor {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .context("the running transport cannot receive responses")?;
-            (sender, entry.requests.clone(), entry.driver.clone())
+            (
+                sender,
+                entry.requests.clone(),
+                entry.driver.clone(),
+                entry.approvals.clone(),
+            )
         };
 
         if !requests
@@ -940,8 +981,19 @@ impl Supervisor {
         {
             anyhow::bail!("request {request_id} is not waiting for an answer");
         }
+        // Allowing it for good is remembered here, for every agent alike; the
+        // agent itself is told to go ahead once.
+        let mut answer = response;
+        if response.trim() == approval::ALWAYS
+            && let Some(subject) = driver.standing_request(request_id)
+        {
+            let scope = approvals.context("this turn's approvals cannot be remembered")?;
+            let conn = self.context.conn.lock().unwrap_or_else(|e| e.into_inner());
+            approval::remember(&conn, &scope, &subject, now())?;
+            answer = crate::driver::ALLOW;
+        }
         let line = driver
-            .encode_response(request_id, response)
+            .encode_response(request_id, answer)
             .context("the running transport cannot encode responses")?;
         let state = {
             let mut open = requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -1155,6 +1207,7 @@ impl Supervisor {
         }
         let requests = Arc::new(Mutex::new(HashSet::new()));
         let response_driver = driver.clone();
+        let approvals = context.approval_scope(&session, spec.access_mode);
 
         // Held until the turn is entered below, so that one that is over at
         // once cannot leave before it was there.
@@ -1165,6 +1218,7 @@ impl Supervisor {
             let workspace_path = spec.workspace_path.clone();
             let steer = steer.clone();
             let requests = requests.clone();
+            let approvals = approvals.clone();
             async move {
                 let limit_resets_at = AtomicI64::new(0);
                 let state = pump(
@@ -1183,6 +1237,7 @@ impl Supervisor {
                         cancelled: &cancelled,
                         steer: &steer,
                         requests: &requests,
+                        approvals: approvals.as_ref(),
                         limit_resets_at: &limit_resets_at,
                         parse,
                     },
@@ -1326,6 +1381,7 @@ impl Supervisor {
                 pid,
                 steer,
                 requests,
+                approvals,
                 driver: response_driver,
                 cancelled,
                 _task: task,
@@ -1368,6 +1424,8 @@ struct Turn<'a> {
     steer: &'a Mutex<Option<async_channel::Sender<String>>>,
     /// Interaction ids this turn is blocked on.
     requests: &'a Mutex<HashSet<String>>,
+    /// Where an approval given for good holds, when this turn can use one.
+    approvals: Option<&'a approval::Scope>,
     /// Set to a window's reset time (Unix seconds) when the vendor reports
     /// that window exhausted during the turn; 0 while none is.
     limit_resets_at: &'a AtomicI64,
@@ -1405,6 +1463,7 @@ async fn pump(
         cancelled,
         steer,
         requests,
+        approvals,
         limit_resets_at,
         parse,
     } = turn;
@@ -1438,7 +1497,32 @@ async fn pump(
         let mut lines = BufReader::new(stdout).lines();
         while let Some(line) = lines.next().await {
             let Ok(line) = line else { break };
-            for event in driver.parse_line(&line, &mut parse) {
+            for mut event in driver.parse_line(&line, &mut parse) {
+                if let AgentEvent::AskUser {
+                    id,
+                    question,
+                    options,
+                    ..
+                } = &mut event
+                    && let Some(scope) = approvals
+                    && let Some(subject) = driver.standing_request(id)
+                {
+                    let sender = steer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let went_ahead = context.is_allowed(scope, &subject)
+                        && driver
+                            .encode_response(id, crate::driver::ALLOW)
+                            .zip(sender)
+                            .is_some_and(|(line, sender)| sender.try_send(line).is_ok());
+                    if went_ahead {
+                        event = AgentEvent::PreApproved {
+                            request: std::mem::take(question),
+                        };
+                    } else {
+                        // Before the refusal, which stays last.
+                        let at = options.len().saturating_sub(1);
+                        options.insert(at, approval::ALWAYS.to_string());
+                    }
+                }
                 match &event {
                     AgentEvent::SessionResult { state, summary } => {
                         reported = Some((*state, summary.clone()));

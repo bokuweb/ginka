@@ -3846,7 +3846,10 @@ fn claude_asks_before_a_command_and_the_readers_choice_goes_back_on_its_input() 
         })
         .expect("the ask is recorded as a card");
     assert!(question.contains("cargo test"), "{question}");
-    assert_eq!(options, vec!["Allow", "Deny"]);
+    assert_eq!(
+        options,
+        vec!["Allow", "Always allow in this project", "Deny"]
+    );
 
     fixture.ask(Request::RespondToAgent {
         session: session.clone(),
@@ -3857,6 +3860,91 @@ fn claude_asks_before_a_command_and_the_readers_choice_goes_back_on_its_input() 
     let said = spoken(&transcript);
     assert!(said.contains(r#""request_id":"req-1""#), "{said}");
     assert!(said.contains(r#""command":"cargo test""#), "{said}");
+}
+
+/// The id and choices of the last card an agent raised, if it raised one.
+fn last_card(transcript: &[TranscriptPayload]) -> Option<(String, Vec<String>)> {
+    transcript.iter().rev().find_map(|entry| match entry {
+        TranscriptPayload::Agent {
+            event: AgentEvent::AskUser { id, options, .. },
+        } => Some((id.clone(), options.clone())),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_command_allowed_for_good_is_not_asked_about_again_until_it_is_taken_back() {
+    let mut fixture = Fixture::new();
+    let script = |command: &str| {
+        [
+            r#"{"type":"system","subtype":"init","session_id":"vendor-ask"}"#.to_string(),
+            format!(
+                r#"{{"type":"control_request","request_id":"req-1","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"{command}"}}}}}}"#
+            ),
+            "#read".to_string(),
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{stdin_json}}]}}"#
+                .to_string(),
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"vendor-ask"}"#
+                .to_string(),
+        ]
+        .join("\n")
+    };
+    let allow = r#""behavior":"allow""#;
+    let first = fixture.start_with("claude", &script("cargo test"), "run the tests");
+    fixture.wait_for_state(&first, SessionState::AwaitingInput);
+    let (id, _) = last_card(&fixture.transcript(&first)).unwrap();
+    fixture.ask(Request::RespondToAgent {
+        session: first.clone(),
+        request_id: id,
+        response: "Always allow in this project".into(),
+    });
+    fixture.wait_for_said(&first, allow);
+
+    // Another conversation in the project goes ahead, and says why.
+    let second = fixture.start_with("claude", &script("cargo test"), "and again");
+    let transcript = fixture.wait_for_said(&second, allow);
+    assert_eq!(last_card(&transcript), None);
+    assert!(transcript.iter().any(|entry| matches!(
+        entry,
+        TranscriptPayload::Agent { event: AgentEvent::PreApproved { request } }
+            if request.contains("cargo test")
+    )));
+
+    // A command that only starts the same way is asked about.
+    let longer = fixture.start_with("claude", &script("cargo test && ls"), "more");
+    fixture.wait_for_state(&longer, SessionState::AwaitingInput);
+    fixture.ask(Request::CancelSession { session: longer });
+
+    // A turn that may only read does not use it, nor offer it.
+    std::fs::write(&fixture.script, script("cargo test")).unwrap();
+    fixture.ask(Request::SendMessage {
+        session: second.clone(),
+        text: "/plan the next step".into(),
+    });
+    fixture.wait_for_state(&second, SessionState::AwaitingInput);
+    let (id, options) = last_card(&fixture.transcript(&second)).unwrap();
+    assert_eq!(options, vec!["Allow", "Deny"]);
+    let refused = fixture.service.handle(Request::RespondToAgent {
+        session: second.clone(),
+        request_id: id,
+        response: "Always allow in this project".into(),
+    });
+    assert!(refused.is_err(), "{refused:?}");
+    fixture.ask(Request::CancelSession { session: second });
+
+    // Taken back, it is asked about again.
+    let approvals = match fixture.ask(Request::ListApprovals { project: None }) {
+        Response::Approvals { approvals } => approvals,
+        other => panic!("expected approvals, got {other:?}"),
+    };
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].subject, "cargo test");
+    fixture.ask(Request::ForgetApproval {
+        id: approvals[0].id,
+    });
+    let last = fixture.start_with("claude", &script("cargo test"), "once more");
+    fixture.wait_for_state(&last, SessionState::AwaitingInput);
+    fixture.ask(Request::CancelSession { session: last });
 }
 
 #[test]
@@ -3882,7 +3970,15 @@ fn codex_asks_before_a_command_over_its_app_server_and_carries_on_in_the_thread(
         })
         .expect("the approval is recorded as a card");
     assert!(question.contains("cargo test"), "{question}");
-    assert_eq!(options, vec!["Allow", "Allow for this session", "Deny"]);
+    assert_eq!(
+        options,
+        vec![
+            "Allow",
+            "Allow for this session",
+            "Always allow in this project",
+            "Deny"
+        ]
+    );
 
     fixture.ask(Request::RespondToAgent {
         session: session.clone(),
