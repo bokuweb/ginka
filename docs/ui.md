@@ -713,13 +713,13 @@ Shortcuts can be changed in `keymap.json` in the state directory: each entry bin
 
 ## 8. The logo
 
-The **silver flower** (銀花): six prompt chevrons (`❯`) pointing in at an open centre, 60° apart, on round caps and joins. Many agents side by side, and the one in the accent is the one in hand. Sources are in `assets/brand/`:
+The **silver flower** (銀花): six prompt chevrons (`❯`) pointing in at an open centre, 60° apart, on round caps and joins. Many agents side by side, turned to one piece of work. Sources are in `assets/brand/`:
 
 | File | Use |
 | --- | --- |
 | `ginka-mark.svg` | the mark alone on the 24-grid in `currentColor`, for anything one-coloured |
-| `ginka-icon.svg` | the app icon: an 824 px rounded tile (`#231D31`) centred on macOS's 1024 px grid, the mark at 60 % of the tile |
+| `ginka-icon.svg` | the app icon: an 824 px rounded tile (`#17171A`) centred on macOS's 1024 px grid, the mark at 60 % of the tile |
 
-On dark the mark is `#EDEAF4` with `#AC94F1`, on light `#1B1624` with `#6B3FD4`: the logo's own colours, which do not follow the theme's neutral text and blue accent (§2). Only the upper-right chevron ever takes the accent, and the mark is never rotated. In one colour all six match.
+The mark is always one colour, all six chevrons alike: the theme's `text.primary`, `#F2F2F4` on dark and `#141416` on light. It never takes the accent, because colour here is information (§1) and a logo has none to give, and it is never rotated.
 
 `packaging/macos/AppIcon.icns` and `packaging/linux/ginka.png` (256 px) are rendered from `ginka-icon.svg`; render both again when it changes.
