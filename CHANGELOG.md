@@ -25,6 +25,10 @@ Notable changes, newest first.
 - Muted text, and the light theme's status colours, now meet WCAG AA on
   every surface; a test holds them there.
 
+### Packaging
+- Ginka has a logo and an app icon: six prompt chevrons set as a silver
+  flower. The macOS bundle and the Linux desktop entry both carry it.
+
 ## 0.2.0 — 2026-10-05
 
 ### Agents and sessions

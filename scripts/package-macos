@@ -90,6 +90,7 @@ built=$("$bundler" --binaries "$inputs" --out "$work/bundle" --executable ginka-
     --helper ginka-helper --identifier "$bundle_id" --version "$version")
 mv "$built" "$app"
 mkdir -p "$app/Contents/Resources"
+cp "$root/packaging/macos/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 cp "$bin_dir/ginka-cli" "$app/Contents/MacOS/ginka"
 cp "$bin_dir/ginka-daemon" "$app/Contents/MacOS/ginka-daemon"
 chmod 0755 "$app/Contents/MacOS/"*
