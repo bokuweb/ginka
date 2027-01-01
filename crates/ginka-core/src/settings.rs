@@ -410,8 +410,8 @@ pub struct AgentSettings {
 
 /// One login of one provider, beyond the provider's own.
 ///
-/// The directory it names is `~/.ginka/accounts/<id>/`, derived from the id
-/// rather than stored, so the record cannot point somewhere it does not own.
+/// Its directory is `~/.ginka/accounts/<id>/`, derived from the id, unless the
+/// user named one that already holds a login ([`Self::home`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountSettings {
@@ -425,6 +425,15 @@ pub struct AccountSettings {
     /// attached to one login rather than to every session of a provider.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// A directory the user already keeps this login in, instead of Ginka's
+    /// own for the id. Never deleted with the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<std::path::PathBuf>,
+    /// Whether the login reads and writes the provider's default
+    /// conversations (`docs/accounts.md` §4.1). Absent means it does not,
+    /// which is what an account made before this existed is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 impl Default for DaemonSettings {
@@ -726,13 +735,12 @@ mod tests {
             Some("https://gateway")
         );
         assert!(settings.accounts["codex-personal"].env.is_empty());
-        // A record cannot say where its directory is: that is derived.
-        assert!(
-            serde_json::from_str::<DaemonSettings>(
-                r#"{"accounts":{"x":{"provider":"claude","label":"X","home":"/elsewhere"}}}"#
-            )
-            .is_err()
-        );
+        // Absent is how accounts were before they could share, and a file
+        // that never said so is written back without saying it.
+        assert!(!work.shared);
+        assert_eq!(work.home, None);
+        let written = serde_json::to_string(work).unwrap();
+        assert!(!written.contains("shared") && !written.contains("home"));
     }
 
     #[test]

@@ -64,6 +64,54 @@ pub fn update_provider_options(
     )? > 0)
 }
 
+/// Point a session at another login or agent, for its later turns.
+///
+/// Options a person chose for the old model are replaced with the ones given.
+/// The vendor's thread is the caller's to keep or drop
+/// ([`drop_vendor_thread`]).
+pub fn switch(conn: &Connection, session: &Session) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE sessions SET provider = ?2, account_id = ?3, model = ?4,
+             reasoning_effort = ?5, service_tier = ?6, updated_at = ?7
+         WHERE id = ?1",
+        rusqlite::params![
+            session.id.0,
+            session.agent,
+            session.account.0,
+            session.model,
+            session.reasoning_effort,
+            session.service_tier,
+            session.updated_at,
+        ],
+    )? > 0)
+}
+
+/// Let go of the vendor's thread, so the next turn starts one of its own.
+pub fn drop_vendor_thread(conn: &Connection, id: &SessionId) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET vendor_session_id = NULL, fork_thread = 0 WHERE id = ?1",
+        [&id.0],
+    )?;
+    Ok(())
+}
+
+/// Have the next turn start from nothing: no thread, and no digest of what an
+/// earlier agent was told.
+pub fn clear_context(conn: &Connection, id: &SessionId) -> Result<()> {
+    drop_vendor_thread(conn, id)?;
+    conn.execute("UPDATE sessions SET handoff = NULL WHERE id = ?1", [&id.0])?;
+    Ok(())
+}
+
+/// When the last entry of a transcript was written, if it has one.
+pub fn last_entry_at(conn: &Connection, id: &SessionId) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT max(at) FROM session_events WHERE session_id = ?1",
+        [&id.0],
+        |row| row.get(0),
+    )?)
+}
+
 /// The session still answering a thread, if any.
 ///
 /// Only an *active* origin counts: a thread told to start fresh keeps its

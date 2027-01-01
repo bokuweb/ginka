@@ -176,8 +176,9 @@ pub enum Request {
     Accounts,
     /// Add a login: a directory for the provider's CLI to sign into.
     ///
-    /// The directory is created empty; the vendor fills it through
-    /// [`Request::LoginAccount`]. Ginka never holds the credential.
+    /// The vendor signs in through [`Request::LoginAccount`]. Ginka never
+    /// holds the credential. Unless `isolated`, the login shares the
+    /// provider's conversations, so any thread can be continued on it.
     AddAccount {
         /// A slug, immutable once created, unique across providers.
         id: AccountId,
@@ -185,6 +186,21 @@ pub enum Request {
         provider: ProviderKind,
         /// What the chip says.
         label: String,
+        /// A directory that already holds a login, such as the one a shell
+        /// alias points the CLI at. Ginka's own directory for the id when
+        /// absent. A daemon-host path, absolute.
+        #[serde(default)]
+        home: Option<PathBuf>,
+        /// Keep this login's conversations to itself.
+        #[serde(default)]
+        isolated: bool,
+    },
+    /// Make an isolated login share the provider's conversations. What it
+    /// has so far is moved into the shared store, where it still sees it;
+    /// refused, with nothing moved, if the two disagree about a file.
+    ShareAccount {
+        /// The account to share.
+        id: AccountId,
     },
     /// Forget a login. The directory holds the vendor's sign-in, which is the
     /// thing a person least wants deleted by accident, so it stays unless
@@ -432,6 +448,27 @@ pub enum Request {
         #[serde(default)]
         account: Option<AccountId>,
     },
+    /// Carry a conversation on, in place, on another login or agent.
+    ///
+    /// Between logins that share conversations the vendor's own thread is
+    /// continued, with everything the agent remembers of it. Otherwise the
+    /// next turn starts a thread of its own and is handed a digest of the
+    /// transcript. Refused while the agent is working. A queue that a usage
+    /// limit was holding is let go. Answers with the session as it now is.
+    SwitchSession {
+        /// The conversation to carry on.
+        session: SessionId,
+        /// Login to continue on. The provider's active one when only the
+        /// agent is named.
+        #[serde(default)]
+        account: Option<AccountId>,
+        /// Driver id to continue on. The login's own provider when absent.
+        #[serde(default)]
+        agent: Option<String>,
+        /// Model for later turns; kept when absent and the agent is the same.
+        #[serde(default)]
+        model: Option<String>,
+    },
     /// Edit a prompt already sent and run the conversation again from it —
     /// MonoCode's edit-and-resend.
     ///
@@ -460,9 +497,9 @@ pub enum Request {
     },
     /// Bring one of those conversations in: a new session in `workspace`
     /// holding the vendor's id, so its next turn resumes that same thread,
-    /// with the conversation's recent turns as its transcript. On the
-    /// provider's system login, which is where the CLI keeps it. Answers
-    /// with the new session.
+    /// with the conversation's recent turns as its transcript, on the login
+    /// [`crate::model::CliSession::account`] names. Answers with the new
+    /// session.
     AdoptCliSession {
         /// The workspace the new session runs in.
         workspace: WorkspaceId,
@@ -470,6 +507,45 @@ pub enum Request {
         agent: String,
         /// The vendor's session id, from [`Response::CliSessions`].
         vendor_session_id: String,
+    },
+    /// Every directory on this host the agents' CLIs have been run in, newest
+    /// first, with how many conversations are there to bring in. Answers with
+    /// [`Response::CliDirectories`].
+    CliDirectories,
+    /// Bring in the conversations the CLIs keep for a project, each into the
+    /// workspace it was started in, leaving out the ones already held.
+    /// Answers with [`Response::CliImported`].
+    ImportCliSessions {
+        /// The project whose workspaces' directories are looked in.
+        project: ProjectName,
+        /// Only conversations written to in the last this many days; 30 when
+        /// absent, and everything when 0.
+        #[serde(default)]
+        days: Option<u32>,
+    },
+    /// Read what the vendor's own CLI has added to a session's thread since
+    /// Ginka last wrote to it, into the transcript. Sending a message does
+    /// this first by itself. Answers with [`Response::CliSynced`].
+    SyncCliSession {
+        /// The session whose thread may have been continued elsewhere.
+        session: SessionId,
+    },
+    /// How to carry a session on in the vendor's own CLI. Answers with
+    /// [`Response::ResumeCommand`].
+    ResumeCommand {
+        /// The session to resume there.
+        session: SessionId,
+    },
+    /// Carry a session on in the vendor's own CLI, in a terminal in its
+    /// workspace's dock. Refused while the agent is working. Answers with
+    /// [`Response::Terminal`].
+    OpenSessionInCli {
+        /// The session to resume there.
+        session: SessionId,
+        /// Terminal height in character cells.
+        rows: u16,
+        /// Terminal width in character cells.
+        cols: u16,
     },
     /// Find transcript entries containing `query`.
     SearchSessions {
@@ -1641,6 +1717,28 @@ pub enum Response {
         /// Newest first, without the ones Ginka's sessions already hold.
         sessions: Vec<crate::model::CliSession>,
     },
+    /// Answers [`Request::CliDirectories`].
+    CliDirectories {
+        /// Newest first.
+        directories: Vec<crate::model::CliDirectory>,
+    },
+    /// What [`Request::ImportCliSessions`] did.
+    CliImported {
+        /// The sessions made, newest conversation first.
+        sessions: Vec<Session>,
+        /// Conversations that could not be read.
+        failed: u32,
+    },
+    /// What [`Request::SyncCliSession`] found.
+    CliSynced {
+        /// Transcript entries added; 0 when nothing happened elsewhere.
+        added: u32,
+    },
+    /// Answers [`Request::ResumeCommand`].
+    ResumeCommand {
+        /// What to run, where, and with which directories.
+        command: crate::model::ResumeCommand,
+    },
     /// What [`Request::Sync`] did.
     Synced {
         /// Commits came in from the remote.
@@ -1818,6 +1916,22 @@ mod tests {
     }
 
     #[test]
+    fn an_account_added_by_an_older_client_shares_and_lives_in_ginkas_directory() {
+        let request: Request = serde_json::from_str(
+            r#"{"method":"add_account","id":"claude-work","provider":"claude","label":"Work"}"#,
+        )
+        .expect("an account with neither option");
+        assert!(matches!(
+            request,
+            Request::AddAccount {
+                home: None,
+                isolated: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn a_misspelled_field_is_refused_rather_than_dropped() {
         // Without `deny_unknown_fields` a typo'd `branch` would start a
         // workspace on an empty branch name instead of failing.
@@ -1881,6 +1995,20 @@ mod tests {
             },
             Request::CliSessions {
                 workspace: WorkspaceId("comet/harbor".into()),
+            },
+            Request::SwitchSession {
+                session: SessionId("s-1".into()),
+                account: Some(AccountId("claude-work".into())),
+                agent: None,
+                model: None,
+            },
+            Request::CliDirectories,
+            Request::ImportCliSessions {
+                project: ProjectName("comet".into()),
+                days: Some(0),
+            },
+            Request::SyncCliSession {
+                session: SessionId("s-1".into()),
             },
             Request::AdoptCliSession {
                 workspace: WorkspaceId("comet/harbor".into()),

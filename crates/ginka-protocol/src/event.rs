@@ -342,6 +342,13 @@ pub enum DaemonEvent {
         /// The new session's full record.
         session: Box<Session>,
     },
+    /// The vendor's own CLI, opened on a session with
+    /// `Request::OpenSessionInCli`, was closed. What was said in it is read
+    /// with `Request::SyncCliSession`.
+    CliSessionClosed {
+        /// The session it was carrying on.
+        session: SessionId,
+    },
     /// A conversation's provider options changed for its later turns.
     SessionOptionsChanged {
         /// The session's record with its new options.

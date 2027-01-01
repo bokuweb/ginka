@@ -69,6 +69,10 @@ impl ClaudeStream {
             "user" => self.user(&message),
             "result" => Ok(self.result(&message)),
             "stream_event" => Ok(self.stream_event(&message)),
+            "rate_limit_event" => Ok(super::limits::event(&message)
+                .map(|usage| AgentEvent::PlanUsage { usage })
+                .into_iter()
+                .collect()),
             other => Ok(vec![AgentEvent::Unsupported {
                 shape: other.to_string(),
             }]),
@@ -422,8 +426,8 @@ impl ClaudeStream {
 
 /// What a refused turn says about the account's windows.
 ///
-/// Claude Code 1.0.124 reports no percentage headless. What reaches a client
-/// is the refusal's text: `Claude AI usage limit reached|<unix seconds>` in
+/// Where a window stands is said before this ([`super::limits`]); this is for
+/// a CLI too old to say so. What reaches a client then is the refusal's text: `Claude AI usage limit reached|<unix seconds>` in
 /// the older wording, or a sentence naming the window — `5-hour limit
 /// reached`, `Weekly limit reached`, `Opus weekly limit reached` — with a
 /// reset time in prose the newer one. Either way the window is at the wall,

@@ -25,7 +25,7 @@ use ginka_protocol::model::{
 use ginka_protocol::provider::ProviderKind;
 use ginka_protocol::rpc::{Attempt, Request, Response};
 use ginka_protocol::{AccountId, CheckpointId, ProjectName, SessionId, TerminalId, WorkspaceId};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The command line as parsed: global flags and the one request to make.
 #[derive(Parser)]
@@ -74,6 +74,21 @@ enum Command {
     /// Start and steer agent sessions.
     #[command(subcommand)]
     Session(SessionCommand),
+    /// Bring in the conversations the agents' own CLIs keep on this machine.
+    ///
+    /// Without a directory, lists every one they have been run in. With one,
+    /// imports what is there — registering it as a project first when it is
+    /// not one — so each conversation can be carried on from Ginka.
+    Import {
+        /// The directory the CLIs were run in.
+        path: Option<PathBuf>,
+        /// Import every directory listed.
+        #[arg(long, conflicts_with = "path")]
+        all: bool,
+        /// Only conversations of the last this many days; 0 is all of them.
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+    },
     /// Store a file the daemon keeps, and print the reference a message
     /// refers to it by.
     ///
@@ -613,7 +628,9 @@ enum AccountCommand {
     /// Add a login for a provider.
     ///
     /// Makes a private directory for the provider's CLI to sign into; nothing
-    /// is signed in until `account login`.
+    /// is signed in until `account login`. The login shares conversations
+    /// with the provider's default one, so any of them can be carried on
+    /// from either.
     Add {
         /// A slug, unique across providers: `claude-work`, `codex-personal`.
         id: String,
@@ -623,6 +640,19 @@ enum AccountCommand {
         /// What the account is called in the window. The id otherwise.
         #[arg(long)]
         label: Option<String>,
+        /// A directory that already holds a login, such as the one an alias
+        /// points the CLI at: `~/.claude_personal`.
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Keep this login's conversations to itself.
+        #[arg(long)]
+        isolated: bool,
+    },
+    /// Let an isolated login share the provider's conversations, moving the
+    /// ones it has over to them.
+    Share {
+        /// The login's id, as shown by `account list`.
+        id: String,
     },
     /// Forget a login. Its directory — the vendor's sign-in — is kept unless
     /// asked otherwise.
@@ -1209,6 +1239,40 @@ enum SessionCommand {
         #[arg(long)]
         account: Option<String>,
     },
+    /// Carry a conversation on, in place, on another login or agent.
+    ///
+    /// Between logins that share conversations the agent keeps its own
+    /// thread. Otherwise it is handed a digest of the transcript with its
+    /// next prompt.
+    Switch {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// The login to go on with, by id.
+        #[arg(long)]
+        account: Option<String>,
+        /// The agent to go on with: claude, codex.
+        #[arg(long)]
+        agent: Option<String>,
+        /// The model for later turns.
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Carry a session on in the agent's own CLI.
+    ///
+    /// Prints the command; `--run` runs it here. What is said there comes
+    /// back to Ginka with the session's next message, or with `session sync`.
+    Resume {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// Run the command in this terminal instead of printing it.
+        #[arg(long)]
+        run: bool,
+    },
+    /// Read what the agent's own CLI has added to a session's thread.
+    Sync {
+        /// The session id, as shown by `session list`.
+        session: String,
+    },
     /// List conversations an agent's own CLI started in a workspace's
     /// directory, which Ginka can adopt.
     Cli {
@@ -1348,6 +1412,19 @@ fn main() -> Result<()> {
         Command::Mcp => mcp(&paths),
         Command::Daemon(command) => daemon(&paths, command, cli.json),
         Command::Account(AccountCommand::Login { id }) => account_login(&paths, &id),
+        Command::Session(SessionCommand::Resume { session, run: true }) => {
+            resume_here(&paths, &session)
+        }
+        Command::Import {
+            path: None,
+            all: true,
+            days,
+        } => import_all(&paths, days, cli.json),
+        Command::Import {
+            path: Some(path),
+            days,
+            ..
+        } => import(&paths, &path, days, cli.json),
         Command::Commit {
             workspace,
             generate: true,
@@ -1746,6 +1823,8 @@ fn request_for(command: Command) -> Result<Request> {
             id,
             provider,
             label,
+            home,
+            isolated,
         }) => Request::AddAccount {
             provider: ProviderKind::parse(&provider).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1759,6 +1838,35 @@ fn request_for(command: Command) -> Result<Request> {
             })?,
             label: label.unwrap_or_else(|| id.clone()),
             id: AccountId(id),
+            // The daemon has no idea what this shell's directory is.
+            home: home
+                .map(|home| {
+                    std::path::absolute(&home)
+                        .with_context(|| format!("reading {}", home.display()))
+                })
+                .transpose()?,
+            isolated,
+        },
+        Command::Account(AccountCommand::Share { id }) => {
+            Request::ShareAccount { id: AccountId(id) }
+        }
+        Command::Import { .. } => Request::CliDirectories,
+        Command::Session(SessionCommand::Switch {
+            session,
+            account,
+            agent,
+            model,
+        }) => Request::SwitchSession {
+            session: SessionId(session),
+            account: account.map(AccountId),
+            agent,
+            model,
+        },
+        Command::Session(SessionCommand::Resume { session, .. }) => Request::ResumeCommand {
+            session: SessionId(session),
+        },
+        Command::Session(SessionCommand::Sync { session }) => Request::SyncCliSession {
+            session: SessionId(session),
         },
         Command::Account(AccountCommand::Remove { id, delete_home }) => Request::RemoveAccount {
             id: AccountId(id),
@@ -3001,6 +3109,12 @@ fn print(response: Response, patch: bool) {
         Response::Sessions { sessions } => print_sessions(&sessions),
         Response::SessionMatches { matches } => print_matches(&matches),
         Response::CliSessions { sessions } => print_cli_sessions(&sessions),
+        Response::CliDirectories { directories } => print_cli_directories(&directories),
+        Response::CliImported { sessions, failed } => print_imported(sessions.len(), failed),
+        Response::CliSynced { added } => {
+            println!("{}", rust_i18n::t!("cli.session.synced", count = added))
+        }
+        Response::ResumeCommand { command } => println!("{}", command.shell_line()),
         Response::Session { session } => print_sessions(std::slice::from_ref(&session)),
         Response::SessionOptionsApplied { session, outcome } => {
             print_sessions(std::slice::from_ref(&session));
@@ -3441,6 +3555,179 @@ fn print_cli_sessions(sessions: &[ginka_protocol::model::CliSession]) {
             session.agent, session.vendor_session_id, session.prompts, session.title
         );
     }
+}
+
+/// Where the CLIs have been run, one per line: what `import` takes.
+fn print_cli_directories(directories: &[ginka_protocol::model::CliDirectory]) {
+    if directories.is_empty() {
+        println!("{}", rust_i18n::t!("cli.import.empty"));
+        return;
+    }
+    for directory in directories {
+        println!(
+            "{:>4}  {:<5} {:<14} {:<16} {}",
+            directory.sessions,
+            age_label(now() - directory.updated_at),
+            directory.agents.join(","),
+            directory
+                .project
+                .as_ref()
+                .map_or("-", |project| project.0.as_str()),
+            directory.path.display()
+        );
+    }
+}
+
+/// What an import brought in, in one line.
+fn print_imported(count: usize, failed: u32) {
+    println!("{}", rust_i18n::t!("cli.import.done", count = count));
+    if failed > 0 {
+        println!("{}", rust_i18n::t!("cli.import.failed", count = failed));
+    }
+}
+
+/// Import what the CLIs keep for one directory, registering it first when it
+/// is not part of a project.
+fn import(paths: &Paths, path: &Path, days: u32, json: bool) -> Result<()> {
+    let path = std::fs::canonicalize(path)
+        .with_context(|| format!("no directory at {}", path.display()))?;
+    smol::block_on(async {
+        let client = connect(paths).await?;
+        let (count, failed) = import_directory(&client, &path, days).await?;
+        report_import(count, failed, json);
+        Ok(())
+    })
+}
+
+/// Import every directory the CLIs have been run in.
+fn import_all(paths: &Paths, days: u32, json: bool) -> Result<()> {
+    smol::block_on(async {
+        let client = connect(paths).await?;
+        let directories = match client.request(Request::CliDirectories).await {
+            Ok(Response::CliDirectories { directories }) => directories,
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        };
+        let since = match days {
+            0 => i64::MIN,
+            days => now() - i64::from(days) * 24 * 60 * 60,
+        };
+        let (mut count, mut failed) = (0, 0);
+        for directory in directories
+            .iter()
+            .filter(|directory| directory.updated_at >= since)
+        {
+            // One directory that cannot be a project does not stop the rest.
+            match import_directory(&client, &directory.path, days).await {
+                Ok((more, unread)) => {
+                    count += more;
+                    failed += unread;
+                }
+                Err(error) => eprintln!("{}: {error:#}", directory.path.display()),
+            }
+        }
+        report_import(count, failed, json);
+        Ok(())
+    })
+}
+
+fn report_import(count: usize, failed: u32, json: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"imported": count, "failed": failed})
+        );
+    } else {
+        print_imported(count, failed);
+    }
+}
+
+async fn import_directory(client: &Client, path: &Path, days: u32) -> Result<(usize, u32)> {
+    let ask = async |request| {
+        client
+            .request(request)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    };
+    let held = match ask(Request::ListWorkspaces { project: None }).await? {
+        Response::Workspaces { workspaces } => workspaces
+            .into_iter()
+            .find(|workspace| workspace.worktree.path == path)
+            .map(|workspace| workspace.worktree.project),
+        other => anyhow::bail!("unexpected answer {other:?}"),
+    };
+    // The CLIs file a conversation by the directory it was started in, and
+    // resume it only there; Ginka's workspaces are whole repositories.
+    if held.is_none()
+        && ginka_core::git::is_repository(path)
+        && let Ok(root) = ginka_core::git::top_level(path)
+        && root != path
+    {
+        anyhow::bail!(
+            "{}",
+            rust_i18n::t!("cli.import.inside", root = root.display())
+        );
+    }
+    let project = match held {
+        Some(project) => project,
+        None => match ask(Request::AddProject {
+            path: path.to_path_buf(),
+            label: None,
+        })
+        .await?
+        {
+            Response::Project { project } => project.name,
+            other => anyhow::bail!("unexpected answer {other:?}"),
+        },
+    };
+    match ask(Request::ImportCliSessions {
+        project,
+        days: Some(days),
+    })
+    .await?
+    {
+        Response::CliImported { sessions, failed } => Ok((sessions.len(), failed)),
+        other => anyhow::bail!("unexpected answer {other:?}"),
+    }
+}
+
+/// Run the vendor's own CLI on a session's thread, in this terminal, and read
+/// back what was said once it exits.
+fn resume_here(paths: &Paths, session: &str) -> Result<()> {
+    let id = SessionId(session.to_string());
+    let command = smol::block_on(async {
+        let client = connect(paths).await?;
+        match client
+            .request(Request::ResumeCommand {
+                session: id.clone(),
+            })
+            .await
+        {
+            Ok(Response::ResumeCommand { command }) => Ok(command),
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    })?;
+    let status = std::process::Command::new(&command.program)
+        .args(&command.args)
+        .current_dir(&command.cwd)
+        .envs(command.env.iter().map(|(name, value)| (name, value)))
+        .status()
+        .with_context(|| format!("running {}", command.program))?;
+    let added = smol::block_on(async {
+        let client = connect(paths).await?;
+        match client
+            .request(Request::SyncCliSession { session: id })
+            .await
+        {
+            Ok(Response::CliSynced { added }) => Ok(added),
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    })?;
+    println!("{}", rust_i18n::t!("cli.session.synced", count = added));
+    anyhow::ensure!(status.success(), "{} exited with {status}", command.program);
+    Ok(())
 }
 
 /// What the work cost, by day and by agent.

@@ -24,6 +24,9 @@ pub enum Command<'a> {
     /// Carry the whole conversation on in a new one, sending what follows
     /// there; empty opens the branch and waits.
     Fork(&'a str),
+    /// Start the agent afresh in the same conversation, whose transcript stays
+    /// readable; what follows is the first thing it is told.
+    Clear(&'a str),
 }
 
 /// What a `/plan` turn is told in front of its prompt.
@@ -38,6 +41,7 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
         ("/btw", 2),
         ("/plan", 3),
         ("/fork", 4),
+        ("/clear", 5),
     ] {
         let Some(rest) = text.strip_prefix(prefix) else {
             continue;
@@ -52,7 +56,8 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
             1 => Command::Side(argument),
             2 => Command::Btw(argument),
             3 => Command::Plan(argument),
-            _ => Command::Fork(argument),
+            4 => Command::Fork(argument),
+            _ => Command::Clear(argument),
         });
     }
     None
@@ -114,6 +119,9 @@ mod tests {
         assert_eq!(parse("/fork"), Some(Command::Fork("")));
         assert_eq!(parse("/fork try it"), Some(Command::Fork("try it")));
         assert_eq!(parse("/forking"), None);
+        assert_eq!(parse("/clear"), Some(Command::Clear("")));
+        assert_eq!(parse("/clear next"), Some(Command::Clear("next")));
+        assert_eq!(parse("/clearly"), None);
     }
 
     #[test]

@@ -81,7 +81,8 @@ Every finished turn is a checkpoint: **Rewind** puts the worktree back to
 how it was, and a turn's footer offers **Fork** — on the same agent, as
 Claude Code's fork does, or onto another — and **Second opinion** from one.
 `/fork` in the composer forks the whole conversation, and `/fork <message>`
-sends the message to the new branch; the original hears none of it.
+sends the message to the new branch; the original hears none of it. `/clear`
+keeps the conversation but starts the agent afresh, with no memory of it.
 
 ## Several attempts at once
 
@@ -123,9 +124,27 @@ rather than reported by the vendor.
 
 ## Several logins
 
-A provider can have more than one login (`ginka account add`); each keeps
-its own directory, and the composer's account chip picks which one a new
-conversation uses. The usage chip shows the tightest rate-limit window.
+A provider can have more than one login (*Add a login…* in the agent picker,
+or `ginka account add`). The composer's account chip picks which one is used,
+by new conversations and by the one on screen: an idle conversation carries on
+where it was on the login you choose. Ginka never switches by itself. The
+usage chip shows the tightest rate-limit window.
+
+Logins of one provider share their conversations, including the ones you
+started in a terminal, while each keeps its own sign-in. Clear the checkbox
+when adding one (or pass `--isolated`) to keep its conversations apart. If you
+already have a second login in a directory of its own, such as
+`~/.claude_personal`, name it and it is used as it is.
+
+## With `claude` and `codex` in a terminal
+
+- *Import conversations from the CLIs* in the palette, or `ginka import`,
+  lists every folder they have been run in and brings the conversations in.
+- *Continue this conversation in the agent's own CLI* opens it in a terminal
+  tab; *Copy the command…* gives you the command for a terminal of your own.
+  What you say there is in Ginka's transcript when you come back.
+- While the conversation is open in Ginka's terminal tab, send from there:
+  the composer's messages are refused until it closes.
 
 ## Letting agents drive Ginka
 

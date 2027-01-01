@@ -38,6 +38,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName,
     InteractiveElementExt as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
@@ -639,6 +640,8 @@ pub struct Shell {
     everywhere: Option<Everywhere>,
     /// Choosing a CLI conversation to bring in, while its dialog is open.
     resume: Option<ResumeCli>,
+    /// The import dialog, while it is open.
+    import: Option<ImportCli>,
     /// Everything the app knows is behind this.
     link: Arc<crate::daemon::DaemonLink>,
     /// The selected session's transcript, folded from the daemon's events.
@@ -1761,6 +1764,16 @@ impl Shell {
                                 Ok(())
                             }
                         }
+                        // The reader has been talking to the agent in its own
+                        // CLI; what was said is pushed back entry by entry.
+                        DaemonEvent::CliSessionClosed { session } => {
+                            let link = link.clone();
+                            cx.background_spawn(
+                                async move { link.sync_cli_session(&session).await },
+                            )
+                            .detach();
+                            Ok(())
+                        }
                         // A card came or went: re-read them if they are
                         // the shown workspace's.
                         DaemonEvent::TicketsChanged { workspace } => {
@@ -1992,6 +2005,7 @@ impl Shell {
             pending_transcript_query: None,
             everywhere: None,
             resume: None,
+            import: None,
             start_fresh: false,
             checkpoints: Vec::new(),
             rewinding: None,
@@ -8050,6 +8064,9 @@ impl Shell {
             Command::ToggleAppearance => self.toggle_appearance(window, cx),
             Command::SearchEverywhere => self.on_search_everywhere(&SearchEverywhere, window, cx),
             Command::ResumeFromCli => self.open_resume(window, cx),
+            Command::ImportFromCli => self.open_import(window, cx),
+            Command::OpenInCli => self.open_in_cli(window, cx),
+            Command::CopyCliCommand => self.copy_cli_command(cx),
             Command::NewTerminal => {
                 self.bring_terminals_on_screen(cx);
                 self.open_terminal(window, cx);
@@ -11893,6 +11910,11 @@ impl Shell {
                         "fork" if command.scope == ginka_protocol::model::CommandScope::BuiltIn => {
                             rust_i18n::t!("composer.command.fork.description").to_string()
                         }
+                        "clear"
+                            if command.scope == ginka_protocol::model::CommandScope::BuiltIn =>
+                        {
+                            rust_i18n::t!("composer.command.clear.description").to_string()
+                        }
                         _ => command.description.clone(),
                     };
                     self.picker_row(
@@ -13553,6 +13575,12 @@ impl Shell {
                     (Some(who), Some(note)) => Some(format!("{who} · {note}")),
                     (who, note) => who.or(note),
                 };
+                let note = if account.shared {
+                    note
+                } else {
+                    let apart = rust_i18n::t!("composer.account.apart").to_string();
+                    Some(note.map_or(apart.clone(), |note| format!("{note} · {apart}")))
+                };
                 self.picker_row(
                     SharedString::from(format!("account-option:{}", account.id.0)),
                     account.label.clone(),
@@ -13561,12 +13589,7 @@ impl Shell {
                     cx.listener(move |this, _, window, cx| {
                         this.chosen_account = Some(id.clone());
                         this.picker = None;
-                        let link = this.link.clone();
-                        let selected = id.clone();
-                        cx.background_spawn(async move {
-                            let _ = link.select_account(&selected).await;
-                        })
-                        .detach();
+                        this.use_account(id.clone(), cx);
                         // Choosing a login that is signed out is asking to
                         // sign in: the vendor's own command opens in the
                         // dock, pointed at the login's directory.
@@ -13582,6 +13605,47 @@ impl Shell {
             .collect();
         rows.extend(self.add_login_row(cx));
         rows
+    }
+
+    /// Use a login from here on: for new conversations, and for the one on
+    /// screen, which carries on where it was (`docs/accounts.md` §5).
+    fn use_account(&mut self, account: ginka_protocol::AccountId, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        let continuing = self
+            .session
+            .as_ref()
+            .filter(|row| !self.start_fresh && row.account.as_ref() != Some(&account))
+            .and_then(|row| row.session.clone());
+        let label = self
+            .accounts
+            .iter()
+            .find(|known| known.id == account)
+            .map_or_else(|| account.0.clone(), |known| known.label.clone());
+        cx.spawn(async move |this, cx| {
+            let switched = cx
+                .background_spawn(async move {
+                    let _ = link.select_account(&account).await;
+                    match continuing {
+                        Some(session) => {
+                            Some(link.switch_account(&session, &account).await.map(|_| ()))
+                        }
+                        None => None,
+                    }
+                })
+                .await;
+            let notice = match switched {
+                None => return,
+                Some(Ok(())) => {
+                    rust_i18n::t!("composer.account.switched", account = label).to_string()
+                }
+                // Still working, most likely: the conversation stays where
+                // it is, and the next one runs on the login chosen.
+                Some(Err(error)) => error,
+            };
+            this.update(cx, |this, cx| this.show_notice(notice, cx))
+                .ok();
+        })
+        .detach();
     }
 
     /// The row that opens the add-login dialog for the chosen agent.
@@ -13638,11 +13702,17 @@ impl Shell {
             InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("composer.account.add.label").to_string())
         });
+        let home = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(rust_i18n::t!("composer.account.add.home").to_string())
+        });
         id.read(cx).focus_handle(cx).focus(window, cx);
         self.add_account = Some(AddAccount {
             provider,
             id,
             label,
+            home,
+            shared: true,
             error: None,
             busy: false,
         });
@@ -13660,6 +13730,9 @@ impl Shell {
         }
         let typed_id = dialog.id.read(cx).value().to_string();
         let typed_label = dialog.label.read(cx).value().to_string();
+        let typed_home = dialog.home.read(cx).value().trim().to_string();
+        let home = (!typed_home.is_empty()).then(|| expand_home(&typed_home));
+        let isolated = !dialog.shared;
         let Some(provider) = ginka_protocol::ProviderKind::parse(&dialog.provider) else {
             dialog.error = Some(rust_i18n::t!("composer.account.add.no_provider").to_string());
             cx.notify();
@@ -13678,7 +13751,7 @@ impl Shell {
             };
             let added = cx
                 .background_spawn(async move {
-                    let added = link.add_account(id, provider, label).await;
+                    let added = link.add_account(id, provider, label, home, isolated).await;
                     if let Ok(account) = &added {
                         // A newly added login is the one the reader is about
                         // to sign into, so future conversations should adopt it.
@@ -14167,6 +14240,7 @@ impl Shell {
                 .size_full()
                 .flex()
                 .justify_center()
+                .items_start()
                 .child(
                     v_flex()
                         .id("add-account")
@@ -14194,11 +14268,31 @@ impl Shell {
                         )
                         .child(ginka_ui::field::input(&dialog.id))
                         .child(ginka_ui::field::input(&dialog.label))
+                        .child(ginka_ui::field::input(&dialog.home))
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(tokens.colors().text_muted)
                                 .child(rust_i18n::t!("composer.account.add.hint").to_string()),
+                        )
+                        .child(
+                            Checkbox::new("add-account-share")
+                                .checked(dialog.shared)
+                                .label(rust_i18n::t!("composer.account.add.share").to_string())
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(dialog) = this.add_account.as_mut() {
+                                        dialog.shared = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.colors().text_muted)
+                                .child(
+                                    rust_i18n::t!("composer.account.add.share.hint").to_string(),
+                                ),
                         )
                         .children(dialog.error.clone().map(|error| {
                             div()
@@ -15625,8 +15719,10 @@ async fn pull_transcript(
     let asked = session.clone();
     let entries = cx
         .background_spawn(async move {
-            // Opening: the latest page, not the whole history.
+            // Opening: the latest page, not the whole history — once what
+            // was said in the vendor's own CLI meanwhile is part of it.
             if after == 0 {
+                reading.sync_cli_session(&asked).await;
                 reading.transcript_tail(&asked, None, TRANSCRIPT_PAGE).await
             } else {
                 reading.transcript(&asked, after).await
@@ -15910,6 +16006,10 @@ impl Render for Shell {
                     .map(|view| overlay_fade("resume", view)),
             )
             .children(
+                self.import_view(cx)
+                    .map(|view| overlay_fade("import", view)),
+            )
+            .children(
                 self.palette_view(cx)
                     .map(|view| overlay_fade("palette", view)),
             )
@@ -16040,6 +16140,10 @@ struct AddAccount {
     provider: String,
     id: Entity<InputState>,
     label: Entity<InputState>,
+    /// A directory that already holds the login, if the reader has one.
+    home: Entity<InputState>,
+    /// Whether it sees the provider's other conversations.
+    shared: bool,
     /// What the daemon said when it refused, shown until the next attempt.
     error: Option<String>,
     /// Set while the daemon is being asked, so Return twice is one request.
@@ -16819,6 +16923,11 @@ impl Shell {
             _ => None,
         };
         let busy = resume.busy;
+        // One conversation is a click away as it is.
+        let offers_all = resume
+            .sessions
+            .as_ref()
+            .is_some_and(|sessions| sessions.len() > 1);
         let items: Vec<AnyElement> = rows
             .into_iter()
             .enumerate()
@@ -16920,9 +17029,19 @@ impl Shell {
                                         .size_3p5()
                                         .text_color(tokens.colors().text_muted),
                                 )
-                                .child(
-                                    div().flex_1().child(ginka_ui::field::input(&resume.filter)),
-                                ),
+                                .child(div().flex_1().child(ginka_ui::field::input(&resume.filter)))
+                                .when(offers_all, |bar| {
+                                    bar.child(
+                                        Button::new("resume-import-all")
+                                            .ghost()
+                                            .small()
+                                            .disabled(busy)
+                                            .label(rust_i18n::t!("resume.import_all").to_string())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_workspace_project(cx)
+                                            })),
+                                    )
+                                }),
                         )
                         .child(
                             v_flex()
@@ -16943,6 +17062,391 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// Every directory the agents' CLIs have been run in, while the dialog that
+/// brings their conversations in is open.
+struct ImportCli {
+    filter: Entity<InputState>,
+    /// `None` until the daemon has answered.
+    directories: Option<Vec<ginka_protocol::model::CliDirectory>>,
+    /// Which row Return imports.
+    chosen: usize,
+    /// An import is under way.
+    busy: bool,
+    error: Option<String>,
+}
+
+impl Shell {
+    /// Open the import dialog and ask what the CLIs keep on this machine.
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.import.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(rust_i18n::t!("import.placeholder").to_string())
+        });
+        filter.read(cx).focus_handle(cx).focus(window, cx);
+        cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(import) = this.import.as_mut()
+            {
+                import.chosen = 0;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.import = Some(ImportCli {
+            filter,
+            directories: None,
+            chosen: 0,
+            busy: false,
+            error: None,
+        });
+        cx.notify();
+        self.read_cli_directories(cx);
+    }
+
+    fn read_cli_directories(&self, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let listed = cx
+                .background_spawn(async move { link.cli_directories().await })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(import) = this.import.as_mut() {
+                    match listed {
+                        Ok(directories) => import.directories = Some(directories),
+                        Err(error) => {
+                            import.directories = Some(Vec::new());
+                            import.error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The directories the filter leaves.
+    fn import_rows(&self, cx: &App) -> Vec<ginka_protocol::model::CliDirectory> {
+        let Some(import) = self.import.as_ref() else {
+            return Vec::new();
+        };
+        let typed = import.filter.read(cx).value().to_string();
+        ginka_ui::resume::filter_directories(
+            import.directories.as_deref().unwrap_or_default(),
+            &typed,
+        )
+    }
+
+    fn import_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let rows = self.import_rows(cx);
+        let Some(import) = self.import.as_mut() else {
+            return;
+        };
+        match event.keystroke.key.as_str() {
+            "escape" => self.import = None,
+            "down" => import.chosen = (import.chosen + 1).min(rows.len().saturating_sub(1)),
+            "up" => import.chosen = import.chosen.saturating_sub(1),
+            "enter" => {
+                if let Some(chosen) = rows.get(import.chosen).cloned() {
+                    self.import_directory(chosen, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// Bring a directory's conversations in, making it a project first when
+    /// it is not one, and leave the dialog open for the next.
+    fn import_directory(
+        &mut self,
+        directory: ginka_protocol::model::CliDirectory,
+        cx: &mut Context<Self>,
+    ) {
+        // The row says why.
+        if directory.inside.is_some() {
+            return;
+        }
+        let Some(import) = self.import.as_mut().filter(|import| !import.busy) else {
+            return;
+        };
+        import.busy = true;
+        import.error = None;
+        cx.notify();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let imported = cx
+                .background_spawn(async move {
+                    let project = match directory.project {
+                        Some(project) => project,
+                        None => {
+                            link.add_project(directory.path.clone(), None)
+                                .await
+                                .ok_or_else(|| rust_i18n::t!("import.refused").to_string())?
+                                .name
+                        }
+                    };
+                    link.import_cli_sessions(&project).await
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(import) = this.import.as_mut() {
+                    import.busy = false;
+                    import.error = imported.as_ref().err().cloned();
+                }
+                if let Ok(count) = imported {
+                    this.show_notice(rust_i18n::t!("import.done", count = count).to_string(), cx);
+                    this.read_cli_directories(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Bring in everything the CLIs keep for the project on screen, from the
+    /// resume dialog.
+    fn import_workspace_project(&mut self, cx: &mut Context<Self>) {
+        let Some(resume) = self.resume.as_mut().filter(|resume| !resume.busy) else {
+            return;
+        };
+        let Some((project, _)) = resume.workspace.parts() else {
+            return;
+        };
+        resume.busy = true;
+        resume.error = None;
+        cx.notify();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let imported = cx
+                .background_spawn(async move { link.import_cli_sessions(&project).await })
+                .await;
+            this.update(cx, |this, cx| {
+                match imported {
+                    Ok(count) => {
+                        this.resume = None;
+                        this.show_notice(
+                            rust_i18n::t!("import.done", count = count).to_string(),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        if let Some(resume) = this.resume.as_mut() {
+                            resume.busy = false;
+                            resume.error = Some(error);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Carry the conversation on in the agent's own CLI, in a terminal tab.
+    fn open_in_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref().and_then(|row| row.session.clone()) else {
+            return;
+        };
+        self.bring_terminals_on_screen(cx);
+        let (rows, cols) = self.dock_size();
+        let link = self.link.clone();
+        self.terminal_focus.focus(window, cx);
+        cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_spawn(async move { link.open_in_cli(&session, rows, cols).await })
+                .await;
+            this.update(cx, |this, cx| {
+                match opened {
+                    Ok(terminal) => {
+                        let title = this.terminals.tabs().len() + 1;
+                        this.terminal_search = None;
+                        this.terminals
+                            .open(terminal, format!("shell {title}"), rows, cols);
+                        this.resize_terminal(cx);
+                        this.persist();
+                        // The tab takes the name the daemon gave it.
+                        this.adopt_terminals(cx);
+                    }
+                    Err(error) => this.show_notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Put the command that does the same on the clipboard.
+    fn copy_cli_command(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref().and_then(|row| row.session.clone()) else {
+            return;
+        };
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let line = cx
+                .background_spawn(async move { link.resume_command(&session).await })
+                .await;
+            this.update(cx, |this, cx| {
+                let notice = match line {
+                    Ok(line) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(line));
+                        rust_i18n::t!("session.cli.copied").to_string()
+                    }
+                    Err(error) => error,
+                };
+                this.show_notice(notice, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The dialog: a filter, and the directories found.
+    fn import_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let import = self.import.as_ref()?;
+        let tokens = Tokens::global(cx).clone();
+        let rows = self.import_rows(cx);
+        let now = chrono::Utc::now().timestamp();
+        let chosen = import.chosen.min(rows.len().saturating_sub(1));
+        let status = match (&import.directories, &import.error) {
+            (_, Some(error)) => Some(error.clone()),
+            (None, None) => Some(rust_i18n::t!("import.loading").to_string()),
+            (Some(_), None) if rows.is_empty() => Some(rust_i18n::t!("import.empty").to_string()),
+            _ => None,
+        };
+        let busy = import.busy;
+        let items: Vec<AnyElement> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, directory)| {
+                let detail = ginka_ui::resume::directory_detail(&directory, now);
+                let path = directory.path.display().to_string();
+                let importable = directory.inside.is_none();
+                v_flex()
+                    .id(("import-row", index))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_0p5()
+                    .rounded(px(tokens.radius.row))
+                    .when(index == chosen, |this| {
+                        this.bg(tokens.colors().row_active())
+                    })
+                    .when(!busy && importable, |this| {
+                        this.cursor_pointer()
+                            .hover(|this| this.bg(tokens.colors().row_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.import_directory(directory.clone(), cx)
+                            }))
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if importable {
+                                tokens.colors().text_primary
+                            } else {
+                                tokens.colors().text_muted
+                            })
+                            .truncate()
+                            .child(path),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(detail),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_start()
+                .child(
+                    v_flex()
+                        .id("import")
+                        .mt(px(110.))
+                        .w(px(560.))
+                        .rounded(px(tokens.radius.card))
+                        .bg(tokens.colors().popover())
+                        .border_1()
+                        .border_color(tokens.colors().border_strong)
+                        .shadow_lg()
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            this.import_key(event, cx)
+                        }))
+                        .child(
+                            v_flex()
+                                .px_3()
+                                .pt_3()
+                                .pb_2()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(tokens.colors().text_primary)
+                                        .child(rust_i18n::t!("import.title").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .child(rust_i18n::t!("import.subtitle").to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .border_y_1()
+                                .border_color(tokens.colors().border_subtle)
+                                .child(ginka_ui::field::input(&import.filter)),
+                        )
+                        .child(
+                            v_flex()
+                                .id("import-results")
+                                .max_h(px(380.))
+                                .overflow_y_scroll()
+                                .p_1()
+                                .children(items)
+                                .children(status.map(|status| {
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .child(status)
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// A path as the reader typed it, with a leading `~` spelled out. The daemon
+/// is on this host whenever a directory can be named here.
+fn expand_home(typed: &str) -> PathBuf {
+    match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(typed),
     }
 }
 

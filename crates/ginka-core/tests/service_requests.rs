@@ -54,11 +54,15 @@ impl Fixture {
         let paths = Paths::with_root(home.path().join("state"));
         paths.ensure().unwrap();
         let recorder = Arc::new(Recorder::default());
-        let service = configure(Service::new(
-            paths,
-            db::open_in_memory().unwrap(),
-            recorder.clone(),
-        ));
+        // The vendors' default homes, kept out of the real one.
+        let roots = ginka_core::cli_sessions::Roots {
+            claude: Some(home.path().join(".claude")),
+            codex: Some(home.path().join(".codex")),
+        };
+        let service = configure(
+            Service::new(paths, db::open_in_memory().unwrap(), recorder.clone())
+                .with_cli_roots(roots),
+        );
         Self {
             service,
             recorder,
@@ -2680,6 +2684,8 @@ fn a_settings_file_edited_by_hand_is_read_again_without_a_restart() {
             id: ginka_protocol::AccountId("codex-work".into()),
             provider: ginka_protocol::ProviderKind::Codex,
             label: "Work".into(),
+            home: None,
+            isolated: false,
         })
         .unwrap();
     // Nothing has changed since the service wrote the file itself.
@@ -3632,4 +3638,185 @@ fn removing_a_worktree_leaves_the_service_free_and_the_workspace_closed_meanwhil
     assert!(error.message.contains("being removed"), "{}", error.message);
     assert!(matches!(removed, Ok(Response::Ack)), "{removed:?}");
     assert!(!workspace.worktree.path.exists());
+}
+
+/// A project that is a plain folder, and the one workspace it has.
+fn folder_project(fixture: &mut Fixture) -> (ProjectName, WorkspaceId, std::path::PathBuf) {
+    let folder = fixture.work.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = match fixture.ask(Request::AddProject {
+        path: folder,
+        label: None,
+    }) {
+        Response::Project { project } => project.name,
+        other => panic!("expected a project, got {other:?}"),
+    };
+    match fixture.ask(Request::ListWorkspaces {
+        project: Some(project.clone()),
+    }) {
+        Response::Workspaces { workspaces } => (
+            project,
+            workspaces[0].id(),
+            workspaces[0].worktree.path.clone(),
+        ),
+        other => panic!("expected workspaces, got {other:?}"),
+    }
+}
+
+/// A conversation as Claude Code leaves it under `home`.
+fn claude_conversation(home: &std::path::Path, cwd: &std::path::Path, id: &str) {
+    let file = home
+        .join("projects")
+        .join(ginka_core::cli_sessions::claude_project_dir(cwd))
+        .join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let line = |kind: &str, text: &str| {
+        serde_json::json!({"type": kind, "sessionId": id, "cwd": cwd,
+            "timestamp": "2026-09-26T01:00:00Z",
+            "message": {"id": "m", "role": kind, "model": "claude-x",
+                "content": [{"type": "text", "text": text}]}})
+        .to_string()
+    };
+    std::fs::write(
+        file,
+        [
+            line("user", &format!("about {id}")),
+            line("assistant", "done"),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+}
+
+fn account(fixture: &mut Fixture, id: &str, home: Option<std::path::PathBuf>, isolated: bool) {
+    fixture.ask(Request::AddAccount {
+        id: ginka_protocol::AccountId(id.into()),
+        provider: ginka_protocol::ProviderKind::Claude,
+        label: id.into(),
+        home,
+        isolated,
+    });
+}
+
+#[test]
+fn every_logins_conversations_are_found_once_and_imported_on_the_login_that_has_them() {
+    let mut fixture = Fixture::new();
+    let (project, workspace, cwd) = folder_project(&mut fixture);
+    let default_home = fixture._home.path().join(".claude");
+    let own = fixture._home.path().join("personal");
+    claude_conversation(&default_home, &cwd, "c-default");
+    claude_conversation(&own, &cwd, "c-own");
+    account(&mut fixture, "claude-own", Some(own.clone()), true);
+    account(&mut fixture, "claude-shared", None, false);
+
+    let directories = match fixture.ask(Request::CliDirectories) {
+        Response::CliDirectories { directories } => directories,
+        other => panic!("expected directories, got {other:?}"),
+    };
+    assert_eq!(directories.len(), 1);
+    assert_eq!(directories[0].path, cwd);
+    assert_eq!(directories[0].project.as_ref(), Some(&project));
+    assert_eq!(directories[0].sessions, 2, "the shared store counts once");
+
+    // The active login, where it sees the conversation, is the one it goes
+    // on with.
+    fixture.ask(Request::SelectAccount {
+        id: ginka_protocol::AccountId("claude-shared".into()),
+    });
+    let imported = match fixture.ask(Request::ImportCliSessions {
+        project: project.clone(),
+        days: Some(0),
+    }) {
+        Response::CliImported { sessions, failed } => {
+            assert_eq!(failed, 0);
+            sessions
+        }
+        other => panic!("expected an import, got {other:?}"),
+    };
+    let mut on: Vec<(String, String)> = imported
+        .iter()
+        .map(|session| {
+            (
+                session.vendor_session_id.clone().unwrap(),
+                session.account.0.clone(),
+            )
+        })
+        .collect();
+    on.sort();
+    assert_eq!(
+        on,
+        vec![
+            ("c-default".into(), "claude-shared".into()),
+            ("c-own".into(), "claude-own".into()),
+        ]
+    );
+    assert!(
+        imported.iter().all(|session| session.workspace == workspace
+            && session.model.as_deref() == Some("claude-x"))
+    );
+
+    // Everything is held now.
+    match fixture.ask(Request::ImportCliSessions {
+        project,
+        days: Some(0),
+    }) {
+        Response::CliImported { sessions, .. } => assert!(sessions.is_empty()),
+        other => panic!("expected an import, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_login_kept_apart_can_be_shared_later_with_what_it_has() {
+    let mut fixture = Fixture::new();
+    let (_, workspace, cwd) = folder_project(&mut fixture);
+    let own = fixture._home.path().join("personal");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join(".credentials.json"), "login").unwrap();
+    claude_conversation(&own, &cwd, "c-own");
+
+    // It has conversations, and moving them is not something adding does.
+    let refused = fixture.service.handle(Request::AddAccount {
+        id: ginka_protocol::AccountId("claude-own".into()),
+        provider: ginka_protocol::ProviderKind::Claude,
+        label: String::new(),
+        home: Some(own.clone()),
+        isolated: false,
+    });
+    assert!(refused.is_err());
+    match fixture.ask(Request::Accounts) {
+        Response::Accounts { accounts } => {
+            assert!(accounts.iter().all(|account| account.id.0 != "claude-own"));
+        }
+        other => panic!("expected accounts, got {other:?}"),
+    }
+
+    account(&mut fixture, "claude-own", Some(own.clone()), true);
+    fixture.ask(Request::ShareAccount {
+        id: ginka_protocol::AccountId("claude-own".into()),
+    });
+    let sessions = match fixture.ask(Request::CliSessions {
+        workspace: workspace.clone(),
+    }) {
+        Response::CliSessions { sessions } => sessions,
+        other => panic!("expected CLI sessions, got {other:?}"),
+    };
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        sessions[0].account.0, "claude",
+        "both see it; one is active"
+    );
+    assert!(
+        !fixture
+            ._home
+            .path()
+            .join(".claude/.credentials.json")
+            .exists()
+    );
+
+    // Forgetting it never deletes a directory the user brought.
+    fixture.ask(Request::RemoveAccount {
+        id: ginka_protocol::AccountId("claude-own".into()),
+        delete_home: true,
+    });
+    assert!(own.join(".credentials.json").exists());
 }

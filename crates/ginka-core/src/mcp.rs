@@ -192,6 +192,86 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "ginka_account_share",
+            description: "Let an isolated login share its provider's conversations, moving the ones it has over to them. Any conversation can then be carried on from either login.",
+            schema: json!({
+                "type": "object",
+                "properties": {"account": {"type": "string"}},
+                "required": ["account"],
+            }),
+        },
+        Tool {
+            name: "ginka_cli_directories",
+            description: "Every directory on this machine the agents' own CLIs (claude, codex) have been run in, with how many conversations are there to import.",
+            schema: json!({"type": "object", "properties": {}}),
+        },
+        Tool {
+            name: "ginka_cli_sessions",
+            description: "Conversations the agents' own CLIs started in a workspace's directory that Ginka does not hold.",
+            schema: json!({
+                "type": "object",
+                "properties": {"workspace": workspace},
+                "required": ["workspace"],
+            }),
+        },
+        Tool {
+            name: "ginka_cli_adopt",
+            description: "Bring one conversation from ginka_cli_sessions in as a session; its next turn resumes the same thread.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "agent": {"type": "string", "description": "The driver id it was listed with"},
+                    "vendor_session_id": {"type": "string", "description": "The vendor_session_id it was listed with"},
+                },
+                "required": ["workspace", "agent", "vendor_session_id"],
+            }),
+        },
+        Tool {
+            name: "ginka_cli_import",
+            description: "Bring in every conversation the agents' own CLIs keep for a project's workspaces, at most a hundred, leaving out the ones already held.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "days": {"type": "integer", "description": "Only the last this many days; 30 otherwise, and everything for 0"},
+                },
+                "required": ["project"],
+            }),
+        },
+        Tool {
+            name: "ginka_session_sync",
+            description: "Read what the agent's own CLI has added to a session's thread since Ginka last wrote to it. Sending a message does this first by itself.",
+            schema: json!({
+                "type": "object",
+                "properties": {"session": {"type": "string"}},
+                "required": ["session"],
+            }),
+        },
+        Tool {
+            name: "ginka_session_resume_command",
+            description: "The command that carries a session on in the agent's own CLI, in any terminal on this machine.",
+            schema: json!({
+                "type": "object",
+                "properties": {"session": {"type": "string"}},
+                "required": ["session"],
+            }),
+        },
+        Tool {
+            name: "ginka_session_switch",
+            description: "Carry an idle session on, in place, on another login or agent. Logins that share conversations continue the same thread; otherwise the next turn is handed a digest of the transcript. Only when the user asked for it.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "account": {"type": "string", "description": "An account id from ginka_accounts"},
+                    "agent": {"type": "string", "description": "A driver id: claude, codex"},
+                    "model": {"type": "string"},
+                },
+                "required": ["session"],
+            }),
+        },
+        Tool {
             name: "ginka_sessions",
             description: "List agent sessions, newest first.",
             schema: json!({
@@ -1115,6 +1195,34 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
         "ginka_account_select" => Request::SelectAccount {
             id: ginka_protocol::AccountId(text("account")?),
         },
+        "ginka_account_share" => Request::ShareAccount {
+            id: ginka_protocol::AccountId(text("account")?),
+        },
+        "ginka_cli_directories" => Request::CliDirectories,
+        "ginka_cli_sessions" => Request::CliSessions {
+            workspace: WorkspaceId(text("workspace")?),
+        },
+        "ginka_cli_adopt" => Request::AdoptCliSession {
+            workspace: WorkspaceId(text("workspace")?),
+            agent: text("agent")?,
+            vendor_session_id: text("vendor_session_id")?,
+        },
+        "ginka_cli_import" => Request::ImportCliSessions {
+            project: ProjectName(text("project")?),
+            days: number("days").map(|days| u32::try_from(days).unwrap_or(u32::MAX)),
+        },
+        "ginka_session_sync" => Request::SyncCliSession {
+            session: SessionId(text("session")?),
+        },
+        "ginka_session_resume_command" => Request::ResumeCommand {
+            session: SessionId(text("session")?),
+        },
+        "ginka_session_switch" => Request::SwitchSession {
+            session: SessionId(text("session")?),
+            account: maybe("account").map(ginka_protocol::AccountId),
+            agent: maybe("agent"),
+            model: maybe("model"),
+        },
         "ginka_sessions" => Request::ListSessions {
             workspace: maybe("workspace").map(WorkspaceId),
             origin: None,
@@ -1773,6 +1881,7 @@ mod tests {
                 "enabled": false,
                 "label": "Work",
                 "schedule": "@daily",
+                "vendor_session_id": "0199",
                 "via": "terminal",
                 "ticket": "t-1",
                 "title": "Remove dead code",

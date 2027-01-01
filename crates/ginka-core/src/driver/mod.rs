@@ -429,6 +429,19 @@ pub trait AgentDriver: Send + Sync + 'static {
         None
     }
 
+    /// Which parts of that directory two logins can have in common, so one
+    /// can continue the other's conversations (`docs/accounts.md` §4.1).
+    /// `None` means each login keeps its own.
+    fn shared_state(&self) -> Option<crate::account::share::SharedState> {
+        None
+    }
+
+    /// The vendor's own interactive CLI, picking up a thread: what a person
+    /// would type to carry a session on in a terminal.
+    fn interactive_resume(&self, _vendor_session_id: &str) -> Option<CommandSpec> {
+        None
+    }
+
     /// The vendor's own sign-in, to be run in a terminal with the account's
     /// environment. `None` for a CLI that has no such command.
     ///

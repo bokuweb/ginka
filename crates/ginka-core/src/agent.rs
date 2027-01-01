@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufReadExt, StreamExt};
 use ginka_protocol::model::{
-    PlanSource, PlanUsage, QueuedMessage, SessionState, TranscriptEntry, TranscriptPayload,
+    PlanUsage, QueuedMessage, SessionState, TranscriptEntry, TranscriptPayload,
 };
 use ginka_protocol::{AgentEvent, DaemonEvent, SessionId};
 use rusqlite::Connection;
@@ -119,13 +119,14 @@ impl Shared {
     ///
     /// Filed against the session's account rather than its agent: the
     /// windows are the login's, and two logins of one provider have two.
+    /// A turn may speak of one window only, so the others are kept.
     fn record_plan(&self, session: &SessionId, usage: &PlanUsage) {
         let snapshot = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let Ok(Some(stored)) = session::get(&conn, session) else {
                 return;
             };
-            crate::usage::record_plan(&conn, &stored.account, usage, now(), PlanSource::Reported)
+            crate::usage::record_reported(&conn, &stored.account, usage, now())
         };
         match snapshot {
             Ok(snapshot) => self.events.emit(DaemonEvent::PlanUsageChanged { snapshot }),

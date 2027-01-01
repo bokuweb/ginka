@@ -83,6 +83,13 @@ pub enum Command {
     SearchEverywhere,
     /// Bring in a conversation started in an agent's own CLI.
     ResumeFromCli,
+    /// Look for conversations started in an agent's own CLI in every
+    /// directory, and bring a directory's in.
+    ImportFromCli,
+    /// Carry the conversation on in the agent's own CLI, in a terminal tab.
+    OpenInCli,
+    /// Copy the command that does so, for a terminal of the reader's own.
+    CopyCliCommand,
 }
 
 /// The sidebar row menu's actions, offered here so a keyboard reaches them
@@ -127,6 +134,19 @@ pub fn row_entries(row: Option<&SessionRow>) -> Vec<Entry> {
     }
     if row.session.is_some() {
         entries.push(entry("rename", "palette.row.rename", RowAction::Rename));
+    }
+    if row.session.is_some() {
+        for (id, command) in [
+            ("open-cli", Command::OpenInCli),
+            ("copy-cli", Command::CopyCliCommand),
+        ] {
+            entries.push(Entry {
+                id: format!("session:{id}"),
+                label: rust_i18n::t!(format!("palette.session.{id}")).to_string(),
+                hint: None,
+                command,
+            });
+        }
     }
     entries.push(entry("note", "palette.row.note", RowAction::StatusNote));
     entries.push(entry("folder", "palette.row.folder", RowAction::Folder));
@@ -535,6 +555,12 @@ pub fn entries(
         });
     }
     all.push(Entry {
+        id: "session:import-cli".into(),
+        label: rust_i18n::t!("palette.import").to_string(),
+        hint: None,
+        command: Command::ImportFromCli,
+    });
+    all.push(Entry {
         id: "appearance:toggle".into(),
         label: rust_i18n::t!("palette.appearance.toggle").to_string(),
         hint: None,
@@ -647,6 +673,12 @@ mod tests {
         assert_eq!(
             offered.contains(&Command::Row(RowAction::Rename)),
             row.session.is_some()
+        );
+
+        assert_eq!(
+            offered.contains(&Command::OpenInCli),
+            row.session.is_some(),
+            "only a conversation can be carried on elsewhere"
         );
 
         row.status.conflict = true;
@@ -912,6 +944,12 @@ mod tests {
         };
         assert!(offered(Some(false)));
         assert!(!offered(None));
+        // The whole machine is looked through from anywhere.
+        assert!(
+            entries(&layout(), &[], None, false, false, false)
+                .iter()
+                .any(|entry| entry.command == Command::ImportFromCli)
+        );
     }
 
     #[test]

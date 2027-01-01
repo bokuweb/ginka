@@ -68,7 +68,8 @@ Report which agent CLIs this machine has, and whether they are usable
 Manage logins: several per provider, each in a directory of its own
 
 - `ginka account list` — List every login, with whether it is signed in and the latest reading of its rate-limit windows
-- `ginka account add` — Add a login for a provider (`ginka account add --provider <PROVIDER> <ID>`)
+- `ginka account add` — Add a login for a provider (`ginka account add --provider <PROVIDER> <ID>`). It shares conversations with the provider's default login, so any of them can be carried on from either; `--isolated` keeps them apart. `--home ~/.claude_personal` uses a directory that already holds a login
+- `ginka account share` — Let an isolated login share the provider's conversations, moving the ones it has over to them (`ginka account share <ID>`)
 - `ginka account remove` — Forget a login. Its directory — the vendor's sign-in — is kept unless asked otherwise (`ginka account remove <ID>`)
 - `ginka account select` — Select the login future sessions of its provider use (`ginka account select <ID>`)
 - `ginka account login` — Run the vendor's own sign-in for a login, here in this terminal (`ginka account login <ID>`)
@@ -98,10 +99,25 @@ Start and steer agent sessions
 - `ginka session rename` — Rename a conversation (`ginka session rename <SESSION> <TITLE>`)
 - `ginka session remove` — Forget a session, its transcript and its checkpoints (`ginka session remove <SESSION>`)
 - `ginka session fork` — Take a copy of a conversation as it was, and carry on from there (`ginka session fork <SESSION>`). On the same agent from the end, the fork keeps the agent's memory and branches its thread on its first turn; from `--after` an earlier point, or onto `--agent` another, it starts fresh with the record. `ginka session send <SESSION> '/fork <message>'` does the same and sends the message to the branch
+- `ginka session switch` — Carry a conversation on, in place, on another login or agent (`ginka session switch <SESSION> --account <ID>`, `--agent`, `--model`). Between logins that share conversations the agent keeps its thread; otherwise it is handed a digest with its next prompt
+- `ginka session resume` — Print the command that carries a session on in the agent's own CLI, or run it here with `--run` (`ginka session resume <SESSION>`)
+- `ginka session sync` — Read what the agent's own CLI has added to a session's thread (`ginka session sync <SESSION>`). Sending a message, or opening the session in the window, does this too
 - `ginka session cli` — List conversations an agent's own CLI started in a workspace's directory, which Ginka can adopt (`ginka session cli <WORKSPACE>`)
 - `ginka session adopt` — Bring a conversation started in an agent's CLI into Ginka and carry on from it: the next turn resumes the same thread (`ginka session adopt <WORKSPACE> <AGENT> <ID>`)
 - `ginka session search` — Find what was said, across conversations (`ginka session search <QUERY>`)
 - `ginka session log` — Print a session's transcript (`ginka session log <SESSION>`)
+
+## `ginka import`
+
+Bring in the conversations the agents' own CLIs keep on this machine
+
+`ginka import [PATH] [--all] [--days <DAYS>]`
+
+Without a directory it lists every one `claude` or `codex` has been run in,
+on any login. With one it imports what is there, registering the directory as
+a project first when it is not one; `--all` does that for every directory
+listed. `--days` is how far back to look (30; 0 is everything). A conversation
+already in Ginka is skipped.
 
 ## `ginka attach`
 

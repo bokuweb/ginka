@@ -492,6 +492,11 @@ pub struct Account {
     /// account they started on.
     #[serde(default)]
     pub active: bool,
+    /// Whether it reads and writes the same conversations as the provider's
+    /// default login, so one can be continued on the other and in the
+    /// vendor's own CLI (`docs/accounts.md` §4.1). True of a default.
+    #[serde(default)]
+    pub shared: bool,
     /// The *names* of the variables the account's `env` sets. The values never
     /// cross the wire (`docs/accounts.md` §10).
     pub env_keys: Vec<String>,
@@ -807,12 +812,85 @@ pub struct CliSession {
     pub agent: String,
     /// The vendor's own session id, which is what a resume is built from.
     pub vendor_session_id: String,
+    /// The login an adopted session runs on: the provider's active one when
+    /// it can see the conversation, else the one whose directory holds it.
+    pub account: AccountId,
+    /// The model it was last answered by, as the vendor recorded it.
+    pub model: Option<String>,
     /// The title the CLI gave it, or else its opening prompt, cut short.
     pub title: String,
     /// How many prompts the user sent in it.
     pub prompts: u32,
     /// Unix seconds of the last thing written to it.
     pub updated_at: i64,
+}
+
+/// A directory the agents' CLIs have been run in, and what is there to bring
+/// in: one row of the import list.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliDirectory {
+    /// The directory the conversations were started in. A daemon-host path.
+    pub path: PathBuf,
+    /// The project it already belongs to, when Ginka has one.
+    pub project: Option<ProjectName>,
+    /// The repository it is a subdirectory of. Its conversations cannot be
+    /// imported: the CLIs resume one only where it was started, and Ginka's
+    /// workspaces are whole repositories.
+    #[serde(default)]
+    pub inside: Option<PathBuf>,
+    /// Which agents have been run there, as driver ids.
+    pub agents: Vec<String>,
+    /// How many conversations are there that Ginka does not hold.
+    pub sessions: u32,
+    /// Unix seconds of the newest.
+    pub updated_at: i64,
+}
+
+/// How to carry a session on in the vendor's own CLI, in any terminal on the
+/// daemon's host.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeCommand {
+    /// The program to run.
+    pub program: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// Where to run it: the vendors file conversations by directory.
+    pub cwd: PathBuf,
+    /// The variables that point the CLI at the session's login. Directories
+    /// only, never one of the account's own values.
+    pub env: Vec<(String, String)>,
+}
+
+impl ResumeCommand {
+    /// One line for a POSIX shell, quoted.
+    pub fn shell_line(&self) -> String {
+        let mut line = format!("cd {} &&", quoted(&self.cwd.to_string_lossy()));
+        for (name, value) in &self.env {
+            line.push_str(&format!(" {name}={}", quoted(value)));
+        }
+        line.push(' ');
+        line.push_str(&quoted(&self.program));
+        for arg in &self.args {
+            line.push(' ');
+            line.push_str(&quoted(arg));
+        }
+        line
+    }
+}
+
+/// A word a shell reads back as it is.
+fn quoted(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 /// A workspace state snapshotted at a turn boundary, so a transcript position
@@ -1363,6 +1441,20 @@ impl WorkspaceSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resume_command_is_a_line_a_shell_reads_back() {
+        let command = ResumeCommand {
+            program: "claude".into(),
+            args: vec!["--resume".into(), "c-1".into()],
+            cwd: "/work/it's here".into(),
+            env: vec![("CLAUDE_CONFIG_DIR".into(), "/home/me/two words".into())],
+        };
+        assert_eq!(
+            command.shell_line(),
+            r"cd '/work/it'\''s here' && CLAUDE_CONFIG_DIR='/home/me/two words' claude --resume c-1"
+        );
+    }
 
     fn worktree() -> Worktree {
         Worktree {

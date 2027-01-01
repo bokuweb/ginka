@@ -189,6 +189,14 @@ impl AgentDriver for RestartDriver {
     }
 }
 
+/// The vendors' default homes, kept out of the real one.
+fn cli_roots(home: &std::path::Path) -> ginka_core::cli_sessions::Roots {
+    ginka_core::cli_sessions::Roots {
+        claude: Some(home.join(".claude")),
+        codex: Some(home.join(".codex")),
+    }
+}
+
 struct Fixture {
     service: Service,
     /// What a restart needs to build the same daemon again: its state
@@ -220,6 +228,7 @@ impl Fixture {
         let db_path = home.path().join("fixture.db");
         let mut service =
             Service::new(paths.clone(), db::open(&db_path).unwrap(), recorder.clone())
+                .with_cli_roots(cli_roots(home.path()))
                 .with_drivers(drivers);
 
         let root = work.path().join("comet");
@@ -262,6 +271,7 @@ impl Fixture {
             db::open(&self.db_path).unwrap(),
             self.recorder.clone(),
         )
+        .with_cli_roots(cli_roots(self._home.path()))
         .with_drivers(Self::drivers(&self.script));
         self.service = service;
     }
@@ -275,6 +285,7 @@ impl Fixture {
             db::open(&self.db_path).unwrap(),
             self.recorder.clone(),
         )
+        .with_cli_roots(cli_roots(self._home.path()))
         .with_drivers(drivers);
     }
 
@@ -3046,6 +3057,8 @@ fn a_session_on_a_named_account_runs_with_that_accounts_directory() {
         id: ginka_protocol::AccountId("claude-work".into()),
         provider: ginka_protocol::ProviderKind::Claude,
         label: "Work".into(),
+        home: None,
+        isolated: false,
     });
     let Response::Account { account } = added else {
         panic!("expected the account, got {added:?}");
@@ -3173,6 +3186,8 @@ fn a_login_of_one_provider_cannot_run_another_providers_agent() {
         id: ginka_protocol::AccountId("codex-work".into()),
         provider: ginka_protocol::ProviderKind::Codex,
         label: "Work".into(),
+        home: None,
+        isolated: false,
     });
     let refused = fixture.service.handle(Request::StartSession {
         workspace: fixture.workspace.clone(),
@@ -3228,6 +3243,8 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
         id: ginka_protocol::AccountId("codex-work".into()),
         provider: ginka_protocol::ProviderKind::Codex,
         label: "Work".into(),
+        home: None,
+        isolated: false,
     });
     let accounts = accounts_of(&mut fixture);
     assert_eq!(
@@ -3258,6 +3275,8 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
                 id: ginka_protocol::AccountId("claude".into()),
                 provider: ginka_protocol::ProviderKind::Claude,
                 label: "Again".into(),
+                home: None,
+                isolated: false,
             })
             .is_err()
     );
@@ -4782,4 +4801,369 @@ fn stopping_the_daemon_stops_every_agent_and_what_it_started() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// What the fake Claude says: its arguments and the login it was given, on a
+/// thread of the given id.
+fn says_what_it_was_given(thread: &str) -> String {
+    [
+        format!(r#"{{"type":"system","subtype":"init","session_id":"{thread}"}}"#),
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"home={env:CLAUDE_CONFIG_DIR}"}]}}"#.into(),
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":{args_json}}]}}"#.into(),
+        format!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{thread}"}}"#),
+    ]
+    .join("\n")
+}
+
+fn add_account(
+    fixture: &mut Fixture,
+    id: &str,
+    provider: ginka_protocol::ProviderKind,
+    isolated: bool,
+) -> std::path::PathBuf {
+    match fixture.ask(Request::AddAccount {
+        id: ginka_protocol::AccountId(id.into()),
+        provider,
+        label: id.into(),
+        home: None,
+        isolated,
+    }) {
+        Response::Account { account } => {
+            assert_eq!(account.shared, !isolated);
+            account.home.unwrap()
+        }
+        other => panic!("expected an account, got {other:?}"),
+    }
+}
+
+fn switch(
+    fixture: &mut Fixture,
+    session: &SessionId,
+    account: Option<&str>,
+    agent: Option<&str>,
+) -> ginka_protocol::model::Session {
+    match fixture.ask(Request::SwitchSession {
+        session: session.clone(),
+        account: account.map(|id| ginka_protocol::AccountId(id.into())),
+        agent: agent.map(str::to_string),
+        model: None,
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected the session, got {other:?}"),
+    }
+}
+
+/// Where the fixture's workspace is on disk.
+fn workspace_path(fixture: &mut Fixture) -> std::path::PathBuf {
+    match fixture.ask(Request::ListWorkspaces { project: None }) {
+        Response::Workspaces { workspaces } => workspaces
+            .into_iter()
+            .find(|summary| summary.id() == fixture.workspace)
+            .map(|summary| summary.worktree.path)
+            .unwrap(),
+        other => panic!("expected workspaces, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_conversation_goes_on_in_its_own_thread_on_a_login_that_shares() {
+    let mut fixture = Fixture::new();
+    let home = add_account(
+        &mut fixture,
+        "claude-work",
+        ginka_protocol::ProviderKind::Claude,
+        false,
+    );
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "the first half");
+    fixture.settle(&session);
+
+    let switched = switch(&mut fixture, &session, Some("claude-work"), None);
+    assert_eq!(switched.id, session, "the same conversation, in place");
+    assert_eq!(switched.account.0, "claude-work");
+    assert_eq!(switched.vendor_session_id.as_deref(), Some("vendor-1"));
+    assert!(fixture.recorder.all().iter().any(|event| matches!(
+        event,
+        DaemonEvent::SessionOptionsChanged { session } if session.account.0 == "claude-work"
+    )));
+
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "the second half".into(),
+    });
+    let said = spoken(&fixture.wait_for_said(&session, "--resume vendor-1"));
+    assert!(said.contains(&format!("home={}", home.display())), "{said}");
+
+    // A fork onto it keeps the thread too.
+    let forked = match fixture.ask(Request::ForkSession {
+        session: session.clone(),
+        after: None,
+        agent: None,
+        model: None,
+        account: Some(ginka_protocol::AccountId("claude".into())),
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a session, got {other:?}"),
+    };
+    assert_eq!(forked.vendor_session_id.as_deref(), Some("vendor-1"));
+}
+
+#[test]
+fn a_conversation_open_in_the_vendors_cli_takes_no_messages_until_it_closes() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "the first half");
+    fixture.settle(&session);
+
+    // `cat` stands for the CLI: it runs until its terminal is closed.
+    let cli = fixture._work.path().join("claude");
+    std::fs::write(&cli, "#!/bin/sh\nexec cat > /dev/null\n").unwrap();
+    std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut drivers = Fixture::drivers(&fixture.script);
+    drivers.insert(Arc::new(ClaudeDriver::with_program(cli.to_string_lossy())));
+    fixture.service = Service::new(
+        fixture.paths.clone(),
+        db::open(&fixture.db_path).unwrap(),
+        fixture.recorder.clone(),
+    )
+    .with_cli_roots(cli_roots(fixture._home.path()))
+    .with_drivers(drivers);
+
+    let open = Request::OpenSessionInCli {
+        session: session.clone(),
+        rows: 24,
+        cols: 80,
+    };
+    let terminal = match fixture.ask(open.clone()) {
+        Response::Terminal { terminal } => terminal,
+        other => panic!("expected a terminal, got {other:?}"),
+    };
+    let message = Request::SendMessage {
+        session: session.clone(),
+        text: "the second half".into(),
+    };
+    for request in [message.clone(), open] {
+        let refused = fixture.service.handle(request).unwrap_err();
+        assert!(refused.to_string().contains("own CLI"), "{refused}");
+    }
+
+    fixture.ask(Request::CloseTerminal { terminal });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !fixture.recorder.all().iter().any(|event| {
+        matches!(event, DaemonEvent::CliSessionClosed { session: closed } if *closed == session)
+    }) {
+        assert!(std::time::Instant::now() < deadline, "the CLI never closed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(fixture.ask(message), Response::Ack);
+}
+
+#[test]
+fn clearing_a_conversation_keeps_its_record_and_starts_the_agent_afresh() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "the first half");
+    fixture.settle(&session);
+
+    assert_eq!(
+        fixture.ask(Request::SendMessage {
+            session: session.clone(),
+            text: "/clear".into(),
+        }),
+        Response::Ack
+    );
+    assert_eq!(fixture.stored(&session).vendor_session_id, None);
+
+    std::fs::write(&fixture.script, says_what_it_was_given("vendor-2")).unwrap();
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "something else".into(),
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while fixture.stored(&session).vendor_session_id.as_deref() != Some("vendor-2") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    fixture.settle(&session);
+    let entries = fixture.transcript(&session);
+    assert!(!spoken(&entries).contains("--resume"), "{entries:?}");
+    assert!(
+        format!("{entries:?}").contains("the first half"),
+        "the record stays"
+    );
+}
+
+#[test]
+fn a_conversation_moved_to_an_isolated_login_or_another_agent_is_handed_the_record() {
+    let mut fixture = Fixture::new();
+    add_account(
+        &mut fixture,
+        "claude-alone",
+        ginka_protocol::ProviderKind::Claude,
+        true,
+    );
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "rename the tokenizer");
+    fixture.settle(&session);
+
+    let switched = switch(&mut fixture, &session, Some("claude-alone"), None);
+    assert_eq!(switched.vendor_session_id, None);
+    std::fs::write(&fixture.script, says_what_it_was_given("vendor-2")).unwrap();
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "go on".into(),
+    });
+    fixture.wait_for_said(&session, "claude-alone");
+    fixture.settle(&session);
+    assert_eq!(
+        fixture.stored(&session).vendor_session_id.as_deref(),
+        Some("vendor-2")
+    );
+
+    // To another agent, on that provider's login, with no model carried over.
+    let switched = switch(&mut fixture, &session, None, Some("codex"));
+    assert_eq!(switched.agent, "codex");
+    assert_eq!(switched.account.0, "codex");
+    assert_eq!(switched.model, None);
+    assert_eq!(switched.vendor_session_id, None);
+    std::fs::write(
+        &fixture.script,
+        [
+            r#"{"type":"thread.started","thread_id":"th-9"}"#,
+            r#"{"type":"item.completed","item":{"id":"i","type":"agent_message","text":{args_json}}}"#,
+            r#"{"type":"turn.completed"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "and now".into(),
+    });
+    let said = spoken(&fixture.wait_for_said(&session, "and now"));
+    assert!(said.contains("rename the tokenizer"), "{said}");
+}
+
+#[test]
+fn a_working_session_is_not_switched_and_a_wrong_login_is_refused() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "hello");
+    fixture.settle(&session);
+    let refused = fixture.service.handle(Request::SwitchSession {
+        session: session.clone(),
+        account: Some(ginka_protocol::AccountId("codex".into())),
+        agent: Some("claude".into()),
+        model: None,
+    });
+    assert!(refused.is_err());
+    assert_eq!(fixture.stored(&session).account.0, "claude");
+}
+
+#[test]
+fn what_was_said_in_the_vendors_own_cli_comes_back_before_the_next_message() {
+    let mut fixture = Fixture::new();
+    let cwd = workspace_path(&mut fixture);
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "begun in ginka");
+    fixture.settle(&session);
+
+    let command = match fixture.ask(Request::ResumeCommand {
+        session: session.clone(),
+    }) {
+        Response::ResumeCommand { command } => command,
+        other => panic!("expected a command, got {other:?}"),
+    };
+    assert_eq!(command.args, vec!["--resume", "vendor-1"]);
+    assert_eq!(command.cwd, cwd);
+    assert!(command.env.is_empty(), "the default login needs nothing");
+
+    // The CLI goes on with the same thread in a terminal, a little later.
+    let at = |seconds: i64| {
+        chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() + seconds, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let line = |kind: &str, text: &str, when: String| {
+        serde_json::json!({"type": kind, "sessionId": "vendor-1", "cwd": cwd,
+            "timestamp": when, "message": {"id": text, "role": kind,
+                "content": [{"type": "text", "text": text}]}})
+        .to_string()
+    };
+    let file = cli_roots(fixture._home.path())
+        .claude
+        .unwrap()
+        .join("projects")
+        .join(ginka_core::cli_sessions::claude_project_dir(&cwd))
+        .join("vendor-1.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        [
+            line("user", "begun in ginka", at(-60)),
+            line("assistant", "answered in ginka", at(-59)),
+            line("user", "said in the terminal", at(5)),
+            line("assistant", "answered in the terminal", at(6)),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(6))
+        .unwrap();
+
+    let before = fixture.transcript(&session).len();
+    match fixture.ask(Request::SyncCliSession {
+        session: session.clone(),
+    }) {
+        Response::CliSynced { added } => assert_eq!(added, 3, "prompt, reply, turn end"),
+        other => panic!("expected a sync, got {other:?}"),
+    }
+    let after = fixture.transcript(&session);
+    assert_eq!(after.len(), before + 3);
+    assert_eq!(
+        after[before],
+        TranscriptPayload::User {
+            text: "said in the terminal".into()
+        }
+    );
+    // Read once: nothing is new the second time.
+    match fixture.ask(Request::SyncCliSession { session }) {
+        Response::CliSynced { added } => assert_eq!(added, 0),
+        other => panic!("expected a sync, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_codex_fork_branches_the_thread_over_the_app_server() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "the original");
+    fixture.wait_for_said(&session, "the original");
+    fixture.settle(&session);
+    let forked = match fixture.ask(Request::ForkSession {
+        session: session.clone(),
+        after: None,
+        agent: None,
+        model: None,
+        account: None,
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a session, got {other:?}"),
+    };
+    assert_eq!(forked.vendor_session_id.as_deref(), Some("th-fake"));
+    fixture.ask(Request::SendMessage {
+        session: forked.id.clone(),
+        text: "another way".into(),
+    });
+    fixture.wait_for_said(&forked.id, "another way");
+    fixture.settle(&forked.id);
+    assert_eq!(
+        fixture.stored(&forked.id).vendor_session_id.as_deref(),
+        Some("th-branch")
+    );
+    assert_eq!(
+        fixture.stored(&session).vendor_session_id.as_deref(),
+        Some("th-fake")
+    );
 }

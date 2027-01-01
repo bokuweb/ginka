@@ -4,6 +4,28 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Logins
+- A second login shares conversations with the first, so a conversation can
+  move between them without the agent losing its memory of it: pick another
+  login in the composer, or `ginka session switch --account`. `--isolated`
+  keeps a login apart, and `ginka account share` brings one in later. Logins
+  added before this stay apart until then.
+- `ginka account add --home` uses a directory that already holds a login.
+- Claude's rate-limit windows show a percentage, asked of Claude Code itself.
+
+### With the agents' own CLIs
+- `ginka import`, and *Import conversations from the CLIs* in the palette,
+  bring in everything `claude` and `codex` keep on this machine.
+- A conversation can be continued in the agent's own CLI, in a terminal tab
+  or with a copied command (`ginka session resume`), and what is said there
+  appears in Ginka.
+
+### Conversations
+- `/clear` starts the agent afresh without leaving the conversation.
+- `ginka session switch --agent` moves a conversation to another agent in
+  place, with a digest of what was said.
+- Codex conversations fork with the agent's memory intact, as Claude's do.
+
 ## 0.2.0 — 2026-10-05
 
 ### Agents and sessions

@@ -15,6 +15,7 @@ use super::{
     ActivityItem, AgentDriver, CommandSpec, CompactionSpec, ModelCatalogueProbe, ParseState,
     PlanUsageProbe, ProviderModel, SessionSpec,
 };
+use crate::account::share::{SharedRest, SharedState};
 use ginka_protocol::model::{PlanUsage, PlanWindow, SessionState};
 use ginka_protocol::provider::{OptionOutcome, ProviderOption, SessionOptions};
 use ginka_protocol::{AgentEvent, ContextUsage, Usage};
@@ -292,6 +293,45 @@ impl AgentDriver for CodexDriver {
     /// unless this says otherwise.
     fn home_variable(&self) -> Option<&'static str> {
         Some("CODEX_HOME")
+    }
+
+    /// Everything in Codex's home serves the conversations except the login
+    /// itself and what one process writes for itself. The databases are found
+    /// through their own variable.
+    fn shared_state(&self) -> Option<SharedState> {
+        Some(SharedState {
+            default_dir: ".codex",
+            threads: "sessions",
+            companions: &["archived_sessions"],
+            locks: &["thread-writer-locks"],
+            rest: SharedRest::AllBut {
+                // What the login may use is asked with the login, so the
+                // model cache goes with it.
+                private: |name| {
+                    matches!(name, "auth.json" | "auth.lock")
+                        || (name.starts_with("models_cache") && name.ends_with(".json"))
+                },
+                local: |name| {
+                    matches!(name, "log" | "memories" | "tmp" | ".DS_Store")
+                        || name.contains(".sqlite")
+                },
+            },
+            database_variable: Some("CODEX_SQLITE_HOME"),
+        })
+    }
+
+    /// Over the app server a thread can be branched; `codex exec` can only
+    /// carry one on.
+    fn branches_threads(&self) -> bool {
+        !self.exec
+    }
+
+    fn interactive_resume(&self, vendor_session_id: &str) -> Option<CommandSpec> {
+        Some(
+            CommandSpec::new(&self.program)
+                .arg("resume")
+                .arg(vendor_session_id),
+        )
     }
 
     fn login_command(&self) -> Option<CommandSpec> {

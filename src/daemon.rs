@@ -440,12 +440,16 @@ impl DaemonLink {
         id: AccountId,
         provider: ginka_protocol::ProviderKind,
         label: String,
+        home: Option<std::path::PathBuf>,
+        isolated: bool,
     ) -> Result<Account, String> {
         match self
             .ask_result(Request::AddAccount {
                 id,
                 provider,
                 label,
+                home,
+                isolated,
             })
             .await?
         {
@@ -469,6 +473,27 @@ impl DaemonLink {
             id: account.clone(),
         })
         .await
+    }
+
+    /// Carry an idle conversation on, in place, on another login of its
+    /// provider.
+    pub async fn switch_account(
+        &self,
+        session: &SessionId,
+        account: &AccountId,
+    ) -> Result<Session, String> {
+        match self
+            .ask_result(Request::SwitchSession {
+                session: session.clone(),
+                account: Some(account.clone()),
+                agent: None,
+                model: None,
+            })
+            .await?
+        {
+            Response::Session { session } => Ok(session),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
     }
 
     /// The latest reading of every account's rate-limit windows.
@@ -1444,6 +1469,75 @@ impl DaemonLink {
             .await?
         {
             Response::CliSessions { sessions } => Ok(sessions),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Every directory on the daemon's host the agents' CLIs have been run
+    /// in, newest first.
+    pub async fn cli_directories(
+        &self,
+    ) -> Result<Vec<ginka_protocol::model::CliDirectory>, String> {
+        match self.ask_result(Request::CliDirectories).await? {
+            Response::CliDirectories { directories } => Ok(directories),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Bring in every conversation the CLIs keep for a project. Answers how
+    /// many that was.
+    pub async fn import_cli_sessions(&self, project: &ProjectName) -> Result<usize, String> {
+        match self
+            .ask_result(Request::ImportCliSessions {
+                project: project.clone(),
+                days: Some(0),
+            })
+            .await?
+        {
+            Response::CliImported { sessions, .. } => Ok(sessions.len()),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Have the daemon read what the vendor's own CLI added to a session's
+    /// thread. What it finds is pushed like anything else said.
+    pub async fn sync_cli_session(&self, session: &SessionId) {
+        let _ = self
+            .ask_result(Request::SyncCliSession {
+                session: session.clone(),
+            })
+            .await;
+    }
+
+    /// The line that carries a session on in the vendor's own CLI.
+    pub async fn resume_command(&self, session: &SessionId) -> Result<String, String> {
+        match self
+            .ask_result(Request::ResumeCommand {
+                session: session.clone(),
+            })
+            .await?
+        {
+            Response::ResumeCommand { command } => Ok(command.shell_line()),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Carry a session on in the vendor's own CLI, in the workspace's dock.
+    pub async fn open_in_cli(
+        &self,
+        session: &SessionId,
+        rows: u16,
+        cols: u16,
+    ) -> Result<TerminalId, String> {
+        match self
+            .ask_result(Request::OpenSessionInCli {
+                session: session.clone(),
+                rows,
+                cols,
+            })
+            .await?
+        {
+            Response::Terminal { terminal } => Ok(terminal),
             other => Err(format!("unexpected answer {other:?}")),
         }
     }

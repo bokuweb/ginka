@@ -64,6 +64,8 @@ fn codex_app_server() {
             ),
             Some("thread/resume") => send(json!({"id": id, "result": {
                 "thread": {"id": message["params"]["threadId"]}, "model": "fake-model"}})),
+            Some("thread/fork") => send(json!({"id": id, "result": {
+                "thread": {"id": "th-branch"}, "model": "fake-model"}})),
             Some("turn/start") => {
                 send(json!({"id": id, "result": {"turn": {"id": "tu-1", "status": "inProgress"}}}));
                 let prompt = message["params"]["input"][0]["text"]

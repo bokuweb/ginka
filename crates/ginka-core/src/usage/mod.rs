@@ -99,6 +99,29 @@ pub fn record_plan(
     })
 }
 
+/// Keep what a turn said about an account's windows.
+///
+/// A vendor may name only the window it is warning about. The ones it did not
+/// name are where they were last seen, until they reset; a whole reading
+/// replaces them all, because it names them all.
+pub fn record_reported(
+    conn: &Connection,
+    account: &AccountId,
+    usage: &ginka_protocol::model::PlanUsage,
+    at: i64,
+) -> Result<PlanSnapshot> {
+    let mut merged = usage.clone();
+    if let Some(known) = plan_for(conn, account)? {
+        merged.plan = merged.plan.or(known.usage.plan);
+        let unnamed = known.usage.windows.into_iter().filter(|window| {
+            window.resets_at.is_some_and(|resets| resets > at)
+                && !usage.windows.iter().any(|new| new.label == window.label)
+        });
+        merged.windows.extend(unnamed);
+    }
+    record_plan(conn, account, &merged, at, PlanSource::Reported)
+}
+
 /// The latest reading of every account that has one, newest first.
 pub fn plans(conn: &Connection) -> Result<Vec<PlanSnapshot>> {
     let mut statement = conn.prepare(

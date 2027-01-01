@@ -7,6 +7,12 @@
 //! by id. So a workspace can list the ones started in its directory, and
 //! adopting one makes a Ginka session that holds the vendor's id: its next
 //! turn continues that same thread, with the context the agent already has.
+//! Every login's store is looked in, each once: logins that share their
+//! conversations (`crate::account::share`) have one between them.
+//!
+//! It goes the other way too. A session Ginka holds can be carried on in the
+//! vendor's own CLI, and what was said there is read back by [`since`], so
+//! neither side is left with half a conversation.
 //!
 //! What is read is only what a transcript shows: the user's prompts and the
 //! agent's replies. Tool traffic, reasoning and the vendor's bookkeeping stay
@@ -17,10 +23,11 @@
 //! workspace's is never offered.
 
 use chrono::DateTime;
+use ginka_protocol::AccountId;
 use ginka_protocol::event::AgentEvent;
-use ginka_protocol::model::{CliSession, TranscriptPayload};
+use ginka_protocol::model::{CliDirectory, CliSession, TranscriptPayload};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// How many conversations a list offers, newest first.
@@ -30,6 +37,22 @@ pub const LIST_LIMIT: usize = 50;
 /// every directory's sessions together, by date, so the newest are read
 /// first and the rest are not looked at.
 const CODEX_SCAN_LIMIT: usize = 600;
+
+/// How many files of each store are opened to find the directories the CLIs
+/// have been run in, newest first.
+const DIRECTORY_SCAN_LIMIT: usize = 4000;
+
+/// How far into a file the first prompt is looked for. Everything a CLI puts
+/// before it — instructions, tool definitions — fits well inside.
+const PEEK_LINES: usize = 200;
+
+/// How much of the end of a file is read to find what was added to it. The
+/// whole of a thread can be hundreds of megabytes, and this runs before a
+/// message is sent.
+const TAIL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The most conversations one import brings in.
+pub const IMPORT_LIMIT: usize = 100;
 
 /// How many turns an adopted conversation brings into the transcript.
 pub const IMPORT_TURNS: usize = 40;
@@ -50,23 +73,42 @@ pub struct Roots {
 }
 
 impl Roots {
-    /// The directories the CLIs use for the system login: their own home
-    /// variables when set, else the defaults under the home directory. A
-    /// Ginka-managed account keeps its own directory, which only Ginka's
-    /// sessions write to, so there is nothing of the user's there to adopt.
+    /// The directories the agents use on the system login, as the daemon
+    /// starts them: `CLAUDE_CONFIG_DIR` when set, else the defaults under the
+    /// home directory. `CODEX_HOME` is not read, because it is not passed on
+    /// to an agent either (`crate::agent`): a thread found through it could
+    /// not be resumed. `agents.codex.env` or an account with that home says
+    /// so deliberately.
     pub fn from_env() -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let pick = |variable: &str, default: &str| {
-            std::env::var_os(variable)
+        let home = dirs::home_dir();
+        Self {
+            claude: std::env::var_os("CLAUDE_CONFIG_DIR")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
-                .or_else(|| home.as_ref().map(|home| home.join(default)))
-        };
-        Self {
-            claude: pick("CLAUDE_CONFIG_DIR", ".claude"),
-            codex: pick("CODEX_HOME", ".codex"),
+                .or_else(|| home.as_ref().map(|home| home.join(".claude"))),
+            codex: home.map(|home| home.join(".codex")),
         }
     }
+
+    /// The directory of one agent, by driver id.
+    pub fn of(&self, agent: &str) -> Option<&PathBuf> {
+        match agent {
+            "claude" => self.claude.as_ref(),
+            "codex" => self.codex.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// One place conversations are kept, and the login that continues them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Store {
+    /// The driver whose CLI writes there.
+    pub agent: String,
+    /// The login a conversation found there is resumed on.
+    pub account: AccountId,
+    /// The CLI's state directory.
+    pub home: PathBuf,
 }
 
 /// A conversation found on disk, with the file it lives in.
@@ -86,6 +128,15 @@ pub struct Found {
 #[derive(Debug, Default)]
 pub struct Index {
     seen: HashMap<(PathBuf, PathBuf), (Stamp, Option<Found>)>,
+    /// Whose conversation a file is, and where it was started. Neither
+    /// changes once written, however long the file grows.
+    origins: HashMap<PathBuf, Origin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    id: String,
+    cwd: PathBuf,
 }
 
 /// A file's modification time and length: what says it changed.
@@ -114,23 +165,30 @@ impl Index {
     }
 }
 
-/// The conversations started in `cwd`, newest first.
+/// The conversations started in `cwd`, newest first, at most `limit`.
 ///
 /// `known` holds the vendor ids Ginka's own sessions already hold: those are
 /// Ginka's, or were adopted, and are not offered again.
-pub fn list(index: &mut Index, roots: &Roots, cwd: &Path, known: &HashSet<String>) -> Vec<Found> {
-    let mut found: Vec<Found> = Vec::new();
-    if let Some(root) = &roots.claude {
-        found.extend(claude_sessions(index, root, cwd));
-    }
-    if let Some(root) = &roots.codex {
-        found.extend(codex_sessions(index, root, cwd));
-    }
+pub fn list(
+    index: &mut Index,
+    stores: &[Store],
+    cwd: &Path,
+    known: &HashSet<String>,
+    limit: usize,
+) -> Vec<Found> {
+    let mut found: Vec<Found> = stores
+        .iter()
+        .flat_map(|store| sessions(index, store, cwd))
+        .collect();
     found.retain(|found| {
         found.session.prompts > 0 && !known.contains(&found.session.vendor_session_id)
     });
     found.sort_by_key(|found| std::cmp::Reverse(found.session.updated_at));
-    found.truncate(LIST_LIMIT);
+    // A store copied by hand holds the same conversation twice; the newer
+    // file is the one that went on.
+    let mut ids = HashSet::new();
+    found.retain(|found| ids.insert(found.session.vendor_session_id.clone()));
+    found.truncate(limit);
     found
 }
 
@@ -140,7 +198,7 @@ pub fn list(index: &mut Index, roots: &Roots, cwd: &Path, known: &HashSet<String
 /// again here, so a request cannot point the daemon at anything else.
 pub fn find(
     index: &mut Index,
-    roots: &Roots,
+    stores: &[Store],
     cwd: &Path,
     agent: &str,
     vendor_id: &str,
@@ -148,14 +206,136 @@ pub fn find(
     if !is_vendor_id(vendor_id) {
         return None;
     }
-    let found = match agent {
-        "claude" => claude_sessions(index, roots.claude.as_ref()?, cwd),
-        "codex" => codex_sessions(index, roots.codex.as_ref()?, cwd),
-        _ => return None,
+    stores
+        .iter()
+        .filter(|store| store.agent == agent)
+        .flat_map(|store| sessions(index, store, cwd))
+        .filter(|found| found.session.vendor_session_id == vendor_id && found.session.prompts > 0)
+        .max_by_key(|found| found.session.updated_at)
+}
+
+/// Every directory the CLIs have been run in that still exists, newest first,
+/// counting the conversations not in `known`.
+pub fn directories(
+    index: &mut Index,
+    stores: &[Store],
+    known: &HashSet<String>,
+) -> Vec<CliDirectory> {
+    let mut directories: HashMap<PathBuf, CliDirectory> = HashMap::new();
+    let mut ids = HashSet::new();
+    for store in stores {
+        let mut files = match store.agent.as_str() {
+            "claude" => claude_files(&store.home),
+            _ => codex_files(&store.home, DIRECTORY_SCAN_LIMIT),
+        };
+        files.sort_by_key(|path| std::cmp::Reverse(modified(path)));
+        files.truncate(DIRECTORY_SCAN_LIMIT);
+        for path in files {
+            let Some(origin) = index.origin(&store.agent, &path) else {
+                continue;
+            };
+            if known.contains(&origin.id) || !ids.insert(origin.id.clone()) {
+                continue;
+            }
+            let at = modified(&path);
+            let entry = directories
+                .entry(origin.cwd.clone())
+                .or_insert_with(|| CliDirectory {
+                    path: origin.cwd,
+                    project: None,
+                    inside: None,
+                    agents: Vec::new(),
+                    sessions: 0,
+                    updated_at: at,
+                });
+            entry.sessions += 1;
+            entry.updated_at = entry.updated_at.max(at);
+            if !entry.agents.contains(&store.agent) {
+                entry.agents.push(store.agent.clone());
+            }
+        }
+    }
+    let mut directories: Vec<CliDirectory> = directories
+        .into_values()
+        .filter(|directory| directory.path.is_dir())
+        .collect();
+    directories.sort_by(|a, b| (b.updated_at, &a.path).cmp(&(a.updated_at, &b.path)));
+    directories
+}
+
+/// The repository a directory is a subdirectory of, if it is one.
+///
+/// Read from the directories alone: a list of hundreds is not worth a `git`
+/// process each.
+pub fn enclosing_repository(path: &Path) -> Option<PathBuf> {
+    let root = path.ancestors().find(|up| up.join(".git").exists())?;
+    (root != path).then(|| root.to_path_buf())
+}
+
+/// The file a thread is in, found by its name: for a thread whose id is
+/// known, without reading any other.
+pub fn locate(agent: &str, home: &Path, cwd: &Path, vendor_id: &str) -> Option<PathBuf> {
+    if !is_vendor_id(vendor_id) {
+        return None;
+    }
+    match agent {
+        "claude" => Some(
+            home.join("projects")
+                .join(claude_project_dir(cwd))
+                .join(format!("{vendor_id}.jsonl")),
+        )
+        .filter(|path| path.is_file()),
+        "codex" => {
+            let suffix = format!("-{vendor_id}.jsonl");
+            codex_files(home, usize::MAX).into_iter().find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with(&suffix))
+            })
+        }
+        _ => None,
+    }
+}
+
+/// What was said in a thread after `after` (Unix seconds), as transcript
+/// entries whose turns are numbered from `first_turn`.
+///
+/// It starts at a prompt: a reply on its own is the end of a turn the
+/// transcript already has.
+pub fn since(
+    agent: &str,
+    path: &Path,
+    after: i64,
+    first_turn: u32,
+) -> std::io::Result<Vec<(i64, TranscriptPayload)>> {
+    if modified(path) <= after {
+        return Ok(Vec::new());
+    }
+    let mut messages = match agent {
+        "claude" => read_claude(path, Replies::Read, Some(TAIL_BYTES))?.messages,
+        _ => read_codex(path, Replies::Read, Some(TAIL_BYTES))?.messages,
     };
+    messages.retain(|message| message.at > after);
+    Ok(payloads(&messages, IMPORT_TURNS, first_turn))
+}
+
+fn sessions(index: &mut Index, store: &Store, cwd: &Path) -> Vec<Found> {
+    let mut found = match store.agent.as_str() {
+        "claude" => claude_sessions(index, &store.home, cwd),
+        "codex" => codex_sessions(index, &store.home, cwd),
+        _ => Vec::new(),
+    };
+    for found in &mut found {
+        found.session.account = store.account.clone();
+    }
     found
-        .into_iter()
-        .find(|found| found.session.vendor_session_id == vendor_id && found.session.prompts > 0)
+}
+
+fn modified(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(0))
 }
 
 /// The transcript an adopted conversation starts with: its last
@@ -163,11 +343,17 @@ pub fn find(
 /// a live one is so the transcript folds it the same way.
 pub fn transcript(found: &Found) -> std::io::Result<Vec<(i64, TranscriptPayload)>> {
     let messages = match found.session.agent.as_str() {
-        "claude" => read_claude(&found.path, Replies::Read)?.messages,
-        _ => read_codex(&found.path, Replies::Read)?.messages,
+        "claude" => read_claude(&found.path, Replies::Read, None)?.messages,
+        _ => read_codex(&found.path, Replies::Read, None)?.messages,
     };
+    Ok(payloads(&messages, IMPORT_TURNS, 1))
+}
+
+/// Messages as transcript entries: the last `limit` turns, numbered from
+/// `first_turn` at the first of `messages`.
+fn payloads(messages: &[Message], limit: usize, first_turn: u32) -> Vec<(i64, TranscriptPayload)> {
     let mut turns: Vec<Vec<&Message>> = Vec::new();
-    for message in &messages {
+    for message in messages {
         match message.role {
             Role::User => turns.push(vec![message]),
             // A reply before any prompt has nothing to answer; skip it.
@@ -178,7 +364,7 @@ pub fn transcript(found: &Found) -> std::io::Result<Vec<(i64, TranscriptPayload)
             }
         }
     }
-    let skip = turns.len().saturating_sub(IMPORT_TURNS);
+    let skip = turns.len().saturating_sub(limit);
     let mut payloads = Vec::new();
     for (index, turn) in turns.iter().enumerate().skip(skip) {
         let mut at = 0;
@@ -199,12 +385,14 @@ pub fn transcript(found: &Found) -> std::io::Result<Vec<(i64, TranscriptPayload)
             at,
             TranscriptPayload::Agent {
                 event: AgentEvent::TurnEnd {
-                    turn: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                    turn: u32::try_from(index)
+                        .unwrap_or(u32::MAX)
+                        .saturating_add(first_turn),
                 },
             },
         ));
     }
-    Ok(payloads)
+    payloads
 }
 
 /// Claude Code names a project's directory after its path, with everything
@@ -249,12 +437,17 @@ struct Read {
     id: Option<String>,
     cwd: Option<String>,
     title: Option<String>,
+    /// The title the agent gave it, which the user's own beats.
+    agent_title: Option<String>,
+    model: Option<String>,
+    /// Another agent's helper, not a conversation anyone had.
+    subagent: bool,
     messages: Vec<Message>,
 }
 
 impl Read {
     fn into_found(self, agent: &str, path: &Path, cwd: &Path) -> Option<Found> {
-        if self.cwd.as_deref().map(Path::new) != Some(cwd) {
+        if self.subagent || self.cwd.as_deref().map(Path::new) != Some(cwd) {
             return None;
         }
         let id = self.id?;
@@ -266,6 +459,8 @@ impl Read {
         let title = self
             .title
             .filter(|title| !title.trim().is_empty())
+            .or(self.agent_title)
+            .filter(|title| !title.trim().is_empty())
             .or_else(|| {
                 self.messages
                     .iter()
@@ -273,36 +468,83 @@ impl Read {
                     .map(|m| m.text.clone())
             })
             .unwrap_or_default();
-        let updated_at = std::fs::metadata(path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(0));
         Some(Found {
             session: CliSession {
                 agent: agent.to_string(),
                 vendor_session_id: id,
                 title: cut(&one_line(&title), TITLE_CHARS),
                 prompts: u32::try_from(prompts).unwrap_or(u32::MAX),
-                updated_at,
+                updated_at: modified(path),
+                // Said by the store it is found in.
+                account: AccountId(agent.to_string()),
+                model: self.model,
             },
             path: path.to_path_buf(),
         })
     }
 }
 
-fn claude_sessions(index: &mut Index, root: &Path, cwd: &Path) -> Vec<Found> {
-    let dir = root.join("projects").join(claude_project_dir(cwd));
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+impl Index {
+    /// Whose conversation `path` is, from its first lines. `None` for a file
+    /// no one has typed a prompt into.
+    fn origin(&mut self, agent: &str, path: &Path) -> Option<Origin> {
+        if let Some(origin) = self.origins.get(path) {
+            return Some(origin.clone());
+        }
+        let lines = BufReader::new(std::fs::File::open(path).ok()?)
+            .lines()
+            .take(PEEK_LINES)
+            .map_while(Result::ok);
+        let mut read = Read::default();
+        for line in lines {
+            match agent {
+                "claude" => read_claude_line(&line, Replies::Skip, &mut read, &mut None),
+                _ => read_codex_line(&line, Replies::Skip, &mut read),
+            }
+            if read.subagent || !read.messages.is_empty() {
+                break;
+            }
+        }
+        if read.subagent || read.messages.is_empty() {
+            return None;
+        }
+        let origin = Origin {
+            id: read.id?,
+            cwd: PathBuf::from(read.cwd?),
+        };
+        self.origins.insert(path.to_path_buf(), origin.clone());
+        Some(origin)
+    }
+}
+
+/// Every conversation file under a Claude Code directory.
+fn claude_files(root: &Path) -> Vec<PathBuf> {
+    let Ok(projects) = std::fs::read_dir(root.join("projects")) else {
         return Vec::new();
     };
-    entries
+    projects
+        .flatten()
+        .flat_map(|project| jsonl_in(&project.path()))
+        .collect()
+}
+
+/// The `.jsonl` files directly in `dir`. Subagents' are a level below.
+fn jsonl_in(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect()
+}
+
+fn claude_sessions(index: &mut Index, root: &Path, cwd: &Path) -> Vec<Found> {
+    jsonl_in(&root.join("projects").join(claude_project_dir(cwd)))
+        .into_iter()
         .filter_map(|path| {
             index.read(&path, cwd, || {
-                read_claude(&path, Replies::Skip)
+                read_claude(&path, Replies::Skip, None)
                     .ok()?
                     .into_found("claude", &path, cwd)
             })
@@ -310,94 +552,164 @@ fn claude_sessions(index: &mut Index, root: &Path, cwd: &Path) -> Vec<Found> {
         .collect()
 }
 
-fn read_claude(path: &Path, replies: Replies) -> std::io::Result<Read> {
+/// The lines of a file, or of its last `tail` bytes without the line that
+/// was cut.
+fn lines_of(
+    path: &Path,
+    tail: Option<u64>,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<String>> + use<>> {
+    let mut file = std::fs::File::open(path)?;
+    let skip = match tail {
+        Some(tail) if file.metadata()?.len() > tail => {
+            file.seek(SeekFrom::End(-i64::try_from(tail).unwrap_or(i64::MAX)))?;
+            true
+        }
+        _ => false,
+    };
+    let mut reader = BufReader::new(file);
+    if skip {
+        // Read as bytes: the cut can fall inside a character.
+        reader.read_until(b'\n', &mut Vec::new())?;
+    }
+    Ok(reader.lines())
+}
+
+fn read_claude(path: &Path, replies: Replies, tail: Option<u64>) -> std::io::Result<Read> {
     let mut read = Read::default();
     let mut last_agent_id: Option<String> = None;
-    for line in BufReader::new(std::fs::File::open(path)?).lines() {
-        let line = line?;
-        // A tool's output comes back as a user line, and is often the
-        // largest thing in the file; it is never a prompt.
-        if replies == Replies::Skip
-            && (line.contains(r#""type":"tool_result""#)
-                || !(line.contains(r#""type":"user""#)
-                    || line.contains(r#""type":"custom-title""#)))
-        {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let kind = value["type"].as_str().unwrap_or_default();
-        if kind == "custom-title" {
-            if let Some(title) = value["customTitle"].as_str() {
-                read.title = Some(title.to_string());
-            }
-            continue;
-        }
-        if kind != "user" && kind != "assistant" {
-            continue;
-        }
-        // Subagents' own traffic and the CLI's injected context are not the
-        // conversation the user had.
-        if value["isSidechain"].as_bool() == Some(true) || value["isMeta"].as_bool() == Some(true) {
-            continue;
-        }
-        if read.id.is_none() {
-            read.id = value["sessionId"].as_str().map(str::to_string);
-        }
-        if read.cwd.is_none() {
-            read.cwd = value["cwd"].as_str().map(str::to_string);
-        }
-        let at = timestamp(&value["timestamp"]);
-        let content = &value["message"]["content"];
-        if kind == "user" {
-            let text = match content {
-                serde_json::Value::String(text) => text.clone(),
-                serde_json::Value::Array(blocks) => texts(blocks, "text"),
-                _ => String::new(),
-            };
-            if is_prompt(&text) {
-                read.messages.push(Message {
-                    role: Role::User,
-                    text,
-                    at,
-                });
-            }
-            last_agent_id = None;
-            continue;
-        }
-        let serde_json::Value::Array(blocks) = content else {
-            continue;
-        };
-        let text = texts(blocks, "text");
-        if text.trim().is_empty() {
-            continue;
-        }
-        // One reply streams as several lines sharing a message id.
-        let id = value["message"]["id"].as_str().map(str::to_string);
-        match read.messages.last_mut() {
-            Some(last) if last.role == Role::Agent && id.is_some() && id == last_agent_id => {
-                last.text.push_str("\n\n");
-                last.text.push_str(&text);
-                last.at = at;
-            }
-            _ => read.messages.push(Message {
-                role: Role::Agent,
-                text,
-                at,
-            }),
-        }
-        last_agent_id = id;
+    for line in lines_of(path, tail)? {
+        read_claude_line(&line?, replies, &mut read, &mut last_agent_id);
     }
     Ok(read)
 }
 
-fn codex_sessions(index: &mut Index, root: &Path, cwd: &Path) -> Vec<Found> {
+fn read_claude_line(
+    line: &str,
+    replies: Replies,
+    read: &mut Read,
+    last_agent_id: &mut Option<String>,
+) {
+    // A tool's output comes back as a user line, and is often the
+    // largest thing in the file; it is never a prompt.
+    if replies == Replies::Skip {
+        if line.contains(r#""type":"assistant""#)
+            && let Some(model) = quoted_after(line, r#""model":""#)
+            && model != SYNTHETIC
+        {
+            read.model = Some(model.to_string());
+        }
+        if line.contains(r#""type":"tool_result""#)
+            || !(line.contains(r#""type":"user""#) || line.contains(r#"-title""#))
+        {
+            return;
+        }
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    let kind = value["type"].as_str().unwrap_or_default();
+    if kind == "custom-title" {
+        if let Some(title) = value["customTitle"].as_str() {
+            read.title = Some(title.to_string());
+        }
+        return;
+    }
+    if kind == "ai-title" {
+        if let Some(title) = value["aiTitle"].as_str() {
+            read.agent_title = Some(title.to_string());
+        }
+        return;
+    }
+    if kind != "user" && kind != "assistant" {
+        return;
+    }
+    // Subagents' own traffic and the CLI's injected context are not the
+    // conversation the user had.
+    if ["isSidechain", "isMeta", "isCompactSummary"]
+        .iter()
+        .any(|flag| value[flag].as_bool() == Some(true))
+    {
+        return;
+    }
+    if read.id.is_none() {
+        read.id = value["sessionId"].as_str().map(str::to_string);
+    }
+    if read.cwd.is_none() {
+        read.cwd = value["cwd"].as_str().map(str::to_string);
+    }
+    let at = timestamp(&value["timestamp"]);
+    let content = &value["message"]["content"];
+    if kind == "user" {
+        let text = match content {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(blocks) => texts(blocks, "text"),
+            _ => String::new(),
+        };
+        if is_prompt(&text) {
+            read.messages.push(Message {
+                role: Role::User,
+                text,
+                at,
+            });
+        }
+        *last_agent_id = None;
+        return;
+    }
+    let serde_json::Value::Array(blocks) = content else {
+        return;
+    };
+    let text = texts(blocks, "text");
+    if text.trim().is_empty() {
+        return;
+    }
+    // One reply streams as several lines sharing a message id.
+    let id = value["message"]["id"].as_str().map(str::to_string);
+    match read.messages.last_mut() {
+        Some(last) if last.role == Role::Agent && id.is_some() && id == *last_agent_id => {
+            last.text.push_str("\n\n");
+            last.text.push_str(&text);
+            last.at = at;
+        }
+        _ => read.messages.push(Message {
+            role: Role::Agent,
+            text,
+            at,
+        }),
+    }
+    *last_agent_id = id;
+}
+
+/// The rollouts under a Codex home, newest first.
+fn codex_files(root: &Path, limit: usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    collect_rollouts(&root.join("sessions"), 0, &mut files);
+    collect_rollouts(&root.join("sessions"), 0, limit, &mut files);
     // Paths sort by date, and the file name carries the time.
     files.sort_by(|a, b| b.cmp(a));
-    files.truncate(CODEX_SCAN_LIMIT);
+    files
+}
+
+/// What people called their threads: Codex keeps names apart from them.
+fn codex_names(root: &Path) -> HashMap<String, String> {
+    let Ok(lines) = lines_of(&root.join("session_index.jsonl"), Some(TAIL_BYTES)) else {
+        return HashMap::new();
+    };
+    lines
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .filter_map(|value| {
+            Some((
+                value["id"].as_str()?.to_string(),
+                value["thread_name"].as_str()?.to_string(),
+            ))
+        })
+        .filter(|(_, name)| !name.trim().is_empty())
+        // The last name given is the one that stands.
+        .collect()
+}
+
+fn codex_sessions(index: &mut Index, root: &Path, cwd: &Path) -> Vec<Found> {
+    let files = codex_files(root, CODEX_SCAN_LIMIT);
+    let names = codex_names(root);
     // The first line also carries the whole system prompt; one that does
     // not mention the directory is not parsed.
     let needle = serde_json::to_string(&cwd.to_string_lossy()).unwrap_or_default();
@@ -408,17 +720,24 @@ fn codex_sessions(index: &mut Index, root: &Path, cwd: &Path) -> Vec<Found> {
                 if codex_cwd(&path, &needle).as_deref().map(Path::new) != Some(cwd) {
                     return None;
                 }
-                read_codex(&path, Replies::Skip)
+                read_codex(&path, Replies::Skip, None)
                     .ok()?
                     .into_found("codex", &path, cwd)
             })
+        })
+        .map(|mut found| {
+            // Applied after the cache: a rename does not touch the rollout.
+            if let Some(name) = names.get(&found.session.vendor_session_id) {
+                found.session.title = cut(&one_line(name), TITLE_CHARS);
+            }
+            found
         })
         .collect()
 }
 
 /// Walk `sessions/YYYY/MM/DD`, newest first, stopping once enough are found.
-fn collect_rollouts(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
-    if files.len() >= CODEX_SCAN_LIMIT {
+fn collect_rollouts(dir: &Path, depth: usize, limit: usize, files: &mut Vec<PathBuf>) {
+    if files.len() >= limit {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -428,7 +747,7 @@ fn collect_rollouts(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
     entries.sort_by(|a, b| b.cmp(a));
     for path in entries {
         if depth < 3 && path.is_dir() {
-            collect_rollouts(&path, depth + 1, files);
+            collect_rollouts(&path, depth + 1, limit, files);
         } else if depth == 3
             && path
                 .file_name()
@@ -437,7 +756,7 @@ fn collect_rollouts(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
         {
             files.push(path);
         }
-        if files.len() >= CODEX_SCAN_LIMIT {
+        if files.len() >= limit {
             return;
         }
     }
@@ -459,58 +778,68 @@ fn codex_cwd(path: &Path, needle: &str) -> Option<String> {
         .flatten()
 }
 
-fn read_codex(path: &Path, replies: Replies) -> std::io::Result<Read> {
+fn read_codex(path: &Path, replies: Replies, tail: Option<u64>) -> std::io::Result<Read> {
     let mut read = Read::default();
-    for line in BufReader::new(std::fs::File::open(path)?).lines() {
-        let line = line?;
-        if replies == Replies::Skip
-            && !line.contains(r#""type":"session_meta""#)
-            && !line.contains(r#""role":"user""#)
-        {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let payload = &value["payload"];
-        match value["type"].as_str().unwrap_or_default() {
-            "session_meta" if read.id.is_none() => {
-                read.id = payload["id"].as_str().map(str::to_string);
-                read.cwd = payload["cwd"].as_str().map(str::to_string);
-            }
-            "response_item" if payload["type"] == "message" => {
-                let serde_json::Value::Array(blocks) = &payload["content"] else {
-                    continue;
-                };
-                let at = timestamp(&value["timestamp"]);
-                match payload["role"].as_str() {
-                    Some("user") => {
-                        let text = texts(blocks, "input_text");
-                        if is_prompt(&text) {
-                            read.messages.push(Message {
-                                role: Role::User,
-                                text,
-                                at,
-                            });
-                        }
-                    }
-                    Some("assistant") => {
-                        let text = texts(blocks, "output_text");
-                        if !text.trim().is_empty() {
-                            read.messages.push(Message {
-                                role: Role::Agent,
-                                text,
-                                at,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
+    for line in lines_of(path, tail)? {
+        read_codex_line(&line?, replies, &mut read);
     }
     Ok(read)
+}
+
+fn read_codex_line(line: &str, replies: Replies, read: &mut Read) {
+    if replies == Replies::Skip
+        && !line.contains(r#""type":"session_meta""#)
+        && !line.contains(r#""type":"turn_context""#)
+        && !line.contains(r#""role":"user""#)
+    {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    let payload = &value["payload"];
+    match value["type"].as_str().unwrap_or_default() {
+        "session_meta" if read.id.is_none() => {
+            read.id = payload["id"].as_str().map(str::to_string);
+            read.cwd = payload["cwd"].as_str().map(str::to_string);
+            read.subagent = !payload["source"]["subagent"].is_null();
+        }
+        "turn_context" => {
+            if let Some(model) = payload["model"].as_str() {
+                read.model = Some(model.to_string());
+            }
+        }
+        "response_item" if payload["type"] == "message" => {
+            let serde_json::Value::Array(blocks) = &payload["content"] else {
+                return;
+            };
+            let at = timestamp(&value["timestamp"]);
+            match payload["role"].as_str() {
+                Some("user") => {
+                    let text = texts(blocks, "input_text");
+                    if is_prompt(&text) {
+                        read.messages.push(Message {
+                            role: Role::User,
+                            text,
+                            at,
+                        });
+                    }
+                }
+                Some("assistant") => {
+                    let text = texts(blocks, "output_text");
+                    if !text.trim().is_empty() {
+                        read.messages.push(Message {
+                            role: Role::Agent,
+                            text,
+                            at,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The text of every block of `kind`, joined.
@@ -528,7 +857,25 @@ fn texts(blocks: &[serde_json::Value], kind: &str) -> String {
 /// the `AGENTS.md` preamble — always as a leading tag or header.
 fn is_prompt(text: &str) -> bool {
     let text = text.trim_start();
-    !text.is_empty() && !text.starts_with('<') && !text.starts_with("# AGENTS.md")
+    !text.is_empty() && !INJECTED.iter().any(|start| text.starts_with(start))
+}
+
+/// How the text the CLIs write in the user's name begins.
+const INJECTED: [&str; 4] = [
+    "<",
+    "# AGENTS.md",
+    "[Request interrupted by user",
+    "Caveat: The messages below were generated by the user",
+];
+
+/// The model Claude Code names on a reply it wrote itself.
+const SYNTHETIC: &str = "<synthetic>";
+
+/// The string that starts right after `marker`, in a line too long to parse
+/// for one field.
+fn quoted_after<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
+    let rest = &line[line.find(marker)? + marker.len()..];
+    rest.split('"').next().filter(|text| !text.is_empty())
 }
 
 fn timestamp(value: &serde_json::Value) -> i64 {
@@ -553,7 +900,33 @@ fn cut(text: &str, chars: usize) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_subdirectory_of_a_repository_is_told_from_a_directory_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let repository = dir.path().join("comet");
+        std::fs::create_dir_all(repository.join(".git")).unwrap();
+        std::fs::create_dir_all(repository.join("crates/core")).unwrap();
+        assert_eq!(enclosing_repository(&repository), None);
+        assert_eq!(
+            enclosing_repository(&repository.join("crates/core")),
+            Some(repository)
+        );
+    }
+
     const CWD: &str = "/work/my.app";
+
+    fn stores(roots: &Roots) -> Vec<Store> {
+        ["claude", "codex"]
+            .into_iter()
+            .filter_map(|agent| {
+                Some(Store {
+                    agent: agent.into(),
+                    account: AccountId(agent.into()),
+                    home: roots.of(agent)?.clone(),
+                })
+            })
+            .collect()
+    }
 
     fn write(path: &Path, lines: &[serde_json::Value]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -652,9 +1025,10 @@ mod tests {
         };
         let found = list(
             &mut Index::default(),
-            &roots,
+            &stores(&roots),
             Path::new(CWD),
             &HashSet::new(),
+            LIST_LIMIT,
         );
         assert_eq!(found.len(), 1);
         let session = &found[0].session;
@@ -678,9 +1052,10 @@ mod tests {
         };
         let found = list(
             &mut Index::default(),
-            &roots,
+            &stores(&roots),
             Path::new(CWD),
             &HashSet::new(),
+            LIST_LIMIT,
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].session.vendor_session_id, "x-1");
@@ -704,7 +1079,13 @@ mod tests {
             codex: Some(dir.path().to_path_buf()),
         };
         let known: HashSet<String> = ["c-1".to_string()].into();
-        let found = list(&mut Index::default(), &roots, Path::new(CWD), &known);
+        let found = list(
+            &mut Index::default(),
+            &stores(&roots),
+            Path::new(CWD),
+            &known,
+            LIST_LIMIT,
+        );
         assert_eq!(
             found
                 .iter()
@@ -733,16 +1114,17 @@ mod tests {
         assert!(
             list(
                 &mut Index::default(),
-                &roots,
+                &stores(&roots),
                 Path::new(CWD),
-                &HashSet::new()
+                &HashSet::new(),
+                LIST_LIMIT
             )
             .is_empty()
         );
         assert!(
             find(
                 &mut Index::default(),
-                &roots,
+                &stores(&roots),
                 Path::new(CWD),
                 "claude",
                 "c-9"
@@ -761,9 +1143,15 @@ mod tests {
         };
         let mut index = Index::default();
         let prompts = |index: &mut Index| {
-            list(index, &roots, Path::new(CWD), &HashSet::new())[0]
-                .session
-                .prompts
+            list(
+                index,
+                &stores(&roots),
+                Path::new(CWD),
+                &HashSet::new(),
+                LIST_LIMIT,
+            )[0]
+            .session
+            .prompts
         };
         assert_eq!(prompts(&mut index), 1);
         // The CLI carries on in the terminal: the file grows.
@@ -788,7 +1176,7 @@ mod tests {
         assert!(
             find(
                 &mut Index::default(),
-                &roots,
+                &stores(&roots),
                 Path::new(CWD),
                 "claude",
                 "c-1"
@@ -798,7 +1186,7 @@ mod tests {
         assert!(
             find(
                 &mut Index::default(),
-                &roots,
+                &stores(&roots),
                 Path::new(CWD),
                 "claude",
                 "../c-1"
@@ -808,7 +1196,7 @@ mod tests {
         assert!(
             find(
                 &mut Index::default(),
-                &roots,
+                &stores(&roots),
                 Path::new(CWD),
                 "gemini",
                 "c-1"
@@ -827,7 +1215,7 @@ mod tests {
         };
         let found = find(
             &mut Index::default(),
-            &roots,
+            &stores(&roots),
             Path::new(CWD),
             "claude",
             "c-1",
@@ -871,7 +1259,7 @@ mod tests {
         };
         let found = find(
             &mut Index::default(),
-            &roots,
+            &stores(&roots),
             Path::new(CWD),
             "codex",
             "x-1",
@@ -914,7 +1302,7 @@ mod tests {
         };
         let found = find(
             &mut Index::default(),
-            &roots,
+            &stores(&roots),
             Path::new(CWD),
             "claude",
             "c-2",
@@ -938,6 +1326,123 @@ mod tests {
                 event: AgentEvent::TurnEnd {
                     turn: u32::try_from(IMPORT_TURNS + 5).unwrap()
                 }
+            }
+        );
+    }
+
+    #[test]
+    fn a_title_is_the_users_then_the_agents_then_the_opening_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("projects/-work-my-app/c-2.jsonl");
+        let mut lines = vec![
+            claude_line(
+                "user",
+                serde_json::json!("[Request interrupted by user]"),
+                "",
+            ),
+            claude_line("user", serde_json::json!("Opening prompt"), ""),
+            serde_json::json!({"type": "assistant", "sessionId": "c-1", "cwd": CWD,
+                "message": {"id": "m", "model": "claude-x", "content": [{"type": "text", "text": "ok"}]}}),
+            serde_json::json!({"type": "assistant", "sessionId": "c-1", "cwd": CWD,
+                "message": {"id": "n", "model": "<synthetic>", "content": [{"type": "text", "text": "limit"}]}}),
+        ];
+        let title = |lines: &[serde_json::Value]| {
+            write(&path, lines);
+            let read = read_claude(&path, Replies::Skip, None).unwrap();
+            read.into_found("claude", &path, Path::new(CWD)).unwrap()
+        };
+        let found = title(&lines);
+        assert_eq!(found.session.title, "Opening prompt");
+        assert_eq!(found.session.prompts, 1, "an interruption is not a prompt");
+        assert_eq!(found.session.model.as_deref(), Some("claude-x"));
+        lines.push(serde_json::json!({"type": "ai-title", "aiTitle": "From the agent"}));
+        assert_eq!(title(&lines).session.title, "From the agent");
+        lines.push(serde_json::json!({"type": "custom-title", "customTitle": "From the user"}));
+        assert_eq!(title(&lines).session.title, "From the user");
+    }
+
+    #[test]
+    fn a_codex_thread_has_the_name_it_was_last_given_and_a_subagents_is_not_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            claude: None,
+            codex: Some(root.path().to_path_buf()),
+        };
+        codex_fixture(root.path(), "26", "x-1", CWD);
+        let helper = codex_fixture(root.path(), "27", "x-2", CWD);
+        let text = std::fs::read_to_string(&helper).unwrap();
+        let (first, rest) = text.split_once('\n').unwrap();
+        let mut meta: serde_json::Value = serde_json::from_str(first).unwrap();
+        meta["payload"]["source"] = serde_json::json!({"subagent": {"thread_spawn": {}}});
+        std::fs::write(&helper, format!("{meta}\n{rest}")).unwrap();
+        std::fs::write(
+            root.path().join("session_index.jsonl"),
+            "{\"id\":\"x-1\",\"thread_name\":\"First\"}\n{\"id\":\"x-1\",\"thread_name\":\"Second\"}\n",
+        )
+        .unwrap();
+        let found = list(
+            &mut Index::default(),
+            &stores(&roots),
+            Path::new(CWD),
+            &HashSet::new(),
+            LIST_LIMIT,
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].session.title, "Second");
+        assert!(locate("codex", root.path(), Path::new(CWD), "x-1").is_some());
+        assert!(locate("codex", root.path(), Path::new(CWD), "../x-1").is_none());
+    }
+
+    #[test]
+    fn the_end_of_a_file_is_read_from_the_next_whole_line() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("t.jsonl");
+        std::fs::write(&path, "ああああ\nsecond\nthird\n").unwrap();
+        let tail = |bytes| -> Vec<String> {
+            lines_of(&path, Some(bytes))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(tail(1000).len(), 3);
+        // Cut inside a character of the first line.
+        assert_eq!(tail(16), vec!["second", "third"]);
+    }
+
+    #[test]
+    fn what_was_added_starts_at_a_prompt_and_numbers_its_turns_on() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("c-1.jsonl");
+        let at = |kind: &str, text: &str, when: &str| {
+            let mut line = claude_line(
+                kind,
+                serde_json::json!([{"type": "text", "text": text}]),
+                text,
+            );
+            line["timestamp"] = serde_json::json!(when);
+            line
+        };
+        write(
+            &path,
+            &[
+                at("user", "old", "2026-09-26T01:00:00Z"),
+                at(
+                    "assistant",
+                    "late end of the old turn",
+                    "2026-09-26T01:00:05Z",
+                ),
+                at("user", "new", "2026-09-26T01:00:10Z"),
+                at("assistant", "answer", "2026-09-26T01:00:11Z"),
+            ],
+        );
+        let after = timestamp(&serde_json::json!("2026-09-26T01:00:02Z"));
+        let said = since("claude", &path, after, 4).unwrap();
+        assert_eq!(said.len(), 3);
+        assert_eq!(said[0].1, TranscriptPayload::User { text: "new".into() });
+        assert_eq!(
+            said[2].1,
+            TranscriptPayload::Agent {
+                event: AgentEvent::TurnEnd { turn: 4 }
             }
         );
     }

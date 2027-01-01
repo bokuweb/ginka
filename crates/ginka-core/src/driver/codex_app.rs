@@ -9,7 +9,8 @@
 //! choice goes back as that request's result.
 //!
 //! A turn is one process, as with every driver: `initialize`, then
-//! `thread/start` (or `thread/resume` for a conversation Codex already has),
+//! `thread/start` (or `thread/resume` for a conversation Codex already has, or
+//! `thread/fork` for the first turn of a fork of one),
 //! then one `turn/start` once the thread's id is known, whose
 //! `turn/completed` ends the turn. The shapes are pinned by lines recorded
 //! from Codex 0.154 (`tests` below) and checked against the protocol's own
@@ -53,7 +54,9 @@ pub struct AppState {
     /// The thread to continue, when this turn continues one.
     resume: Option<String>,
     next_id: u64,
-    /// The `thread/start` or `thread/resume` in flight.
+    /// Branch [`AppState::resume`] rather than continue it.
+    fork: bool,
+    /// The `thread/start`, `thread/resume` or `thread/fork` in flight.
     thread: Option<u64>,
     /// Whether [`AppState::thread`] is a resume, which falls back to a new
     /// thread when Codex no longer has the old one.
@@ -95,7 +98,11 @@ impl AppState {
             Some(thread) => {
                 params["threadId"] = json!(thread);
                 self.resuming = true;
-                "thread/resume"
+                if self.fork {
+                    "thread/fork"
+                } else {
+                    "thread/resume"
+                }
             }
             None => {
                 self.resuming = false;
@@ -147,6 +154,7 @@ pub fn begin(spec: &SessionSpec, resume: Option<&str>, state: &mut ParseState) -
         service_tier: spec.service_tier.clone(),
         access: spec.access_mode,
         resume: resume.map(str::to_string),
+        fork: spec.fork_thread,
         ..AppState::default()
     };
     let (_, initialize) = app.request(

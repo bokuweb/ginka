@@ -580,6 +580,9 @@ composer.command.btw.description:
 composer.command.plan.description:
   en: Run this turn read-only and ask for a plan; the next turn runs as before
   ja: このターンだけ読み取り専用で計画を立てさせ、次のターンは元のモードに戻します
+composer.command.clear.description:
+  en: Start the agent afresh here; what was said stays readable
+  ja: 会話の記録は残したまま、エージェントを新しい文脈で始め直します
 composer.project.new:
   en: New project…
   ja: 新しいプロジェクト…
@@ -648,6 +651,63 @@ resume.failed:
 resume.home:
   en: Resume a conversation started in claude or codex
   ja: claude / codex で始めた会話を再開
+import.title:
+  en: Import conversations from the CLIs
+  ja: CLI の会話を取り込む
+import.subtitle:
+  en: Where claude and codex have been run on this machine, whichever login they ran on. Pick a folder to bring its conversations in.
+  ja: このマシンで claude / codex を実行したフォルダです (ログインは問いません)。選ぶとその会話を取り込みます。
+import.placeholder:
+  en: Filter folders
+  ja: フォルダを絞り込む
+import.loading:
+  en: Looking for conversations…
+  ja: 会話を探しています…
+import.empty:
+  en: No conversation left to import
+  ja: 取り込める会話はありません
+import.refused:
+  en: This folder could not be added as a project
+  ja: このフォルダをプロジェクトとして追加できませんでした
+import.inside:
+  en: "inside %{root}, so it cannot be imported"
+  ja: "%{root} の内側にあるため取り込めません"
+import.detail:
+  en: "%{agents} · %{sessions} conversations · %{age}"
+  ja: "%{agents} · 会話 %{sessions} 件 · %{age}"
+import.done:
+  en: "%{count} conversations imported"
+  ja: "%{count} 件の会話を取り込みました"
+resume.import_all:
+  en: Import all
+  ja: すべて取り込む
+session.cli.copied:
+  en: Copied the command that carries this on in the CLI
+  ja: CLI で続けるコマンドをコピーしました
+palette.import:
+  en: Import conversations from the CLIs
+  ja: CLI の会話を取り込む
+palette.session.open-cli:
+  en: Continue this conversation in the agent's own CLI
+  ja: この会話をエージェントの CLI で続ける
+palette.session.copy-cli:
+  en: Copy the command that continues this in the CLI
+  ja: CLI で続けるコマンドをコピー
+composer.account.apart:
+  en: conversations kept apart
+  ja: 会話は共有していません
+composer.account.switched:
+  en: "This conversation now runs on %{account}"
+  ja: "この会話は %{account} で続きます"
+composer.account.add.home:
+  en: "Existing folder, like ~/.claude_personal (optional)"
+  ja: "既存のフォルダ (任意)。例: ~/.claude_personal"
+composer.account.add.share:
+  en: Share conversations with the other logins
+  ja: 他のログインと会話を共有する
+composer.account.add.share.hint:
+  en: Any conversation, including one started in the CLI, can then be carried on from this login. The sign-in stays separate.
+  ja: CLI で始めたものも含め、どの会話もこのログインで続けられます。サインインは別々のままです。
 palette.resume:
   en: Resume a conversation from a CLI
   ja: CLI の会話を再開
@@ -1290,6 +1350,21 @@ cli.plan.age:
 cli.plan.unanswered:
   en: "the provider did not answer; nothing is claimed"
   ja: "プロバイダから応答がありませんでした。残量は不明です"
+cli.session.synced:
+  en: "%{count} transcript entries read from the CLI"
+  ja: "CLI から %{count} 件の発言を取り込みました"
+cli.import.empty:
+  en: No conversations to import.
+  ja: 取り込める会話はありません。
+cli.import.done:
+  en: "%{count} conversations imported"
+  ja: "%{count} 件の会話を取り込みました"
+cli.import.inside:
+  en: "skipped: it is inside the repository %{root}, and its conversations can only be resumed from where they were started"
+  ja: "スキップしました: リポジトリ %{root} の内側にあり、会話は開始したディレクトリでしか再開できません"
+cli.import.failed:
+  en: "%{count} could not be read"
+  ja: "%{count} 件は読み取れませんでした"
 cli.account.login.done:
   en: signed in
   ja: ログインしました

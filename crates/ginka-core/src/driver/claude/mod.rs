@@ -7,6 +7,7 @@
 //! `stream-json` through the same `stream` module: one parser for one vendor.
 
 mod control;
+mod limits;
 mod stream;
 
 use anyhow::Result;
@@ -16,8 +17,10 @@ use serde_json::{Value, json};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use super::{AgentDriver, CommandSpec, ParseState, ProviderModel, SessionSpec};
+use super::{AgentDriver, CommandSpec, ParseState, PlanUsageProbe, ProviderModel, SessionSpec};
+use crate::account::share::{SharedRest, SharedState};
 use crate::driver::{AgentProcess, AgentSession, DriverError, ProcessSessionSpec};
+use ginka_protocol::model::PlanUsage;
 
 pub use stream::ClaudeStream;
 
@@ -224,10 +227,49 @@ impl AgentDriver for ClaudeDriver {
         Some("CLAUDE_CONFIG_DIR")
     }
 
-    /// The CLI has no `login` subcommand: starting it interactively in a
-    /// directory with no login is what asks for one.
+    /// Conversations are `projects`, with the edits and plans they refer to
+    /// beside it. Of the rest only what a person writes for the agent is
+    /// shared: `.credentials.json` and `.claude.json` are the login, and
+    /// `settings.json` can carry a key or a helper that prints one.
+    fn shared_state(&self) -> Option<SharedState> {
+        Some(SharedState {
+            default_dir: ".claude",
+            threads: "projects",
+            companions: &["file-history", "plans"],
+            locks: &[],
+            rest: SharedRest::Only(&["CLAUDE.md", "skills", "commands", "agents"]),
+            database_variable: None,
+        })
+    }
+
+    fn interactive_resume(&self, vendor_session_id: &str) -> Option<CommandSpec> {
+        Some(
+            CommandSpec::new(&self.program)
+                .arg("--resume")
+                .arg(vendor_session_id),
+        )
+    }
+
+    fn plan_usage_probe(&self) -> Option<PlanUsageProbe> {
+        Some(PlanUsageProbe {
+            command: CommandSpec::new(&self.program).args([
+                "--print",
+                "--verbose",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ]),
+            input: limits::request(),
+        })
+    }
+
+    fn parse_plan_usage(&self, line: &str) -> Option<PlanUsage> {
+        limits::answer(line)
+    }
+
     fn login_command(&self) -> Option<CommandSpec> {
-        Some(CommandSpec::new(&self.program))
+        Some(CommandSpec::new(&self.program).arg("auth").arg("login"))
     }
 
     fn encode_user_message(&self, text: &str) -> Option<String> {

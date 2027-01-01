@@ -241,6 +241,13 @@ active conversation. With nothing selected, the rail stands alone.
   types, each row saying which CLI, how many prompts and how long ago), and
   choosing one makes a session that continues that same vendor thread with
   its recent turns in the transcript. The palette offers the same dialog.
+  *Import all* in it brings every conversation of the project in. The
+  palette's **Import conversations from the CLIs** is the same over the whole
+  machine: one row per folder the CLIs have been run in (which CLIs, how many
+  conversations, how recent, its project if it is one); choosing a row makes
+  it a project when it is not and imports it, and the dialog stays for the
+  next. With a conversation selected the palette also offers to continue it in
+  the agent's own CLI, in a terminal tab, or to copy the command that does.
 - **Transcript** — one centred column at the measure (720 px), with the composer
   under it at the same width: a conversation stranded against one edge of a wide
   window reads as a mistake rather than as a measure. Virtualized markdown:
@@ -322,8 +329,11 @@ active conversation. With nothing selected, the rail stands alone.
   picker still says what the next turn will run. The percentage is
   printed and *at the wall* appears as a word beside it, never as colour alone
   (`docs/accounts.md` §11). Choosing an account persists it as that provider's
-  default for future chats in every client; a continuing session keeps and
-  displays its original account. Removing the active named account falls back
+  default for future chats in every client, and an idle conversation on screen
+  carries on there in place, with a notice naming the login; while it is
+  working the notice gives the refusal and it stays where it is. *Add a
+  login…* asks for an id, a label, optionally a folder that already holds the
+  login, and whether it shares conversations (on by default). Removing the active named account falls back
   to the provider's implicit default. While a session is working, the circular
   action is Stop when the draft is empty and Send as soon as a follow-up has been typed;
   that send steers or queues according to the driver's existing policy. The
@@ -341,6 +351,7 @@ active conversation. With nothing selected, the rail stands alone.
   file mentions and `/` slash commands have an inline filtered menu. Ginka's
   `/goal` saves an objective carried into later turns, `/goal done` clears it,
   `/side` opens a related conversation, and `/btw` opens a read-only aside.
+  `/clear` keeps the conversation and starts the agent afresh.
   Both aside commands select their new conversation after sending. `↩`
   sends, `⇧↩` is a newline; sending while busy enqueues when steering is not
   available. Those pending prompts appear as one compact card immediately
