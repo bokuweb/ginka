@@ -30,6 +30,8 @@ Notable changes, newest first.
 - `ginka session switch --agent` moves a conversation to another agent in
   place, with a digest of what was said.
 - Codex conversations fork with the agent's memory intact, as Claude's do.
+- What you do the moment a turn ends is no longer refused as "still working",
+  and Stop between two turns says so once it has stopped.
 
 ### Organizing and writing
 - A workspace can be snoozed from its row menu, the palette, `ginka workspace
