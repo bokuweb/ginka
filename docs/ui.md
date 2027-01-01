@@ -692,7 +692,6 @@ The **silver flower** (銀花): six prompt chevrons (`❯`) pointing in at an op
 | File | Use |
 | --- | --- |
 | `ginka-mark.svg` | the mark alone on the 24-grid in `currentColor`, for anything one-coloured |
-| `ginka-logo.svg`, `ginka-logo-dark.svg` | mark and wordmark for light and dark grounds; the wordmark is Outfit SemiBold, outlined |
 | `ginka-icon.svg` | the app icon: an 824 px rounded tile (`#231D31`) centred on macOS's 1024 px grid, the mark at 60 % of the tile |
 
 On dark the mark is `#EDEAF4` with `#AC94F1`, on light `#1B1624` with `#6B3FD4`: the themes' own text and accent. Only the upper-right chevron ever takes the accent, and the mark is never rotated. In one colour all six match.
