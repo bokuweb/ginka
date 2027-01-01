@@ -494,12 +494,12 @@ impl Colors {
     /// needs a tint to say so. Ported from bokuweb/pedro's palette, where the
     /// same rule keeps a translucent window from turning into a grey one.
     pub fn row_hover(&self) -> Hsla {
-        self.accent.opacity(if self.light() { 0.08 } else { 0.14 })
+        self.accent.opacity(if self.light() { 0.06 } else { 0.09 })
     }
 
     /// The row you are on.
     pub fn row_active(&self) -> Hsla {
-        self.accent.opacity(if self.light() { 0.14 } else { 0.22 })
+        self.accent.opacity(if self.light() { 0.11 } else { 0.16 })
     }
 
     /// A raised control the pointer is over.
@@ -588,6 +588,50 @@ mod tests {
             ("bg.raised", dark.colors.bg_raised),
         ] {
             assert!(colour.a < 1.0, "{name} must let the blur through");
+        }
+    }
+
+    #[test]
+    fn every_text_colour_reads_on_every_surface() {
+        // `docs/ui.md` §7 promises AA for every pair, in both themes; the
+        // muted text is the one that quietly slips under it.
+        fn luminance(colour: Hsla) -> f32 {
+            let rgb = Rgba::from(colour);
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+        }
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let window = colors.bg_window_opaque();
+            for (surface, fill) in [
+                ("bg.window", window),
+                ("bg.surface", window.blend(colors.bg_surface)),
+                ("bg.raised", window.blend(colors.bg_raised)),
+            ] {
+                for (name, text) in [
+                    ("text.primary", colors.text_primary),
+                    ("text.secondary", colors.text_secondary),
+                    ("text.muted", colors.text_muted),
+                    ("accent", colors.accent),
+                    ("status.working", colors.status_working),
+                    ("status.attention", colors.status_attention),
+                    ("status.done", colors.status_done),
+                    ("status.error", colors.status_error),
+                ] {
+                    let (a, b) = (luminance(text), luminance(fill));
+                    let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(
+                        contrast >= 4.5,
+                        "{mode:?}: {name} on {surface} is {contrast:.2}:1"
+                    );
+                }
+            }
         }
     }
 

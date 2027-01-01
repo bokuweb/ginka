@@ -354,6 +354,14 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 /// the body size. Reading is what this column is for.
 const TRANSCRIPT_MEASURE: f32 = 720.;
 
+/// The composer card's own side padding.
+const COMPOSER_INSET: f32 = 14.;
+
+/// Where the draft's first letter falls inside the composer: the card's
+/// border and padding, then the field's own. The home screen's question and
+/// starters take the same inset, so all three share one left edge.
+const DRAFT_INSET: f32 = COMPOSER_INSET + 11.;
+
 /// The size conversation text is set in: the sidebar's row titles, set in the
 /// secondary colour the same way, so the conversation reads at the density
 /// and weight of the rest of the window.
@@ -8360,17 +8368,8 @@ impl Shell {
         self.draggable(strip, cx)
     }
 
-    /// The conversation, folded from the daemon's event stream — or the home
-    /// screen, when there is not one yet.
-    ///
-    /// An empty column is the ordinary way this window opens, so it is a front
-    /// door rather than an apology. Once a prompt is away the scrolling column
-    /// takes over even before the first word arrives, because that is where
-    /// the activity line lives and "working" is what the reader needs to see.
+    /// The conversation, folded from the daemon's event stream.
     fn transcript(&self, selected_text: Option<String>, cx: &mut Context<Self>) -> AnyElement {
-        if self.transcript.is_empty() && !self.is_working() {
-            return self.home(cx);
-        }
         let scroller = list(
             self.transcript_list.clone(),
             cx.processor(|this, index: usize, _window, cx| this.transcript_item(index, cx)),
@@ -8745,12 +8744,6 @@ impl Shell {
         )
     }
 
-    /// The home screen: what the centre column asks before there is a
-    /// conversation in it. `docs/ui.md` §3.3.
-    ///
-    /// One question, naming the project the answer would run in, over four
-    /// starters. Choosing one fills the composer rather than sending it: the
-    /// starter is the first half of a sentence the reader finishes.
     /// What still stands between this machine and a first prompt
     /// (`ginka_ui::home::setup_steps`): an agent that can run, and a project
     /// to run it in. Nothing once both are there.
@@ -8784,6 +8777,7 @@ impl Shell {
                         rust_i18n::t!("home.setup.project").to_string(),
                         Some(
                             Button::new("setup-add-project")
+                                .primary()
                                 .compact()
                                 .label(rust_i18n::t!("home.setup.project.add").to_string())
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -8832,8 +8826,9 @@ impl Shell {
                         .border_color(tokens.colors().border_subtle)
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(tokens.colors().text_muted)
+                                .text_sm()
+                                .font_medium()
+                                .text_color(tokens.colors().text_primary)
                                 .child(rust_i18n::t!("home.setup.title").to_string()),
                         )
                         .children(rows),
@@ -8842,87 +8837,149 @@ impl Shell {
         )
     }
 
+    /// Whether the centre column is the home screen rather than a
+    /// conversation. Once a prompt is away the conversation takes over even
+    /// before the first word, because that is where the activity line lives.
+    fn shows_home(&self) -> bool {
+        self.transcript.is_empty() && !self.is_working()
+    }
+
+    /// The home screen: what the centre column asks before there is a
+    /// conversation in it. `docs/ui.md` §3.3.
+    ///
+    /// One question, naming the project the answer would run in, with the
+    /// composer directly under it and the starters under that: the question,
+    /// the place to answer it, and ways to begin the answer, in that order.
+    /// It scrolls, so a short window can still reach all three.
     fn home(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let project = self.project_label();
-        let starters = home::starters();
+        let heading = v_flex()
+            .w_full()
+            .max_w(px(TRANSCRIPT_MEASURE))
+            .mx_auto()
+            .px_4()
+            .child(
+                v_flex()
+                    .px(px(DRAFT_INSET))
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(28.))
+                            .line_height(px(36.))
+                            .font_medium()
+                            .text_color(tokens.colors().text_primary)
+                            .child(home::greeting(project.as_deref())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(22.))
+                            .text_color(tokens.colors().text_secondary)
+                            .child(rust_i18n::t!("home.subtitle").to_string()),
+                    ),
+            );
+        let setup = self.setup_card(cx);
+        let composer = self.composer(cx).into_any_element();
+        let question = self.question_form_view(cx);
+        let starters = self.home_starters(&tokens, cx);
 
-        v_flex()
+        div()
             .id("home")
-            .flex_1()
-            .px_8()
-            .py_6()
-            .gap(px(28.))
-            .items_center()
-            .justify_center()
+            .size_full()
+            .overflow_y_scroll()
             .child(
-                div()
-                    .text_size(px(30.))
-                    .line_height(px(40.))
-                    .text_color(tokens.colors().text_primary)
-                    .child(home::greeting(project.as_deref())),
-            )
-            .children(self.setup_card(cx))
-            .child(
-                h_flex()
+                v_flex()
                     .w_full()
-                    .max_w(px(TRANSCRIPT_MEASURE))
-                    // The composer's own padding, so the cards line up with
-                    // the box the reader types into rather than sitting a
-                    // hair wider than it.
-                    .px_4()
-                    .gap_3()
-                    .items_stretch()
-                    .children(starters.into_iter().map(|starter| {
-                        let prompt = starter.prompt.clone();
-                        v_flex()
-                            .id(SharedString::from(format!("starter:{}", starter.id)))
-                            .flex_1()
-                            // Without this the four labels' min-content widths
-                            // add up to more than the measure and push the row
-                            // wider than the composer under it. They wrap
-                            // instead.
-                            .min_w(px(0.))
-                            // At least this tall, and taller when a narrow
-                            // column wraps a label onto a fourth line.
-                            .min_h(px(104.))
-                            .p_3()
-                            .gap_2()
-                            .rounded(px(tokens.radius.card))
-                            .bg(tokens.colors().bg_surface)
-                            .border_1()
-                            .border_color(tokens.colors().border_subtle)
-                            .cursor_pointer()
-                            .hover(|this| this.border_color(tokens.colors().border_strong))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.use_starter(prompt.clone(), window, cx)
-                            }))
-                            .child(
-                                Icon::empty()
-                                    .path(starter.icon)
-                                    .size_4()
-                                    .text_color(tokens.colors().accent),
-                            )
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .line_height(px(18.))
-                                    .text_color(tokens.colors().text_secondary)
-                                    .child(starter.label),
-                            )
-                    })),
+                    .min_h(relative(1.))
+                    .justify_center()
+                    .py_8()
+                    .gap_5()
+                    .child(heading)
+                    .children(setup.map(|card| h_flex().w_full().justify_center().child(card)))
+                    .children(question)
+                    .child(composer)
+                    .child(starters),
             )
+            .into_any_element()
+    }
+
+    /// The ways to begin an answer, under the composer: quiet rows, two
+    /// across, so the card above them stays the only object on the screen.
+    /// Choosing one fills the composer rather than sending it — a starter is
+    /// the first half of a sentence the reader finishes.
+    fn home_starters(&self, tokens: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let starters = home::starters();
+        let rows = starters.chunks(2).map(|pair| {
+            h_flex()
+                .w_full()
+                .gap_1()
+                .children(pair.iter().map(|starter| {
+                    let prompt = starter.prompt.clone();
+                    h_flex()
+                        .id(SharedString::from(format!("starter:{}", starter.id)))
+                        .flex_1()
+                        .min_w_0()
+                        .min_h(px(36.))
+                        .px(px(DRAFT_INSET))
+                        .gap(px(10.))
+                        .items_center()
+                        .rounded(px(tokens.radius.row))
+                        .cursor_pointer()
+                        .text_color(tokens.colors().text_secondary)
+                        .hover(|this| {
+                            this.bg(tokens.colors().row_hover())
+                                .text_color(tokens.colors().text_primary)
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.use_starter(prompt.clone(), window, cx)
+                        }))
+                        .child(
+                            Icon::empty()
+                                .path(starter.icon)
+                                .size_4()
+                                .flex_shrink_0()
+                                .text_color(tokens.colors().text_muted),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .child(starter.label.clone()),
+                        )
+                        .into_any_element()
+                }))
+                .into_any_element()
+        });
+        let rows: Vec<AnyElement> = rows.collect();
+        v_flex()
+            .w_full()
+            .max_w(px(TRANSCRIPT_MEASURE))
+            .mx_auto()
+            .px_4()
+            .gap_1()
+            .children(rows)
             // A conversation begun in a terminal is carried on here rather
             // than started again: offered wherever there is a folder to look in.
-            .when(self.session.is_some(), |home| {
-                home.child(
-                    Button::new("home-resume-cli")
-                        .ghost()
-                        .small()
-                        .icon(IconName::SquareTerminal)
-                        .label(rust_i18n::t!("resume.home").to_string())
-                        .on_click(cx.listener(|this, _, window, cx| this.open_resume(window, cx))),
+            .when(self.session.is_some(), |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        // Less the button's own padding, so its icon falls in
+                        // the starters' column of icons.
+                        .pl(px(DRAFT_INSET - 7.))
+                        .pt_2()
+                        .child(
+                            Button::new("home-resume-cli")
+                                .ghost()
+                                .small()
+                                .icon(IconName::SquareTerminal)
+                                .label(rust_i18n::t!("resume.home").to_string())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_resume(window, cx)),
+                                ),
+                        ),
                 )
             })
             .into_any_element()
@@ -11477,6 +11534,10 @@ impl Shell {
             self.composer.read(cx).value().as_ref(),
             !awaiting_input && !self.attachments.is_empty(),
         );
+        let ready = ginka_ui::composer::ready_to_send(
+            self.composer.read(cx).value().as_ref(),
+            !awaiting_input && !self.attachments.is_empty(),
+        );
         let picker = self.picker_panel(cx);
         let model_chip = self.model_chip_button(cx);
         let effort_chip = self.reasoning_effort_chip_button(cx);
@@ -11607,9 +11668,10 @@ impl Shell {
             .child(
                 v_flex()
                     .w_full()
-                    .px(px(14.))
-                    .py(px(9.))
-                    .gap(px(7.))
+                    .px(px(COMPOSER_INSET))
+                    .pt(px(12.))
+                    .pb(px(8.))
+                    .gap(px(10.))
                     .rounded(px(tokens.radius.card))
                     .bg(tokens.colors().bg_surface)
                     .border_1()
@@ -11703,7 +11765,7 @@ impl Shell {
                                     .flex_wrap()
                                     .justify_end()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_0p5()
                                     .children(model_chip)
                                     .children(effort_chip)
                                     .children(tier_chip)
@@ -11721,6 +11783,7 @@ impl Shell {
                                             // back into Send for steer-or-queue.
                                             div()
                                                 .id("stop")
+                                                .ml_1p5()
                                                 .size(px(28.))
                                                 .rounded(px(tokens.radius.row))
                                                 .bg(tokens.colors().bg_raised)
@@ -11750,23 +11813,39 @@ impl Shell {
                                         } else {
                                             div()
                                                 .id("send")
+                                                .ml_1p5()
                                                 .size(px(28.))
                                                 .rounded(px(tokens.radius.row))
-                                                .bg(tokens.colors().primary_fill())
+                                                .bg(if ready {
+                                                    tokens.colors().primary_fill()
+                                                } else {
+                                                    tokens.colors().row_active()
+                                                })
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|this| this.bg(tokens.colors().accent))
+                                                .when(ready, |this| {
+                                                    this.cursor_pointer().hover(|this| {
+                                                        this.bg(tokens.colors().accent)
+                                                    })
+                                                })
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new(
+                                                        rust_i18n::t!("composer.send").to_string(),
+                                                    )
+                                                    .build(window, cx)
+                                                })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.submit(window, cx)
                                                 }))
                                                 .child(
                                                     Icon::new(IconName::ArrowUp)
                                                         .size_4()
-                                                        .text_color(
-                                                            tokens.colors().bg_window_opaque(),
-                                                        ),
+                                                        .text_color(if ready {
+                                                            tokens.colors().bg_window_opaque()
+                                                        } else {
+                                                            tokens.colors().text_muted
+                                                        }),
                                                 )
                                                 .into_any_element()
                                         },
@@ -12889,6 +12968,8 @@ impl Shell {
     /// Two things, both of which have to be cheap: keep the draft, so leaving
     /// does not lose it, and offer files while a mention is being typed.
     fn composer_changed(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // Send is lit by what is in the draft, with a workspace or without.
+        cx.notify();
         let text = self.composer.read(cx).value().to_string();
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
             return;
@@ -13080,13 +13161,9 @@ impl Shell {
                     .gap(px(6.))
                     .items_center()
                     .rounded(px(tokens.radius.row))
-                    .bg(if open {
-                        tokens.colors().row_active()
-                    } else {
-                        tokens.colors().row_hover()
-                    })
+                    .when(open, |this| this.bg(tokens.colors().row_active()))
                     .cursor_pointer()
-                    .hover(|this| this.bg(tokens.colors().row_active()))
+                    .hover(|this| this.bg(tokens.colors().row_hover()))
                     .when(!open, |this| {
                         this.tooltip(|window, cx| {
                             Tooltip::new(rust_i18n::t!("composer.access.pick").to_string())
@@ -13346,9 +13423,8 @@ impl Shell {
                 .gap(px(6.))
                 .items_center()
                 .rounded(px(tokens.radius.row))
-                .bg(tokens.colors().row_hover())
                 .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_active()))
+                .hover(|this| this.bg(tokens.colors().row_hover()))
                 .tooltip(|window, cx| {
                     Tooltip::new(rust_i18n::t!("composer.account.pick").to_string())
                         .build(window, cx)
@@ -13433,7 +13509,6 @@ impl Shell {
                 .gap(px(6.))
                 .items_center()
                 .rounded(px(tokens.radius.row))
-                .bg(tokens.colors().row_hover())
                 .text_size(px(12.))
                 .text_color(if exhausted {
                     tokens.colors().status_attention
@@ -13441,7 +13516,7 @@ impl Shell {
                     tokens.colors().text_secondary
                 })
                 .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_active()))
+                .hover(|this| this.bg(tokens.colors().row_hover()))
                 .tooltip(|window, cx| {
                     Tooltip::new(rust_i18n::t!("composer.usage.refresh").to_string())
                         .build(window, cx)
@@ -14299,9 +14374,8 @@ impl Shell {
                     .gap(px(6.))
                     .items_center()
                     .rounded(px(tokens.radius.row))
-                    .bg(tokens.colors().row_hover())
                     .cursor_pointer()
-                    .hover(|this| this.bg(tokens.colors().row_active()))
+                    .hover(|this| this.bg(tokens.colors().row_hover()))
                     .when(self.picker == Some(Picker::Model), |this| {
                         this.bg(tokens.colors().row_active())
                     })
@@ -14388,9 +14462,8 @@ impl Shell {
                 .gap(px(6.))
                 .items_center()
                 .rounded(px(tokens.radius.row))
-                .bg(tokens.colors().row_hover())
                 .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_active()))
+                .hover(|this| this.bg(tokens.colors().row_hover()))
                 .on_click(
                     cx.listener(|this, _, _, cx| this.toggle_picker(Picker::ReasoningEffort, cx)),
                 )
@@ -14434,9 +14507,8 @@ impl Shell {
                 .gap(px(6.))
                 .items_center()
                 .rounded(px(tokens.radius.row))
-                .bg(tokens.colors().row_hover())
                 .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_active()))
+                .hover(|this| this.bg(tokens.colors().row_hover()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Picker::ServiceTier, cx)))
                 .child(
                     div()
@@ -14500,7 +14572,7 @@ impl Shell {
             .gap(px(6.))
             .items_center()
             .rounded(px(tokens.radius.row))
-            .bg(tokens.colors().row_hover())
+            .hover(|this| this.bg(tokens.colors().row_hover()))
             .children(
                 self.session
                     .as_ref()
@@ -15287,12 +15359,19 @@ impl Shell {
                 .child(resizable_panel().child(match self.compare_view(cx) {
                     Some(compare) => compare,
                     None => {
-                        let conversation = v_flex()
-                            .size_full()
-                            .child(self.transcript(selected_text, cx))
-                            .children(self.question_form_view(cx))
-                            .child(self.composer(cx))
-                            .into_any_element();
+                        // An empty column is the ordinary way this window
+                        // opens, so it is a front door with the composer at
+                        // its centre rather than a blank over a foot-bar.
+                        let conversation = if self.shows_home() {
+                            self.home(cx)
+                        } else {
+                            v_flex()
+                                .size_full()
+                                .child(self.transcript(selected_text, cx))
+                                .children(self.question_form_view(cx))
+                                .child(self.composer(cx))
+                                .into_any_element()
+                        };
                         self.attachment_drop_target(conversation, cx)
                     }
                 }))

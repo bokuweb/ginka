@@ -21,12 +21,18 @@ use ginka_ui::workspace::{AgentState, ProjectRow, SessionRow, tree};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_component::{
     Disableable as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
+
+/// Hover groups for the two kinds of row: a row's `…` shows while the pointer
+/// is on it, while it is the one selected, and while its menu is open. The
+/// palette offers the same actions, so nothing is reachable by hover alone.
+const PROJECT_ROW: &str = "project-row";
+const SESSION_ROW: &str = "session-row";
 
 /// A translated picker label paired with an unambiguous action.
 #[derive(Clone)]
@@ -492,7 +498,9 @@ impl SessionSidebar {
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
             .when(on, |this| this.bg(tokens.colors().row_active()))
-            .hover(|this| this.bg(tokens.colors().row_hover()))
+            .when(!on, |this| {
+                this.hover(|this| this.bg(tokens.colors().row_hover()))
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.open(place, cx)))
             .child(icon.size_3p5().text_color(if on {
                 tokens.colors().text_primary
@@ -703,11 +711,6 @@ impl SessionSidebar {
                     .text_color(tokens.colors().text_primary)
                     .child("ginka"),
             )
-            .child(
-                Icon::new(IconName::ChevronDown)
-                    .size_3()
-                    .text_color(tokens.colors().text_muted),
-            )
             .child(div().flex_1())
             .child(
                 div()
@@ -728,7 +731,10 @@ impl SessionSidebar {
             .child(
                 div()
                     .id("header-new-chat")
+                    .p_1()
+                    .rounded(px(tokens.radius.control()))
                     .cursor_pointer()
+                    .hover(|this| this.bg(tokens.colors().row_hover()))
                     .child(
                         Icon::new(IconName::Plus)
                             .size_4()
@@ -973,6 +979,7 @@ impl SessionSidebar {
         let menu_open = menu.is_some();
         h_flex()
             .id(SharedString::from(format!("project:{}", project.0)))
+            .group(PROJECT_ROW)
             .w_full()
             .px_2p5()
             .py_1p5()
@@ -981,7 +988,9 @@ impl SessionSidebar {
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
             .when(selected, |this| this.bg(tokens.colors().row_active()))
-            .hover(|this| this.bg(tokens.colors().row_hover()))
+            .when(!selected, |this| {
+                this.hover(|this| this.bg(tokens.colors().row_hover()))
+            })
             .on_click(cx.listener(move |this, _, _, cx| this.select_project(project.clone(), cx)))
             .child(
                 Icon::new(IconName::Folder)
@@ -1009,6 +1018,10 @@ impl SessionSidebar {
                     .text_xs()
                     .text_color(tokens.colors().text_muted)
                     .cursor_pointer()
+                    .when(!menu_open && !selected, |this| {
+                        this.opacity(0.)
+                            .group_hover(PROJECT_ROW, |this| this.opacity(1.))
+                    })
                     .when(menu_open, |this| this.bg(tokens.colors().row_active()))
                     .hover(|this| this.bg(tokens.colors().row_active()))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1065,7 +1078,8 @@ impl SessionSidebar {
 
     /// Header for the session list beside the project rail.
     fn workspace_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx).clone();
+        let toggle = self.selection_toggle(cx);
+        let tokens = Tokens::global(cx);
         h_flex()
             .w_full()
             .h(px(44.))
@@ -1081,22 +1095,7 @@ impl SessionSidebar {
                     .text_color(tokens.colors().text_primary)
                     .child(rust_i18n::t!("sidebar.workspace").to_string()),
             )
-            .child(
-                div()
-                    .id("workspace-new-chat")
-                    .p_1()
-                    .rounded(px(tokens.radius.control()))
-                    .cursor_pointer()
-                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                    .child(
-                        Icon::new(IconName::Plus)
-                            .size_4()
-                            .text_color(tokens.colors().text_secondary),
-                    )
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(SidebarEvent::NewChatRequested);
-                    })),
-            )
+            .child(toggle)
     }
 
     /// The status pill, or the relative time when nothing is running.
@@ -1204,224 +1203,224 @@ impl SessionSidebar {
         let check_workspace = row.workspace.clone();
         let checked = self.batch.contains(&row.workspace);
 
-        v_flex()
-            .w_full()
-            // Indented under the project heading: the indent is what says
-            // these belong to it. Padding on the outside rather than a margin
-            // on the row, so the row is the column's width less the indent
-            // instead of the column's width pushed right past its edge.
-            .pl_3()
-            .child(
-                v_flex()
-                    .id(("session", index))
-                    .w_full()
-                    .px_2p5()
-                    .py_1p5()
-                    .gap_0p5()
-                    .rounded(px(tokens.radius.row))
-                    .when(selected || checked, |this| {
-                        this.bg(tokens.colors().row_active())
-                    })
-                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        if event.modifiers().shift && this.selected_project.is_some() {
-                            this.batch.range(&workspace, &this.row_order);
-                            this.selecting = true;
-                            cx.notify();
-                        } else if this.selecting {
-                            this.batch.toggle(&workspace);
-                            cx.notify();
+        v_flex().w_full().child(
+            v_flex()
+                .id(("session", index))
+                .group(SESSION_ROW)
+                .w_full()
+                .px_2p5()
+                .py_1p5()
+                .gap_0p5()
+                .rounded(px(tokens.radius.row))
+                .when(selected || checked, |this| {
+                    this.bg(tokens.colors().row_active())
+                })
+                .when(!selected && !checked, |this| {
+                    this.hover(|this| this.bg(tokens.colors().row_hover()))
+                })
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.modifiers().shift && this.selected_project.is_some() {
+                        this.batch.range(&workspace, &this.row_order);
+                        this.selecting = true;
+                        cx.notify();
+                    } else if this.selecting {
+                        this.batch.toggle(&workspace);
+                        cx.notify();
+                    } else {
+                        this.batch = Selection::default();
+                        this.select_workspace(&workspace, cx);
+                    }
+                }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .when(self.selecting, |this| {
+                            this.child(
+                                Button::new(("workspace-check", index))
+                                    .ghost()
+                                    .small()
+                                    .selected(checked)
+                                    .label(if checked { "✓" } else { "□" })
+                                    .accessibility_label(
+                                        rust_i18n::t!(
+                                            if checked {
+                                                "sidebar.selection.uncheck"
+                                            } else {
+                                                "sidebar.selection.check"
+                                            },
+                                            name = row.title.to_string()
+                                        )
+                                        .to_string(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.batch.toggle(&check_workspace);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(row.agent.glyph().size_3p5().text_color(if selected {
+                            tokens.colors().text_secondary
                         } else {
-                            this.batch = Selection::default();
-                            this.select_workspace(&workspace, cx);
-                        }
-                    }))
-                    .child(
+                            tokens.colors().text_muted
+                        }))
+                        .child(match rename_field {
+                            Some(field) => div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(ginka_ui::field::input(&field))
+                                .into_any_element(),
+                            None => div()
+                                .flex_1()
+                                .text_sm()
+                                .when(selected, |this| this.font_medium())
+                                .text_color(if selected {
+                                    tokens.colors().text_primary
+                                } else {
+                                    tokens.colors().text_secondary
+                                })
+                                .truncate()
+                                .child(row.title.clone())
+                                .into_any_element(),
+                        })
+                        .when(self.seen.is_unseen(row, self.selected.as_ref()), |this| {
+                            // A word, not a dot: "new" is not said by
+                            // colour alone (§6.4).
+                            this.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded(px(tokens.radius.control()))
+                                    .bg(tokens.colors().accent.opacity(0.18))
+                                    .text_xs()
+                                    .text_color(tokens.colors().accent)
+                                    .child(rust_i18n::t!("sidebar.unseen").to_string()),
+                            )
+                        })
+                        .children(self.pull_request_mark(index, row, cx))
+                        .when(row.pinned, |this| {
+                            this.child(
+                                Icon::new(IconName::StarFill)
+                                    .size_3()
+                                    .text_color(tokens.colors().text_muted),
+                            )
+                        })
+                        .when(row.queued > 0, |this| {
+                            // How much is waiting, in a word and a number,
+                            // so a held queue is findable from the list.
+                            this.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(tokens.radius.control()))
+                                    .bg(tokens.colors().row_active())
+                                    .text_xs()
+                                    .text_color(tokens.colors().text_secondary)
+                                    .child(
+                                        rust_i18n::t!("sidebar.queued", count = row.queued)
+                                            .to_string(),
+                                    ),
+                            )
+                        })
+                        .child(self.status(row, cx))
+                        .child(
+                            div()
+                                .id(("session-menu", index))
+                                .flex_shrink_0()
+                                .px_0p5()
+                                .rounded(px(tokens.radius.control()))
+                                .cursor_pointer()
+                                .when(!menu_open && !selected, |this| {
+                                    this.opacity(0.)
+                                        .group_hover(SESSION_ROW, |this| this.opacity(1.))
+                                })
+                                .when(menu_open, |this| this.bg(tokens.colors().row_active()))
+                                .hover(|this| this.bg(tokens.colors().row_active()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.menu_for = (this.menu_for.as_ref()
+                                        != Some(&menu_workspace))
+                                    .then(|| menu_workspace.clone());
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(IconName::Ellipsis)
+                                        .size_3p5()
+                                        .text_color(tokens.colors().text_muted),
+                                )
+                                .children(actions),
+                        ),
+                )
+                .when(branch || row.status.dirty || row.status.conflict, |this| {
+                    this.child(
                         h_flex()
                             .w_full()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
-                            .when(self.selecting, |this| {
+                            .when(branch, |this| {
                                 this.child(
-                                    Button::new(("workspace-check", index))
-                                        .ghost()
-                                        .small()
-                                        .selected(checked)
-                                        .label(if checked { "✓" } else { "□" })
-                                        .accessibility_label(
-                                            rust_i18n::t!(
-                                                if checked {
-                                                    "sidebar.selection.uncheck"
-                                                } else {
-                                                    "sidebar.selection.check"
-                                                },
-                                                name = row.title.to_string()
-                                            )
-                                            .to_string(),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.batch.toggle(&check_workspace);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(row.agent.glyph().size_3p5().text_color(if selected {
-                                tokens.colors().text_secondary
-                            } else {
-                                tokens.colors().text_muted
-                            }))
-                            .child(match rename_field {
-                                Some(field) => div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(ginka_ui::field::input(&field))
-                                    .into_any_element(),
-                                None => div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .when(selected, |this| this.font_medium())
-                                    .text_color(if selected {
-                                        tokens.colors().text_primary
-                                    } else {
-                                        tokens.colors().text_secondary
-                                    })
-                                    .truncate()
-                                    .child(row.title.clone())
-                                    .into_any_element(),
-                            })
-                            .when(self.seen.is_unseen(row, self.selected.as_ref()), |this| {
-                                // A word, not a dot: "new" is not said by
-                                // colour alone (§6.4).
-                                this.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_1()
-                                        .rounded(px(tokens.radius.control()))
-                                        .bg(tokens.colors().accent.opacity(0.18))
-                                        .text_xs()
-                                        .text_color(tokens.colors().accent)
-                                        .child(rust_i18n::t!("sidebar.unseen").to_string()),
-                                )
-                            })
-                            .children(self.pull_request_mark(index, row, cx))
-                            .when(row.pinned, |this| {
-                                this.child(
-                                    Icon::new(IconName::StarFill)
+                                    Icon::empty()
+                                        .path(ginka_ui::assets::icon::GIT_BRANCH)
                                         .size_3()
                                         .text_color(tokens.colors().text_muted),
                                 )
-                            })
-                            .when(row.queued > 0, |this| {
-                                // How much is waiting, in a word and a number,
-                                // so a held queue is findable from the list.
-                                this.child(
+                                .child(
                                     div()
-                                        .px_1()
-                                        .rounded(px(tokens.radius.control()))
-                                        .bg(tokens.colors().row_active())
-                                        .text_xs()
-                                        .text_color(tokens.colors().text_secondary)
-                                        .child(
-                                            rust_i18n::t!("sidebar.queued", count = row.queued)
-                                                .to_string(),
-                                        ),
-                                )
-                            })
-                            .child(self.status(row, cx))
-                            .child(
-                                div()
-                                    .id(("session-menu", index))
-                                    .flex_shrink_0()
-                                    .px_0p5()
-                                    .rounded(px(tokens.radius.control()))
-                                    .cursor_pointer()
-                                    .when(menu_open, |this| this.bg(tokens.colors().row_active()))
-                                    .hover(|this| this.bg(tokens.colors().row_active()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.menu_for = (this.menu_for.as_ref()
-                                            != Some(&menu_workspace))
-                                        .then(|| menu_workspace.clone());
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::Ellipsis)
-                                            .size_3p5()
-                                            .text_color(tokens.colors().text_muted),
-                                    )
-                                    .children(actions),
-                            ),
-                    )
-                    .when(branch || row.status.dirty || row.status.conflict, |this| {
-                        this.child(
-                            h_flex()
-                                .w_full()
-                                .gap_1p5()
-                                .items_center()
-                                .when(branch, |this| {
-                                    this.child(
-                                        Icon::empty()
-                                            .path(ginka_ui::assets::icon::GIT_BRANCH)
-                                            .size_3()
-                                            .text_color(tokens.colors().text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_xs()
-                                            .text_color(tokens.colors().text_muted)
-                                            // Paths and branches carry their meaning in
-                                            // the tail, so the head is what gets
-                                            // dropped.
-                                            .truncate()
-                                            .child(row.branch.clone()),
-                                    )
-                                })
-                                .when(!branch, |this| this.child(div().flex_1()))
-                                .when(row.status.conflict, |this| {
-                                    this.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(tokens.colors().status_error)
-                                            .child("!"),
-                                    )
-                                })
-                                .when(row.status.dirty && !row.status.conflict, |this| {
-                                    // An unlabelled dot: the sidebar has no room for
-                                    // the word, and "there are changes here" is the
-                                    // whole message.
-                                    this.child(
-                                        div()
-                                            .size_1p5()
-                                            .rounded_full()
-                                            .bg(tokens.colors().status_attention),
-                                    )
-                                })
-                                .children(row.divergence().map(|summary| {
-                                    div()
+                                        .flex_1()
                                         .text_xs()
                                         .text_color(tokens.colors().text_muted)
-                                        .child(summary)
-                                })),
-                        )
-                    })
-                    .children(folder_controls)
-                    .map(|this| match note_field {
-                        Some(field) => this.child(ginka_ui::field::input(&field)),
-                        None => this.children(row.status_note.clone().map(|note| {
-                            // What the agent says it is doing, in its own
-                            // words; the title says what it was asked.
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .italic()
-                                .text_color(tokens.colors().text_muted)
-                                .truncate()
-                                .child(note)
-                        })),
-                    }),
-            )
+                                        // Paths and branches carry their meaning in
+                                        // the tail, so the head is what gets
+                                        // dropped.
+                                        .truncate()
+                                        .child(row.branch.clone()),
+                                )
+                            })
+                            .when(!branch, |this| this.child(div().flex_1()))
+                            .when(row.status.conflict, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().status_error)
+                                        .child("!"),
+                                )
+                            })
+                            .when(row.status.dirty && !row.status.conflict, |this| {
+                                // An unlabelled dot: the sidebar has no room for
+                                // the word, and "there are changes here" is the
+                                // whole message.
+                                this.child(
+                                    div()
+                                        .size_1p5()
+                                        .rounded_full()
+                                        .bg(tokens.colors().status_attention),
+                                )
+                            })
+                            .children(row.divergence().map(|summary| {
+                                div()
+                                    .text_xs()
+                                    .text_color(tokens.colors().text_muted)
+                                    .child(summary)
+                            })),
+                    )
+                })
+                .children(folder_controls)
+                .map(|this| match note_field {
+                    Some(field) => this.child(ginka_ui::field::input(&field)),
+                    None => this.children(row.status_note.clone().map(|note| {
+                        // What the agent says it is doing, in its own
+                        // words; the title says what it was asked.
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .italic()
+                            .text_color(tokens.colors().text_muted)
+                            .truncate()
+                            .child(note)
+                    })),
+                }),
+        )
     }
 
     /// Start renaming a conversation, with its title in a focused field.
@@ -1626,6 +1625,34 @@ impl SessionSidebar {
         self.selecting = false;
     }
 
+    /// Turns selecting several rows on and off, at the end of the list's own
+    /// header: it is a mode of the whole list, not a row of it.
+    fn selection_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        Button::new("select-workspaces")
+            .ghost()
+            .small()
+            .disabled(self.selected_project.is_none())
+            .label(
+                rust_i18n::t!(if self.selecting {
+                    "sidebar.selection.done"
+                } else {
+                    "sidebar.selection.start"
+                })
+                .to_string(),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.selecting = !this.selecting;
+                this.batch = Selection::default();
+                if let Some(workspace) = &this.selected {
+                    this.batch.anchor(workspace);
+                }
+                this.folder_picker = None;
+                this.foldering = None;
+                this.folder_targets.clear();
+                cx.notify();
+            }))
+    }
+
     fn batch_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let targets = self.batch.targets(&self.row_order);
         let count = targets.len();
@@ -1633,31 +1660,7 @@ impl SessionSidebar {
             .px_2()
             .gap_1()
             .flex_wrap()
-            .child(
-                Button::new("select-workspaces")
-                    .ghost()
-                    .small()
-                    .disabled(self.selected_project.is_none())
-                    .label(
-                        rust_i18n::t!(if self.selecting {
-                            "sidebar.selection.done"
-                        } else {
-                            "sidebar.selection.start"
-                        })
-                        .to_string(),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.selecting = !this.selecting;
-                        this.batch = Selection::default();
-                        if let Some(workspace) = &this.selected {
-                            this.batch.anchor(workspace);
-                        }
-                        this.folder_picker = None;
-                        this.foldering = None;
-                        this.folder_targets.clear();
-                        cx.notify();
-                    })),
-            )
+            .when(self.selecting, |this| this.pt_2())
             .when(self.selecting, |this| {
                 this.child(
                     div()
@@ -2484,7 +2487,7 @@ impl SessionSidebar {
 }
 
 impl Render for SessionSidebar {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::global(cx).clone();
         let border = tokens.colors().border_subtle;
         let sidebar_bg = tokens.colors().bg_sidebar;
@@ -2722,8 +2725,22 @@ impl Render for SessionSidebar {
                                 .px_2()
                                 .gap_2()
                                 .items_center()
-                                .rounded(px(tokens.radius.control()))
-                                .bg(tokens.colors().row_hover())
+                                .rounded(px(tokens.radius.row))
+                                .border_1()
+                                // The strip is the field: the input inside has
+                                // no outline of its own, and focus lights this.
+                                .border_color(
+                                    if self
+                                        .search
+                                        .read(cx)
+                                        .focus_handle(cx)
+                                        .contains_focused(window, cx)
+                                    {
+                                        tokens.colors().accent.opacity(0.55)
+                                    } else {
+                                        tokens.colors().border_subtle
+                                    },
+                                )
                                 .child(
                                     Icon::new(IconName::Search)
                                         .size_3p5()
@@ -2733,7 +2750,7 @@ impl Render for SessionSidebar {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(ginka_ui::field::input(&self.search)),
+                                        .child(Input::new(&self.search).appearance(false)),
                                 )
                                 .child(
                                     div()

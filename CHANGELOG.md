@@ -4,6 +4,17 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Window
+- The home screen puts the composer at its centre, under the question and
+  over four quiet starters, instead of leaving it at the foot of an empty
+  column.
+- Send lights up only when there is something to send, and the composer's
+  option chips have no fill until pointed at, so one control stands out.
+- Muted text, and the light theme's status colours, now meet WCAG AA on
+  every surface; a test holds them there.
+- The session list lines up with its search field, a row's `…` shows on
+  hover or when it is selected, and *Select* moved to the list's header.
+
 ## 0.2.0 — 2026-10-05
 
 ### Agents and sessions

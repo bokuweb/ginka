@@ -1,7 +1,7 @@
 # Ginka UI Specification
 
 > Companion to [`roadmap.md`](roadmap.md). The roadmap says *what* we build and when; this document says *what it looks like* and *which components render it*.
-> Last updated: 2026-09-13
+> Last updated: 2027-01-01
 
 ## 1. Design direction
 
@@ -51,7 +51,7 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 | `border.strong` | `#FFFFFF` @ 12 % | focused input, selected row |
 | `text.primary` | `#EDEAF4` | titles, the reader's own messages |
 | `text.secondary` | `#A9A1BA` | subtitles, metadata |
-| `text.muted` | `#716A83` | timestamps, placeholders |
+| `text.muted` | `#8F88A1` | timestamps, placeholders |
 | `accent` | `#AC94F1` | selection, links, focus ring |
 | `status.working` | `#E97DB6` | running agent |
 | `status.attention` | `#E8B737` | agent waiting on the user |
@@ -59,8 +59,9 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 | `status.error` | `#ED7C7C` | failed |
 | `code.bg` | `#AF9AEB` @ 10 % | inline code |
 
-Two derived tints, computed from `accent` rather than stored: `row.hover` (14 %)
-and `row.active` (22 %). Rows are otherwise transparent — they are told apart by
+Two derived tints, computed from `accent` rather than stored: `row.hover` (9 %
+dark, 6 % light) and `row.active` (16 % dark, 11 % light). The row you are on
+keeps its own tint under the pointer. Rows are otherwise transparent — they are told apart by
 the space between them, and a grey fill over a translucent window is what turns
 glass into cardboard.
 
@@ -104,7 +105,9 @@ crate later without rewriting their views.
 and anything else holding a group of controls — a card is an object on the
 surface and the corner is what says so), panel 7, row 6, control 3. Tight on
 purpose: softer corners at this density read as a toy rather than a tool.
-Chips are rows, not pills: 28 px tall, 6 px radius, 12 px type. Buttons follow
+Chips are rows, not pills: 28 px tall, 6 px radius, 12 px type, and no fill
+until the pointer is on them or their picker is open — a row of filled chips
+competes with the one action beside it. Buttons follow
 the chips: toolkit buttons and fields take the row radius (control 3 is for
 marks inside a row), the composer's Send/Stop are 28 px row-radius squares
 rather than circles, and a primary action (Send, Commit, Approve) is the accent
@@ -158,7 +161,8 @@ active conversation. With nothing selected, the rail stands alone.
   selected project remains highlighted while one of its sessions is open, and
   a lit place outranks it. The rail cannot be closed while a place other than
   a project is showing: there would be nothing on screen to get back from.
-- **Row menu** — a `…` on each session row opens its actions under it:
+- **Row menu** — a `…` on each session row, drawn while the pointer is on the
+  row, while it is selected or while its menu is open, opens its actions under it:
   *Rename* (the title becomes a field; ↩ keeps it), *Status note…* (the
   note line becomes a field; ↩ writes it, an empty field clears it), *Pin* / *Unpin*
   (pinned rows lead the list and carry a star), *Archive* and *Delete
@@ -171,8 +175,10 @@ active conversation. With nothing selected, the rail stands alone.
   says why in a notice at the foot of the window. A row with prompts waiting says how many.
 - **Status filter** — a chip beside the session search cycles *All*,
   *Working*, *Needs you* and *Done*; `⌘1–9` pick only the rows it shows.
-- **Session list header** — `Workspace` and a `+` for a new session. The whole
-  sessions column is absent until a project is selected.
+- **Session list header** — `Workspace`, and *Select*, which turns choosing
+  several rows on and off. Starting a session is the *New chat* row just
+  below, so the header does not repeat it. The whole sessions column is absent
+  until a project is selected.
 - **Conversation search** — directly below the header, with the rail's search
   icon focusing it and an explicit clear action. Matching is fuzzy and local
   over the row metadata already pushed by the daemon: title, model, provider,
@@ -198,7 +204,7 @@ active conversation. With nothing selected, the rail stands alone.
 - **Nothing registered** — one muted line under the section label. The adjacent
   `+` remains the single visual way into project registration; the CLI remains
   available without being repeated in the empty rail.
-- **Workspace row**, indented under its project (6 px radius, selected =
+- **Workspace row**, on the same left edge as *New chat* above it (6 px radius, selected =
   `bg.raised` fill):
   1. Agent glyph, session title, the pull request mark when the branch has
      one, right-aligned status: relative time (`now`, `46m`, `4h`) **or** a
@@ -211,7 +217,7 @@ active conversation. With nothing selected, the rail stands alone.
      A workspace is named after the branch it was cut on, so this line appears
      when an agent has checked out something else inside the worktree — which
      is exactly when it matters.
-- **Workspace folders** — keyboard-focusable chevron headings scoped to the selected project. Collapsing hides unpinned active members and saves the exact project/label preference in `app.json`; pinned and archived rows remain visible in their own sections. Search temporarily opens matching folders without changing that preference; clearing search restores it. Collapse controls are disabled during search. Pinned rows lead the list, followed by ungrouped rows and folders in lexical name order. The row menu and palette offer *Move to folder…*: a searchable picker lists existing folders, including archived-only destinations, plus *Ungrouped* and *New folder…*. A new name opens a focused inline field that saves with Enter and cancels on blur or Escape. Picker actions remain distinct from real folders with the same translated label. Folder names participate in search; headings do not take a session number. Archive and restore retain the label. A Select workspaces button opens keyboard-focusable row toggles; Shift-click selects an inclusive range in displayed order. The selection count and Move to folder, Pin, Unpin, Archive and Restore buttons apply atomic metadata changes to up to 256 rows. Pin and Unpin set an explicit state for every target, including mixed selections; they preserve folder labels, archive state and git identity. Archive and Restore likewise set an explicit state without changing files, git identity, pins, folder labels or conversations. Expanded archived rows have the same keyboard selection controls and inline folder picker as active rows; collapsing the archive section drops its hidden selections. Selection is separate from the open conversation and drops hidden rows. The picker freezes its targets and cancels if any target disappears, is filtered out, or the project changes.
+- **Workspace folders** — keyboard-focusable chevron headings scoped to the selected project. Collapsing hides unpinned active members and saves the exact project/label preference in `app.json`; pinned and archived rows remain visible in their own sections. Search temporarily opens matching folders without changing that preference; clearing search restores it. Collapse controls are disabled during search. Pinned rows lead the list, followed by ungrouped rows and folders in lexical name order. The row menu and palette offer *Move to folder…*: a searchable picker lists existing folders, including archived-only destinations, plus *Ungrouped* and *New folder…*. A new name opens a focused inline field that saves with Enter and cancels on blur or Escape. Picker actions remain distinct from real folders with the same translated label. Folder names participate in search; headings do not take a session number. Archive and restore retain the label. The header's *Select* button opens keyboard-focusable row toggles; Shift-click selects an inclusive range in displayed order. The selection count and Move to folder, Pin, Unpin, Archive and Restore buttons apply atomic metadata changes to up to 256 rows. Pin and Unpin set an explicit state for every target, including mixed selections; they preserve folder labels, archive state and git identity. Archive and Restore likewise set an explicit state without changing files, git identity, pins, folder labels or conversations. Expanded archived rows have the same keyboard selection controls and inline folder picker as active rows; collapsing the archive section drops its hidden selections. Selection is separate from the open conversation and drops hidden rows. The picker freezes its targets and cancels if any target disappears, is filtered out, or the project changes.
 - **Archived section** — collapsible header, one-line rows (glyph, title, age).
   Archive is durable workspace metadata: restoring a row returns it to its
   project without recreating the worktree or conversation. `Show N more` is a
@@ -227,15 +233,20 @@ active conversation. With nothing selected, the rail stands alone.
 ### 3.3 Centre column
 
 - **Home screen** — what the column is before there is a conversation in it,
-  which is how the window opens and where every "new chat" leaves it. One
-  question at 30px — *What shall we build?*, or *What shall we build in
-  `project`?* when one is chosen — over four starter cards (explore, build,
-  review, fix) at the measure. A card fills the composer rather than sending
-  it: a starter is the first half of a sentence the reader finishes, and a
+  which is how the window opens and where every "new chat" leaves it. Three
+  things in the order they are used, centred in the column: one question at
+  28px — *What shall we build?*, or *What shall we build in `project`?* when
+  one is chosen — with a line under it saying what will happen; the
+  **composer** itself; and four quiet starter rows (explain, build, review,
+  fix), two across. The question, the draft and the starters share one left
+  edge, and the composer is the only filled object, so there is no doubt where
+  to type. It scrolls when the window is short, and the composer goes to the
+  foot of the column with the first prompt. A starter fills the composer
+  rather than sending it: it is the first half of a sentence the reader finishes, and a
   prompt that sent itself would start an agent on a question nobody asked. The
   scrolling transcript takes over the moment a prompt is away, before the first
   word arrives, because that is where the activity line lives.
-  With a workspace chosen, a quiet line under the cards offers to **resume a
+  With a workspace chosen, a quiet line under the starters offers to **resume a
   conversation started in claude or codex**: a dialog lists what the agents'
   own CLIs kept for that directory (newest first, filtered as the reader
   types, each row saying which CLI, how many prompts and how long ago), and
@@ -314,7 +325,7 @@ active conversation. With nothing selected, the rail stands alone.
   and what it is doing (thinking, or the tool it is waiting on). Hidden while
   text is arriving, when the words are the indicator.
 - **Composer** — one card: a multi-line auto-growing input with the
-  `Do anything…` placeholder, and beneath it the attachment button on the left,
+  placeholder *Describe a task — / for commands, @ for files*, and beneath it the attachment button on the left,
   then the model, effort and tier controls, the mode and agent chips, the
   account chip when that agent has more than one login, and a separate usage
   chip for the chosen login's tightest rate-limit window. The model chip also
@@ -324,7 +335,8 @@ active conversation. With nothing selected, the rail stands alone.
   (`docs/accounts.md` §11). Choosing an account persists it as that provider's
   default for future chats in every client; a continuing session keeps and
   displays its original account. Removing the active named account falls back
-  to the provider's implicit default. While a session is working, the circular
+  to the provider's implicit default. Send takes the accent fill
+  only when there is a draft or an attachment to send. While a session is working, the
   action is Stop when the draft is empty and Send as soon as a follow-up has been typed;
   that send steers or queues according to the driver's existing policy. The
   attachment button selects several files, and files dropped anywhere on the
@@ -679,7 +691,7 @@ Four things are not in any library and are load-bearing for the product's identi
 
 ## 7. Accessibility
 
-AA contrast for all token pairs in both themes. Full keyboard traversal. Respect the system reduce-motion setting — when set, transitions become instant and the status glyph stops animating (it still changes colour and shape). Minimum hit target 28 px.
+AA contrast for all token pairs in both themes, held by a test over every text, accent and status colour on the window, surface and raised fills (`ginka_ui::theme`). Full keyboard traversal. Respect the system reduce-motion setting — when set, transitions become instant and the status glyph stops animating (it still changes colour and shape). Minimum hit target 28 px.
 
 Next and previous conversation are ⌥⌘↓ / ⌥⌘↑ (⇧⌥↓ / ⇧⌥↑ elsewhere), stepping through the session list as it is filtered and sorted, wrapping at the ends; the palette also offers *Close all tabs*.
 
