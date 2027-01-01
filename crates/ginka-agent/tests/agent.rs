@@ -1,0 +1,866 @@
+//! Whole turns: a client on one side, a stand-in for OpenAI's server on the
+//! other, and a real worktree between them.
+
+use ginka_agent::acp::{Setup, serve};
+use ginka_agent::key::{Key, KeyStore};
+use ginka_agent::tools::{Access, Running};
+use serde_json::{Value, json};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt as _;
+use tokio::sync::mpsc;
+
+/// What the server answers a request with.
+enum Reply {
+    /// Output items, as one finished answer.
+    Items(Vec<Value>),
+    /// A status and a JSON body.
+    Status(u16, Value),
+    /// Half an answer, and then the connection is gone.
+    CutOff,
+    /// Nothing, for as long as the test takes.
+    Silence,
+}
+
+struct Server {
+    base: String,
+    seen: Arc<Mutex<Vec<Value>>>,
+}
+
+fn said(text: &str) -> Value {
+    json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+}
+
+fn thought(id: &str) -> Value {
+    json!({"type": "reasoning", "id": id, "summary": [], "encrypted_content": format!("sealed-{id}")})
+}
+
+fn call(id: &str, name: &str, arguments: Value) -> Value {
+    json!({"type": "function_call", "call_id": id, "name": name, "arguments": arguments.to_string()})
+}
+
+impl Server {
+    fn start(models: Reply, replies: Vec<Reply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        std::thread::spawn(move || {
+            let mut replies = replies.into_iter();
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut length, mut key) = (String::new(), 0, String::new());
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let Some((name, value)) = line.trim().split_once(": ") else {
+                        break;
+                    };
+                    match name.to_ascii_lowercase().as_str() {
+                        "content-length" => length = value.parse().unwrap(),
+                        "authorization" => key = value.to_string(),
+                        _ => {}
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(key, "Bearer sk-test");
+                let listing = first.starts_with("GET /v1/models ");
+                let reply = if listing {
+                    &models
+                } else {
+                    assert!(first.starts_with("POST /v1/responses "), "{first}");
+                    requests
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(&body).unwrap());
+                    &replies.next().expect("no more answers")
+                };
+                let (status, kind, body) = match reply {
+                    Reply::Status(status, body) => (*status, "application/json", body.to_string()),
+                    Reply::Items(items) => (200, "text/event-stream", events(items)),
+                    Reply::CutOff => {
+                        let delta = json!({"type": "response.output_text.delta", "delta": "Half"});
+                        (200, "text/event-stream", format!("data: {delta}\n\n"))
+                    }
+                    Reply::Silence => {
+                        held.push(stream);
+                        continue;
+                    }
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { base, seen }
+    }
+
+    fn seen(&self) -> Vec<Value> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+fn events(items: &[Value]) -> String {
+    let mut text = String::new();
+    let mut event = |value: Value| text.push_str(&format!("event: x\ndata: {value}\n\n"));
+    for item in items {
+        if let Some(said) = item.pointer("/content/0/text").and_then(Value::as_str) {
+            for word in said.split_inclusive(' ') {
+                event(json!({"type": "response.output_text.delta", "delta": word}));
+            }
+        }
+        event(json!({"type": "response.output_item.done", "item": item}));
+    }
+    event(json!({"type": "response.completed", "response": {"usage": {
+        "input_tokens": 100, "output_tokens": 10, "total_tokens": 110,
+        "input_tokens_details": {"cached_tokens": 40},
+        "output_tokens_details": {"reasoning_tokens": 4},
+    }}}));
+    text
+}
+
+fn models() -> Reply {
+    Reply::Status(
+        200,
+        json!({"data": [{"id": "gpt-5"}, {"id": "gpt-5.2"}, {"id": "gpt-4.1"}, {"id": "gpt-5-pro"}]}),
+    )
+}
+
+/// A client, the way Ginka's daemon is one.
+struct Client {
+    input: tokio::io::DuplexStream,
+    output: mpsc::UnboundedReceiver<String>,
+    served: tokio::task::JoinHandle<std::io::Result<()>>,
+    next: u64,
+    /// Everything the agent said that was not an answer.
+    updates: Vec<Value>,
+    /// What to say to a permission request, and the requests there were.
+    allow: bool,
+    asked: Vec<Value>,
+}
+
+struct Place {
+    _directory: tempfile::TempDir,
+    home: PathBuf,
+    worktree: PathBuf,
+}
+
+impl Place {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let worktree = directory.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let made = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&worktree)
+            .status();
+        assert!(made.unwrap().success());
+        std::fs::write(worktree.join("notes.txt"), "one\ntwo\n").unwrap();
+        Self {
+            home: directory.path().join("home"),
+            worktree,
+            _directory: directory,
+        }
+    }
+
+    fn keys(&self) -> KeyStore {
+        KeyStore::File(self.home.join("key"))
+    }
+
+    fn client(&self, server: &Server, access: Access) -> Client {
+        self.keys().save(&Key::new("sk-test").unwrap()).unwrap();
+        self.client_without_key(server, access)
+    }
+
+    fn client_without_key(&self, server: &Server, access: Access) -> Client {
+        let (input, theirs) = tokio::io::duplex(1 << 20);
+        let (sender, output) = mpsc::unbounded_channel();
+        let setup = Setup {
+            home: self.home.clone(),
+            keys: self.keys(),
+            base: Some(server.base.clone()),
+            access,
+        };
+        let served = tokio::spawn(serve(
+            setup,
+            tokio::io::BufReader::new(theirs),
+            sender,
+            Running::default(),
+        ));
+        Client {
+            input,
+            output,
+            served,
+            next: 0,
+            updates: Vec::new(),
+            allow: true,
+            asked: Vec::new(),
+        }
+    }
+}
+
+impl Client {
+    async fn write(&mut self, message: Value) {
+        self.input
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn ask(&mut self, method: &str, params: Value) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        id
+    }
+
+    async fn read(&mut self) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(30), self.output.recv())
+            .await
+            .expect("the agent said nothing")
+            .expect("the agent is gone");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Read on to the answer to `id`, answering what is asked on the way.
+    async fn answer(&mut self, id: u64) -> Value {
+        loop {
+            let message = self.read().await;
+            if message["method"] == "session/request_permission" {
+                let option = if self.allow { "allow" } else { "reject" };
+                self.write(json!({"jsonrpc": "2.0", "id": message["id"], "result":
+                    {"outcome": {"outcome": "selected", "optionId": option}}}))
+                    .await;
+                self.asked.push(message["params"].clone());
+            } else if message["method"] == "session/update" {
+                self.updates.push(message["params"]["update"].clone());
+            } else if message["id"] == id {
+                return message;
+            }
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.ask(method, params).await;
+        self.answer(id).await
+    }
+
+    async fn open(&mut self, worktree: &Path) -> String {
+        let opened = self
+            .call("session/new", json!({"cwd": worktree, "mcpServers": []}))
+            .await;
+        opened["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{opened}"))
+            .to_string()
+    }
+
+    async fn prompt(&mut self, session: &str, text: &str) -> Value {
+        self.call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
+        )
+        .await
+    }
+
+    fn said(&self) -> String {
+        self.updates
+            .iter()
+            .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|update| update["content"]["text"].as_str())
+            .collect()
+    }
+
+    /// How each call ended, by its id.
+    fn ended(&self, id: &str) -> (&str, &str) {
+        let update = self
+            .updates
+            .iter()
+            .find(|update| {
+                update["sessionUpdate"] == "tool_call_update" && update["toolCallId"] == id
+            })
+            .unwrap_or_else(|| panic!("{id} never ended: {:#?}", self.updates));
+        (
+            update["status"].as_str().unwrap(),
+            update["content"][0]["content"]["text"].as_str().unwrap(),
+        )
+    }
+}
+
+/// What the model was given as the result of `id`.
+fn result_of<'a>(request: &'a Value, id: &str) -> &'a str {
+    request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == id)
+        .and_then(|item| item["output"].as_str())
+        .unwrap_or_else(|| panic!("no result of {id} in {request:#}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_reads_edits_runs_and_answers() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![
+                thought("rs_1"),
+                call("c1", "read_file", json!({"path": "notes.txt"})),
+            ]),
+            Reply::Items(vec![
+                said("Changing it. "),
+                call(
+                    "c2",
+                    "edit_file",
+                    json!({"path": "notes.txt", "old": "two", "new": "three"}),
+                ),
+                call(
+                    "c3",
+                    "run_command",
+                    json!({"command": "cat notes.txt; exit 3"}),
+                ),
+            ]),
+            Reply::Items(vec![said("It says three.")]),
+        ],
+    );
+    let place = Place::new();
+    std::fs::write(place.worktree.join("AGENTS.md"), "Speak plainly.").unwrap();
+    let mut client = place.client(&server, Access::Ask);
+    let hello = client
+        .call("initialize", json!({"protocolVersion": 1}))
+        .await;
+    assert_eq!(hello["result"]["agentCapabilities"]["loadSession"], true);
+    let session = client.open(&place.worktree).await;
+    let ended = client.prompt(&session, "Say three").await;
+
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert_eq!(ended["result"]["usage"]["inputTokens"], 300);
+    assert_eq!(ended["result"]["usage"]["cachedReadTokens"], 120);
+    assert_eq!(client.said(), "Changing it. It says three.");
+    assert_eq!(
+        std::fs::read_to_string(place.worktree.join("notes.txt")).unwrap(),
+        "one\nthree\n"
+    );
+    assert_eq!(client.ended("c1"), ("completed", "1\tone\n2\ttwo\n"));
+    assert_eq!(client.ended("c2"), ("completed", "Done."));
+    assert_eq!(
+        client.ended("c3"),
+        ("failed", "one\nthree\n(exit code 3)"),
+        "one that came back with an error is shown as failed"
+    );
+    // In this mode only the command is asked about, by its exact words.
+    assert_eq!(client.asked.len(), 1);
+    assert_eq!(
+        client.asked[0]["toolCall"]["rawInput"]["command"],
+        "cat notes.txt; exit 3"
+    );
+
+    let seen = server.seen();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0]["model"], "gpt-5.2", "the newest plain one");
+    assert_eq!(seen[0]["reasoning"]["effort"], "medium");
+    assert_eq!(seen[0]["store"], false);
+    let system = seen[0]["instructions"].as_str().unwrap();
+    assert!(system.contains("Speak plainly."), "{system}");
+    let offered: Vec<&str> = seen[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(offered.contains(&"run_command") && !offered.contains(&"present_ui"));
+    assert!(
+        seen[1]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "reasoning" && item["encrypted_content"] == "sealed-rs_1"),
+        "the model gets its own reasoning back"
+    );
+    assert_eq!(result_of(&seen[1], "c1"), "1\tone\n2\ttwo\n");
+    for request in &seen {
+        for item in request["input"].as_array().unwrap() {
+            let id = item["call_id"].as_str().unwrap_or_default();
+            assert!(id.len() <= 64, "{id}");
+        }
+    }
+    drop(client.input);
+    client.served.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_command_does_not_run_and_the_model_is_told() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![call(
+                "c1",
+                "run_command",
+                json!({"command": "touch made"}),
+            )]),
+            Reply::Items(vec![said("Not done.")]),
+            Reply::Items(vec![call(
+                "c2",
+                "write_file",
+                json!({"path": "new/file.txt", "contents": "x"}),
+            )]),
+            Reply::Items(vec![said("Neither.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::ReadOnly);
+    client.allow = false;
+    let session = client.open(&place.worktree).await;
+    client.prompt(&session, "Make it").await;
+    client.prompt(&session, "Then write it").await;
+
+    assert_eq!(client.asked.len(), 2, "read-only asks about files too");
+    assert!(!place.worktree.join("made").exists());
+    assert!(!place.worktree.join("new").exists());
+    let seen = server.seen();
+    assert!(result_of(&seen[1], "c1").contains("did not allow"));
+    assert!(result_of(&seen[3], "c2").contains("did not allow"));
+    assert_eq!(
+        seen[3]["input"][0]["content"], "Make it",
+        "one conversation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_asks_about_nothing() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![call(
+                "c1",
+                "run_command",
+                json!({"command": "echo made > made"}),
+            )]),
+            Reply::Items(vec![said("Made.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Auto);
+    let session = client.open(&place.worktree).await;
+    client.prompt(&session, "Make it").await;
+    assert!(client.asked.is_empty());
+    assert!(place.worktree.join("made").exists());
+    assert_eq!(
+        client.ended("c1"),
+        ("completed", "(exit code 0, no output)")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_file_tools_stay_in_the_worktree_and_out_of_git() {
+    let calls = [
+        ("a", "read_file", json!({"path": "../secret"})),
+        ("b", "read_file", json!({"path": "out/secret"})),
+        (
+            "c",
+            "write_file",
+            json!({"path": "nowhere", "contents": "x"}),
+        ),
+        (
+            "d",
+            "write_file",
+            json!({"path": ".GIT/hooks/pre-commit", "contents": "x"}),
+        ),
+        (
+            "e",
+            "write_file",
+            json!({"path": "out/new", "contents": "x"}),
+        ),
+        (
+            "f",
+            "edit_file",
+            json!({"path": "notes.txt", "old": "nine", "new": "x"}),
+        ),
+        (
+            "g",
+            "edit_file",
+            json!({"path": "notes.txt", "old": "o", "new": "x"}),
+        ),
+        ("h", "list_files", json!({"path": "/etc"})),
+    ];
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(
+                calls
+                    .iter()
+                    .map(|(id, name, arguments)| call(id, name, arguments.clone()))
+                    .collect(),
+            ),
+            Reply::Items(vec![said("None of it.")]),
+        ],
+    );
+    let place = Place::new();
+    let outside = place.worktree.parent().unwrap().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("secret"), "secret").unwrap();
+    std::fs::write(place.worktree.parent().unwrap().join("secret"), "secret").unwrap();
+    std::os::unix::fs::symlink(&outside, place.worktree.join("out")).unwrap();
+    std::os::unix::fs::symlink(outside.join("made"), place.worktree.join("nowhere")).unwrap();
+
+    let mut client = place.client(&server, Access::Auto);
+    let session = client.open(&place.worktree).await;
+    let ended = client.prompt(&session, "Try").await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    for (id, expected) in [
+        ("a", "outside the worktree"),
+        ("b", "outside the worktree"),
+        ("c", "leads nowhere"),
+        ("d", "git's own files"),
+        ("e", "outside the worktree"),
+        ("f", "not in notes.txt"),
+        ("g", "2 times"),
+        ("h", "outside the worktree"),
+    ] {
+        let (status, text) = client.ended(id);
+        assert_eq!(status, "failed", "{id}");
+        assert!(text.contains(expected), "{id}: {text}");
+        assert!(result_of(&server.seen()[1], id).contains(expected));
+    }
+    assert!(!outside.join("made").exists() && !outside.join("new").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn looking_around_leaves_out_what_git_ignores() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![
+                call("a", "list_files", json!({})),
+                call("b", "list_files", json!({"glob": "*.rs"})),
+                call("c", "search", json!({"pattern": "fn (one|two)"})),
+                call(
+                    "d",
+                    "search",
+                    json!({"pattern": "(", "literal": true, "path": "src"}),
+                ),
+                call("e", "search", json!({"pattern": "nothing like it"})),
+                call("f", "search", json!({"pattern": "("})),
+                call(
+                    "g",
+                    "read_file",
+                    json!({"path": "notes.txt", "first_line": 2}),
+                ),
+                call("h", "read_file", json!({"path": "notes.txt", "lines": 1})),
+            ]),
+            Reply::Items(vec![said("Looked.")]),
+        ],
+    );
+    let place = Place::new();
+    for (path, text) in [
+        (".gitignore", "built/\n"),
+        ("src/日本 語.rs", "fn one() {}\n"),
+        ("built/two.rs", "fn two() {}\n"),
+    ] {
+        let path = place.worktree.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let mut client = place.client(&server, Access::ReadOnly);
+    let session = client.open(&place.worktree).await;
+    client.prompt(&session, "Look").await;
+    assert!(client.asked.is_empty());
+    assert_eq!(
+        client.ended("a").1,
+        ".gitignore\nnotes.txt\nsrc/日本 語.rs\n"
+    );
+    assert_eq!(client.ended("b").1, "src/日本 語.rs\n");
+    assert_eq!(client.ended("c").1, "src/日本 語.rs:1: fn one() {}\n");
+    assert_eq!(client.ended("d").1, "src/日本 語.rs:1: fn one() {}\n");
+    assert_eq!(client.ended("e"), ("completed", "No matches."));
+    assert_eq!(client.ended("f").0, "failed");
+    assert_eq!(client.ended("g").1, "2\ttwo\n");
+    assert_eq!(client.ended("h").1, "1\tone\n(1 of 2 lines shown)\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_process_goes_on_with_the_conversation() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![thought("rs_1"), said("Hello.")]),
+            Reply::Items(vec![said("Again.")]),
+            Reply::Items(vec![said("And again.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut first = place.client(&server, Access::Ask);
+    let session = first.open(&place.worktree).await;
+    first.prompt(&session, "One").await;
+    drop(first.input);
+    first.served.await.unwrap().unwrap();
+
+    let mut second = place.client(&server, Access::Ask);
+    let loaded = second
+        .call(
+            "session/load",
+            json!({"sessionId": session, "cwd": place.worktree, "mcpServers": []}),
+        )
+        .await;
+    assert_eq!(
+        loaded["result"]["configOptions"][0]["currentValue"],
+        "gpt-5.2"
+    );
+    assert_eq!(second.updates[0]["sessionUpdate"], "user_message_chunk");
+    assert_eq!(second.said(), "Hello.");
+    let ended = second.prompt(&session, "Two").await;
+    assert_eq!(
+        ended["result"]["usage"]["inputTokens"], 200,
+        "counted over the whole conversation"
+    );
+    // Another model cannot read this one's reasoning.
+    for (option, value) in [
+        ("model", "gpt-4.1"),
+        ("model", "gpt-9-new"),
+        ("effort", "high"),
+    ] {
+        let set = second
+            .call(
+                "session/set_config_option",
+                json!({"sessionId": session, "configId": option, "value": value}),
+            )
+            .await;
+        let offered = set["result"]["configOptions"].as_array().unwrap();
+        assert_eq!(
+            offered.len(),
+            if value == "gpt-4.1" { 1 } else { 2 },
+            "{set}"
+        );
+    }
+    second.prompt(&session, "Three").await;
+
+    let seen = server.seen();
+    let sealed = |request: &Value| request.to_string().contains("sealed-rs_1");
+    assert!(sealed(&seen[1]) && !sealed(&seen[2]));
+    assert_eq!(seen[2]["model"], "gpt-9-new");
+    assert_eq!(seen[2]["reasoning"]["effort"], "high");
+    let said: Vec<&str> = seen[2]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["content"].as_str())
+        // The engine's own note of where things stand, at the end of each.
+        .filter(|text| !text.starts_with("Harness state"))
+        .collect();
+    assert_eq!(said, ["One", "Hello.", "Two", "Again.", "Three"]);
+
+    let gone = second
+        .call("session/delete", json!({"sessionId": session}))
+        .await;
+    assert!(gone["result"].is_object());
+    let loaded = second
+        .call(
+            "session/load",
+            json!({"sessionId": session, "cwd": place.worktree}),
+        )
+        .await;
+    assert!(loaded["error"].is_object());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_stops_the_command_and_what_it_started() {
+    let server = Server::start(
+        models(),
+        vec![Reply::Items(vec![call(
+            "c1",
+            "run_command",
+            json!({"command": "echo on; (sleep 2; touch late) & wait"}),
+        )])],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Auto);
+    let session = client.open(&place.worktree).await;
+    let prompt = client
+        .ask(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "Go"}]}),
+        )
+        .await;
+    while client.read().await["params"]["update"]["sessionUpdate"] != "tool_call" {}
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .write(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let ended = client.answer(prompt).await;
+    assert_eq!(ended["result"]["stopReason"], "cancelled", "{ended}");
+    assert!(client.ended("c1").1.contains("the turn was cancelled"));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!place.worktree.join("late").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_does_not_wait_for_the_model_or_for_an_answer() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Silence,
+            Reply::Items(vec![call(
+                "c1",
+                "run_command",
+                json!({"command": "touch made"}),
+            )]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Ask);
+    let session = client.open(&place.worktree).await;
+    for wait_for in ["", "session/request_permission"] {
+        let prompt = client
+            .ask(
+                "session/prompt",
+                json!({"sessionId": session, "prompt": [{"type": "text", "text": "Go"}]}),
+            )
+            .await;
+        if wait_for.is_empty() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        } else {
+            while client.read().await["method"] != wait_for {}
+        }
+        client
+            .write(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}))
+            .await;
+        let ended = client.answer(prompt).await;
+        assert_eq!(ended["result"]["stopReason"], "cancelled", "{ended}");
+    }
+    assert!(!place.worktree.join("made").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_takes_too_long_is_stopped() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![call(
+                "c1",
+                "run_command",
+                json!({"command": "echo on; sleep 60", "seconds": 1}),
+            )]),
+            // One left in the background does not keep the turn.
+            Reply::Items(vec![call(
+                "c2",
+                "run_command",
+                json!({"command": "sleep 20 & echo started"}),
+            )]),
+            Reply::Items(vec![said("Done.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Auto);
+    let session = client.open(&place.worktree).await;
+    let started = std::time::Instant::now();
+    client.prompt(&session, "Go").await;
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(
+        client.ended("c1"),
+        ("failed", "on\n(stopped after 1 seconds)")
+    );
+    assert_eq!(client.ended("c2"), ("completed", "started\n(exit code 0)"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_answer_is_asked_for_again() {
+    let busy = json!({"error": {"message": "try later", "code": "server_error"}});
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Status(503, busy),
+            Reply::CutOff,
+            Reply::Items(vec![said("Whole.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Ask);
+    let session = client.open(&place.worktree).await;
+    let ended = client.prompt(&session, "Go").await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert!(client.said().ends_with("Whole."));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_server_refuses_is_said_and_the_conversation_survives() {
+    let broke = json!({"error": {"message": "You exceeded your current quota", "code": "insufficient_quota"}});
+    let server = Server::start(
+        models(),
+        vec![Reply::Status(429, broke), Reply::Items(vec![said("Back.")])],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Ask);
+    let session = client.open(&place.worktree).await;
+    let ended = client.prompt(&session, "Go").await;
+    assert_eq!(
+        ended["error"]["message"], "You exceeded your current quota",
+        "{ended}"
+    );
+    let ended = client.prompt(&session, "Go on").await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_key_that_works_the_client_is_told_to_sign_in() {
+    let refused = json!({"error": {"message": "Incorrect API key provided: sk-t**st"}});
+    let server = Server::start(Reply::Status(401, refused), Vec::new());
+    let place = Place::new();
+    let opening = json!({"cwd": place.worktree, "mcpServers": []});
+    let mut client = place.client_without_key(&server, Access::Ask);
+    let answer = client.call("session/new", opening.clone()).await;
+    assert_eq!(answer["error"]["code"], -32000);
+    let mut client = place.client(&server, Access::Ask);
+    let answer = client.call("session/new", opening).await;
+    assert_eq!(answer["error"]["code"], -32000);
+    assert_eq!(answer["error"]["message"], "the API key was refused");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_that_may_not_list_models_still_works() {
+    let server = Server::start(
+        Reply::Status(403, json!({})),
+        vec![Reply::Items(vec![said("Hello.")])],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Ask);
+    let session = client.open(&place.worktree).await;
+    let ended = client.prompt(&session, "Hi").await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert_eq!(server.seen()[0]["model"], "gpt-5");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_is_shown_as_it_changes() {
+    let plan = |status: &str| json!({"goal": "Do it", "steps": [{"description": "First", "status": status}]});
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![call("c1", "update_task_state", plan("in_progress"))]),
+            Reply::Items(vec![call("c2", "update_task_state", plan("completed"))]),
+            Reply::Items(vec![said("Done.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Ask);
+    let session = client.open(&place.worktree).await;
+    client.prompt(&session, "Go").await;
+    let shown: Vec<&str> = client
+        .updates
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "plan")
+        .filter_map(|update| update["entries"][0]["status"].as_str())
+        .collect();
+    assert_eq!(shown, ["in_progress", "completed"]);
+}

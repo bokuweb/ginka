@@ -51,7 +51,11 @@ pub fn resolve_binary_in(
         return Some(override_path.to_path_buf());
     }
 
-    let name = provider.as_str();
+    // `ginka` on PATH is the command line, not the agent.
+    let name = match provider {
+        ProviderKind::Ginka => super::acp::BUILT_IN,
+        provider => provider.as_str(),
+    };
     search_path
         .iter()
         .map(|directory| directory.join(name))

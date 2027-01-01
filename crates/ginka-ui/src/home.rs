@@ -134,6 +134,9 @@ pub fn returning(rows: &[SessionRow]) -> Returning<'_> {
 /// are a choice, all of them a table.
 const SUGGESTED: [&str; 3] = ["claude", "codex", "opencode"];
 
+/// The agent Ginka ships with: always there, and signed in with an API key.
+const BUILT_IN: &str = "ginka";
+
 /// What still stands between a first run and a first prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupStep {
@@ -143,11 +146,15 @@ pub enum SetupStep {
         agents: Vec<String>,
         /// What installs the first few of them: `(name, command)`.
         commands: Vec<(String, String)>,
+        /// Whether Ginka's own agent is here and only needs a key.
+        built_in: bool,
     },
     /// Agents are installed but none is signed in: these ones say so.
     SignIn {
         /// `(driver id, display name)` of each one signed out.
         agents: Vec<(String, String)>,
+        /// Whether Ginka's own agent is here and only needs a key.
+        built_in: bool,
     },
     /// No project is registered yet.
     AddProject,
@@ -162,13 +169,18 @@ pub fn setup_steps(agents: &[AgentStatus], projects: usize) -> Vec<SetupStep> {
     if !agents.is_empty() && !agents.iter().any(AgentStatus::is_ready) {
         let signed_out: Vec<(String, String)> = agents
             .iter()
+            .filter(|agent| agent.id != BUILT_IN)
             .filter(|agent| agent.installed && agent.authenticated == Some(false))
             .map(|agent| (agent.id.clone(), agent.display_name.clone()))
             .collect();
+        let built_in = agents
+            .iter()
+            .any(|agent| agent.id == BUILT_IN && agent.installed);
         steps.push(if signed_out.is_empty() {
             SetupStep::InstallAgent {
                 agents: agents
                     .iter()
+                    .filter(|agent| agent.id != BUILT_IN)
                     .map(|agent| agent.display_name.clone())
                     .collect(),
                 commands: agents
@@ -176,9 +188,13 @@ pub fn setup_steps(agents: &[AgentStatus], projects: usize) -> Vec<SetupStep> {
                     .filter(|agent| SUGGESTED.contains(&agent.id.as_str()))
                     .filter_map(|agent| Some((agent.display_name.clone(), agent.install.clone()?)))
                     .collect(),
+                built_in,
             }
         } else {
-            SetupStep::SignIn { agents: signed_out }
+            SetupStep::SignIn {
+                agents: signed_out,
+                built_in,
+            }
         });
     }
     if projects == 0 {
@@ -382,10 +398,39 @@ mod setup_tests {
                         ("CLAUDE".into(), "npm install -g claude".into()),
                         ("CODEX".into(), "npm install -g codex".into()),
                     ],
+                    built_in: false,
                 },
                 SetupStep::AddProject
             ]
         );
+    }
+
+    #[test]
+    fn the_agent_that_ships_with_ginka_is_a_way_in_and_not_one_to_install() {
+        let agents = [
+            agent("codex", false, None),
+            agent("ginka", true, Some(false)),
+        ];
+        assert_eq!(
+            setup_steps(&agents, 1),
+            [SetupStep::InstallAgent {
+                agents: vec!["CODEX".into()],
+                commands: vec![("CODEX".into(), "npm install -g codex".into())],
+                built_in: true,
+            }]
+        );
+        let agents = [
+            agent("codex", true, Some(false)),
+            agent("ginka", true, Some(false)),
+        ];
+        assert_eq!(
+            setup_steps(&agents, 1),
+            [SetupStep::SignIn {
+                agents: vec![("codex".into(), "CODEX".into())],
+                built_in: true,
+            }]
+        );
+        assert_eq!(setup_steps(&[agent("ginka", true, Some(true))], 1), []);
     }
 
     #[test]
@@ -397,7 +442,8 @@ mod setup_tests {
         assert_eq!(
             setup_steps(&agents, 1),
             [SetupStep::SignIn {
-                agents: vec![("claude".into(), "CLAUDE".into())]
+                agents: vec![("claude".into(), "CLAUDE".into())],
+                built_in: false,
             }]
         );
     }

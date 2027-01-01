@@ -52,7 +52,8 @@ pub fn message_model(provider: ProviderKind, _session: &SessionOptions) -> Messa
         | ProviderKind::Copilot
         | ProviderKind::Grok
         | ProviderKind::Kimi
-        | ProviderKind::Qwen => (None, Some("low")),
+        | ProviderKind::Qwen
+        | ProviderKind::Ginka => (None, Some("low")),
     };
     MessageModel {
         model: model.map(str::to_string),

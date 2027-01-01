@@ -1,8 +1,8 @@
 # Using Ginka
 
 Ginka runs coding agents — Claude Code, Codex, Gemini CLI, OpenCode, GitHub
-Copilot, Grok, Kimi Code, Qwen Code — each in a git worktree of its own, and
-keeps what they do in one place: the
+Copilot, Grok, Kimi Code, Qwen Code, and one of its own — each in a git
+worktree of its own, and keeps what they do in one place: the
 conversation, the diff, the terminals, and what it cost. A background daemon
 owns all of it, so agents keep working when the window closes; the window,
 the `ginka` command and agents themselves (over MCP) are all clients of it.
@@ -188,9 +188,25 @@ because it cannot be undone.
 
 ### An OpenAI API key
 
-Ginka works through an agent's own CLI, so an OpenAI API key needs Codex or
-OpenCode installed; with no agent at all, the home screen offers the commands
-that install one. Then press *Use API key* in **Settings → Logins**, or:
+With no agent installed, the key is all there is to set up: press *Use an
+OpenAI API key…* on the home screen, or *Use API key* beside **Ginka** in
+**Settings → Logins**, or run
+
+```bash
+ginka account api-key ginka
+```
+
+That signs in the agent Ginka comes with. It reads, searches and edits files in
+the worktree and runs commands, and continues its conversations like any other.
+It asks before a command, and before an edit too when the chat is read-only;
+*Auto* asks about nothing. It reads the project's `AGENTS.md` or `CLAUDE.md`.
+It takes no images yet and does not use your MCP servers or Ginka's own tools,
+so it cannot use the workspace browser. The key is in the macOS keychain, or on
+Linux in `~/.ginka/agent/openai-key`, which only you can read. That keeps it
+from other users, not from a program you run yourself, and a command you let an
+agent run is one.
+
+Codex and OpenCode run on a key too, once they are installed:
 
 ```bash
 ginka account api-key codex

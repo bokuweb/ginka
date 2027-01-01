@@ -1556,6 +1556,19 @@ impl Service {
                 Ok(Response::Account { account })
             }
             Request::RemoveAccount { id, delete_home } => {
+                // Only with a directory Ginka made, which is the only kind
+                // that goes too.
+                let made_here = self
+                    .settings
+                    .accounts
+                    .get(&id.0)
+                    .is_some_and(|account| account.home.is_none());
+                if delete_home && made_here {
+                    let (driver, env) = self.account_env(&id)?;
+                    if let Some(command) = driver.logout_command() {
+                        crate::account::key::sign_out(&command, &env).map_err(RpcError::failed)?;
+                    }
+                }
                 crate::account::remove(&mut self.settings, &self.paths, &id, delete_home)
                     .map_err(account_error)?;
                 self.save_settings()?;
@@ -2903,6 +2916,9 @@ impl Service {
     /// logins can share: the one its settings name, else the vendor's own.
     fn default_home(&self, driver: &dyn crate::driver::AgentDriver) -> Option<std::path::PathBuf> {
         let shape = driver.shared_state()?;
+        // Ginka's own agent is kept with Ginka's own state, wherever that is.
+        let ours = (driver.id() == ginka_protocol::ProviderKind::Ginka.as_str())
+            .then(|| self.paths.root().join("agent"));
         let configured = driver.home_variable().and_then(|variable| {
             self.settings
                 .agents
@@ -2912,6 +2928,7 @@ impl Service {
                 .map(std::path::PathBuf::from)
         });
         configured
+            .or(ours)
             .or_else(|| self.cli_roots().of(driver.id()).cloned())
             .or_else(|| dirs::home_dir().map(|home| home.join(shape.default_dir)))
     }

@@ -3555,7 +3555,7 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
     assert_eq!(
         ids(&accounts_of(&mut fixture)),
         vec![
-            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
         ]
     );
 
@@ -3578,7 +3578,8 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
             "copilot",
             "grok",
             "kimi",
-            "qwen"
+            "qwen",
+            "ginka"
         ]
     );
     let work = &accounts[2];
@@ -3628,7 +3629,7 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
     assert_eq!(
         ids(&accounts_of(&mut fixture)),
         vec![
-            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
         ]
     );
     assert!(

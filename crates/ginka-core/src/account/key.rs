@@ -72,6 +72,13 @@ pub fn hand_over(
     outcome.map_err(|said| said.replace(key.reveal(), "…"))
 }
 
+/// Have a CLI forget what an account is signed in with, for a login whose
+/// key is not in the directory about to be deleted.
+pub fn sign_out(command: &CommandSpec, env: &[(String, String)]) -> Result<(), String> {
+    finished(Running::start(command, env, Stdio::null())?)
+        .map_err(|why| format!("{} did not sign out: {why}", command.program))
+}
+
 /// A CLI that was started, and stopped with everything it started itself: an
 /// agent installed from npm is a script that starts the real program.
 struct Running(Child);
@@ -137,12 +144,17 @@ fn through_stdin(
     key: &ApiKey,
 ) -> Result<(), String> {
     let mut running = Running::start(command, env, Stdio::piped())?;
-    let output = said(running.0.stdout.take());
-    let errors = said(running.0.stderr.take());
     if let Some(mut stdin) = running.0.stdin.take() {
         // One that exits without reading says why itself.
         let _ = writeln!(stdin, "{}", key.reveal());
     }
+    finished(running).map_err(|why| format!("{} did not take the key: {why}", command.program))
+}
+
+/// Wait for a CLI to exit, or say why it did not do what it was asked.
+fn finished(mut running: Running) -> Result<(), String> {
+    let output = said(running.0.stdout.take());
+    let errors = said(running.0.stderr.take());
     let deadline = Instant::now() + STORE_WITHIN;
     let status = loop {
         match running.0.try_wait() {
@@ -150,7 +162,7 @@ fn through_stdin(
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Ok(None) => return Err(format!("{} did not take the key in time", command.program)),
+            Ok(None) => return Err("it gave no answer in time".into()),
             Err(error) => return Err(error.to_string()),
         }
     };
@@ -158,12 +170,11 @@ fn through_stdin(
         return Ok(());
     }
     let wait = Duration::from_secs(1);
-    let why = [errors, output]
+    Err([errors, output]
         .iter()
         .filter_map(|said| said.recv_timeout(wait).ok())
         .find(|said| !said.is_empty())
-        .unwrap_or_else(|| format!("it exited with {status}"));
-    Err(format!("{} did not take the key: {why}", command.program))
+        .unwrap_or_else(|| format!("it exited with {status}")))
 }
 
 fn through_server(

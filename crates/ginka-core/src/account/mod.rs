@@ -828,7 +828,8 @@ mod tests {
                 "copilot",
                 "grok",
                 "kimi",
-                "qwen"
+                "qwen",
+                "ginka"
             ]
         );
 

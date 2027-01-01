@@ -708,7 +708,7 @@ enum AccountCommand {
     },
     /// Run a login on an OpenAI API key, which its own CLI keeps.
     ///
-    /// For Codex and OpenCode. The key is asked for here, or read from a
+    /// For Ginka's own agent (`ginka`), Codex and OpenCode. The key is asked for here, or read from a
     /// pipe; it is never an argument, which other programs could see. Ginka
     /// passes it on and keeps no copy.
     ApiKey {
@@ -4411,6 +4411,9 @@ fn account_login(paths: &Paths, id: &str) -> Result<()> {
         .iter()
         .find(|account| account.id.0 == id)
         .ok_or_else(|| anyhow::anyhow!("no account named {id}; `ginka account list` names them"))?;
+    if account.login.is_none() && account.takes_api_key {
+        anyhow::bail!("{id} signs in with an API key: `ginka account api-key {id}`");
+    }
     let login = account.login.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "{} has no sign-in command; sign in with the CLI itself",

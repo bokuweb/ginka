@@ -215,10 +215,17 @@ How a CLI takes it is the driver's to say (`AgentDriver::key_handover`):
 - **OpenCode** has a terminal prompt only, but its local server takes the same
   thing. Ginka starts `opencode serve` on this machine for the one request,
   with a password of its own, and stops it.
+- **Ginka's own agent** reads it from the standard input of `ginka-agent login
+  --with-api-key`. It is a program of its own, and the key is its to keep: in
+  the login keychain on macOS, one item per login directory, and elsewhere in a
+  file of mode 0600 in that directory (`crates/ginka-agent/src/key.rs`). The
+  daemon never reads it back. Any program running as the user can, a command
+  the agent was allowed to run included. Removing a login with its directory
+  signs it out first, so that no key stays in the keychain.
 - **Claude Code** keeps no key given by another program; one goes in the
   account's `env` (§3).
 
-Ginka is a pipe here. The key is in the request and in memory until the CLI
+The daemon is a pipe here. The key is in the request and in memory until the CLI
 has it. It is never an argument or a variable, never written to a file, the
 database or a log (`ApiKey` does not show itself when printed), and it is cut
 out of what the CLI says when it refuses. It is not offered over MCP: an agent

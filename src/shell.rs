@@ -9192,6 +9192,19 @@ impl Shell {
         )
     }
 
+    /// The way in that needs nothing else installed: an API key for the agent
+    /// Ginka ships with.
+    fn setup_key_button(cx: &Context<Self>) -> Button {
+        Button::new("setup-api-key")
+            .primary()
+            .compact()
+            .small()
+            .label(rust_i18n::t!("home.setup.key").to_string())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_login_key(ginka_protocol::AccountId("ginka".into()), window, cx)
+            }))
+    }
+
     /// What still stands between this machine and a first prompt
     /// (`ginka_ui::home::setup_steps`): an agent that can run, and a project
     /// to run it in. Nothing once both are there.
@@ -9206,10 +9219,18 @@ impl Shell {
             .enumerate()
             .map(|(number, step)| {
                 let (text, action) = match step {
-                    home::SetupStep::InstallAgent { agents, commands } => {
-                        let mut text =
-                            rust_i18n::t!("home.setup.install", agents = agents.join(", "))
-                                .to_string();
+                    home::SetupStep::InstallAgent {
+                        agents,
+                        commands,
+                        built_in,
+                    } => {
+                        let agents = agents.join(", ");
+                        let mut text = if built_in {
+                            rust_i18n::t!("home.setup.install", agents = agents)
+                        } else {
+                            rust_i18n::t!("home.setup.install.only", agents = agents)
+                        }
+                        .to_string();
                         if let Some((_, command)) = commands.first() {
                             text.push('\n');
                             text.push_str(&rust_i18n::t!(
@@ -9237,10 +9258,16 @@ impl Shell {
                         });
                         (
                             text,
-                            Some(v_flex().gap_1().children(copies).into_any_element()),
+                            Some(
+                                v_flex()
+                                    .gap_1()
+                                    .children(built_in.then(|| Self::setup_key_button(cx)))
+                                    .children(copies)
+                                    .into_any_element(),
+                            ),
                         )
                     }
-                    home::SetupStep::SignIn { agents } => (
+                    home::SetupStep::SignIn { agents, built_in } => (
                         agents
                             .into_iter()
                             .map(|(id, name)| {
@@ -9249,7 +9276,7 @@ impl Shell {
                             })
                             .collect::<Vec<_>>()
                             .join("\n"),
-                        None,
+                        built_in.then(|| Self::setup_key_button(cx).into_any_element()),
                     ),
                     home::SetupStep::AddProject => (
                         rust_i18n::t!("home.setup.project").to_string(),

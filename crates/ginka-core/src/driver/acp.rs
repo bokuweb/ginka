@@ -22,8 +22,9 @@ use super::{
     ActivityItem, ActivityKind, AgentDriver, CommandSpec, ModelCatalogueProbe, ParseState,
     SeenModels, SessionSpec,
 };
+use crate::account::share::{SharedRest, SharedState};
 use ginka_protocol::AgentEvent;
-use ginka_protocol::event::{TaskItem, TaskStatus};
+use ginka_protocol::event::{TaskItem, TaskStatus, Usage};
 use ginka_protocol::model::SessionState;
 use ginka_protocol::provider::{
     AccessMode, OptionOutcome, ProviderModel, ProviderOption, SessionOptions,
@@ -39,6 +40,9 @@ const METHOD_NOT_FOUND: i64 = -32601;
 
 /// ACP's "authentication required".
 const AUTH_REQUIRED: i64 = -32000;
+
+/// The program of Ginka's own agent (`crates/ginka-agent`).
+pub const BUILT_IN: &str = "ginka-agent";
 
 /// One agent reached over ACP.
 #[derive(Debug, Clone)]
@@ -101,8 +105,30 @@ impl AcpDriver {
         )
     }
 
+    /// Ginka's own agent, which ships beside the daemon and is found there
+    /// first: what is on `PATH` can be another version's.
+    pub fn built_in() -> Self {
+        let beside = std::env::current_exe().ok().and_then(|exe| {
+            let program = exe
+                .parent()?
+                .join(format!("{BUILT_IN}{}", std::env::consts::EXE_SUFFIX));
+            program.is_file().then(|| program.display().to_string())
+        });
+        Self {
+            program: beside.unwrap_or_else(|| BUILT_IN.to_string()),
+            takes_unlisted_models: true,
+            ..Self::new("ginka", "Ginka", &["acp"], "ginka account api-key ginka")
+        }
+    }
+
+    /// Whether this is the agent Ginka ships, and so one whose every detail
+    /// is known here.
+    fn is_built_in(&self) -> bool {
+        self.id == "ginka"
+    }
+
     /// Every agent this build reaches over ACP, in the order they are offered.
-    pub fn all() -> [Self; 6] {
+    pub fn all() -> [Self; 7] {
         [
             Self::gemini(),
             Self::opencode(),
@@ -110,6 +136,7 @@ impl AcpDriver {
             Self::grok(),
             Self::kimi(),
             Self::qwen(),
+            Self::built_in(),
         ]
     }
 
@@ -163,6 +190,9 @@ pub struct AcpState {
     auto_approve: bool,
     /// The model to run on, until the agent has been told.
     model: Option<String>,
+    /// The built-in agent: a command is shown exactly as it will run, and
+    /// what a conversation used is counted over the whole of it.
+    built_in: bool,
     /// The user added that model, so it need not be listed.
     model_added: bool,
     /// The reasoning level to run at, until the agent has been told.
@@ -424,7 +454,20 @@ impl AcpState {
 impl AgentDriver for AcpDriver {
     /// OpenCode's sign-in asks at a terminal. Its local server takes the same
     /// thing in one request, and puts it beside the other providers' keys.
+    /// Its key can be in the system's keychain.
+    fn logout_command(&self) -> Option<CommandSpec> {
+        self.is_built_in()
+            .then(|| CommandSpec::new(&self.program).arg("logout"))
+    }
+
     fn key_handover(&self) -> Option<crate::account::key::KeyHandover> {
+        if self.is_built_in() {
+            return Some(crate::account::key::KeyHandover::Stdin(
+                CommandSpec::new(&self.program)
+                    .arg("login")
+                    .arg("--with-api-key"),
+            ));
+        }
         (self.id == "opencode").then(|| {
             let mut command = CommandSpec::new(&self.program)
                 .arg("serve")
@@ -449,6 +492,42 @@ impl AgentDriver for AcpDriver {
 
     fn display_name(&self) -> &'static str {
         self.display_name
+    }
+
+    /// The built-in agent keeps each login in a directory of its own. None of
+    /// the others is known to read one from its environment.
+    fn home_variable(&self) -> Option<&'static str> {
+        self.is_built_in().then_some("GINKA_AGENT_HOME")
+    }
+
+    fn shared_state(&self) -> Option<SharedState> {
+        self.is_built_in().then_some(SharedState {
+            default_dir: ".ginka/agent",
+            threads: "sessions",
+            companions: &[],
+            locks: &[],
+            rest: SharedRest::Only(&[]),
+            database_variable: None,
+        })
+    }
+
+    fn auth_command(&self) -> Option<CommandSpec> {
+        self.is_built_in()
+            .then(|| CommandSpec::new(&self.program).arg("status"))
+    }
+
+    fn parse_auth(&self, output: &str) -> Option<(bool, Option<String>)> {
+        match output.trim() {
+            "Not signed in" => Some((false, None)),
+            said if said.starts_with("Signed in") => Some((true, Some(said.to_string()))),
+            _ => None,
+        }
+    }
+
+    /// The exact command, which the card shows whole.
+    fn standing_request(&self, request_id: &str) -> Option<crate::approval::Subject> {
+        let asked: Value = serde_json::from_str(request_id).ok()?;
+        crate::approval::Subject::command(asked.get("standing")?.as_str()?)
     }
 
     /// None until a conversation has been opened: the list is the account's.
@@ -513,6 +592,9 @@ impl AgentDriver for AcpDriver {
 
     fn start_command(&self, spec: &SessionSpec) -> CommandSpec {
         let mut command = CommandSpec::new(&self.program).args(self.args.iter().cloned());
+        if self.is_built_in() {
+            command = command.arg("--access").arg(spec.access_mode.as_str());
+        }
         for (key, value) in self.env.iter().chain(spec.env.iter()) {
             command = command.env(key, value);
         }
@@ -551,6 +633,7 @@ impl AgentDriver for AcpDriver {
         acp.name = self.display_name;
         acp.login = self.login;
         acp.model = spec.model.clone();
+        acp.built_in = self.is_built_in();
         acp.model_added = spec.model_added;
         acp.effort = spec.reasoning_effort.clone();
         acp.prompt = spec.agent_prompt();
@@ -702,11 +785,16 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
             state.seen_models.get_or_insert_default();
             return Vec::new();
         }
+        // The others leave the model to what was asked for.
+        let model = acp
+            .built_in
+            .then(|| acp.model.clone().or_else(|| acp.offer.model.clone()))
+            .flatten();
         let proceeded = acp.proceed(&session, state);
         state.acp = acp;
         let mut events = vec![AgentEvent::Connected {
             session_id: Some(session),
-            model: None,
+            model,
         }];
         if let Err(reason) = proceeded {
             events.extend(failed(reason));
@@ -747,13 +835,28 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
             ),
             _ => (SessionState::Finished, None),
         };
-        return vec![
+        let mut events = Vec::new();
+        // Others send numbers too, without saying what they are counted over.
+        if state.acp.built_in && result["usage"].is_object() {
+            let count = |name: &str| result["usage"][name].as_u64().unwrap_or(0);
+            events.push(AgentEvent::Usage {
+                usage: Usage {
+                    input_tokens: count("inputTokens"),
+                    output_tokens: count("outputTokens"),
+                    cache_read_tokens: count("cachedReadTokens"),
+                    reasoning_tokens: count("thoughtTokens"),
+                    cost_usd: None,
+                },
+            });
+        }
+        events.extend([
             AgentEvent::TurnEnd { turn: state.turn },
             AgentEvent::SessionResult {
                 state: outcome.0,
                 summary: outcome.1,
             },
-        ];
+        ]);
+        return events;
     }
     Vec::new()
 }
@@ -876,7 +979,9 @@ fn permission_request(id: &Value, params: &Value, state: &mut ParseState) -> Vec
                 format!("{said}\n\n{more}")
             }
         });
+    let standing = command_of(call).filter(|_| state.acp.built_in);
     let request = json!({
+        "standing": standing,
         "rpc": id,
         "options": options
             .iter()

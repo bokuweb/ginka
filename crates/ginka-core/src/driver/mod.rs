@@ -558,6 +558,13 @@ pub trait AgentDriver: Send + Sync + 'static {
         None
     }
 
+    /// What makes the CLI forget an account's sign-in, for one that keeps it
+    /// outside the account's directory: deleting the directory would leave it
+    /// behind. `None` where the directory is all there is.
+    fn logout_command(&self) -> Option<CommandSpec> {
+        None
+    }
+
     /// How the vendor's CLI takes an API key it is to keep as its sign-in.
     /// `None` for one that has no way a program can use, or whose key goes in
     /// the account's `env`.
@@ -733,7 +740,9 @@ mod tests {
         let registry = Registry::from_settings(&settings);
         assert_eq!(
             registry.ids(),
-            vec!["claude", "opencode", "copilot", "grok", "kimi", "qwen"]
+            vec![
+                "claude", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
+            ]
         );
         assert!(registry.get("codex").is_none());
         assert!(registry.get("gemini").is_none());
@@ -742,7 +751,7 @@ mod tests {
         assert_eq!(
             Registry::from_settings(&settings).ids(),
             vec![
-                "claude", "codex", "opencode", "copilot", "grok", "kimi", "qwen"
+                "claude", "codex", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
             ]
         );
     }
@@ -816,7 +825,7 @@ mod tests {
         assert_eq!(
             registry.ids(),
             vec![
-                "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+                "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
             ]
         );
     }

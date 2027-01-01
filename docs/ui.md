@@ -618,8 +618,8 @@ with Delete; it is there only while there are some. They are added in the model
 picker, whose search ends in *Add “…”* for a name the agent does not list.
 The Model prices section lists what the user said models cost, each with
 Delete, and takes a model with its input and output price.
-The Logins section lists every Claude and Codex login, and OpenCode where it is
-installed: label and provider, who
+The Logins section lists every Claude and Codex login, Ginka's own agent, and
+OpenCode where it is installed: label and provider, who
 it is with its headroom, and its directory. Each row carries only what applies
 to it — Sign in, Use API key, Share conversations, Spend a reset, Remove — and the last two
 change their label to a question and act on the second press. Sign in goes back

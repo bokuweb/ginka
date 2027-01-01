@@ -1737,6 +1737,7 @@ pub(crate) fn is_inherited_session_state(name: &str) -> bool {
         "GROK_",
         "KIMI_",
         "QWEN_",
+        "GINKA_AGENT_",
     ];
     const NAMES: &[&str] = &[
         "CLAUDECODE",

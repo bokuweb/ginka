@@ -28,7 +28,7 @@ written here, on its own architecture.
 | Import Claude Code and Codex conversations, per project or all | **Done**, *new*: `ginka import` and a dialog, over every login. Pi is not a Ginka provider. |
 | — | *New*, beyond it: a session continued in the vendor's CLI, and what is said there read back. |
 | Sign in from the app, with a pasted code on a remote host | **Done** as the vendor's own sign-in in a terminal. |
-| Run Codex on an OpenAI API key, entered in the app | **Done**, *new*, for OpenCode too: *Use API key*, `ginka account api-key`. |
+| Run Codex on an OpenAI API key, entered in the app | **Done**, *new*, for OpenCode too: *Use API key*, `ginka account api-key`. With neither installed, the built-in agent runs on the key itself. |
 | Subscription windows per login, with percentages | **Done**; Claude's percentage is *new*. |
 | See and spend banked reset credits | **Done** for Codex, *new*: `account reset`, and Settings. |
 | CLIProxyAPI hub and HTTP quota sources | **Missing.** |

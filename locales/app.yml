@@ -823,8 +823,8 @@ settings.logins.key.title:
   en: "OpenAI API key for %{login}"
   ja: "%{login} で使う OpenAI API キー"
 settings.logins.key.hint:
-  en: "%{agent} keeps the key with its own sign-ins; Ginka passes it on and stores no copy. OpenAI bills its use to your API account."
-  ja: "キーは %{agent} が自分のサインイン情報と一緒に保管します。Ginka は渡すだけで保存しません。料金は OpenAI の API 利用分として請求されます。"
+  en: "The key is kept with %{agent}'s own sign-in, never in Ginka's settings, database or logs. OpenAI bills its use to your API account."
+  ja: "キーは %{agent} のサインイン情報として保管され、Ginka の設定・データベース・ログには残りません。料金は OpenAI の API 利用分として請求されます。"
 settings.logins.key.replaces:
   en: This login is signed in already. The key takes the place of that sign-in.
   ja: このログインはサインイン済みです。APIキーを使うと、今のサインインは置き換わります。
@@ -1455,12 +1455,18 @@ surface.reports.no_rates:
 home.setup.title:
   en: Finish setting up
   ja: セットアップを完了する
+home.setup.key:
+  en: "Use an OpenAI API key…"
+  ja: "OpenAI の API キーを使う…"
 home.setup.install:
-  en: "Install a coding agent — none of %{agents} is on this machine's PATH. Ginka starts whichever one is there."
-  ja: "コーディングエージェントをインストールしてください。%{agents} のどれも PATH にありません。入っているものを Ginka が起動します。"
+  en: "Choose an agent. With an OpenAI API key, Ginka's own agent works as it is. Or install one Ginka can start: %{agents}."
+  ja: "エージェントを用意してください。OpenAI の API キーがあれば、Ginka 内蔵のエージェントをそのまま使えます。または、Ginka から使えるものをインストールします: %{agents}。"
+home.setup.install.only:
+  en: "Install an agent Ginka can start: %{agents}."
+  ja: "Ginka から使えるエージェントをインストールしてください: %{agents}。"
 home.setup.install.with:
-  en: "For example: `%{command}` in a terminal. Codex and OpenCode also run on an OpenAI API key."
-  ja: "例: ターミナルで `%{command}` を実行します。Codex と OpenCode は OpenAI の API キーでも使えます。"
+  en: "For example: `%{command}` in a terminal."
+  ja: "例: ターミナルで `%{command}` を実行します。"
 home.setup.install.copy:
   en: "Copy for %{agent}"
   ja: "%{agent} 用をコピー"

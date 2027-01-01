@@ -5,6 +5,10 @@ Notable changes, newest first.
 ## Unreleased
 
 ### Agents
+- Ginka comes with an agent of its own, for an OpenAI API key and no other CLI.
+  Enter the key on the home screen or with `ginka account api-key ginka`. It
+  reads, edits and searches the worktree and runs commands, with the same
+  permission questions as the rest. No images or MCP tools yet.
 - GitHub Copilot, Grok, Kimi Code and Qwen Code can be used, over the Agent
   Client Protocol.
 - The model and reasoning effort of every ACP agent, Gemini CLI and OpenCode
