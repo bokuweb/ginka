@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the Linux archive: ginka-<version>-linux-<arch>.tar.gz, holding the
-# three binaries, a desktop entry and install.sh (RELEASING.md step 5).
+# three binaries, a desktop entry, its icon and install.sh (RELEASING.md step 5).
 #
 #   scripts/package-linux                 # cargo build --release, then pack
 #   scripts/package-linux --bin-dir DIR   # pack binaries built elsewhere
@@ -38,6 +38,10 @@ cp "$bin_dir/ginka" "$stage/bin/ginka-app"
 cp "$bin_dir/ginka-daemon" "$stage/bin/ginka-daemon"
 chmod 0755 "$stage/bin/"*
 cp "$root/packaging/linux/ginka.desktop" "$stage/share/applications/"
+icons="$stage/share/icons/hicolor"
+mkdir -p "$icons/scalable/apps" "$icons/256x256/apps"
+cp "$root/assets/brand/ginka-icon.svg" "$icons/scalable/apps/ginka.svg"
+cp "$root/packaging/linux/ginka.png" "$icons/256x256/apps/ginka.png"
 cp "$root/packaging/linux/install.sh" "$stage/install.sh"
 chmod 0755 "$stage/install.sh"
 

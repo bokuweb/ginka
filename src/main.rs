@@ -119,6 +119,9 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             options.window_min_size = Some(size(px(880.), px(560.)));
+            // What a Linux desktop matches against `ginka.desktop`, and so how
+            // the running window gets the installed icon.
+            options.app_id = Some("ginka".into());
             // The glass surface of docs/ui.md §1: the window is translucent and
             // the desktop behind it is blurred. The theme's `bg.window` carries
             // the alpha, so painting it opaque anywhere would cancel this out.

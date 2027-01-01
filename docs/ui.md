@@ -684,3 +684,16 @@ AA contrast for all token pairs in both themes. Full keyboard traversal. Respect
 Next and previous conversation are ⌥⌘↓ / ⌥⌘↑ (⇧⌥↓ / ⇧⌥↑ elsewhere), stepping through the session list as it is filtered and sorted, wrapping at the ends; the palette also offers *Close all tabs*.
 
 Shortcuts can be changed in `keymap.json` in the state directory: each entry binds `keys` to one of `ginka_ui::keymap::ACTIONS` or, with `"action": null`, frees them. It is applied after the defaults; a file that binds a chord twice or names an unknown action is not applied at all, and the log says why.
+
+## 8. The logo
+
+The **silver flower** (銀花): six prompt chevrons (`❯`) pointing in at an open centre, 60° apart, on round caps and joins. Many agents side by side, and the one in the accent is the one in hand. Sources are in `assets/brand/`:
+
+| File | Use |
+| --- | --- |
+| `ginka-mark.svg` | the mark alone on the 24-grid in `currentColor`, for anything one-coloured |
+| `ginka-icon.svg` | the app icon: an 824 px rounded tile (`#231D31`) centred on macOS's 1024 px grid, the mark at 60 % of the tile |
+
+On dark the mark is `#EDEAF4` with `#AC94F1`, on light `#1B1624` with `#6B3FD4`: the themes' own text and accent. Only the upper-right chevron ever takes the accent, and the mark is never rotated. In one colour all six match.
+
+`packaging/macos/AppIcon.icns` and `packaging/linux/ginka.png` (256 px) are rendered from `ginka-icon.svg`; render both again when it changes.
