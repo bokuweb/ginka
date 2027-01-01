@@ -30,8 +30,9 @@ exist yet are marked as such.
      hardened runtime (ad hoc otherwise) and
      `GINKA_NOTARY_PROFILE` to a `notarytool` keychain profile to notarize
      and staple. CI checks the bundle with stand-in binaries
-     (`scripts/test-package-macos`). The app has no icon yet, and the
-     Homebrew cask is still to write;
+     (`scripts/test-package-macos`). The app icon is
+     `packaging/macos/AppIcon.icns` (`docs/ui.md` §8). The Homebrew cask is
+     still to write;
    - standalone e1: `e1/scripts/bundle-macos.sh release` builds `e1.app`,
      `e1-v<version>-macos-universal.zip`, and the matching DMG. It requires
      `E1_CODESIGN_IDENTITY`. Set both `E1_SPARKLE_FEED_URL` and

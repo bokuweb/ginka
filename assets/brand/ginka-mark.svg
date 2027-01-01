@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <title>Ginka</title>
+  <g fill="none" stroke="currentColor" stroke-width="2.47" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8.71 3.07L12 7.3L15.29 3.07"/>
+    <path d="M18.09 4.69L16.07 9.65L21.38 10.38"/>
+    <path d="M21.38 13.62L16.07 14.35L18.09 19.31"/>
+    <path d="M15.29 20.93L12 16.7L8.71 20.93"/>
+    <path d="M5.91 19.31L7.93 14.35L2.62 13.62"/>
+    <path d="M2.62 10.38L7.93 9.65L5.91 4.69"/>
+  </g>
+</svg>

@@ -4,6 +4,10 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Packaging
+- Ginka has a logo and an app icon: six prompt chevrons set as a silver
+  flower. The macOS bundle and the Linux desktop entry both carry it.
+
 ## 0.2.0 — 2026-10-05
 
 ### Agents and sessions

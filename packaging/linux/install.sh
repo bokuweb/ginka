@@ -4,14 +4,16 @@
 #
 # Three binaries go into $PREFIX/bin — `ginka` (the command line), `ginka-app`
 # (the window) and `ginka-daemon`, which the other two start and find beside
-# themselves — and a desktop entry into $PREFIX/share/applications. Nothing
-# needs root. Uninstalling leaves ~/.ginka, the state, where it is.
+# themselves — a desktop entry into $PREFIX/share/applications, and its icon
+# into $PREFIX/share/icons/hicolor. Nothing needs root. Uninstalling leaves ~/.ginka, the state, where it is.
 set -eu
 
 PREFIX="${PREFIX:-$HOME/.local}"
 here=$(cd "$(dirname "$0")" && pwd)
 binaries="ginka ginka-app ginka-daemon"
 desktop="$PREFIX/share/applications/ginka.desktop"
+icons="share/icons/hicolor"
+icon_files="scalable/apps/ginka.svg 256x256/apps/ginka.png"
 
 case "${1:-install}" in
 install)
@@ -23,6 +25,11 @@ install)
         mv -f "$PREFIX/bin/$binary.new" "$PREFIX/bin/$binary"
     done
     sed "s|@BIN@|$PREFIX/bin|" "$here/share/applications/ginka.desktop" >"$desktop"
+    for icon in $icon_files; do
+        mkdir -p "$PREFIX/$icons/$(dirname "$icon")"
+        cp "$here/$icons/$icon" "$PREFIX/$icons/$icon"
+        chmod 0644 "$PREFIX/$icons/$icon"
+    done
     echo "Installed Ginka into $PREFIX/bin"
     case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;
@@ -34,6 +41,9 @@ uninstall)
         rm -f "$PREFIX/bin/$binary"
     done
     rm -f "$desktop"
+    for icon in $icon_files; do
+        rm -f "$PREFIX/$icons/$icon"
+    done
     echo "Removed Ginka from $PREFIX; ~/.ginka is left as it was."
     ;;
 *)
