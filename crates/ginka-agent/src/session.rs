@@ -4,6 +4,7 @@
 //! replaced whole. Only the newest checkpoint is kept: Ginka keeps the record
 //! a person reads, and nothing here ever goes back to an older one.
 
+use crate::images::Images;
 use async_trait::async_trait;
 use kirin_core::{Checkpoint, CheckpointStore, Error, Result, SessionLease};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,10 @@ pub struct Settings {
     /// Generated tokens that were reasoning.
     #[serde(default)]
     pub reasoning_tokens: u64,
+    /// The files that came with its prompts, which can be read though they
+    /// are not in the worktree.
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
 }
 
 /// One conversation's directory.
@@ -59,6 +64,11 @@ impl Session {
             .join("session.json")
             .is_file()
             .then_some(Self { id, directory })
+    }
+
+    /// Its pictures.
+    pub fn images(&self) -> Images {
+        Images::new(self.directory.join("images"))
     }
 
     /// Forget the conversation.

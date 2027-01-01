@@ -113,6 +113,8 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
+# The version gpui has, for the built-in agent to draw SVG attachments with.
+resvg = { version = "0.46.0", default-features = false, features = ["raster-images", "system-fonts", "text"] }
 
 [features]
 # The Inbox remains opt-in until it is finished.

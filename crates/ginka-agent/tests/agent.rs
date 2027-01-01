@@ -1039,3 +1039,241 @@ async fn an_mcp_server_that_hangs_or_ends_does_not_take_the_turn_with_it() {
     }
     panic!("the server was not told: {}", place.heard());
 }
+
+/// A red dot, as a PNG.
+const DOT: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+fn dot() -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(DOT)
+        .unwrap()
+}
+
+/// The parts of the request's messages and results that are not plain text,
+/// with what is in them, in their order.
+fn parts(request: &Value) -> Vec<String> {
+    request["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|item| {
+            [&item["content"], &item["output"]]
+                .into_iter()
+                .filter_map(Value::as_array)
+                .flatten()
+        })
+        .map(|part| match part["type"].as_str().unwrap() {
+            "input_image" => part["image_url"].as_str().unwrap().to_string(),
+            "input_text" => part["text"].as_str().unwrap().to_string(),
+            other => panic!("{other}"),
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pictures_reach_the_model_and_stay_in_the_conversation() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![said("A dot.")]),
+            Reply::Items(vec![
+                call("c1", "read_file", json!({"path": "shot.png"})),
+                call("c2", "view_image", json!({"path": "shot.png"})),
+                call("c3", "view_image", json!({"path": "notes.txt"})),
+                call("c4", "view_image", json!({"path": "../beside.png"})),
+            ]),
+            Reply::Items(vec![said("The same dot.")]),
+        ],
+    );
+    let place = Place::new();
+    let beside = place.worktree.parent().unwrap().join("beside.png");
+    let notes = place.worktree.parent().unwrap().join("given.txt");
+    let drawing = place.worktree.parent().unwrap().join("drawn over.svg");
+    std::fs::write(&beside, dot()).unwrap();
+    std::fs::write(&notes, "given\n").unwrap();
+    std::fs::write(
+        &drawing,
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image href="data:image/png;base64,{DOT}" width="9" height="9"/></svg>"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(place.worktree.join("shot.png"), dot()).unwrap();
+
+    let mut client = place.client(&server, Access::Ask);
+    let hello = client
+        .call("initialize", json!({"protocolVersion": 1}))
+        .await;
+    assert_eq!(
+        hello["result"]["agentCapabilities"]["promptCapabilities"]["image"],
+        true
+    );
+    let session = client.open(&place.worktree).await;
+    let link = |path: &Path| {
+        json!({"type": "resource_link", "name": "x",
+            "uri": url::Url::from_file_path(path).unwrap().as_str()})
+    };
+    let prompt = json!([
+        {"type": "text", "text": "What is this?"},
+        {"type": "image", "mimeType": "image/png", "data": DOT},
+        link(&drawing),
+        link(&notes),
+        {"type": "image", "mimeType": "image/png", "data": "aGVsbG8="},
+    ]);
+    let ended = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": prompt}),
+        )
+        .await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+
+    let url = format!("data:image/png;base64,{DOT}");
+    let first = parts(&server.seen()[0]);
+    assert!(first[0].starts_with("What is this?\n\n"), "{}", first[0]);
+    assert!(first[0].contains("given.txt") && first[0].contains("drawn over.svg"));
+    assert!(
+        first[0].contains("(A picture cannot be shown: it is not"),
+        "{}",
+        first[0]
+    );
+    assert_eq!(first[1], url);
+    assert!(first[2].starts_with("data:image/png;base64,"), "drawn");
+    assert_ne!(first[2], url);
+    assert_eq!(first.len(), 3);
+
+    // Another process goes on with it, and has the same pictures.
+    drop(client);
+    let mut client = place.client(&server, Access::Ask);
+    let loaded = client
+        .call(
+            "session/load",
+            json!({"sessionId": session, "cwd": place.worktree, "mcpServers": []}),
+        )
+        .await;
+    assert!(loaded["error"].is_null(), "{loaded}");
+    let replayed = json!(client.updates).to_string();
+    assert!(replayed.contains("What is this?") && !replayed.contains("<picture"));
+    client.prompt(&session, "And in the worktree?").await;
+    assert_eq!(client.ended("c1").0, "failed");
+    assert!(client.ended("c1").1.contains("use view_image"));
+    assert_eq!(client.ended("c2"), ("completed", "Shown to the model."));
+    assert!(client.ended("c3").1.contains("not a picture"));
+    assert_eq!(client.ended("c4").0, "failed", "it was not given");
+    let seen = server.seen();
+    assert_eq!(parts(&seen[1]), first, "sent again just as it was");
+    assert_eq!(parts(&seen[2])[3..], ["shot.png".to_string(), url.clone()]);
+    let kept = std::fs::read_to_string(
+        place
+            .home
+            .join("sessions")
+            .join(&session)
+            .join("checkpoint.json"),
+    )
+    .unwrap();
+    assert!(!kept.contains(DOT), "the checkpoint holds only its name");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_given_with_a_prompt_can_be_read_but_nothing_beside_it() {
+    let place = Place::new();
+    let given = place.home.join("given.txt");
+    let other = place.home.join("other.txt");
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![
+                call("c1", "read_file", json!({"path": given})),
+                call("c2", "read_file", json!({"path": other})),
+                call("c3", "write_file", json!({"path": given, "contents": "x"})),
+            ]),
+            Reply::Items(vec![said("Read.")]),
+        ],
+    );
+    let mut client = place.client(&server, Access::Ask);
+    std::fs::write(&given, "for you\n").unwrap();
+    std::fs::write(&other, "not for you\n").unwrap();
+    let session = client.open(&place.worktree).await;
+    let uri = url::Url::from_file_path(&given).unwrap();
+    client
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [
+                {"type": "text", "text": format!("Read {}", given.display())},
+                {"type": "resource_link", "name": "given.txt", "uri": uri.as_str()},
+            ]}),
+        )
+        .await;
+    assert_eq!(client.ended("c1"), ("completed", "1\tfor you\n"));
+    assert_eq!(client.ended("c2").0, "failed");
+    assert_eq!(client.ended("c3").0, "failed");
+    assert_eq!(std::fs::read_to_string(&given).unwrap(), "for you\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_takes_no_pictures_is_told_there_was_one() {
+    let refused = || {
+        Reply::Status(
+            400,
+            json!({"error": {"message": "Invalid content type. image_url is only supported by certain models."}}),
+        )
+    };
+    let server = Server::start(
+        models(),
+        vec![
+            refused(),
+            Reply::Items(vec![said("I cannot see it.")]),
+            refused(),
+            Reply::Items(vec![said("Still not.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Ask);
+    let session = client.open(&place.worktree).await;
+    let ended = client
+        .call(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [
+                {"type": "text", "text": "Look"},
+                {"type": "image", "mimeType": "image/png", "data": DOT},
+            ]}),
+        )
+        .await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    client.prompt(&session, "Now?").await;
+    assert_eq!(client.said(), "I cannot see it.Still not.");
+    let told = parts(&server.seen()[1]);
+    assert!(
+        told[1].contains("could not be shown") && told[1].contains("certain models"),
+        "{told:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_an_mcp_tool_gives_is_shown_to_the_model() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![call("c1", "mcp__gap__look", json!({}))]),
+            Reply::Items(vec![said("A dot.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Ask);
+    let script = MCP_SERVER.replace(
+        r#"{"type":"text","text":"a gap"}"#,
+        &format!(
+            r#"{{"type":"text","text":"a gap"}},{{"type":"image","mimeType":"image/png","data":"{DOT}"}}"#
+        ),
+    );
+    let servers = json!([{"name": "gap", "command": "sh", "args": ["-c", script],
+        "env": [{"name": "HEARD", "value": place.home.join("heard")}]}]);
+    let session = client.open_with(&place.worktree, servers).await;
+    client.prompt(&session, "Look").await;
+    assert_eq!(client.ended("c1"), ("completed", "a gap"));
+    assert_eq!(
+        parts(&server.seen()[1]),
+        ["a gap".to_string(), format!("data:image/png;base64,{DOT}")]
+    );
+}

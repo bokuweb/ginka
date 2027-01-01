@@ -6,12 +6,15 @@
 //! the model and the reasoning level as configuration options, and the MCP
 //! servers the client hands over.
 
+use crate::images::{self, Images};
 use crate::key::KeyStore;
 use crate::mcp::{Described, Server, Servers};
 use crate::openai::{Api, ApiError, EFFORTS, FALLBACK_MODEL, OpenAi, reasons};
 use crate::session::{Session, Settings};
-use crate::tools::{Access, Client, Running, Shown, Tools};
+use crate::tools::{Access, Client, Given, Running, Shown, Tools};
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use kirin_core::{
     Budget, BudgetData, Checkpoint, CheckpointObserver, Engine, EngineOptions, Error, Event,
     EventSink, MessageData, ModelDeltaData, RunInput, Scope, ScopeData, StepStatus, TaskState,
@@ -208,6 +211,7 @@ impl Agent {
                 },
                 "agentCapabilities": {
                     "loadSession": true,
+                    "promptCapabilities": {"image": true},
                     "sessionCapabilities": {"delete": {}},
                 },
                 "authMethods": [],
@@ -298,8 +302,8 @@ impl Agent {
             .flat_map(|checkpoint| &checkpoint.messages)
         {
             let (kind, text) = match &**message {
-                MessageData::User { text } => ("user_message_chunk", text),
-                MessageData::Assistant { text, .. } => ("agent_message_chunk", text),
+                MessageData::User { text } => ("user_message_chunk", images::unmark(text).0),
+                MessageData::Assistant { text, .. } => ("agent_message_chunk", text.as_str()),
                 _ => continue,
             };
             if !text.is_empty() {
@@ -438,13 +442,7 @@ impl Agent {
         params: &Value,
         cancel: CancellationToken,
     ) -> Answer {
-        let prompt: Vec<&str> = params["prompt"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|block| block["text"].as_str().or(block["uri"].as_str()))
-            .collect();
-        let (session, cwd, settings) = {
+        let (session, cwd, mut settings) = {
             let conversations = lock(&self.open);
             let open = conversations
                 .get(id)
@@ -455,7 +453,18 @@ impl Agent {
                 open.settings.clone(),
             )
         };
-        let model = OpenAi::new(self.api()?, &settings.model, settings.effort.as_deref(), id);
+        let prompt = prompted(&params["prompt"], &session.images(), &mut settings.files);
+        let given = Given {
+            files: settings.files.clone(),
+            images: session.images(),
+        };
+        let model = OpenAi::new(
+            self.api()?,
+            &settings.model,
+            settings.effort.as_deref(),
+            id,
+            session.images(),
+        );
         let turn = Arc::new(Turn {
             agent: self.clone(),
             session: id.to_string(),
@@ -476,6 +485,7 @@ impl Agent {
             self.setup.access,
             turn.clone(),
             servers.clone(),
+            given,
             cancel.clone(),
             self.running.clone(),
         )
@@ -501,10 +511,7 @@ impl Agent {
                 .with_repetition_guard()
                 .with_output_limit_recovery()
                 .with_empty_answer_recovery()
-                .run(
-                    RunInput::try_prompt(scope, prompt.join("\n\n"))?,
-                    cancel.clone(),
-                )
+                .run(RunInput::try_prompt(scope, prompt)?, cancel.clone())
                 .await
         };
         let result = run.await;
@@ -552,6 +559,67 @@ impl Agent {
             },
         }))
     }
+}
+
+/// A prompt's blocks as the engine keeps them: its words, and a mark for each
+/// picture. A file it links to can be read from now on.
+fn prompted(blocks: &Value, images: &Images, files: &mut Vec<PathBuf>) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut marks = Vec::new();
+    for block in blocks.as_array().into_iter().flatten() {
+        let (name, picture) = match block["type"].as_str() {
+            Some("text") => {
+                words.extend(block["text"].as_str().map(str::to_string));
+                continue;
+            }
+            Some("image") => (
+                "A picture".to_string(),
+                BASE64
+                    .decode(block["data"].as_str().unwrap_or_default())
+                    .map_err(|error| error.to_string()),
+            ),
+            Some("resource_link") => {
+                let Some(uri) = block["uri"].as_str() else {
+                    continue;
+                };
+                let file = url::Url::parse(uri)
+                    .ok()
+                    .and_then(|url| url.to_file_path().ok())
+                    .and_then(|path| path.canonicalize().ok())
+                    .filter(|path| path.is_file());
+                let name = file
+                    .as_ref()
+                    .map_or_else(|| uri.to_string(), |file| file.display().to_string());
+                if !words.iter().any(|said| said.contains(&name)) {
+                    words.push(name.clone());
+                }
+                let Some(file) = file else {
+                    continue;
+                };
+                if !files.contains(&file) {
+                    files.push(file.clone());
+                }
+                if !images::is_picture(&file) {
+                    continue;
+                }
+                (
+                    name,
+                    std::fs::read(&file).map_err(|error| error.to_string()),
+                )
+            }
+            _ => continue,
+        };
+        match picture.and_then(|bytes| images.keep(&bytes)) {
+            Ok(name) => marks.push(images::mark(&name)),
+            Err(reason) => words.push(format!("({name} cannot be shown: {reason})")),
+        }
+    }
+    let mut text = words.join("\n\n");
+    if !marks.is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&marks.join("\n"));
+    }
+    text
 }
 
 impl Open {

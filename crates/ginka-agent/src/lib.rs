@@ -12,6 +12,7 @@
 //! kept ([`key`]), and the protocol ([`acp`]).
 
 pub mod acp;
+pub mod images;
 pub mod key;
 pub mod mcp;
 pub mod openai;

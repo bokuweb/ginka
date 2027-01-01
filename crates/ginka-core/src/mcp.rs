@@ -1839,13 +1839,41 @@ pub fn tool_list() -> Value {
     })
 }
 
-/// A tool result carrying `text`.
+/// A tool result carrying `response`.
 ///
 /// The protocol's own response, as JSON: an agent reading this is the same
 /// audience as `ginka --json`, and inventing a second shape for it would be a
-/// second thing to keep in step.
-pub fn tool_result(text: String) -> Value {
-    json!({"content": [{"type": "text", "text": text}]})
+/// second thing to keep in step. Except for an image in it, which goes along
+/// as one: a model cannot look at base64.
+pub fn tool_result(mut response: Value) -> Value {
+    let mut images = Vec::new();
+    take_images(&mut response, &mut images);
+    let mut content = vec![json!({"type": "text", "text": response.to_string()})];
+    content.extend(images);
+    json!({"content": content})
+}
+
+/// Take the bytes of every [`ginka_protocol::model::FileImage`] out of
+/// `value`, saying in their place which image they became.
+fn take_images(value: &mut Value, images: &mut Vec<Value>) {
+    match value {
+        Value::Object(fields)
+            if fields.len() == 2
+                && fields.get("media_type").is_some_and(Value::is_string)
+                && fields.get("data_base64").is_some_and(Value::is_string) =>
+        {
+            let place = json!(format!("(image {} of this result)", images.len() + 1));
+            let data = fields.insert("data_base64".to_string(), place);
+            images.push(json!({
+                "type": "image",
+                "mimeType": fields["media_type"],
+                "data": data,
+            }));
+        }
+        Value::Object(fields) => fields.values_mut().for_each(|v| take_images(v, images)),
+        Value::Array(items) => items.iter_mut().for_each(|v| take_images(v, images)),
+        _ => {}
+    }
 }
 
 /// A tool result that says the call failed.
@@ -2504,6 +2532,29 @@ mod tests {
                 clear_program: false,
             }
         );
+    }
+
+    #[test]
+    fn an_image_in_an_answer_is_given_as_an_image() {
+        let image = ginka_protocol::model::FileImage {
+            media_type: "image/png".into(),
+            data_base64: "aGk=".into(),
+        };
+        let answer = ginka_protocol::Response::AttachmentImage { image: Some(image) };
+        let result = tool_result(serde_json::to_value(answer).unwrap());
+        assert_eq!(
+            result["content"][1],
+            json!({"type": "image", "mimeType": "image/png", "data": "aGk="})
+        );
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("image 1 of this result") && !text.contains("aGk="),
+            "{text}"
+        );
+
+        let plain = tool_result(json!({"text": "data_base64"}));
+        assert_eq!(plain["content"].as_array().unwrap().len(), 1);
+        assert_eq!(plain["content"][0]["text"], r#"{"text":"data_base64"}"#);
     }
 
     #[test]

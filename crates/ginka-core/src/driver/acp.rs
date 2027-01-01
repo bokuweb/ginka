@@ -190,6 +190,9 @@ pub struct AcpState {
     auto_approve: bool,
     /// The model to run on, until the agent has been told.
     model: Option<String>,
+    /// The attachments the prompt mentions, for the built-in agent. Every
+    /// other one opens the path it is given by itself.
+    attached: Vec<std::path::PathBuf>,
     /// The built-in agent: a command is shown exactly as it will run, and
     /// what a conversation used is counted over the whole of it.
     built_in: bool,
@@ -442,9 +445,19 @@ impl AcpState {
     }
 
     fn send_prompt(&mut self, session: &str, state: &mut ParseState) {
+        let mut blocks = vec![json!({"type": "text", "text": self.prompt})];
+        for file in &self.attached {
+            if let (Ok(uri), Some(name)) = (url::Url::from_file_path(file), file.file_name()) {
+                blocks.push(json!({
+                    "type": "resource_link",
+                    "uri": uri.as_str(),
+                    "name": name.to_string_lossy(),
+                }));
+            }
+        }
         let (id, line) = self.request(
             "session/prompt",
-            json!({"sessionId": session, "prompt": [{"type": "text", "text": self.prompt}]}),
+            json!({"sessionId": session, "prompt": blocks}),
         );
         self.prompt_id = Some(id);
         state.outbox.push(line);
@@ -641,6 +654,12 @@ impl AgentDriver for AcpDriver {
         acp.model_added = spec.model_added;
         acp.effort = spec.reasoning_effort.clone();
         acp.prompt = spec.agent_prompt();
+        acp.attached = spec
+            .attachments
+            .as_ref()
+            .filter(|_| self.is_built_in())
+            .map(|root| crate::attachment::mentioned(&acp.prompt, root))
+            .unwrap_or_default();
         acp.cwd = spec.workspace_path.display().to_string();
         acp.mcp_servers = Value::Array(servers).to_string();
         acp.resume = vendor_session_id.map(str::to_string);

@@ -5,6 +5,8 @@
 //! can be opened just to ask which models there are.
 
 use crate::tools::{Running, fitted};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -79,6 +81,8 @@ impl Described {
 pub struct Answered {
     /// The text of it.
     pub text: String,
+    /// The pictures in it.
+    pub pictures: Vec<Vec<u8>>,
     /// Whether the tool says that it failed.
     pub failed: bool,
 }
@@ -301,8 +305,9 @@ fn heard(
     }
 }
 
-/// A tool's answer as text, which is all the model is given.
+/// A tool's answer as text and pictures, which is all the model is given.
 fn answered(result: &Value) -> Answered {
+    let mut pictures = Vec::new();
     let mut parts: Vec<String> = result["content"]
         .as_array()
         .into_iter()
@@ -313,6 +318,13 @@ fn answered(result: &Value) -> Answered {
                 Some(text) => text.to_string(),
                 None => format!("({}, not shown)", block["resource"]["uri"]),
             }),
+            "image" => match BASE64.decode(block["data"].as_str()?) {
+                Ok(picture) => {
+                    pictures.push(picture);
+                    None
+                }
+                Err(_) => Some("(a picture that cannot be read)".to_string()),
+            },
             "resource_link" => Some(format!("({})", block["uri"])),
             kind => Some(format!("({kind}, which cannot be shown here)")),
         })
@@ -324,11 +336,14 @@ fn answered(result: &Value) -> Answered {
     }
     let text = parts.join("\n");
     Answered {
-        text: if text.trim().is_empty() {
+        text: if text.trim().is_empty() && !pictures.is_empty() {
+            "(a picture)".to_string()
+        } else if text.trim().is_empty() {
             "(no output)".to_string()
         } else {
             fitted(&text)
         },
+        pictures,
         failed: result["isError"] == true,
     }
 }
@@ -548,9 +563,14 @@ mod tests {
         assert_eq!(
             text(json!({"content": [
                 {"type": "text", "text": "one"},
-                {"type": "image", "data": "aaaa", "mimeType": "image/png"},
+                {"type": "audio", "data": "aaaa", "mimeType": "audio/wav"},
             ]})),
-            "one\n(image, which cannot be shown here)"
+            "one\n(audio, which cannot be shown here)"
+        );
+        let seen = answered(&json!({"content": [{"type": "image", "data": "aGk="}]}));
+        assert_eq!(
+            (seen.text.as_str(), &seen.pictures[0][..]),
+            ("(a picture)", &b"hi"[..])
         );
         assert_eq!(
             text(json!({"content": [], "structuredContent": {"a": 1}})),

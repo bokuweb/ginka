@@ -9,7 +9,10 @@ Notable changes, newest first.
   Enter the key on the home screen or with `ginka account api-key ginka`. It
   reads, edits and searches the worktree and runs commands, with the same
   permission questions as the rest. Ginka's own tools, the browser and your MCP
-  servers work in it. No images yet.
+  servers work in it. It sees attached images and pictures in the
+  worktree.
+- Ginka's MCP tools that return an image return it as one, so Claude Code and
+  Codex can look at it too.
 - GitHub Copilot, Grok, Kimi Code and Qwen Code can be used, over the Agent
   Client Protocol.
 - The model and reasoning effort of every ACP agent, Gemini CLI and OpenCode

@@ -2958,15 +2958,18 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "dirs",
  "globset",
  "kirin-core",
+ "resvg 0.46.0",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
  "ureq",
+ "url",
  "uuid",
 ]
 

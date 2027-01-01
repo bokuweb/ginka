@@ -13,6 +13,7 @@
 //! wants a read of its own after every change; [`SETTLED`] is that read, and
 //! says whether anything this agent started is still going on.
 
+use crate::images::Images;
 use crate::mcp::{Servers, Tool};
 use async_trait::async_trait;
 use kirin_core::{
@@ -31,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Reads a file, by lines.
 const READ: &str = "read_file";
+/// Shows a picture.
+const VIEW: &str = "view_image";
 /// Lists the worktree's files.
 const LIST: &str = "list_files";
 /// Searches the worktree's files.
@@ -169,12 +172,21 @@ fn signal(pid: u32, name: &str) {
         .status();
 }
 
+/// What the conversation has beside the worktree.
+pub struct Given {
+    /// Files that came with a prompt, which can be read.
+    pub files: Vec<PathBuf>,
+    /// Where its pictures are kept.
+    pub images: Images,
+}
+
 /// The tools of one turn.
 pub struct Tools {
     root: PathBuf,
     access: Access,
     client: Arc<dyn Client>,
     servers: Arc<Servers>,
+    given: Given,
     /// The turn's own: the engine lets a change finish whatever happens, and
     /// a command can take an hour.
     cancel: CancellationToken,
@@ -205,6 +217,7 @@ impl Tools {
         access: Access,
         client: Arc<dyn Client>,
         servers: Arc<Servers>,
+        given: Given,
         cancel: CancellationToken,
         running: Running,
     ) -> std::io::Result<Self> {
@@ -213,6 +226,7 @@ impl Tools {
             access,
             client,
             servers,
+            given,
             cancel,
             running,
             under_way: AtomicUsize::new(0),
@@ -255,6 +269,19 @@ impl Tools {
         Ok(rest.iter().rev().fold(real, |path, name| path.join(name)))
     }
 
+    /// The same for a path that is only read, which can also be one of the
+    /// files that came with a prompt.
+    fn readable(&self, path: &str) -> std::result::Result<PathBuf, Refusal> {
+        let given = Path::new(path)
+            .canonicalize()
+            .ok()
+            .filter(|real| Path::new(path).is_absolute() && self.given.files.contains(real));
+        match given {
+            Some(real) => Ok(real),
+            None => self.inside(path),
+        }
+    }
+
     /// The same, for a path that is to be changed. Git's own files are not:
     /// a hook written there would run without anyone being asked.
     fn changeable(&self, path: &str) -> std::result::Result<PathBuf, Refusal> {
@@ -291,13 +318,18 @@ impl Tools {
                 metadata.len()
             ));
         }
-        String::from_utf8(std::fs::read(file).map_err(failed)?)
-            .map_err(|_| format!("{path} is not UTF-8 text"))
+        String::from_utf8(std::fs::read(file).map_err(failed)?).map_err(|_| {
+            if crate::images::is_picture(file) {
+                format!("{path} is a picture; use {VIEW}")
+            } else {
+                format!("{path} is not UTF-8 text")
+            }
+        })
     }
 
     fn read(&self, arguments: &Value) -> std::result::Result<Done, Refusal> {
         let path = text(arguments, "path");
-        let contents = self.contents(&self.inside(path)?, path)?;
+        let contents = self.contents(&self.readable(path)?, path)?;
         let first = arguments["first_line"].as_u64().unwrap_or(1).max(1) as usize;
         let lines = arguments["lines"].as_u64().unwrap_or(2000) as usize;
         let total = contents.lines().count();
@@ -327,6 +359,22 @@ impl Tools {
             shown.push_str(&format!("({last} of {total} lines shown)\n"));
         }
         Ok(shown.into())
+    }
+
+    /// Keep a picture for the model to see.
+    fn view(&self, arguments: &Value) -> std::result::Result<String, Refusal> {
+        let path = text(arguments, "path");
+        let file = self.readable(path)?;
+        let failed = |why: String| format!("{path} cannot be shown: {why}");
+        let metadata = std::fs::metadata(&file).map_err(|error| failed(error.to_string()))?;
+        if !metadata.is_file() || !crate::images::is_picture(&file) {
+            return Err(failed("it is not a picture".to_string()));
+        }
+        if metadata.len() > 32 * 1024 * 1024 {
+            return Err(failed(format!("it is {} bytes", metadata.len())));
+        }
+        let bytes = std::fs::read(&file).map_err(|error| failed(error.to_string()))?;
+        self.given.images.keep(&bytes).map_err(failed)
     }
 
     /// Run git in the worktree and take its output as text. Exit code 1 is an
@@ -574,6 +622,7 @@ impl Tools {
         let pattern = call.arguments["pattern"].as_str().unwrap_or_default();
         let (title, kind) = match call.name.as_str() {
             READ => (format!("Read {}", path.unwrap_or_default()), "read"),
+            VIEW => (format!("View {}", path.unwrap_or_default()), "read"),
             LIST => (format!("List {}", path.unwrap_or("files")), "search"),
             SEARCH => (format!("Search for {pattern}"), "search"),
             WRITE => (format!("Write {}", path.unwrap_or_default()), "edit"),
@@ -693,17 +742,33 @@ impl Tools {
         }
         let _under_way = UnderWay::new(&self.under_way);
         let answered = self.servers.call(tool, &call.arguments, &self.cancel).await;
-        let (text, failed) = match answered {
-            Ok(answered) => (answered.text, answered.failed),
-            Err(reason) => (reason, true),
+        let (mut text, failed, pictures) = match answered {
+            Ok(answered) => (answered.text, answered.failed, answered.pictures),
+            Err(reason) => (reason, true, Vec::new()),
         };
+        let mut names = Vec::new();
+        for picture in pictures {
+            match self.given.images.keep(&picture) {
+                Ok(name) => names.push(name),
+                Err(reason) => text.push_str(&format!("\n(a picture left out: {reason})")),
+            }
+        }
         self.client.finished(&shown, &text, failed);
-        Ok(if failed {
-            ToolResult::error(text)
-        } else {
-            ToolResult::text(text)
-        })
+        if failed {
+            return Ok(ToolResult::error(text));
+        }
+        with_pictures(text, &names)
     }
+}
+
+/// A result with pictures after its words.
+fn with_pictures(text: String, names: &[String]) -> Result<ToolResult> {
+    let mut result = ToolResult::text(text).into_data();
+    let pictures = names
+        .iter()
+        .map(|name| json!({"type": "image", "file": name}));
+    result.content.extend(pictures);
+    ToolResult::try_new(result)
 }
 
 /// What the model is told about a call the user refused.
@@ -937,6 +1002,12 @@ impl Toolbox for Tools {
                 read(),
             )?,
             spec(
+                VIEW,
+                "Look at a picture: a PNG, JPEG, GIF, WebP or SVG file.",
+                object(json!({"path": path}), json!(["path"])),
+                read(),
+            )?,
+            spec(
                 LIST,
                 "List the files of the worktree, or of a directory in it. Ignored files are left out.",
                 object(json!({"path": path, "glob": glob}), json!([])),
@@ -1014,6 +1085,23 @@ impl Toolbox for Tools {
                 ..ToolResult::text("").into_data()
             }),
             WRITE | EDIT | RUN => self.change(call).await,
+            VIEW => {
+                let shown = self.shown(call, None);
+                self.client.started(&shown);
+                match self.view(&call.arguments) {
+                    Ok(name) => {
+                        self.client.finished(&shown, "Shown to the model.", false);
+                        with_pictures(
+                            text(&call.arguments, "path").to_string(),
+                            std::slice::from_ref(&name),
+                        )
+                    }
+                    Err(reason) => {
+                        self.client.finished(&shown, &reason, true);
+                        Ok(ToolResult::error(reason))
+                    }
+                }
+            }
             name => {
                 if let Some(tool) = self.servers.tool(name) {
                     return self.call(tool, call).await;

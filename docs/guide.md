@@ -204,10 +204,11 @@ It has Ginka's own tools, the workspace browser among them, and the MCP servers
 in `settings.json` → `tools.servers`. A tool whose server says that it only
 reads is used without asking; any other is asked about like a command, and one
 of Ginka's can be allowed for good. The browser asks in its own toolbar
-instead. It takes no images yet. The key is in the macOS keychain, or on
-Linux in `~/.ginka/agent/openai-key`, which only you can read. That keeps it
-from other users, not from a program you run yourself, and a command you let an
-agent run is one.
+instead. Images you attach, marked-up ones included, are shown to the model,
+and it can look at pictures in the worktree. The key is in the macOS keychain,
+or on Linux in `~/.ginka/agent/openai-key`, which only you can read. That keeps
+it from other users, not from a program you run yourself, and a command you let
+an agent run is one.
 
 Codex and OpenCode run on a key too, once they are installed:
 

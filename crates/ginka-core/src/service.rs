@@ -3308,6 +3308,7 @@ impl Service {
         // reaches it as a path on this host (§3.3 N6). The transcript keeps
         // the reference, so the window can still draw the attachment.
         let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&prompt))
+            .with_attachments(self.paths.attachments())
             .with_preamble(preamble)
             .with_skills(self.skill_calls(&worktree, &account))
             .with_model_added(self.is_added_model(agent, model.as_deref()))
@@ -4359,6 +4360,7 @@ impl Service {
         };
         let place = self.session_dir(id, &worktree.path)?;
         let mut spec = SessionSpec::new(place, self.expand_attachments(&text))
+            .with_attachments(self.paths.attachments())
             .with_model(stored.model.clone())
             .with_model_added(self.is_added_model(&stored.agent, stored.model.as_deref()))
             .with_reasoning_effort(stored.reasoning_effort.clone())

@@ -6,6 +6,7 @@
 //! reasoning comes back encrypted, is kept with the conversation, and goes
 //! along again on the next request.
 
+use crate::images::{self, Images};
 use crate::key::Key;
 use async_trait::async_trait;
 use kirin_core::{
@@ -226,24 +227,64 @@ fn output(result: &ToolResult) -> Result<String> {
     })
 }
 
+/// The same for a result with pictures in it: its parts, in their order.
+fn parts(result: &ToolResult) -> Option<Value> {
+    let shown = |part: &Value| part["type"] == "image" && part["file"].is_string();
+    if !result.content.iter().any(shown) {
+        return None;
+    }
+    let parts = result.content.iter().filter_map(|part| {
+        if shown(part) {
+            return Some(images::place(part["file"].as_str()?));
+        }
+        Some(json!({"type": "input_text", "text": part["text"].as_str()?}))
+    });
+    Some(parts.collect())
+}
+
+/// A prompt, with the pictures under it.
+fn prompt(text: String) -> Value {
+    let (words, pictures) = images::unmark(&text);
+    if pictures.is_empty() {
+        return json!({"role": "user", "content": text});
+    }
+    let words = (!words.is_empty()).then(|| json!({"type": "input_text", "text": words}));
+    let parts: Value = words
+        .into_iter()
+        .chain(pictures.into_iter().map(images::place))
+        .collect();
+    json!({"role": "user", "content": parts})
+}
+
 /// One model at one effort, for one conversation.
 pub struct OpenAi {
     api: Api,
     model: String,
     effort: Option<String>,
     conversation: String,
+    images: Images,
+    /// Why the server takes no pictures, once it has refused some.
+    blind: Mutex<Option<String>>,
     /// What went wrong last, in words: the engine keeps less than that.
     trouble: Mutex<Option<String>>,
 }
 
 impl OpenAi {
     /// `conversation` lets the server find what it cached for earlier turns.
-    pub fn new(api: Api, model: &str, effort: Option<&str>, conversation: &str) -> Self {
+    pub fn new(
+        api: Api,
+        model: &str,
+        effort: Option<&str>,
+        conversation: &str,
+        images: Images,
+    ) -> Self {
         Self {
             api,
             model: model.to_string(),
             effort: effort.filter(|_| reasons(model)).map(str::to_string),
             conversation: conversation.to_string(),
+            images,
+            blind: Mutex::new(None),
             trouble: Mutex::new(None),
         }
     }
@@ -269,12 +310,15 @@ impl OpenAi {
         Error::Adapter(reason)
     }
 
-    fn body(&self, request: ModelRequest) -> Result<Value> {
+    /// The request as this API takes it, and whether there are pictures in it.
+    fn body(&self, request: ModelRequest) -> Result<(Value, bool)> {
         let request = request.into_data();
         let mut input = Vec::new();
         for message in request.messages {
             self.items(message.into_data(), &mut input)?;
         }
+        let blind = self.blind.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let pictures = images::show(&mut input, &self.images, blind.as_deref());
         // The engine's output limit is not passed on. It counts an answer,
         // and this API's counts the reasoning before it too, which would end
         // a hard step in the middle of its thinking.
@@ -307,7 +351,7 @@ impl OpenAi {
                 })
                 .collect();
         }
-        Ok(body)
+        Ok((body, pictures))
     }
 
     /// One message, as the items this API makes of it.
@@ -323,7 +367,7 @@ impl OpenAi {
             }))
         };
         match message {
-            MessageData::User { text } => input.push(user(text)),
+            MessageData::User { text } => input.push(prompt(text)),
             MessageData::ToolContext { context } => input.push(user(context.model_text()?)),
             MessageData::SkillCatalog { catalog } => input.push(user(catalog.render())),
             MessageData::Context { text } => input.push(user(format!(
@@ -364,7 +408,10 @@ impl OpenAi {
             } => input.push(json!({
                 "type": "function_call_output",
                 "call_id": call_id(&id),
-                "output": output(&result)?,
+                "output": match parts(&result) {
+                    Some(parts) => parts,
+                    None => json!(output(&result)?),
+                },
             })),
         }
         Ok(())
@@ -677,11 +724,25 @@ impl Model for OpenAi {
         cancel: CancellationToken,
         observer: &dyn ModelObserver,
     ) -> Result<ModelResponse> {
-        let body = self.body(request)?;
+        let ask = async {
+            let (body, pictures) = self.body(request.clone())?;
+            match self.ask(body, observer).await {
+                // A model that takes none, or one picture it cannot read.
+                // The conversation keeps its pictures, so without this every
+                // later turn would be refused too.
+                Err(Error::Adapter(reason))
+                    if pictures && reason.to_lowercase().contains("image") =>
+                {
+                    *self.blind.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                    self.ask(self.body(request)?.0, observer).await
+                }
+                answer => answer,
+            }
+        };
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(Error::Cancelled),
-            answer = self.ask(body, observer) => answer,
+            answer = ask => answer,
         }
     }
 }

@@ -460,3 +460,45 @@ fn the_built_in_agent_is_driven_as_one_of_ours() {
         AgentEvent::Usage { usage } if usage.input_tokens == 300 && usage.reasoning_tokens == 12
     )));
 }
+
+/// The built-in agent is handed the attachments a prompt mentions, and only
+/// those; every other agent is sent the words alone, as before.
+#[test]
+fn attachments_are_handed_to_the_built_in_agent() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ginka_core::attachment::AttachmentStore::new(directory.path().join("attach ments"));
+    let shot = store.put("shot.png", b"png").unwrap();
+    store.put("another.png", b"png").unwrap();
+    let text = ginka_core::attachment::expand_references(
+        &format!("Like {0}. Again: {0}", shot.reference),
+        &store,
+    );
+    let spec = SessionSpec::new("/work", &text).with_attachments(store.root());
+    let sent = |driver: &AcpDriver| {
+        let mut state = ParseState::default();
+        driver.begin(&spec, None, &mut state);
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#,
+        ] {
+            driver.parse_line(line, &mut state);
+        }
+        let prompt = state
+            .outbox
+            .iter()
+            .find(|line| line.contains("session/prompt"))
+            .expect("a prompt");
+        serde_json::from_str::<serde_json::Value>(prompt).unwrap()["params"]["prompt"].clone()
+    };
+    let blocks = sent(&AcpDriver::built_in());
+    assert_eq!(blocks[0]["text"], text);
+    assert_eq!(blocks[1]["type"], "resource_link");
+    let uri = url::Url::parse(blocks[1]["uri"].as_str().unwrap()).unwrap();
+    assert_eq!(uri.to_file_path().unwrap(), shot.path);
+    assert_eq!(blocks.as_array().unwrap().len(), 2, "{blocks}");
+    assert_eq!(
+        sent(&AcpDriver::opencode()).as_array().unwrap().len(),
+        1,
+        "its own tools open the path"
+    );
+}

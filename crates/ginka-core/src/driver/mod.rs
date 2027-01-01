@@ -190,6 +190,9 @@ pub struct SessionSpec {
     /// The MCP servers the agent is told about (`crate::tools`). Each driver
     /// puts them on the command line in its vendor's own way.
     pub mcp_servers: Vec<crate::tools::McpServer>,
+    /// Where the daemon keeps attachments, for a driver that hands over those
+    /// a prompt mentions rather than only naming them.
+    pub attachments: Option<PathBuf>,
     /// Resume as a branch of the vendor's thread rather than a continuation
     /// of it: the first turn of a fork that shares the original's thread
     /// (only for a driver whose [`AgentDriver::branches_threads`] is true).
@@ -212,6 +215,7 @@ impl SessionSpec {
             access_mode: AccessMode::default(),
             env: Vec::new(),
             mcp_servers: Vec::new(),
+            attachments: None,
             fork_thread: false,
         }
     }
@@ -232,6 +236,12 @@ impl SessionSpec {
     /// Tell the agent about these MCP servers.
     pub fn with_mcp_servers(mut self, servers: Vec<crate::tools::McpServer>) -> Self {
         self.mcp_servers = servers;
+        self
+    }
+
+    /// Say where attachments are kept ([`SessionSpec::attachments`]).
+    pub fn with_attachments(mut self, root: impl Into<PathBuf>) -> Self {
+        self.attachments = Some(root.into());
         self
     }
 

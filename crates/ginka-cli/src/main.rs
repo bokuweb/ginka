@@ -1915,9 +1915,7 @@ fn mcp(paths: &Paths) -> Result<()> {
                             serde_json::to_value(response).map_err(anyhow::Error::from)
                         });
                         match answered {
-                            Ok(response) => {
-                                mcp::reply(id, mcp::tool_result(serde_json::to_string(&response)?))
-                            }
+                            Ok(response) => mcp::reply(id, mcp::tool_result(response)),
                             Err(error) => {
                                 // The daemon may have gone; the next call
                                 // reconnects rather than failing forever.
