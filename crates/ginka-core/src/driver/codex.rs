@@ -437,6 +437,23 @@ impl AgentDriver for CodexDriver {
         !self.exec
     }
 
+    fn confirms_steer(&self) -> bool {
+        !self.exec
+    }
+
+    fn encode_steer(
+        &self,
+        id: u64,
+        text: &str,
+        _attachments: Option<&std::path::Path>,
+        at: Option<&super::TurnAt>,
+    ) -> Option<String> {
+        if self.exec {
+            return None;
+        }
+        Some(crate::driver::codex_app::steer(id, text, at?))
+    }
+
     fn standing_request(&self, request_id: &str) -> Option<crate::approval::Subject> {
         crate::driver::codex_app::standing(request_id)
     }

@@ -183,9 +183,6 @@ fn blocks(text: &str, attached: &[std::path::PathBuf]) -> Value {
         .collect()
 }
 
-/// What the id of a steering request starts with; the message's own follows.
-const STEER: &str = "steer-";
-
 /// This driver's half of one turn's exchange.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpState {
@@ -703,6 +700,7 @@ impl AgentDriver for AcpDriver {
         id: u64,
         text: &str,
         attachments: Option<&std::path::Path>,
+        _at: Option<&super::TurnAt>,
     ) -> Option<String> {
         if !self.is_built_in() {
             return None;
@@ -713,7 +711,7 @@ impl AgentDriver for AcpDriver {
         Some(
             json!({
                 "jsonrpc": "2.0",
-                "id": format!("{STEER}{id}"),
+                "id": super::steer_id(id),
                 "method": "_ginka/steer",
                 "params": {"prompt": blocks(text, &attached)},
             })
@@ -758,8 +756,7 @@ impl AgentDriver for AcpDriver {
         let id = value.get("id").filter(|id| !id.is_null());
         match (method, id) {
             (None, Some(id)) => {
-                let steered = id.as_str().and_then(|id| id.strip_prefix(STEER));
-                if let Some(message) = steered.and_then(|id| id.parse().ok()) {
+                if let Some(message) = super::steered_id(id) {
                     let given = value.get("result").is_some();
                     state.steered.push((message, given));
                     return Vec::new();

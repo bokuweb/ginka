@@ -320,10 +320,8 @@ struct Running {
     approvals: Option<approval::Scope>,
     /// The live transport owns the response encoding contract.
     driver: Arc<dyn AgentDriver>,
-    /// The skills a message sent into the turn can call.
-    skills: crate::skill_calls::SkillCalls,
-    /// Where the attachments it mentions are kept.
-    attachments: Option<std::path::PathBuf>,
+    /// What a message sent into the turn goes with.
+    steering: Steering,
     /// Set when the user cancelled, so the exit is not reported as a failure.
     cancelled: Arc<AtomicBool>,
     /// Dropping this would detach the turn; it is kept so the supervisor owns
@@ -345,6 +343,9 @@ struct PendingQueue {
     /// The prompt an interrupt is making room for: when the turn it stopped
     /// has exited, this goes next and the queue keeps going.
     interrupt_with: Option<u64>,
+    /// Messages for the turn that is running, whose transport has not opened
+    /// it yet. They go as soon as it has.
+    early: Vec<u64>,
     /// Unix seconds at which a queue held by a usage limit lets itself go.
     /// Any hand on the hold — holding, resuming, clearing — takes it away.
     resume_at: Option<i64>,
@@ -387,6 +388,7 @@ impl PendingQueue {
     /// The turn is over, so nothing is with the agent any more. Whether
     /// anything was.
     fn take_back(&mut self) -> bool {
+        self.early.clear();
         let sent = self.items.iter_mut().filter(|message| message.sent);
         sent.map(|message| message.sent = false).count() > 0
     }
@@ -727,7 +729,7 @@ impl Supervisor {
     /// leave the item in place; stopping useful work is never an implicit
     /// consequence of pressing "send now".
     pub fn send_queued_message_now(&self, session: &SessionId, id: u64) -> Result<()> {
-        let (sender, driver, skills, attachments) = {
+        let (sender, driver, steering) = {
             let running = self
                 .running
                 .lock()
@@ -741,12 +743,7 @@ impl Supervisor {
                 .unwrap_or_else(|error| error.into_inner())
                 .clone()
                 .context("the running transport cannot receive a message now")?;
-            (
-                sender,
-                entry.driver.clone(),
-                entry.skills.clone(),
-                entry.attachments.clone(),
-            )
+            (sender, entry.driver.clone(), entry.steering.clone())
         };
         let mut queues = self
             .queued
@@ -755,18 +752,16 @@ impl Supervisor {
         let queue = queues
             .get_mut(session)
             .with_context(|| format!("session {session} has no queued messages"))?;
-        let message = queue.find_unsent(id)?;
-        let text = skills.resolve(driver.as_ref(), &message.text, false);
-        if let Some(line) = driver.encode_steer(id, &text, attachments.as_deref()) {
-            sender
-                .try_send(line)
-                .context("the running transport stopped before receiving the message")?;
-            message.sent = true;
+        let message = queue.find_unsent(id)?.clone();
+        if driver.confirms_steer() {
+            steering.send(driver.as_ref(), &sender, queue, id)?;
             drop(queues);
             self.queue_changed(session);
             return Ok(());
         }
-        let message = message.clone();
+        let text = steering
+            .skills
+            .resolve(driver.as_ref(), &message.text, false);
         let line = driver
             .encode_user_message(&text)
             .context("the running transport cannot receive a message now")?;
@@ -976,21 +971,17 @@ impl Supervisor {
             {
                 let mut queues = self.queued.lock().unwrap_or_else(|e| e.into_inner());
                 let queue = queues.entry(session.clone()).or_default();
-                let text = spec.skills.resolve(driver.as_ref(), &spec.prompt, false);
                 let id = queue.push(spec.prompt).id;
+                let sender = entry.steer.lock().unwrap_or_else(|e| e.into_inner());
                 // Where the transport says when the model is given it, the
                 // message is a row until then, and joins the transcript
                 // where the model read it.
-                let line = driver.encode_steer(id, &text, entry.attachments.as_deref());
-                let sent = line.is_some_and(|line| {
-                    entry
-                        .steer
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .is_some_and(|sender| sender.try_send(line).is_ok())
-                });
-                queue.find(id)?.sent = sent;
+                if let Some(sender) = sender.as_ref()
+                    && driver.confirms_steer()
+                {
+                    // One that could not go is the next turn.
+                    entry.steering.send(driver.as_ref(), sender, queue, id).ok();
+                }
             }
             drop(running);
             self.queue_changed(&session);
@@ -1291,8 +1282,11 @@ impl Supervisor {
         }
         let requests = Arc::new(Mutex::new(HashSet::new()));
         let response_driver = driver.clone();
-        let skills = spec.skills.clone();
-        let attachments = spec.attachments.clone();
+        let steering = Steering {
+            skills: spec.skills.clone(),
+            attachments: spec.attachments.clone(),
+            at: Arc::default(),
+        };
         let approvals = context.approval_scope(&session, spec.access_mode);
 
         // Held until the turn is entered below, so that one that is over at
@@ -1303,6 +1297,7 @@ impl Supervisor {
             let cancelled = cancelled.clone();
             let workspace_path = spec.workspace_path.clone();
             let steer = steer.clone();
+            let steering = steering.clone();
             let requests = requests.clone();
             let approvals = approvals.clone();
             async move {
@@ -1322,6 +1317,7 @@ impl Supervisor {
                         service_tier: spec.service_tier.as_deref(),
                         cancelled: &cancelled,
                         steer: &steer,
+                        steering: &steering,
                         requests: &requests,
                         approvals: approvals.as_ref(),
                         limit_resets_at: &limit_resets_at,
@@ -1502,8 +1498,7 @@ impl Supervisor {
                 approvals,
                 driver: response_driver,
                 cancelled,
-                skills,
-                attachments,
+                steering,
                 _task: task,
             },
         );
@@ -1516,6 +1511,44 @@ impl Supervisor {
             cancelled_now.store(true, Ordering::SeqCst);
             stop_process_tree(pid);
         }
+    }
+}
+
+/// What a message sent into a running turn goes with.
+#[derive(Debug, Clone)]
+struct Steering {
+    /// The skills it can call.
+    skills: crate::skill_calls::SkillCalls,
+    /// Where the attachments it mentions are kept.
+    attachments: Option<std::path::PathBuf>,
+    /// The turn it goes into, on a transport that names it.
+    at: Arc<Mutex<Option<crate::driver::TurnAt>>>,
+}
+
+impl Steering {
+    /// Send queue row `id` on a transport that confirms, or have it go as
+    /// soon as the turn is open.
+    fn send(
+        &self,
+        driver: &dyn AgentDriver,
+        sender: &async_channel::Sender<String>,
+        queue: &mut PendingQueue,
+        id: u64,
+    ) -> Result<()> {
+        let message = queue.find_unsent(id)?;
+        let text = self.skills.resolve(driver, &message.text, false);
+        let at = self.at.lock().unwrap_or_else(|e| e.into_inner());
+        match driver.encode_steer(id, &text, self.attachments.as_deref(), at.as_ref()) {
+            Some(line) => {
+                sender
+                    .try_send(line)
+                    .context("the running transport stopped before receiving the message")?;
+                message.sent = true;
+            }
+            None if !queue.early.contains(&id) => queue.early.push(id),
+            None => {}
+        }
+        Ok(())
     }
 }
 
@@ -1541,6 +1574,8 @@ struct Turn<'a> {
     cancelled: &'a AtomicBool,
     /// The way into the turn while it runs, cleared when it ends.
     steer: &'a Mutex<Option<async_channel::Sender<String>>>,
+    /// What goes along that way.
+    steering: &'a Steering,
     /// Interaction ids this turn is blocked on.
     requests: &'a Mutex<HashSet<String>>,
     /// Where an approval given for good holds, when this turn can use one.
@@ -1585,6 +1620,7 @@ async fn pump(
         service_tier,
         cancelled,
         steer,
+        steering,
         requests,
         approvals,
         limit_resets_at,
@@ -1713,6 +1749,17 @@ async fn pump(
             for (id, given) in parse.steered.drain(..) {
                 settle_steer(context, queued, session, id, given);
             }
+            let opened = {
+                let mut at = steering.at.lock().unwrap_or_else(|e| e.into_inner());
+                let opened = *at != parse.turn_at;
+                if opened {
+                    at.clone_from(&parse.turn_at);
+                }
+                opened
+            };
+            if opened {
+                send_early(context, driver, queued, session, steer, steering);
+            }
             // What the driver has to say back, before the next line is read.
             if !parse.outbox.is_empty() {
                 let sender = steer.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1740,6 +1787,34 @@ async fn pump(
     }
 
     outcome(reported, &parse, status, &complaints)
+}
+
+/// The turn is open: send what was written for it before it was, unless the
+/// queue was held since.
+fn send_early(
+    context: &Shared,
+    driver: &dyn AgentDriver,
+    queued: &Mutex<HashMap<SessionId, PendingQueue>>,
+    session: &SessionId,
+    steer: &Mutex<Option<async_channel::Sender<String>>>,
+    steering: &Steering,
+) {
+    {
+        let mut queues = queued.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(queue) = queues.get_mut(session) else {
+            return;
+        };
+        let early = std::mem::take(&mut queue.early);
+        let sender = steer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(sender) = sender.filter(|_| !queue.paused && !early.is_empty()) else {
+            return;
+        };
+        for id in early {
+            // One removed since has nothing to send.
+            steering.send(driver, &sender, queue, id).ok();
+        }
+    }
+    queue_changed_in(context, queued, session);
 }
 
 /// A message sent into the turn was answered. Given to the model, it is part

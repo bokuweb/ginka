@@ -4129,6 +4129,94 @@ fn stopping_the_turn_keeps_a_message_the_model_has_not_read() {
 }
 
 #[test]
+fn codex_reads_a_message_in_the_turn_that_is_running() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[codex:wait for more]");
+    for text in ["unanswered", "go on"] {
+        fixture.ask(Request::SendMessage {
+            session: session.clone(),
+            text: text.into(),
+        });
+    }
+    // Codex took both and gave its model the second; the first is next.
+    let transcript = fixture.wait_for_said(&session, "[codex:unanswered]");
+    assert_eq!(
+        exchange(&transcript),
+        [
+            "you: wait for more",
+            "[codex:wait for more]",
+            "you: go on",
+            "[steered:go on]",
+            "you: unanswered",
+            "[codex:unanswered]",
+        ]
+    );
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    assert!(waiting(&mut fixture, &session).is_empty());
+}
+
+#[test]
+fn a_message_codex_took_but_did_not_read_survives_a_stop() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[codex:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "unanswered".into(),
+    });
+    assert!(waiting(&mut fixture, &session)[0].2, "it is with Codex");
+    fixture.ask(Request::CancelSession {
+        session: session.clone(),
+    });
+    assert_eq!(fixture.settle(&session), SessionState::Cancelled);
+    let rows = waiting(&mut fixture, &session);
+    assert_eq!((rows[0].1.as_str(), rows[0].2), ("unanswered", false));
+    let id = rows[0].0;
+    fixture.ask(Request::RemoveQueuedMessage { session, id });
+}
+
+#[test]
+fn a_message_codex_refuses_is_the_next_turn() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[codex:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "too late".into(),
+    });
+    let transcript = fixture.wait_for_said(&session, "[codex:too late]");
+    assert_eq!(
+        exchange(&transcript)[2..],
+        ["you: too late", "[codex:too late]"],
+        "said once"
+    );
+}
+
+#[test]
+fn a_message_sent_before_codex_opened_the_turn_still_goes_into_it() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "slowly wait for more");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "go on".into(),
+    });
+    let transcript = fixture.wait_for_said(&session, "[steered:go on]");
+    assert_eq!(
+        exchange(&transcript)[1..],
+        [
+            "[codex:slowly wait for more]",
+            "you: go on",
+            "[steered:go on]"
+        ]
+    );
+}
+
+#[test]
 fn a_favorite_is_marked_on_the_model_until_it_is_taken_back() {
     let mut fixture = Fixture::new();
     let set = |model: &str, favorite| Request::SetFavoriteModel {

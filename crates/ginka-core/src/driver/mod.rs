@@ -299,6 +299,28 @@ impl SessionSpec {
     }
 }
 
+/// The turn a message is sent into, for a transport that asks for it by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnAt {
+    /// The vendor's id of the conversation.
+    pub thread: String,
+    /// The vendor's id of the turn that is running.
+    pub turn: String,
+}
+
+/// What the id of a steering request starts with; the message's own follows.
+const STEER: &str = "steer-";
+
+/// The request id message `id` goes into a turn under.
+fn steer_id(id: u64) -> String {
+    format!("{STEER}{id}")
+}
+
+/// The message a request id made by [`steer_id`] stands for.
+fn steered_id(value: &serde_json::Value) -> Option<u64> {
+    value.as_str()?.strip_prefix(STEER)?.parse().ok()
+}
+
 /// What a driver carries between the lines of one session.
 ///
 /// Vendors put the session id in a preamble and the accounting in a postscript,
@@ -331,6 +353,9 @@ pub struct ParseState {
     /// What became of messages sent into the turn, by their id: whether the
     /// model was given it. Taken by the supervisor after every line.
     pub steered: Vec<(u64, bool)>,
+    /// The turn a message can be sent into, while there is one and the
+    /// transport names it.
+    pub turn_at: Option<TurnAt>,
     /// The models the agent just said it offers, taken by whoever keeps them.
     pub seen_models: Option<SeenModels>,
     /// The ACP driver's half of the exchange.
@@ -484,12 +509,15 @@ pub trait AgentDriver: Send + Sync + 'static {
 
     /// The message `id` for the turn that is running, on a transport that
     /// says what became of it: [`ParseState::steered`] is filled with the
-    /// answers. Attachments are kept in `attachments`.
+    /// answers. Attachments are kept in `attachments`, and `at` is the last
+    /// [`ParseState::turn_at`]. `None` from a transport that
+    /// [confirms](AgentDriver::confirms_steer) means its turn is not open yet.
     fn encode_steer(
         &self,
         _id: u64,
         _text: &str,
         _attachments: Option<&std::path::Path>,
+        _at: Option<&TurnAt>,
     ) -> Option<String> {
         None
     }

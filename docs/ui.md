@@ -415,7 +415,7 @@ the same glance.
   identity and can be edited in the composer, removed, or moved earlier and
   later without creating a transcript entry. *Send now* is enabled only when
   the current live transport accepts steering; a refusal leaves the row in
-  place. With the built-in agent a message sent into the turn is a row too,
+  place. With Codex and the built-in agent a message sent into the turn is a row too,
   marked *Sent*, until the model has been given it; then it joins the
   transcript at that point. It can only be interrupted for meanwhile, and a
   turn that ends first leaves it to go next. A queued prompt becomes immutable transcript history at dispatch,

@@ -11,6 +11,8 @@ Notable changes, newest first.
   permission questions as the rest. Ginka's own tools, the browser and your MCP
   servers work in it. It sees attached images and pictures in the
   worktree, and reads what you send while it works.
+- What you send while Codex works goes into the running turn instead of waiting
+  for the next one. It is read after the current step.
 - A message sent into a running turn no longer makes the turn look shorter than it
   was.
 - Ginka's MCP tools that return an image return it as one, so Claude Code and
