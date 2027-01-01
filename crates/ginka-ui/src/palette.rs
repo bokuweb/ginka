@@ -149,9 +149,9 @@ pub fn row_entries(row: Option<&SessionRow>) -> Vec<Entry> {
 pub enum ProjectAction {
     /// Show the selected project under another name.
     Rename,
-    /// Put the selected project one place earlier in the rail.
+    /// Put the selected project one place earlier in the sidebar.
     MoveUp,
-    /// Put the selected project one place later in the rail.
+    /// Put the selected project one place later in the sidebar.
     MoveDown,
     /// Mute the selected project's notifications for a while.
     Mute(crate::notify::MuteFor),
@@ -162,7 +162,7 @@ pub enum ProjectAction {
 /// Where the selected project stands, for [`project_entries`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjectPlace {
-    /// Its position in the rail, 0 first.
+    /// Its position in the sidebar, 0 first.
     pub index: usize,
     /// How many projects the rail has.
     pub count: usize,

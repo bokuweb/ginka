@@ -10,7 +10,9 @@
 //! they can be tested and translated in one place (`AGENTS.md` rule 8).
 
 use crate::assets::icon;
-use ginka_protocol::model::AgentStatus;
+use crate::board::{Column, columns};
+use crate::workspace::SessionRow;
+use ginka_protocol::model::{AgentStatus, SessionState};
 use gpui::SharedString;
 
 /// One of the four ways in the home screen offers.
@@ -28,6 +30,103 @@ pub struct Starter {
     pub label: SharedString,
     /// What it puts in the composer.
     pub prompt: SharedString,
+}
+
+/// How many conversations each of the home screen's cards names. More is the
+/// agents board's work; this is the handful worth a glance before typing.
+const CARD_ROWS: usize = 4;
+
+/// Why a conversation is on the home screen, which is also what its button
+/// offers to do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The agent asked something and is waiting for the answer.
+    Asked,
+    /// The last run failed.
+    Failed,
+    /// The worktree is stopped on merge conflicts.
+    Conflict,
+    /// The last run finished and left changes to look at.
+    Review,
+    /// The last run finished and left nothing behind.
+    Done,
+}
+
+impl Reason {
+    fn of(row: &SessionRow) -> Self {
+        if row.status.conflict {
+            return Self::Conflict;
+        }
+        match (row.session_state, Column::of(row)) {
+            (Some(SessionState::AwaitingInput), _) => Self::Asked,
+            (Some(SessionState::Failed), _) => Self::Failed,
+            (_, Column::Review) => Self::Review,
+            _ => Self::Done,
+        }
+    }
+
+    /// The line under the title.
+    pub fn label(self) -> String {
+        match self {
+            Self::Asked => rust_i18n::t!("home.reason.asked"),
+            Self::Failed => rust_i18n::t!("home.reason.failed"),
+            Self::Conflict => rust_i18n::t!("home.reason.conflict"),
+            Self::Review => rust_i18n::t!("home.reason.review"),
+            Self::Done => rust_i18n::t!("home.reason.done"),
+        }
+        .to_string()
+    }
+
+    /// The button: the verb for what is waiting, not a general "open".
+    pub fn action(self) -> String {
+        match self {
+            Self::Asked => rust_i18n::t!("home.action.answer"),
+            Self::Review => rust_i18n::t!("home.action.review"),
+            Self::Failed | Self::Conflict | Self::Done => rust_i18n::t!("home.action.open"),
+        }
+        .to_string()
+    }
+}
+
+/// The conversations the home screen offers to return to.
+#[derive(Debug, Default)]
+pub struct Returning<'a> {
+    /// Waiting on the reader, and how many there are in all.
+    pub needs_you: (Vec<(&'a SessionRow, Reason)>, usize),
+    /// Finished ones, the most recent first, and how many there are in all.
+    pub pick_up: (Vec<(&'a SessionRow, Reason)>, usize),
+}
+
+impl Returning<'_> {
+    /// Nothing to return to: the home screen offers its starters instead.
+    pub fn is_empty(&self) -> bool {
+        self.needs_you.1 == 0 && self.pick_up.1 == 0
+    }
+}
+
+/// What is worth returning to, from the same sorting the agents board uses.
+///
+/// A workspace nobody has talked in is not somewhere the reader left off, and
+/// one that is running needs nothing from them, so neither is listed.
+pub fn returning(rows: &[SessionRow]) -> Returning<'_> {
+    let mut returning = Returning::default();
+    for (column, members) in columns(rows, None) {
+        let members = members
+            .into_iter()
+            .filter(|row| row.session.is_some() || row.status.conflict)
+            .map(|row| (row, Reason::of(row)));
+        match column {
+            Column::NeedsYou => returning.needs_you.0.extend(members),
+            Column::Review | Column::Idle => returning.pick_up.0.extend(members),
+            Column::Working => {}
+        }
+    }
+    for (list, total) in [&mut returning.needs_you, &mut returning.pick_up] {
+        list.sort_by_key(|(row, _)| std::cmp::Reverse(row.updated_at));
+        *total = list.len();
+        list.truncate(CARD_ROWS);
+    }
+    returning
 }
 
 /// What still stands between a first run and a first prompt.
@@ -136,6 +235,66 @@ pub fn greeting(project: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(name: &str, state: Option<SessionState>, updated_at: i64) -> SessionRow {
+        let mut row = SessionRow::samples().remove(0);
+        row.workspace = ginka_protocol::WorkspaceId(format!("comet/{name}"));
+        row.title = name.to_string().into();
+        row.session = state.map(|_| ginka_protocol::SessionId(name.into()));
+        row.session_state = state;
+        row.updated_at = Some(updated_at);
+        row.archived = false;
+        row.queued = 0;
+        row.status = Default::default();
+        row
+    }
+
+    #[test]
+    fn the_home_screen_returns_to_what_waits_and_what_finished_last() {
+        let mut rows = vec![
+            row("asked", Some(SessionState::AwaitingInput), 1),
+            row("failed", Some(SessionState::Failed), 9),
+            row("running", Some(SessionState::Running), 8),
+            row("old", Some(SessionState::Finished), 2),
+            row("changes", Some(SessionState::Finished), 7),
+            row("untouched", None, 10),
+            row("put-away", Some(SessionState::Finished), 11),
+        ];
+        rows[4].status.dirty = true;
+        rows[6].archived = true;
+        let returning = returning(&rows);
+        let named = |list: &[(&SessionRow, Reason)]| {
+            list.iter()
+                .map(|(row, reason)| (row.title.to_string(), *reason))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(&returning.needs_you.0),
+            [
+                ("failed".into(), Reason::Failed),
+                ("asked".into(), Reason::Asked)
+            ]
+        );
+        assert_eq!(
+            named(&returning.pick_up.0),
+            [
+                ("changes".into(), Reason::Review),
+                ("old".into(), Reason::Done)
+            ]
+        );
+        assert!(!returning.is_empty());
+    }
+
+    #[test]
+    fn a_card_names_a_handful_and_counts_the_rest() {
+        let rows: Vec<_> = (0..7)
+            .map(|n| row(&format!("t{n}"), Some(SessionState::Finished), n))
+            .collect();
+        let (listed, total) = returning(&rows).pick_up;
+        assert_eq!((listed.len(), total), (CARD_ROWS, 7));
+        assert_eq!(listed[0].0.title, "t6");
+        assert!(returning(&[row("untouched", None, 1)]).is_empty());
+    }
 
     #[test]
     fn every_starter_carries_a_prompt_and_a_mark() {

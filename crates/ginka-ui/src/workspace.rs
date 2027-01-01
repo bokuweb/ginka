@@ -35,17 +35,6 @@ pub struct ProjectGroup {
     pub rows: Vec<(usize, SessionRow)>,
 }
 
-impl ProjectGroup {
-    /// The most urgent thing happening in this project, for ordering.
-    fn rank(&self) -> u8 {
-        self.rows
-            .iter()
-            .map(|(_, row)| row.attention_rank())
-            .min()
-            .unwrap_or(u8::MAX)
-    }
-}
-
 /// A registered project, as the sidebar's headings and the composer's project
 /// chip show it.
 ///
@@ -134,6 +123,9 @@ pub fn validate_project_draft(
 /// A row whose project is not in `projects` still gets a group of its own: the
 /// two lists come from two requests, and a workspace with nowhere to hang is
 /// better shown under a heading of its own name than dropped.
+///
+/// Projects keep the order the reader gave them, whatever their agents are
+/// doing: a heading is a place to return to, and only the rows inside it move.
 pub fn tree(projects: &[ProjectRow], rows: &[SessionRow]) -> Vec<ProjectGroup> {
     let mut groups: Vec<ProjectGroup> = projects
         .iter()
@@ -155,9 +147,18 @@ pub fn tree(projects: &[ProjectRow], rows: &[SessionRow]) -> Vec<ProjectGroup> {
         }
     }
 
-    // Stable, so projects the daemon ordered keep that order among equals.
-    groups.sort_by_key(ProjectGroup::rank);
     groups
+}
+
+/// The one or two letters a project's square carries: the initials of its
+/// first two words, or the first letter of a name that is one word.
+pub fn monogram(label: &str) -> String {
+    label
+        .split(|character: char| !character.is_alphanumeric())
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
 }
 
 /// The workspace a new chat in `project` starts in.
@@ -471,10 +472,12 @@ impl SessionRow {
             state: session
                 .map(|session| AgentState::from_session(session.state))
                 .unwrap_or(AgentState::Idle),
-            // A running agent shows what it is doing; the timestamp is for the
-            // rows that have nothing to say.
-            age: summary
-                .last_commit_at
+            // When the conversation last moved, which is what its reader
+            // remembers it by; a workspace nobody has talked in has only its
+            // last commit to go on.
+            age: session
+                .map(|session| session.updated_at)
+                .or(summary.last_commit_at)
                 .map(|then| relative_age(now, then))
                 .unwrap_or_default()
                 .into(),
@@ -715,71 +718,6 @@ pub fn session_matches(row: &SessionRow, query: &str) -> bool {
     })
 }
 
-/// The first nine visible active workspaces addressed by number shortcuts.
-///
-/// The order is exactly the selected project's session list: attention first,
-/// then the daemon's stable order among equal states. Archived rows and rows
-/// hidden by the current search do not acquire an invisible shortcut.
-pub fn session_shortcuts(
-    rows: &[SessionRow],
-    project: &ProjectName,
-    query: &str,
-) -> Vec<WorkspaceId> {
-    session_shortcuts_with_folders(rows, project, query, &Default::default())
-}
-
-/// The first nine active keyboard targets after folder and search filtering.
-pub fn session_shortcuts_with_folders(
-    rows: &[SessionRow],
-    project: &ProjectName,
-    query: &str,
-    collapsed: &ginka_core::settings::CollapsedWorkspaceFolders,
-) -> Vec<WorkspaceId> {
-    visible_sessions_with_folders(rows, project, query, collapsed)
-        .into_iter()
-        .take(9)
-        .collect()
-}
-
-/// Every session the list shows for `project` and `query`, in the list's
-/// order — what next/previous session steps through.
-pub fn visible_sessions(
-    rows: &[SessionRow],
-    project: &ProjectName,
-    query: &str,
-) -> Vec<WorkspaceId> {
-    visible_sessions_with_folders(rows, project, query, &Default::default())
-}
-
-/// Active keyboard targets in displayed order, excluding collapsed members.
-/// Pins stay outside folders; a nonempty search temporarily reveals its matches.
-pub fn visible_sessions_with_folders(
-    rows: &[SessionRow],
-    project: &ProjectName,
-    query: &str,
-    collapsed: &ginka_core::settings::CollapsedWorkspaceFolders,
-) -> Vec<WorkspaceId> {
-    let mut visible = rows
-        .iter()
-        .filter(|row| !row.archived)
-        .filter(|row| {
-            !query.trim().is_empty()
-                || row.pinned
-                || !row
-                    .folder
-                    .as_ref()
-                    .is_some_and(|folder| collapsed.is_collapsed(project, folder))
-        })
-        .filter(|row| row.origin.as_ref() == project.0)
-        .filter(|row| session_matches(row, query))
-        .collect::<Vec<_>>();
-    visible.sort_by(|left, right| left.compare_list(right));
-    visible
-        .into_iter()
-        .map(|row| row.workspace.clone())
-        .collect()
-}
-
 /// The conversation before or after `current` in the list's own order —
 /// MonoCode's next/previous session — wrapping at the ends. With nothing
 /// selected, the first (or, going back, the last).
@@ -924,85 +862,6 @@ mod tests {
             filter = filter.next();
         }
         assert_eq!(filter, StatusFilter::All);
-    }
-
-    #[test]
-    fn numbered_shortcuts_follow_the_visible_projects_attention_order() {
-        let mut rows = SessionRow::samples();
-        rows.truncate(5);
-        for row in &mut rows {
-            row.origin = "comet".into();
-            row.archived = false;
-        }
-        rows[0].state = AgentState::Idle;
-        rows[1].state = AgentState::Working;
-        rows[2].state = AgentState::NeedsAttention;
-        rows[3].origin = "nebula".into();
-        rows[4].archived = true;
-
-        let shortcuts = session_shortcuts(&rows, &ProjectName("comet".into()), "");
-        assert_eq!(
-            shortcuts,
-            vec![
-                rows[1].workspace.clone(),
-                rows[2].workspace.clone(),
-                rows[0].workspace.clone(),
-            ]
-        );
-    }
-
-    #[test]
-    fn numbered_shortcuts_respect_search_and_stop_at_nine() {
-        let sample = SessionRow::samples().remove(0);
-        let rows = (0..12)
-            .map(|index| {
-                let mut row = sample.clone();
-                row.workspace = WorkspaceId(format!("comet/task-{index}"));
-                row.title = format!("Task {index}").into();
-                row.origin = "comet".into();
-                row
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            session_shortcuts(&rows, &ProjectName("comet".into()), "").len(),
-            9
-        );
-        assert_eq!(
-            session_shortcuts(&rows, &ProjectName("comet".into()), "task 11"),
-            vec![WorkspaceId("comet/task-11".into())]
-        );
-    }
-
-    #[test]
-    fn numbered_shortcuts_skip_collapsed_members_and_ignore_blank_search() {
-        let sample = SessionRow::samples().remove(0);
-        let project = ProjectName("comet".into());
-        let rows = (0..12)
-            .map(|index| {
-                let mut row = sample.clone();
-                row.workspace = WorkspaceId(format!("comet/task-{index}"));
-                row.origin = "comet".into();
-                row.folder = Some("Review".into());
-                row.pinned = index == 0;
-                row
-            })
-            .collect::<Vec<_>>();
-        let mut collapsed = ginka_core::settings::CollapsedWorkspaceFolders::default();
-        collapsed.set_collapsed(&project, "Review", true);
-        assert_eq!(
-            session_shortcuts_with_folders(&rows, &project, " \t ", &collapsed),
-            [rows[0].workspace.clone()]
-        );
-        assert_eq!(
-            session_shortcuts_with_folders(&rows, &project, "Review", &collapsed).len(),
-            9
-        );
-        assert_eq!(
-            session_shortcuts_with_folders(&rows, &project, "", &collapsed),
-            [rows[0].workspace.clone()],
-            "clearing search must restore the saved collapse"
-        );
     }
 
     #[test]
@@ -1356,6 +1215,19 @@ mod tests {
     }
 
     #[test]
+    fn a_projects_square_carries_its_initials() {
+        for (label, letters) in [
+            ("Paper Shop", "PS"),
+            ("ginka", "G"),
+            ("trail-app-next", "TA"),
+            ("銀河 計画", "銀計"),
+            ("  ", ""),
+        ] {
+            assert_eq!(monogram(label), letters);
+        }
+    }
+
+    #[test]
     fn a_project_with_no_workspace_yet_is_still_a_heading() {
         // It is where "new chat in this project" is chosen from, and a tree
         // built from workspaces alone could not show it at all.
@@ -1377,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn a_project_with_an_agent_working_in_it_rises() {
+    fn a_project_keeps_its_place_while_an_agent_works_in_another() {
         let mut quiet = SessionRow::from_summary(&summary(None), 0);
         quiet.origin = "quiet".into();
         let mut busy =
@@ -1388,9 +1260,9 @@ mod tests {
             &[project_row("quiet", "main"), project_row("busy", "main")],
             &[quiet, busy],
         );
-        assert_eq!(groups[0].project, "busy");
+        assert_eq!(groups[0].project, "quiet");
         assert_eq!(
-            groups[0].rows[0].0, 1,
+            groups[1].rows[0].0, 1,
             "the row keeps the index selection is addressed by"
         );
     }
