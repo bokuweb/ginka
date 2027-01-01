@@ -69,6 +69,38 @@ pub struct ModelCatalogueProbe {
     pub input: Vec<String>,
 }
 
+/// The models an agent offered when it opened a conversation, for an agent
+/// that says it nowhere else ([`AgentDriver::learns_models`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeenModels {
+    /// What it offered, in its own order. One is marked the default only when
+    /// the agent had been told nothing, so what it had chosen was its own.
+    pub models: Vec<ProviderModel>,
+    /// The model in use, whose reasoning levels are the ones known for sure:
+    /// an agent may only say them for that one.
+    pub current: Option<String>,
+}
+
+impl SeenModels {
+    /// This list, with what `known` still says that it leaves out: the
+    /// default, and the reasoning levels of models not in use.
+    pub fn onto(mut self, known: &[ProviderModel]) -> Vec<ProviderModel> {
+        let has_default = self.models.iter().any(|model| model.is_default);
+        for model in &mut self.models {
+            let Some(before) = known.iter().find(|before| before.id == model.id) else {
+                continue;
+            };
+            if !has_default {
+                model.is_default = before.is_default;
+            }
+            if model.reasoning_efforts.is_empty() && self.current.as_ref() != Some(&model.id) {
+                model.reasoning_efforts = before.reasoning_efforts.clone();
+            }
+        }
+        self.models
+    }
+}
+
 /// One provider-owned manual compaction process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionSpec {
@@ -261,6 +293,8 @@ pub struct ParseState {
     /// conversation — ACP answers `session/new` before it can be prompted —
     /// replies without the parser doing any I/O.
     pub outbox: Vec<String>,
+    /// The models the agent just said it offers, taken by whoever keeps them.
+    pub seen_models: Option<SeenModels>,
     /// The ACP driver's half of the exchange.
     pub acp: acp::AcpState,
     /// The Codex app server's half of the exchange.
@@ -299,6 +333,24 @@ pub trait AgentDriver: Send + Sync + 'static {
 
     /// Read a complete catalogue from one line printed by the probe.
     fn parse_model_catalogue(&self, _line: &str) -> Option<Vec<ProviderModel>> {
+        None
+    }
+
+    /// Whether the agent only says what models it has once a conversation is
+    /// open, so the daemon keeps what each turn showed
+    /// ([`ParseState::seen_models`]).
+    fn learns_models(&self) -> bool {
+        false
+    }
+
+    /// Open a conversation in `cwd` only to see what models there are, for a
+    /// driver that [learns them](AgentDriver::learns_models). Used when
+    /// nothing is known yet: some agents keep the empty conversation.
+    fn browse_models(
+        &self,
+        _cwd: &std::path::Path,
+        _state: &mut ParseState,
+    ) -> Option<ModelCatalogueProbe> {
         None
     }
 

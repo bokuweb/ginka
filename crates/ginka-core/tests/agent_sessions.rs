@@ -266,6 +266,11 @@ impl Fixture {
     /// Stop this daemon and start another over the same state, the way a
     /// restart does: nothing held in memory survives, only what was stored.
     fn restart(&mut self) {
+        self.restart_with(|service| service);
+    }
+
+    /// The same, with the service set up further by `finish`.
+    fn restart_with(&mut self, finish: impl FnOnce(Service) -> Service) {
         let service = Service::new(
             self.paths.clone(),
             db::open(&self.db_path).unwrap(),
@@ -273,7 +278,7 @@ impl Fixture {
         )
         .with_cli_roots(cli_roots(self._home.path()))
         .with_drivers(Self::drivers(&self.script));
-        self.service = service;
+        self.service = finish(service);
     }
 
     /// Run `codex` over the fake app server instead of scripted `exec`.
@@ -3866,6 +3871,105 @@ fn an_acp_agent_is_prompted_once_it_has_opened_a_session_and_reloaded_after() {
     assert!(
         !spoken(&transcript).contains("[replayed]"),
         "a reloaded conversation is not recorded twice"
+    );
+}
+
+#[test]
+fn an_acp_agent_runs_on_the_model_chosen_and_its_models_are_learned() {
+    let mut fixture = Fixture::new();
+    let listed = |fixture: &mut Fixture| match fixture.ask(Request::ListAgents) {
+        Response::Agents { agents } => agents
+            .into_iter()
+            .find(|agent| agent.id == "gemini")
+            .unwrap()
+            .models
+            .into_iter()
+            .map(|model| {
+                let efforts = model.reasoning_efforts.len();
+                (model.id, model.is_default, efforts)
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("expected the agents, got {other:?}"),
+    };
+    let model = |id: &str, default, efforts| (id.to_string(), default, efforts);
+    assert_eq!(listed(&mut fixture), vec![], "nothing asks a test's agent");
+
+    let session = fixture.start_with("gemini", "", "which model?");
+    fixture.wait_for_said(&session, "[on:fast:low]");
+    fixture.settle(&session);
+    assert_eq!(
+        listed(&mut fixture),
+        vec![model("fast", true, 0), model("careful", false, 0)]
+    );
+    assert!(fixture.recorder.all().contains(&DaemonEvent::AgentsChanged));
+
+    let choose = |model: Option<&str>, effort: Option<&str>| Request::UpdateSessionOptions {
+        session: session.clone(),
+        model: model.map(str::to_string),
+        reasoning_effort: effort.map(str::to_string),
+        service_tier: None,
+    };
+    let Response::SessionOptionsApplied { outcome, .. } =
+        fixture.ask(choose(Some("careful"), Some("high")))
+    else {
+        panic!("the options were not applied");
+    };
+    assert!(outcome.absorbed(), "the conversation goes on");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "and now which model?".into(),
+    });
+    fixture.wait_for_said(&session, "[on:careful:high]");
+    fixture.settle(&session);
+    // The default is still the agent's own choice, and the levels are in.
+    let known = vec![model("fast", true, 0), model("careful", false, 2)];
+    assert_eq!(listed(&mut fixture), known);
+
+    // A model it does not have fails the turn rather than running another.
+    fixture.ask(choose(Some("gone"), None));
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "a third time, which model?".into(),
+    });
+    fixture.wait_for_state(&session, SessionState::Failed);
+    assert_eq!(
+        fixture.stored(&session).summary.as_deref(),
+        Some("Gemini does not offer the model gone")
+    );
+
+    // Back to the agent's own choice, which the old conversation is past.
+    let Response::SessionOptionsApplied { outcome, .. } = fixture.ask(choose(None, None)) else {
+        panic!("the options were not applied");
+    };
+    assert!(!outcome.absorbed());
+
+    fixture.restart();
+    assert_eq!(listed(&mut fixture), known, "the list outlives the daemon");
+}
+
+#[test]
+fn an_agent_whose_models_are_unknown_is_asked_once_in_the_background() {
+    let mut fixture = Fixture::new();
+    fixture.restart_with(|service| service.with_model_discovery());
+    let gemini = |fixture: &mut Fixture| match fixture.ask(Request::ListAgents) {
+        Response::Agents { agents } => {
+            agents
+                .into_iter()
+                .find(|agent| agent.id == "gemini")
+                .unwrap()
+                .models
+        }
+        other => panic!("expected the agents, got {other:?}"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while gemini(&mut fixture).is_empty() {
+        assert!(Instant::now() < deadline, "the models were never learned");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(gemini(&mut fixture).len(), 2);
+    assert!(
+        fixture.recorder.all().contains(&DaemonEvent::AgentsChanged),
+        "the windows hear of it"
     );
 }
 

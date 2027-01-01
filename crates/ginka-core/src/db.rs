@@ -150,6 +150,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0035_automatic_archive",
         include_str!("../../../db/migrations/0035_automatic_archive.sql"),
     ),
+    (
+        "0036_agent_models",
+        include_str!("../../../db/migrations/0036_agent_models.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

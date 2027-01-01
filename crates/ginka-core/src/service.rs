@@ -232,6 +232,10 @@ pub struct Service {
     /// Probing runs two subprocesses per agent, and the sidebar asks on every
     /// tick; an installed CLI does not come and go between them.
     agents: Option<(std::time::Instant, Vec<AgentStatus>)>,
+    /// Agents asked for their models since the daemon started, whatever came
+    /// of it, so one that is signed out is not started again and again.
+    /// `None` keeps the service from asking any.
+    asked_for_models: Option<std::collections::HashSet<String>>,
     /// The daemon's settings as loaded at start and changed by requests
     /// since. The accounts live here (`docs/accounts.md` §3), so a change is
     /// written back to the file.
@@ -318,6 +322,7 @@ impl Service {
             turn_lines: Default::default(),
             busy: Default::default(),
             agents: None,
+            asked_for_models: None,
             settings,
             accounts: None,
             rates,
@@ -358,6 +363,13 @@ impl Service {
     pub fn with_settings_drivers(mut self) -> Self {
         self.drivers = Arc::new(Registry::from_settings(&self.settings));
         self.drivers_follow_settings = true;
+        self
+    }
+
+    /// Ask agents whose models are not known yet, in the background, when
+    /// the list of agents is read ([`crate::agent_models`]).
+    pub fn with_model_discovery(mut self) -> Self {
+        self.asked_for_models = Some(Default::default());
         self
     }
 
@@ -2526,10 +2538,58 @@ impl Service {
             let probed = crate::driver::probe::probe_all(&self.drivers);
             self.agents = Some((std::time::Instant::now(), probed));
         }
-        self.agents
+        let mut agents = self
+            .agents
             .as_ref()
             .map(|(_, agents)| agents.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut unknown = Vec::new();
+        for status in &mut agents {
+            let Some(driver) = self.drivers.get(&status.id).filter(|d| d.learns_models()) else {
+                continue;
+            };
+            match crate::agent_models::known(&self.conn(), &status.id) {
+                Ok(Some(models)) => status.models = models,
+                Ok(None) if status.installed => unknown.push(driver),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "could not read an agent's models"),
+            }
+        }
+        if let Some(asked) = &mut self.asked_for_models {
+            unknown.retain(|driver| asked.insert(driver.id().to_string()));
+            self.ask_for_models(unknown);
+        }
+        agents
+    }
+
+    /// Ask each of these agents for its models, one after another, away from
+    /// the requests being served. Clients hear of what is learned.
+    fn ask_for_models(&self, drivers: Vec<Arc<dyn crate::driver::AgentDriver>>) {
+        if drivers.is_empty() {
+            return;
+        }
+        // A folder of Ginka's own: an agent may read the one it is opened in.
+        let cwd = self.paths.root().join("agent-models");
+        let (conn, events) = (self.conn.clone(), self.events.clone());
+        std::thread::spawn(move || {
+            if let Err(error) = std::fs::create_dir_all(&cwd) {
+                tracing::warn!(%error, "could not make a folder to ask agents in");
+                return;
+            }
+            for driver in drivers {
+                let Some(seen) = crate::agent_models::ask(driver.as_ref(), &cwd) else {
+                    continue;
+                };
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let learned = crate::agent_models::learn(&conn, driver.id(), seen);
+                drop(conn);
+                match learned {
+                    Ok(true) => events.emit(DaemonEvent::AgentsChanged),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, "could not keep an agent's models"),
+                }
+            }
+        });
     }
 
     /// Every account, with what the vendor last said about each being signed

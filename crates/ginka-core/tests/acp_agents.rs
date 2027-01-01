@@ -4,13 +4,14 @@
 //! from the published CLIs with a stand-in model behind them and with paths
 //! and catalogues cut: Copilot 1.0.129, Grok 1.0.122, Kimi 2.9.1 and Qwen
 //! Code 0.36.0. In each the agent asks to run [`COMMAND`], is allowed to, and
-//! says "All done."
+//! says "All done." The `-models` ones, OpenCode 1.19.6's and Gemini 0.74.1's
+//! among them, are a model and then a reasoning level being chosen.
 
 use ginka_core::driver::acp::AcpDriver;
 use ginka_core::driver::{ActivityKind, AgentDriver, ParseState, SessionSpec};
 use ginka_protocol::AgentEvent;
 use ginka_protocol::model::SessionState;
-use ginka_protocol::provider::AccessMode;
+use ginka_protocol::provider::{AccessMode, ProviderModel};
 use serde_json::Value;
 
 /// What the stand-in model asked every agent to run.
@@ -73,28 +74,37 @@ fn agents() -> Vec<Agent> {
 struct Turn {
     events: Vec<AgentEvent>,
     sent: Vec<Value>,
+    models: Vec<ProviderModel>,
 }
 
 /// Play a recording to `driver`, answering what it asks with `answer`.
 fn play(driver: &AcpDriver, recording: &str, access: AccessMode, answer: &str) -> Turn {
+    let spec = SessionSpec::new("/work", "Make a file").with_access_mode(access);
+    play_with(driver, recording, &spec, answer)
+}
+
+/// The same, with the session asking for what `spec` says.
+fn play_with(driver: &AcpDriver, recording: &str, spec: &SessionSpec, answer: &str) -> Turn {
     let path = format!(
         "{}/tests/fixtures/acp/{}-{recording}.jsonl",
         env!("CARGO_MANIFEST_DIR"),
         driver.id()
     );
     let lines = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
-    let spec = SessionSpec::new("/work", "Make a file").with_access_mode(access);
     let mut state = ParseState::default();
     let mut turn = Turn::default();
     let parse = |line: &str| serde_json::from_str::<Value>(line).unwrap();
     turn.sent.extend(
         driver
-            .begin(&spec, None, &mut state)
+            .begin(spec, None, &mut state)
             .iter()
             .map(|l| parse(l)),
     );
     for line in lines.lines() {
         let events = driver.parse_line(line, &mut state);
+        if let Some(seen) = state.seen_models.take() {
+            turn.models = seen.onto(&turn.models);
+        }
         turn.sent.extend(state.outbox.drain(..).map(|l| parse(&l)));
         for event in &events {
             if let AgentEvent::AskUser { id, .. } = event {
@@ -238,4 +248,134 @@ fn an_agent_that_is_signed_out_says_how_to_sign_in() {
             "{name}: {summary}"
         );
     }
+}
+
+#[test]
+fn a_model_and_a_level_are_chosen_the_way_each_agent_takes_them() {
+    // What is asked for; what the agent is sent; the default it reported and
+    // the levels it has for the model chosen.
+    let option = |id: &str, value: &str| (format!("configId={id}"), value.to_string());
+    let cases = [
+        (
+            AcpDriver::grok(),
+            ("grok-4.6", Some("low")),
+            vec![
+                option("model", "grok-4.6"),
+                option("reasoning_effort", "low"),
+            ],
+            ("stub", vec!["xhigh", "high", "medium", "low"]),
+        ),
+        (
+            AcpDriver::kimi(),
+            ("stub/two", Some("on")),
+            vec![option("model", "stub/two"), option("thinking", "on")],
+            ("stub/one", vec!["off", "on"]),
+        ),
+        (
+            AcpDriver::qwen(),
+            ("stub2(openai)", Some("low")),
+            vec![
+                option("model", "stub2(openai)"),
+                option("reasoning_effort", "low"),
+            ],
+            (
+                "stub(openai)",
+                vec!["none", "default", "low", "medium", "high", "xhigh", "max"],
+            ),
+        ),
+        (
+            // Already at the level asked for, so it is not told.
+            AcpDriver::opencode(),
+            ("stub/stub2", Some("low")),
+            vec![option("model", "stub/stub2")],
+            ("stub/stub", vec!["low", "medium", "high", "default"]),
+        ),
+        (
+            AcpDriver::gemini(),
+            ("gemini-2.5-pro", None),
+            vec![("set_model".to_string(), "gemini-2.5-pro".to_string())],
+            ("auto", vec![]),
+        ),
+    ];
+    for (driver, (model, effort), expected, (default, levels)) in cases {
+        let name = driver.id();
+        let spec = SessionSpec::new("/work", "Make a file")
+            .with_model(Some(model.into()))
+            .with_reasoning_effort(effort.map(str::to_string));
+        let turn = play_with(&driver, "models", &spec, "");
+        let sent: Vec<(String, String)> = turn
+            .sent
+            .iter()
+            .filter_map(|line| {
+                let params = &line["params"];
+                match line["method"].as_str()? {
+                    "session/set_config_option" => Some((
+                        format!("configId={}", params["configId"].as_str()?),
+                        params["value"].as_str()?.to_string(),
+                    )),
+                    "session/set_model" => {
+                        Some(("set_model".into(), params["modelId"].as_str()?.to_string()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(sent, expected, "{name}");
+
+        let found = turn.models.iter().find(|known| known.id == model).unwrap();
+        let known: Vec<&str> = found
+            .reasoning_efforts
+            .iter()
+            .map(|effort| effort.id.as_str())
+            .collect();
+        assert_eq!(known, levels, "{name}");
+        let defaults: Vec<&str> = turn
+            .models
+            .iter()
+            .filter(|model| model.is_default)
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(defaults, [default], "{name}");
+    }
+}
+
+#[test]
+fn the_prompt_waits_until_the_model_is_set() {
+    let prompted = |turn: &Turn| {
+        turn.sent
+            .iter()
+            .any(|line| line["method"] == "session/prompt")
+    };
+    let asking = |model: &str| SessionSpec::new("/work", "hello").with_model(Some(model.into()));
+
+    let turn = play_with(
+        &AcpDriver::gemini(),
+        "models",
+        &asking("gemini-2.5-pro"),
+        "",
+    );
+    assert!(prompted(&turn));
+    assert_eq!(turn.sent.last().unwrap()["method"], "session/prompt");
+
+    // Copilot offers a model this account cannot use, and says so when asked.
+    let turn = play_with(&AcpDriver::copilot(), "models", &asking("auto"), "");
+    assert!(!prompted(&turn));
+    let (state, summary) = ending(&turn);
+    assert_eq!(state, SessionState::Failed);
+    assert!(
+        summary
+            .unwrap()
+            .contains("Auto is unavailable for this account")
+    );
+
+    // Gemini takes any name without a word, so it is checked here.
+    let turn = play_with(&AcpDriver::gemini(), "models", &asking("gemini-9"), "");
+    assert!(!prompted(&turn));
+    assert_eq!(
+        ending(&turn),
+        (
+            SessionState::Failed,
+            Some("Gemini does not offer the model gemini-9".into())
+        )
+    );
 }

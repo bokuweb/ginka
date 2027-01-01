@@ -1884,6 +1884,8 @@ impl Shell {
                                     .map_err(|_| ()),
                             }
                         }
+                        // An agent listed other models than before.
+                        DaemonEvent::AgentsChanged => pull_rows(&this, &link, cx).await.map(|_| ()),
                         // The agent's commit message, for the box that asked
                         // for it — if it is still the workspace on screen.
                         DaemonEvent::PullRequestOpened {
@@ -12471,6 +12473,8 @@ impl Shell {
             .id(id)
             .w_full()
             .h(px(32.))
+            // A long list scrolls; its rows keep their height.
+            .flex_shrink_0()
             .px(px(10.))
             .gap(px(8.))
             .items_center()

@@ -168,7 +168,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "ginka_agents",
-            description: "Which coding agents this machine has, and whether they are signed in.",
+            description: "Which coding agents this machine has, whether they are signed in, and the models and reasoning efforts each offers.",
             schema: json!({"type": "object", "properties": {}}),
         },
         Tool {

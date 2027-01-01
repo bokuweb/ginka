@@ -60,9 +60,11 @@ Manage workspaces, which are git worktrees
 
 Report which agent CLIs this machine has, and whether they are usable
 
-`ginka agents [--check-updates]`
+`ginka agents [--check-updates] [--models]`
 
 `--check-updates` asks npm for each installed agent CLI's latest release and prints the command that updates it; nothing is installed.
+
+`--models` prints the models of each installed agent as `--model` takes them, with the reasoning efforts `--reasoning-effort` takes for each. Agents reached over ACP list theirs when a conversation opens: Ginka opens an empty one the first time, and keeps the list from every turn after that.
 
 ## `ginka account`
 

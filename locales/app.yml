@@ -2421,6 +2421,12 @@ cli.agents.up_to_date:
 cli.agents.unknown_latest:
   en: "could not read the latest release"
   ja: "最新版を確認できませんでした"
+cli.agents.no_models:
+  en: "no models known yet; signing in and sending a first message lists them"
+  ja: "モデルはまだ分かりません。サインインして最初のメッセージを送ると一覧に出ます"
+cli.agents.default_model:
+  en: default
+  ja: 既定
 settings.updates.check:
   en: Check for updates
   ja: 更新を確認

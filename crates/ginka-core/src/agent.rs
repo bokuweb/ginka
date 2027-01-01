@@ -249,6 +249,19 @@ impl Shared {
         }
     }
 
+    /// Keep the models an agent was just seen to offer, for the picker.
+    fn learn_models(&self, agent: &str, seen: crate::driver::SeenModels) {
+        let learned = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            crate::agent_models::learn(&conn, agent, seen)
+        };
+        match learned {
+            Ok(true) => self.events.emit(DaemonEvent::AgentsChanged),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, agent, "could not keep an agent's models"),
+        }
+    }
+
     /// Move a session, and tell every client it moved.
     ///
     /// The push is what lets a window show that an agent is thinking the
@@ -1533,7 +1546,11 @@ async fn pump(
         let mut lines = BufReader::new(stdout).lines();
         while let Some(line) = lines.next().await {
             let Ok(line) = line else { break };
-            for mut event in driver.parse_line(&line, &mut parse) {
+            let events = driver.parse_line(&line, &mut parse);
+            if let Some(seen) = parse.seen_models.take() {
+                context.learn_models(driver.id(), seen);
+            }
+            for mut event in events {
                 if let AgentEvent::AskUser {
                     id,
                     question,

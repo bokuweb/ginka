@@ -412,6 +412,9 @@ pub enum DaemonEvent {
     },
     /// An account was added, removed, or signed in. Clients re-read the list.
     AccountsChanged,
+    /// What an agent offers changed: it listed other models. Clients re-read
+    /// the agents.
+    AgentsChanged,
     /// A chat connector connected, dropped, or failed. The whole state
     /// travels so a window shows the dot going red without asking.
     ConnectorStateChanged {

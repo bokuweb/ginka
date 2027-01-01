@@ -6,7 +6,11 @@ Notable changes, newest first.
 
 ### Agents
 - GitHub Copilot, Grok, Kimi Code and Qwen Code can be used, over the Agent
-  Client Protocol. Each runs on the model its own CLI is set to.
+  Client Protocol.
+- The model and reasoning effort of every ACP agent, Gemini CLI and OpenCode
+  included, can be chosen like Claude's and Codex's: in the composer, with
+  `--model`, or over MCP. The choice holds for that conversation and leaves
+  the CLI's own settings alone. `ginka agents --models` prints what there is.
 - A permission question from an ACP agent always shows the command, also when
   the agent titles it only *Bash*.
 - An ACP agent that fails says why instead of *Internal error*, and one that

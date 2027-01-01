@@ -230,7 +230,9 @@ impl Daemon {
         };
 
         let hub = Arc::new(Hub::new(EVENT_WINDOW));
-        let service = Service::open(paths.clone(), hub.clone())?.with_settings_drivers();
+        let service = Service::open(paths.clone(), hub.clone())?
+            .with_settings_drivers()
+            .with_model_discovery();
         let service = Arc::new(Mutex::new(service));
         // A connector that is written down is hosted, running or not: one
         // that is not running still answers `ginka slack status` with why

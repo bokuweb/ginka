@@ -67,6 +67,10 @@ enum Command {
         /// the command that updates it. Nothing is installed.
         #[arg(long)]
         check_updates: bool,
+        /// Print the models of each, as `--model` and `--reasoning-effort` take
+        /// them.
+        #[arg(long, conflicts_with = "check_updates")]
+        models: bool,
     },
     /// Manage logins: several per provider, each in a directory of its own.
     ///
@@ -1504,7 +1508,9 @@ fn main() -> Result<()> {
         } => commit_or_hand_over(&paths, &workspace, message, staged, amend, cli.json),
         Command::Agents {
             check_updates: true,
+            ..
         } => agent_updates(&paths, cli.json),
+        Command::Agents { models: true, .. } if !cli.json => agent_models(&paths),
         Command::Pr {
             workspace,
             draft,
@@ -2794,6 +2800,45 @@ fn commit_or_hand_over(
 
 /// `ginka agents --check-updates`: ask, wait for the pushed answer, and
 /// print each agent's installed and latest version and how to update.
+/// Print the models each installed agent offers, one per line.
+fn agent_models(paths: &Paths) -> Result<()> {
+    let response = smol::block_on(async {
+        let client = connect(paths).await?;
+        client
+            .request(Request::ListAgents)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    })?;
+    let Response::Agents { agents } = response else {
+        anyhow::bail!("the daemon did not list the agents");
+    };
+    for agent in agents.iter().filter(|agent| agent.installed) {
+        if agent.models.is_empty() {
+            println!("{}\t{}", agent.id, rust_i18n::t!("cli.agents.no_models"));
+        }
+        for model in &agent.models {
+            let efforts: Vec<&str> = model
+                .reasoning_efforts
+                .iter()
+                .map(|effort| effort.id.as_str())
+                .collect();
+            let note = if model.is_default {
+                rust_i18n::t!("cli.agents.default_model").to_string()
+            } else {
+                String::new()
+            };
+            println!(
+                "{}\t{}\t{}\t{}\t{note}",
+                agent.id,
+                model.id,
+                model.label,
+                efforts.join(",")
+            );
+        }
+    }
+    Ok(())
+}
+
 fn agent_updates(paths: &Paths, json: bool) -> Result<()> {
     let updates = smol::block_on(async {
         let client = connect(paths).await?;
