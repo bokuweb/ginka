@@ -5,10 +5,15 @@
 //! the user and can reach whatever the user can, which is why commands are
 //! asked about in every mode but `auto`.
 //!
+//! The tools of MCP servers are here too ([`crate::mcp`]). One that its server
+//! says only reads is used freely, and any other is asked about like a
+//! command: nobody here knows what it does.
+//!
 //! A change reads itself back before it reports success. The engine also
 //! wants a read of its own after every change; [`SETTLED`] is that read, and
 //! says whether anything this agent started is still going on.
 
+use crate::mcp::{Servers, Tool};
 use async_trait::async_trait;
 use kirin_core::{
     Error, HarnessControl, Result, ToolCall, ToolFailurePresentation, ToolPolicy, ToolResult,
@@ -85,8 +90,11 @@ pub struct Shown {
     pub kind: &'static str,
     /// The exact command, for one that runs.
     pub command: Option<String>,
-    /// What would be changed, for one that changes a file.
+    /// What would be changed, for one that changes a file, and what an MCP
+    /// tool is called with.
     pub change: Option<String>,
+    /// The server and the tool, for one of an MCP server's.
+    pub tool: Option<(String, String)>,
 }
 
 /// The client at the other end, as the tools need it.
@@ -125,13 +133,20 @@ type Refusal = String;
 pub struct Running(Arc<Mutex<Vec<u32>>>);
 
 impl Running {
-    fn add(&self, pid: u32) {
+    /// A process that leads a group of its own.
+    pub(crate) fn add(&self, pid: u32) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
     }
 
     fn remove(&self, pid: u32) {
         let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
         running.retain(|other| *other != pid);
+    }
+
+    /// Stop one of them, with what it started.
+    pub(crate) fn stop_one(&self, pid: u32) {
+        self.remove(pid);
+        signal(pid, "TERM");
     }
 
     /// Stop every command, with what each started.
@@ -159,6 +174,7 @@ pub struct Tools {
     root: PathBuf,
     access: Access,
     client: Arc<dyn Client>,
+    servers: Arc<Servers>,
     /// The turn's own: the engine lets a change finish whatever happens, and
     /// a command can take an hour.
     cancel: CancellationToken,
@@ -188,6 +204,7 @@ impl Tools {
         root: &Path,
         access: Access,
         client: Arc<dyn Client>,
+        servers: Arc<Servers>,
         cancel: CancellationToken,
         running: Running,
     ) -> std::io::Result<Self> {
@@ -195,6 +212,7 @@ impl Tools {
             root: root.canonicalize()?,
             access,
             client,
+            servers,
             cancel,
             running,
             under_way: AtomicUsize::new(0),
@@ -568,19 +586,20 @@ impl Tools {
             kind,
             command: (call.name == RUN).then(|| text(&call.arguments, "command").to_string()),
             change,
+            tool: None,
         }
     }
 
     /// Ask when this mode asks.
     async fn allowed(&self, shown: &Shown) -> bool {
-        let asks = match self.access {
-            Access::Auto => false,
-            Access::Ask => shown.kind == "execute",
-            Access::ReadOnly => true,
-        };
-        if !asks {
-            return true;
+        match self.access {
+            Access::Auto => true,
+            Access::Ask if shown.kind != "execute" => true,
+            _ => self.asked(shown).await,
         }
+    }
+
+    async fn asked(&self, shown: &Shown) -> bool {
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => false,
@@ -607,10 +626,7 @@ impl Tools {
         self.client.started(&shown);
         if !self.allowed(&shown).await {
             self.client.finished(&shown, "Not allowed.", true);
-            return nothing_done(
-                "The user did not allow this. Do not try to get the same thing done another way; \
-                 go on without it, or say what you need and why.",
-            );
+            return nothing_done(NOT_ALLOWED);
         }
         let _under_way = UnderWay::new(&self.under_way);
         let done = match planned {
@@ -637,6 +653,62 @@ impl Tools {
         })
     }
 }
+
+/// How many of the characters an MCP tool is called with are shown.
+const MOST_SHOWN: usize = 4000;
+
+impl Tools {
+    /// A call to an MCP server's tool.
+    async fn call(&self, tool: &Tool, call: &ToolCall) -> Result<ToolResult> {
+        let arguments = match &call.arguments {
+            Value::Object(given) if given.is_empty() => String::new(),
+            given => serde_json::to_string_pretty(given).unwrap_or_default(),
+        };
+        let more = arguments.chars().count().saturating_sub(MOST_SHOWN);
+        let mut change: String = arguments.chars().take(MOST_SHOWN).collect();
+        if more > 0 {
+            change.push_str(&format!("\n… and {more} characters more"));
+        }
+        let shown = Shown {
+            id: call.id.clone(),
+            title: if tool.server == crate::mcp::OWN_SERVER {
+                tool.name.clone()
+            } else {
+                format!("{}: {}", tool.server, tool.name)
+            },
+            kind: if tool.reads { "read" } else { "other" },
+            command: None,
+            change: (!change.is_empty()).then_some(change),
+            tool: Some((tool.server.clone(), tool.name.clone())),
+        };
+        self.client.started(&shown);
+        let free = match self.access {
+            Access::Auto => true,
+            Access::Ask => tool.reads || tool.asks_itself(),
+            Access::ReadOnly => tool.reads,
+        };
+        if !free && !self.asked(&shown).await {
+            self.client.finished(&shown, "Not allowed.", true);
+            return nothing_done(NOT_ALLOWED);
+        }
+        let _under_way = UnderWay::new(&self.under_way);
+        let answered = self.servers.call(tool, &call.arguments, &self.cancel).await;
+        let (text, failed) = match answered {
+            Ok(answered) => (answered.text, answered.failed),
+            Err(reason) => (reason, true),
+        };
+        self.client.finished(&shown, &text, failed);
+        Ok(if failed {
+            ToolResult::error(text)
+        } else {
+            ToolResult::text(text)
+        })
+    }
+}
+
+/// What the model is told about a call the user refused.
+const NOT_ALLOWED: &str = "The user did not allow this. Do not try to get the same thing done another way; \
+     go on without it, or say what you need and why.";
 
 enum Ended {
     Itself(std::io::Result<ExitStatus>),
@@ -771,6 +843,13 @@ impl Tail {
     }
 }
 
+/// A text without its middle when it is too much for the model.
+pub(crate) fn fitted(text: &str) -> String {
+    let mut kept = Tail::default();
+    kept.add(text.as_bytes());
+    kept.text()
+}
+
 /// Read a command's output as it comes, on a thread of its own.
 fn gather(
     mut reader: std::io::PipeReader,
@@ -800,6 +879,30 @@ fn spec(name: &str, description: &str, schema: Value, policy: ToolPolicy) -> Res
     })
 }
 
+/// How the engine treats what changes something.
+fn changes() -> Result<ToolPolicy> {
+    Ok(ToolPolicy::Mutation {
+        // Asked about here, where the client can be asked while the turn
+        // goes on, rather than by ending the run.
+        approval: false,
+        verification: Verification::try_new(VerificationData {
+            tool: SETTLED.to_string(),
+            arguments: json!({}),
+            expected: BTreeMap::from([("/under_way".to_string(), json!(0))]),
+        })?,
+    })
+}
+
+/// An MCP server's tool, as the engine takes it.
+pub(crate) fn offered(tool: &Tool) -> Result<ToolSpec> {
+    let policy = if tool.reads {
+        ToolPolicy::ReadOnly { poll: true }
+    } else {
+        changes()?
+    };
+    spec(&tool.public, &tool.description, tool.schema.clone(), policy)
+}
+
 #[async_trait]
 impl Toolbox for Tools {
     fn control_visible(&self, control: HarnessControl) -> bool {
@@ -809,18 +912,6 @@ impl Toolbox for Tools {
     async fn catalog(&self) -> Result<Vec<ToolSpec>> {
         // Always read anew: the user and other agents edit these files too.
         let read = || ToolPolicy::ReadOnly { poll: true };
-        let change = || -> Result<ToolPolicy> {
-            Ok(ToolPolicy::Mutation {
-                // Asked about here, where the client can be asked while the
-                // turn goes on, rather than by ending the run.
-                approval: false,
-                verification: Verification::try_new(VerificationData {
-                    tool: SETTLED.to_string(),
-                    arguments: json!({}),
-                    expected: BTreeMap::from([("/under_way".to_string(), json!(0))]),
-                })?,
-            })
-        };
         let object = |properties: Value, required: Value| {
             json!({
                 "type": "object",
@@ -831,7 +922,7 @@ impl Toolbox for Tools {
         };
         let path = json!({"type": "string", "description": "From the worktree's root."});
         let glob = json!({"type": "string", "description": "Only files matching, such as *.rs or src/**/*.ts."});
-        Ok(vec![
+        let mut catalog = vec![
             spec(
                 READ,
                 "Read a text file. Each line comes with its number and a tab, which are not part of the file.",
@@ -873,7 +964,7 @@ impl Toolbox for Tools {
                     json!({"path": path, "contents": {"type": "string"}}),
                     json!(["path", "contents"]),
                 ),
-                change()?,
+                changes()?,
             )?,
             spec(
                 EDIT,
@@ -887,7 +978,7 @@ impl Toolbox for Tools {
                     }),
                     json!(["path", "old", "new"]),
                 ),
-                change()?,
+                changes()?,
             )?,
             spec(
                 RUN,
@@ -899,7 +990,7 @@ impl Toolbox for Tools {
                     }),
                     json!(["command"]),
                 ),
-                change()?,
+                changes()?,
             )?,
             spec(
                 SETTLED,
@@ -907,7 +998,11 @@ impl Toolbox for Tools {
                 object(json!({}), json!([])),
                 read(),
             )?,
-        ])
+        ];
+        for tool in self.servers.tools() {
+            catalog.push(offered(tool)?);
+        }
+        Ok(catalog)
     }
 
     async fn execute(&self, call: &ToolCall, _cancel: CancellationToken) -> Result<ToolResult> {
@@ -920,6 +1015,9 @@ impl Toolbox for Tools {
             }),
             WRITE | EDIT | RUN => self.change(call).await,
             name => {
+                if let Some(tool) = self.servers.tool(name) {
+                    return self.call(tool, call).await;
+                }
                 let shown = self.shown(call, None);
                 self.client.started(&shown);
                 let done = match name {

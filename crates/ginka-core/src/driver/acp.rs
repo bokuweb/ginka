@@ -524,10 +524,14 @@ impl AgentDriver for AcpDriver {
         }
     }
 
-    /// The exact command, which the card shows whole.
+    /// The exact command, which the card shows whole, or one of Ginka's own
+    /// tools, as with every agent.
     fn standing_request(&self, request_id: &str) -> Option<crate::approval::Subject> {
         let asked: Value = serde_json::from_str(request_id).ok()?;
-        crate::approval::Subject::command(asked.get("standing")?.as_str()?)
+        if let Some(tool) = asked["tool"].as_str() {
+            return crate::approval::Subject::own_tool(tool);
+        }
+        crate::approval::Subject::command(asked["standing"].as_str()?)
     }
 
     /// None until a conversation has been opened: the list is the account's.
@@ -897,6 +901,12 @@ fn command_of(call: &Value) -> Option<&str> {
         .filter(|command| !command.trim().is_empty())
 }
 
+/// Which of Ginka's own tools a call is, where the built-in agent says so.
+fn own_tool_of(call: &Value) -> Option<&str> {
+    let named = call.pointer("/_meta/ginka")?;
+    (named["server"] == "ginka").then(|| named["tool"].as_str())?
+}
+
 /// The text an agent attached to a call.
 fn texts(call: &Value) -> impl Iterator<Item = &str> {
     call.get("content")
@@ -980,8 +990,10 @@ fn permission_request(id: &Value, params: &Value, state: &mut ParseState) -> Vec
             }
         });
     let standing = command_of(call).filter(|_| state.acp.built_in);
+    let tool = own_tool_of(call).filter(|_| state.acp.built_in);
     let request = json!({
         "standing": standing,
+        "tool": tool,
         "rpc": id,
         "options": options
             .iter()

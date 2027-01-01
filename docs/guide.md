@@ -200,8 +200,11 @@ That signs in the agent Ginka comes with. It reads, searches and edits files in
 the worktree and runs commands, and continues its conversations like any other.
 It asks before a command, and before an edit too when the chat is read-only;
 *Auto* asks about nothing. It reads the project's `AGENTS.md` or `CLAUDE.md`.
-It takes no images yet and does not use your MCP servers or Ginka's own tools,
-so it cannot use the workspace browser. The key is in the macOS keychain, or on
+It has Ginka's own tools, the workspace browser among them, and the MCP servers
+in `settings.json` → `tools.servers`. A tool whose server says that it only
+reads is used without asking; any other is asked about like a command, and one
+of Ginka's can be allowed for good. The browser asks in its own toolbar
+instead. It takes no images yet. The key is in the macOS keychain, or on
 Linux in `~/.ginka/agent/openai-key`, which only you can read. That keeps it
 from other users, not from a program you run yourself, and a command you let an
 agent run is one.

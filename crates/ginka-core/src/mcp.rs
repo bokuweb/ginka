@@ -33,6 +33,42 @@ pub struct Tool {
     pub schema: Value,
 }
 
+/// The tools that only read. An agent is told, and may use them without
+/// asking the user, so nothing that changes, starts or spends anything is
+/// here.
+const READ_ONLY: &[&str] = &[
+    "ginka_projects",
+    "ginka_workspaces",
+    "ginka_workspace_folders",
+    "ginka_agents",
+    "ginka_provider_settings",
+    "ginka_accounts",
+    "ginka_cli_directories",
+    "ginka_cli_sessions",
+    "ginka_session_resume_command",
+    "ginka_sessions",
+    "ginka_session_queue",
+    "ginka_transcript",
+    "ginka_changes",
+    "ginka_quick_commands",
+    "ginka_tickets",
+    "ginka_notes",
+    "ginka_attachment_image",
+    "ginka_history",
+    "ginka_image_diff",
+    "ginka_mcp_servers",
+    "ginka_pr_checks",
+    "ginka_cron_jobs",
+    "ginka_cron_runs",
+    "ginka_files",
+    "ginka_search",
+    "ginka_project_search",
+    "ginka_read_file",
+    "ginka_branches",
+    "ginka_skills",
+    "ginka_checkpoints",
+];
+
 /// Every tool the daemon offers.
 ///
 /// Named `ginka_*` because an agent sees them beside every other server's
@@ -1788,11 +1824,17 @@ pub fn tool_list() -> Value {
     json!({
         "tools": tools()
             .into_iter()
-            .map(|tool| json!({
-                "name": tool.name,
-                "description": tool.description,
-                "inputSchema": tool.schema,
-            }))
+            .map(|tool| {
+                let mut listed = json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.schema,
+                });
+                if READ_ONLY.contains(&tool.name) {
+                    listed["annotations"] = json!({"readOnlyHint": true});
+                }
+                listed
+            })
             .collect::<Vec<_>>(),
     })
 }
@@ -2416,6 +2458,30 @@ mod tests {
             assert!(tool["name"].as_str().unwrap().starts_with("ginka_"));
             assert!(!tool["description"].as_str().unwrap().is_empty());
             assert_eq!(tool["inputSchema"]["type"], "object");
+        }
+    }
+
+    #[test]
+    fn only_tools_that_read_say_so() {
+        let listed = tool_list();
+        let tools = listed["tools"].as_array().unwrap();
+        let reads = |tool: &Value| tool["annotations"]["readOnlyHint"] == true;
+        assert_eq!(
+            tools.iter().filter(|tool| reads(tool)).count(),
+            READ_ONLY.len(),
+            "each is a tool there is"
+        );
+        for name in [
+            "ginka_browser",
+            "ginka_commit",
+            "ginka_push",
+            "ginka_quick_run",
+            "ginka_session_respond",
+            "ginka_session_start",
+            "ginka_write_file",
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            assert!(!reads(tool), "{name}");
         }
     }
 

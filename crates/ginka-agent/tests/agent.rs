@@ -864,3 +864,178 @@ async fn a_plan_is_shown_as_it_changes() {
         .collect();
     assert_eq!(shown, ["in_progress", "completed"]);
 }
+
+/// A stand-in MCP server: one tool that says it only reads, one that does
+/// not, one that never answers, and one that ends the server. It writes down
+/// what it hears.
+const MCP_SERVER: &str = r#"
+while read -r line; do
+  printf '%s\n' "$line" >> "$HEARD"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  answer() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"p","method":"ping"}\n'
+      answer '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"instructions":"Mind the gap."}' ;;
+    *'"cursor":"more"'*)
+      answer '{"tools":[{"name":"hang","inputSchema":{"type":"object"}},{"name":"quit","inputSchema":{"type":"object"}},{"name":"broken","inputSchema":{"type":"object","required":"x"}}]}' ;;
+    *'"method":"tools/list"'*)
+      answer '{"nextCursor":"more","tools":[{"name":"look","description":"Look.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},{"name":"do","inputSchema":{"type":"object","properties":{"what":{"type":"string"}},"required":["what"]}}]}' ;;
+    *'"name":"look"'*) answer '{"content":[{"type":"text","text":"a gap"}]}' ;;
+    *'"name":"do"'*) answer '{"content":[{"type":"text","text":"did it"}],"isError":false}' ;;
+    *'"name":"quit"'*) exit 0 ;;
+  esac
+done
+"#;
+
+impl Place {
+    fn heard(&self) -> String {
+        std::fs::read_to_string(self.home.join("heard")).unwrap_or_default()
+    }
+
+    fn mcp_server(&self, name: &str) -> Value {
+        json!({"name": name, "command": "sh", "args": ["-c", MCP_SERVER],
+            "env": [{"name": "HEARD", "value": self.home.join("heard")}]})
+    }
+}
+
+impl Client {
+    async fn open_with(&mut self, worktree: &Path, servers: Value) -> String {
+        let opened = self
+            .call(
+                "session/new",
+                json!({"cwd": worktree, "mcpServers": servers}),
+            )
+            .await;
+        opened["result"]["sessionId"].as_str().unwrap().to_string()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clients_mcp_servers_are_used_and_asked_about() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![call("c1", "mcp__gap__look", json!({}))]),
+            Reply::Items(vec![call("c2", "mcp__gap__do", json!({"what": "jump"}))]),
+            Reply::Items(vec![said("Done.")]),
+            Reply::Items(vec![call("c3", "mcp__gap__do", json!({"what": "jump"}))]),
+            Reply::Items(vec![said("Not done.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Ask);
+    let servers = json!([
+        place.mcp_server("gap"),
+        {"name": "missing", "command": "/nowhere/at-all", "args": [], "env": []},
+        {"type": "http", "name": "far", "url": "https://example.com", "headers": []},
+    ]);
+    let session = client.open_with(&place.worktree, servers).await;
+    assert_eq!(place.heard(), "", "nothing starts before a prompt");
+
+    let ended = client.prompt(&session, "Look, then jump").await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert_eq!(client.ended("c1"), ("completed", "a gap"));
+    assert_eq!(client.ended("c2"), ("completed", "did it"));
+    assert_eq!(client.asked.len(), 1, "{:#?}", client.asked);
+    let asked = &client.asked[0]["toolCall"];
+    assert_eq!(asked["title"], "gap: do");
+    assert_eq!(
+        asked["_meta"]["ginka"],
+        json!({"server": "gap", "tool": "do"})
+    );
+    assert!(
+        asked["content"].to_string().contains("jump"),
+        "what it is called with is shown: {asked}"
+    );
+    let missing = client
+        .updates
+        .iter()
+        .find(|update| update["title"] == "Start the MCP server missing")
+        .expect("a server that does not start is said");
+    let missing = missing["toolCallId"].as_str().unwrap();
+    assert_eq!(client.ended(missing).0, "failed");
+
+    let request = &server.seen()[0];
+    let names: Vec<&str> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| name.starts_with("mcp__"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "mcp__gap__do",
+            "mcp__gap__hang",
+            "mcp__gap__look",
+            "mcp__gap__quit"
+        ],
+        "every page, and a tool that cannot be used is left out alone"
+    );
+    assert!(
+        request["instructions"]
+            .to_string()
+            .contains("Mind the gap.")
+    );
+    assert_eq!(result_of(&server.seen()[2], "c2"), "did it");
+
+    // Refused, it is not called; and the server is the one that was started.
+    client.allow = false;
+    client.prompt(&session, "Again").await;
+    assert_eq!(client.ended("c3"), ("failed", "Not allowed."));
+    let heard = place.heard();
+    assert_eq!(heard.matches(r#""name":"do""#).count(), 1);
+    assert_eq!(heard.matches(r#""method":"initialize""#).count(), 1);
+    assert!(heard.contains(r#""id":"p""#), "a ping is answered");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_server_that_hangs_or_ends_does_not_take_the_turn_with_it() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![call("c1", "mcp__gap__quit", json!({}))]),
+            Reply::Items(vec![said("It went away.")]),
+            Reply::Items(vec![call("c2", "mcp__gap__hang", json!({}))]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Auto);
+    let session = client
+        .open_with(&place.worktree, json!([place.mcp_server("gap")]))
+        .await;
+    let ended = client.prompt(&session, "Quit").await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert_eq!(
+        client.ended("c1"),
+        ("failed", "the MCP server gap has stopped")
+    );
+    assert!(client.asked.is_empty());
+
+    // It is started again for the next prompt.
+    let id = client
+        .ask(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "Hang"}]}),
+        )
+        .await;
+    while !place.heard().contains(r#""name":"hang""#) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client
+        .write(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let ended = client.answer(id).await;
+    assert_eq!(ended["result"]["stopReason"], "cancelled", "{ended}");
+    for _ in 0..100 {
+        if place.heard().contains("notifications/cancelled") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the server was not told: {}", place.heard());
+}

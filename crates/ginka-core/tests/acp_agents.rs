@@ -418,6 +418,9 @@ fn the_built_in_agent_is_driven_as_one_of_ours() {
         r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gpt-5.5","options":[{"value":"gpt-5.5","name":"gpt-5.5"}]}]}}"#,
         r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c1","title":"cargo test","kind":"execute","rawInput":{"command":"cargo test"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}"#,
         r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c2","title":"Write a.txt","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c3","title":"ginka_push","kind":"other","_meta":{"ginka":{"server":"ginka","tool":"ginka_push"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c4","title":"ginka_session_respond","kind":"other","_meta":{"ginka":{"server":"ginka","tool":"ginka_session_respond"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c5","title":"other: ginka_push","kind":"other","_meta":{"ginka":{"server":"other","tool":"ginka_push"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#,
         r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":300,"outputTokens":30,"cachedReadTokens":120,"thoughtTokens":12}}}"#,
     ] {
         events.extend(driver.parse_line(line, &mut state));
@@ -441,7 +444,17 @@ fn the_built_in_agent_is_driven_as_one_of_ours() {
             .unwrap()
             .contains(r#""optionId":"allow""#)
     );
-    assert_eq!(driver.standing_request(asked[1]), None, "only a command");
+    assert_eq!(driver.standing_request(asked[1]), None, "not a file");
+    assert_eq!(
+        driver.standing_request(asked[2]).unwrap().text,
+        "ginka_push"
+    );
+    assert_eq!(
+        driver.standing_request(asked[3]),
+        None,
+        "it answers for others"
+    );
+    assert_eq!(driver.standing_request(asked[4]), None, "another server's");
     assert!(events.iter().any(|event| matches!(
         event,
         AgentEvent::Usage { usage } if usage.input_tokens == 300 && usage.reasoning_tokens == 12

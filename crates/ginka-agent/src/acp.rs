@@ -3,10 +3,11 @@
 //!
 //! Only what Ginka's driver and the protocol's own rules need: conversations
 //! that can be opened, loaded, set up, prompted, cancelled and deleted, with
-//! the model and the reasoning level as configuration options. MCP servers
-//! offered by the client are not used.
+//! the model and the reasoning level as configuration options, and the MCP
+//! servers the client hands over.
 
 use crate::key::KeyStore;
+use crate::mcp::{Described, Server, Servers};
 use crate::openai::{Api, ApiError, EFFORTS, FALLBACK_MODEL, OpenAi, reasons};
 use crate::session::{Session, Settings};
 use crate::tools::{Access, Client, Running, Shown, Tools};
@@ -95,6 +96,9 @@ struct Open {
     cwd: PathBuf,
     settings: Settings,
     models: Vec<String>,
+    /// The MCP servers to start, and those that were.
+    described: Vec<Described>,
+    servers: Option<Arc<Servers>>,
 }
 
 /// The agent's side of one connection.
@@ -272,6 +276,8 @@ impl Agent {
             cwd,
             settings,
             models,
+            described: Described::all(&params["mcpServers"]),
+            servers: None,
         };
         let options = open.options();
         lock(&self.open).insert(id.clone(), open);
@@ -308,6 +314,8 @@ impl Agent {
             cwd,
             settings,
             models,
+            described: Described::all(&params["mcpServers"]),
+            servers: None,
         };
         let options = open.options();
         lock(&self.open).insert(id.to_string(), open);
@@ -361,6 +369,69 @@ impl Agent {
         Ok((id.to_string(), cancel))
     }
 
+    /// The conversation's MCP servers, started if they are not running. One
+    /// that does not start is shown as a step that failed, and the turn goes
+    /// on without it. `None` when the turn was cancelled meanwhile.
+    async fn servers(
+        &self,
+        id: &str,
+        cwd: &Path,
+        turn: &Turn,
+        cancel: &CancellationToken,
+    ) -> Option<Arc<Servers>> {
+        let described = {
+            let mut conversations = lock(&self.open);
+            let open = conversations.get_mut(id)?;
+            match &open.servers {
+                Some(servers) if servers.are_alive() => return Some(servers.clone()),
+                _ => open.servers = None,
+            }
+            open.described.clone()
+        };
+        let mut starting = tokio::task::JoinSet::new();
+        for (place, described) in described.iter().cloned().enumerate() {
+            let (cwd, running) = (cwd.to_path_buf(), self.running.clone());
+            starting.spawn(async move { (place, Server::start(&described, &cwd, &running).await) });
+        }
+        let mut started = Vec::new();
+        loop {
+            // Dropping the set drops the servers, which stops them.
+            let next = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return None,
+                next = starting.join_next() => next,
+            };
+            match next {
+                None => break,
+                Some(Err(_)) => {}
+                Some(Ok((place, Ok(server)))) => started.push((place, Arc::new(server))),
+                Some(Ok((place, Err(reason)))) => {
+                    let name = &described[place].name;
+                    let shown = Shown {
+                        id: format!("mcp-{}", self.next_id.fetch_add(1, Ordering::Relaxed)),
+                        title: format!("Start the MCP server {name}"),
+                        kind: "other",
+                        command: None,
+                        change: None,
+                        tool: None,
+                    };
+                    turn.started(&shown);
+                    turn.finished(&shown, &reason, true);
+                }
+            }
+        }
+        // In the client's order, so that the same names go to the same tools.
+        started.sort_by_key(|(place, _)| *place);
+        let started = started.into_iter().map(|(_, server)| server).collect();
+        let servers = Arc::new(Servers::new(started, |tool| {
+            crate::tools::offered(tool).is_ok()
+        }));
+        if let Some(open) = lock(&self.open).get_mut(id) {
+            open.servers = Some(servers.clone());
+        }
+        Some(servers)
+    }
+
     async fn prompt(
         self: &Arc<Self>,
         id: &str,
@@ -397,10 +468,14 @@ impl Agent {
             ),
             used: Mutex::new(settings),
         });
+        let Some(servers) = self.servers(id, &cwd, &turn, &cancel).await else {
+            return Ok(json!({"stopReason": "cancelled"}));
+        };
         let tools = Tools::new(
             &cwd,
             self.setup.access,
             turn.clone(),
+            servers.clone(),
             cancel.clone(),
             self.running.clone(),
         )
@@ -419,7 +494,7 @@ impl Agent {
                 skills: None,
                 events: &*turn,
                 budget: budget()?,
-                system: system(&cwd),
+                system: system(&cwd) + &servers.instructions(),
             };
             Engine::try_new_observed(options, &*turn)?
                 .with_loop_reminders()
@@ -650,6 +725,9 @@ fn call_update(call: &Shown) -> Value {
     });
     if let Some(command) = &call.command {
         update["rawInput"] = json!({"command": command});
+    }
+    if let Some((server, tool)) = &call.tool {
+        update["_meta"] = json!({"ginka": {"server": server, "tool": tool}});
     }
     if let Some(change) = &call.change {
         update["content"] = content(change);

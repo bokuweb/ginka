@@ -13,6 +13,7 @@
 
 pub mod acp;
 pub mod key;
+pub mod mcp;
 pub mod openai;
 pub mod session;
 pub mod tools;
