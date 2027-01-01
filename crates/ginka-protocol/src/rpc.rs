@@ -158,6 +158,15 @@ pub enum Request {
         #[serde(default)]
         same_as: Option<String>,
     },
+    /// Add a model an agent takes but does not list, or forget one added.
+    SetAddedModel {
+        /// The agent, by driver id.
+        agent: String,
+        /// The model, as the agent's own `--model` would take it.
+        model: String,
+        /// Whether to add it rather than forget it.
+        added: bool,
+    },
     /// Pin or unpin a workspace.
     PinWorkspace {
         /// The workspace to pin or unpin.

@@ -6206,6 +6206,7 @@ impl Shell {
             .into_any_element();
         let quick_section = self.quick_settings(cx);
         let logins_section = self.logins_settings(cx);
+        let added_models_section = self.added_models_settings(cx);
         let prices_section = self.prices_settings(cx);
         let approvals_section = self.approvals_settings(cx);
         let cron_section = self.cron_settings(cx);
@@ -6697,6 +6698,7 @@ impl Shell {
                             .child(provider_section)
                             .child(logins_section)
                             .child(approvals_section)
+                            .children(added_models_section)
                             .child(prices_section)
                             .child(daemon_section)
                             .child(mcp_section)
@@ -12243,6 +12245,7 @@ impl Shell {
             .or_else(|| providers.first().map(|provider| provider.id.clone()))?;
         let active = providers.iter().find(|provider| provider.id == active_id)?;
         let models = ginka_ui::models::matching_models(active, &self.model_filter);
+        let to_add = ginka_ui::models::new_model_candidate(active, &self.model_filter);
         let active_display_name = active.display_name.clone();
 
         let active_signed_out = ginka_ui::models::signed_out(active);
@@ -12355,14 +12358,18 @@ impl Shell {
             let provider = active_id.clone();
             let picked = model.id.clone();
             let chosen = self.model_to_start().as_deref() == Some(model.id.as_str());
-            let note = (!model.reasoning_efforts.is_empty()).then(|| {
-                model
-                    .reasoning_efforts
-                    .iter()
-                    .map(|option| option.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            });
+            let note = if model.added {
+                Some(rust_i18n::t!("composer.model.added").to_string())
+            } else {
+                (!model.reasoning_efforts.is_empty()).then(|| {
+                    model
+                        .reasoning_efforts
+                        .iter()
+                        .map(|option| option.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+            };
             self.model_row(
                 SharedString::from(format!("model-option:{}:{}", provider, model.id)),
                 model.label,
@@ -12378,6 +12385,19 @@ impl Shell {
                 cx,
             )
         }));
+        if let Some(model) = to_add {
+            let provider = active_id.clone();
+            rows.push(self.model_row(
+                "model-option:add",
+                rust_i18n::t!("composer.model.add", model = model).to_string(),
+                Some(rust_i18n::t!("composer.model.add.note").to_string()),
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.add_model(provider.clone(), model.clone(), cx);
+                }),
+                cx,
+            ));
+        }
         if rows.len() == 1 && !self.model_filter.trim().is_empty() {
             rows.push(
                 div()
@@ -12746,6 +12766,53 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Add a model the agent does not list, and choose it.
+    fn add_model(&mut self, agent: String, model: String, cx: &mut Context<Self>) {
+        self.picker = None;
+        cx.notify();
+        self.set_added_model(agent, model, true, cx);
+    }
+
+    /// Add or forget a model of the reader's own; one added is chosen.
+    fn set_added_model(
+        &mut self,
+        agent: String,
+        model: String,
+        added: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let (id, name) = (agent.clone(), model.clone());
+            let (set, agents) = cx
+                .background_spawn(async move {
+                    let set = link.set_added_model(id, name, added).await;
+                    (set, link.agents().await)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = set {
+                    this.show_notice(error, cx);
+                    return;
+                }
+                this.agents = agents;
+                if added {
+                    if this.starting_new_session() {
+                        this.chosen_agent = Some(agent.clone());
+                        this.chosen_account = None;
+                    }
+                    // Not if the reader went on to another agent meanwhile.
+                    if this.agent_to_start().as_ref() == Some(&agent) {
+                        this.choose_model(Some(model), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Apply a model choice and preserve the most recent valid effort/tier.
@@ -13328,6 +13395,72 @@ impl Shell {
             )
             .children(rows)
             .into_any_element()
+    }
+
+    /// Settings → Added models: each with the way to forget it. Nothing
+    /// while there are none; they are added where models are chosen.
+    fn added_models_settings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tokens = Tokens::global(cx).clone();
+        let rows = ginka_ui::models::added_models(&self.agents)
+            .into_iter()
+            .map(|(agent, model)| {
+                let (agent_id, id) = (agent.id.clone(), model.id.clone());
+                h_flex()
+                    .w_full()
+                    .py_1p5()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(tokens.colors().border_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(tokens.colors().text_primary)
+                            .truncate()
+                            .child(model.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_secondary)
+                            .child(agent.display_name.clone()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("model-forget-{agent_id}-{id}")))
+                            .ghost()
+                            .compact()
+                            .label(rust_i18n::t!("notes.remove").to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_added_model(agent_id.clone(), id.clone(), false, cx);
+                            })),
+                    )
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .w_full()
+                .pt_5()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(tokens.colors().text_muted)
+                        .child(rust_i18n::t!("settings.added_models").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.colors().text_muted)
+                        .child(rust_i18n::t!("settings.added_models.note").to_string()),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     /// Settings → Model prices: what the user set, and a form for another.

@@ -118,6 +118,10 @@ impl AgentDriver for CodexDriver {
         "codex"
     }
 
+    fn takes_unlisted_models(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> &'static str {
         "Codex"
     }

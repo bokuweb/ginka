@@ -1041,6 +1041,10 @@ pub struct AgentStatus {
     /// A live CLI catalogue wins; drivers supply a static fallback so the
     /// picker remains useful offline (`docs/roadmap.md` §3.3 N3).
     pub models: Vec<crate::provider::ProviderModel>,
+    /// Whether it also runs models it does not list, so that the user can add
+    /// one ([`crate::rpc::Request::SetAddedModel`]).
+    #[serde(default)]
+    pub takes_unlisted_models: bool,
 }
 
 impl AgentStatus {

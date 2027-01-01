@@ -184,6 +184,7 @@ pub fn probe_driver_with_env(driver: &dyn AgentDriver, env: &[(String, String)])
         detail: detail
             .or_else(|| (!installed).then(|| format!("{} is not on PATH", driver.program()))),
         models,
+        takes_unlisted_models: driver.takes_unlisted_models(),
     }
 }
 

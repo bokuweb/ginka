@@ -1859,6 +1859,22 @@ impl DaemonLink {
             .map(|_| ())
     }
 
+    /// Add a model an agent does not list, or forget one added.
+    pub async fn set_added_model(
+        &self,
+        agent: String,
+        model: String,
+        added: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetAddedModel {
+            agent,
+            model,
+            added,
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// Say what a model costs; no price forgets what was said.
     pub async fn set_model_price(
         &self,

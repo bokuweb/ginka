@@ -199,6 +199,7 @@ fn an_agent_catalogue_keeps_the_options_each_model_accepts() {
         .with_service_tiers([ProviderOption::new("priority", "Fast")]);
     let response = Response::Agents {
         agents: vec![AgentStatus {
+            takes_unlisted_models: false,
             id: "codex".into(),
             display_name: "Codex".into(),
             program: "codex".into(),

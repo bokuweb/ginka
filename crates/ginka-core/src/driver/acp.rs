@@ -50,13 +50,18 @@ pub struct AcpDriver {
     args: Vec<String>,
     /// What the reader runs to sign in, said when the agent is signed out.
     login: &'static str,
+    /// Whether it sets a model it does not list rather than refusing it.
+    takes_unlisted_models: bool,
     env: Vec<(String, String)>,
 }
 
 impl AcpDriver {
     /// Gemini CLI, which serves ACP behind a flag.
     pub fn gemini() -> Self {
-        Self::new("gemini", "Gemini", &["--experimental-acp"], "gemini")
+        Self {
+            takes_unlisted_models: true,
+            ..Self::new("gemini", "Gemini", &["--experimental-acp"], "gemini")
+        }
     }
 
     /// OpenCode, which serves ACP as a subcommand.
@@ -121,6 +126,7 @@ impl AcpDriver {
             program: id.to_string(),
             args: args.iter().map(|arg| arg.to_string()).collect(),
             login,
+            takes_unlisted_models: false,
             env: Vec::new(),
         }
     }
@@ -157,6 +163,8 @@ pub struct AcpState {
     auto_approve: bool,
     /// The model to run on, until the agent has been told.
     model: Option<String>,
+    /// The user added that model, so it need not be listed.
+    model_added: bool,
     /// The reasoning level to run at, until the agent has been told.
     effort: Option<String>,
     /// What the open conversation offers.
@@ -357,7 +365,8 @@ impl AcpState {
         if let Some(model) = self.model.take()
             && self.offer.model.as_ref() != Some(&model)
         {
-            if !self.offer.models.iter().any(|offered| offered.id == model) {
+            let listed = self.offer.models.iter().any(|offered| offered.id == model);
+            if !listed && !self.model_added {
                 return Err(format!("{} does not offer the model {model}", self.name));
             }
             let (id, line) = match self.offer.model_option.clone() {
@@ -424,6 +433,10 @@ impl AgentDriver for AcpDriver {
     /// None until a conversation has been opened: the list is the account's.
     fn models(&self) -> Vec<ProviderModel> {
         Vec::new()
+    }
+
+    fn takes_unlisted_models(&self) -> bool {
+        self.takes_unlisted_models
     }
 
     fn learns_models(&self) -> bool {
@@ -517,6 +530,7 @@ impl AgentDriver for AcpDriver {
         acp.name = self.display_name;
         acp.login = self.login;
         acp.model = spec.model.clone();
+        acp.model_added = spec.model_added;
         acp.effort = spec.reasoning_effort.clone();
         acp.prompt = spec.agent_prompt();
         acp.cwd = spec.workspace_path.display().to_string();

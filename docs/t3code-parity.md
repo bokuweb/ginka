@@ -45,7 +45,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Claude Code, Codex, OpenCode, Grok Build, GitHub Copilot | **Done.** Gemini CLI, Kimi Code and Qwen Code too. Each runs on the model and reasoning level chosen in Ginka. |
 | Cursor, Antigravity, Kiro, Pi, Muse Code, fx | **Missing.** Those that speak ACP need a tested entry in `driver::acp`. |
 | Any agent from the ACP registry | **Missing.** |
-| Custom models; provider enable/disable; command override | **Partial**: enable/disable and override; no added models. |
+| Custom models; provider enable/disable; command override | **Done.** Models are added, for Claude, Codex and Gemini, from the picker's search or with `settings model`, *new*. |
 | Newer-CLI checks | **Done.** |
 
 ## Conversations
@@ -133,9 +133,9 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 ## Next, in order
 
-What is left that is cheap and changes daily use most:
+What is left that is cheap:
 
-1. Models added by hand, for one a provider takes but does not list.
+1. Filters for the usage report by model.
 
 Each of the large ones — remote clients, workflows, devices, several
 repositories per project — is a milestone and needs its own design.

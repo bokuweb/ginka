@@ -3997,6 +3997,44 @@ fn an_acp_agent_runs_on_the_model_chosen_and_its_models_are_learned() {
         Some("Gemini does not offer the model gone")
     );
 
+    // Added by hand, it is offered beside the agent's own and tried.
+    let set = |id: &str, added| Request::SetAddedModel {
+        agent: "gemini".into(),
+        model: id.into(),
+        added,
+    };
+    fixture.ask(set(" gone ", true));
+    let mut with_added = known.clone();
+    with_added.push(model("gone", false, 0));
+    assert_eq!(listed(&mut fixture), with_added);
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "once more, which model?".into(),
+    });
+    fixture.wait_for_said(&session, "[on:gone:");
+    fixture.settle(&session);
+    for refused in ["fast", "two words", "-p", ""] {
+        assert!(fixture.service.handle(set(refused, true)).is_err());
+    }
+    let refused = fixture
+        .service
+        .handle(Request::SetAddedModel {
+            agent: "opencode".into(),
+            model: "gone".into(),
+            added: true,
+        })
+        .unwrap_err();
+    assert!(
+        refused.message.contains("only the models it lists"),
+        "{}",
+        refused.message
+    );
+    fixture.restart();
+    assert_eq!(listed(&mut fixture), with_added, "it outlives the daemon");
+    fixture.ask(set("gone", false));
+    assert_eq!(listed(&mut fixture), known);
+    assert!(fixture.service.handle(set("gone", false)).is_err());
+
     // Back to the agent's own choice, which the old conversation is past.
     let Response::SessionOptionsApplied { outcome, .. } = fixture.ask(choose(None, None)) else {
         panic!("the options were not applied");

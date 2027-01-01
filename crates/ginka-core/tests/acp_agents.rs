@@ -378,4 +378,15 @@ fn the_prompt_waits_until_the_model_is_set() {
             Some("Gemini does not offer the model gemini-9".into())
         )
     );
+
+    // Unless the user added it, which makes it the agent's to judge.
+    let added = asking("gemini-9").with_model_added(true);
+    let turn = play_with(&AcpDriver::gemini(), "models", &added, "");
+    let chosen = turn
+        .sent
+        .iter()
+        .find(|line| line["method"] == "session/set_model")
+        .unwrap();
+    assert_eq!(chosen["params"]["modelId"], "gemini-9");
+    assert!(prompted(&turn));
 }

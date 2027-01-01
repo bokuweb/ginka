@@ -1331,6 +1331,50 @@ impl Service {
                 self.take_settings(settings);
                 Ok(Response::Ack)
             }
+            Request::SetAddedModel {
+                agent,
+                model,
+                added,
+            } => {
+                let model = model.trim().to_string();
+                let mut settings = self.settings.clone();
+                let of_agent = settings.added_models.entry(agent.clone()).or_default();
+                if !added {
+                    if !of_agent.remove(&model) {
+                        return Err(RpcError::not_found(format!(
+                            "no model {model} was added for {agent}"
+                        )));
+                    }
+                } else {
+                    let driver = self.driver(&agent)?;
+                    if !driver.takes_unlisted_models() {
+                        return Err(RpcError::failed(format!(
+                            "{} runs only the models it lists; add {model} in its own \
+                             configuration",
+                            driver.display_name()
+                        )));
+                    }
+                    if !ginka_protocol::provider::is_model_id(&model) {
+                        return Err(RpcError::failed(
+                            "a model id has no blanks and does not begin with a dash",
+                        ));
+                    }
+                    let listed = self.agents().into_iter().any(|status| {
+                        status.id == agent
+                            && status.models.iter().any(|m| m.id == model && !m.added)
+                    });
+                    if listed {
+                        return Err(RpcError::failed(format!("{agent} lists {model} already")));
+                    }
+                    of_agent.insert(model);
+                }
+                settings.added_models.retain(|_, models| !models.is_empty());
+                crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+                // Not `take_settings`: nothing an agent was probed for changed.
+                self.settings = settings;
+                self.events.emit(DaemonEvent::AgentsChanged);
+                Ok(Response::Ack)
+            }
             Request::PinWorkspace { workspace, pinned } => {
                 if !project::set_pinned(&self.conn(), &workspace, pinned).map_err(failed)? {
                     return Err(RpcError::not_found(format!(
@@ -2637,7 +2681,26 @@ impl Service {
             unknown.retain(|driver| asked.insert(driver.id().to_string()));
             self.ask_for_models(unknown);
         }
+        for status in &mut agents {
+            if let Some(added) = self.settings.added_models.get(&status.id) {
+                // An agent that tells its models' levels as it goes will tell
+                // these too; of the others, what the default takes is likely.
+                let learns = self
+                    .drivers
+                    .get(&status.id)
+                    .is_some_and(|driver| driver.learns_models());
+                crate::agent_models::add(&mut status.models, added, !learns);
+            }
+        }
         agents
+    }
+
+    /// Whether the user added `model` to what `agent` offers.
+    fn is_added_model(&self, agent: &str, model: Option<&str>) -> bool {
+        let added = self.settings.added_models.get(agent);
+        added
+            .zip(model)
+            .is_some_and(|(added, model)| added.contains(model))
     }
 
     /// Ask each of these agents for its models, one after another, away from
@@ -3086,6 +3149,7 @@ impl Service {
         // the reference, so the window can still draw the attachment.
         let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&prompt))
             .with_preamble(preamble)
+            .with_model_added(self.is_added_model(agent, model.as_deref()))
             .with_model(model)
             .with_reasoning_effort(reasoning_effort)
             .with_service_tier(service_tier)
@@ -4135,6 +4199,7 @@ impl Service {
         let place = self.session_dir(id, &worktree.path)?;
         let mut spec = SessionSpec::new(place, self.expand_attachments(&text))
             .with_model(stored.model.clone())
+            .with_model_added(self.is_added_model(&stored.agent, stored.model.as_deref()))
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
             // The mode the conversation was started in, or a narrower one
@@ -4343,6 +4408,7 @@ impl Service {
         let driver = self.driver(&stored.agent)?;
         let mut spec = SessionSpec::new(self.session_dir(id, &worktree.path)?, "")
             .with_model(stored.model.clone())
+            .with_model_added(self.is_added_model(&stored.agent, stored.model.as_deref()))
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
             .with_access_mode(stored.access_mode)

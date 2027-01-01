@@ -170,6 +170,9 @@ pub struct SessionSpec {
     pub preamble: Option<String>,
     /// Model id to run; `None` lets the CLI pick its default.
     pub model: Option<String>,
+    /// The user added that model themselves: it runs although the agent does
+    /// not list it, and whether it exists is the agent's to say.
+    pub model_added: bool,
     /// Provider reasoning level passed on every turn.
     pub reasoning_effort: Option<String>,
     /// Provider service tier passed on every turn.
@@ -196,6 +199,7 @@ impl SessionSpec {
             prompt: prompt.into(),
             preamble: None,
             model: None,
+            model_added: false,
             reasoning_effort: None,
             service_tier: None,
             access_mode: AccessMode::default(),
@@ -203,6 +207,13 @@ impl SessionSpec {
             mcp_servers: Vec::new(),
             fork_thread: false,
         }
+    }
+
+    /// Say whether the model is one the user added
+    /// ([`SessionSpec::model_added`]).
+    pub fn with_model_added(mut self, added: bool) -> Self {
+        self.model_added = added;
+        self
     }
 
     /// Resume as a branch of the vendor's thread ([`SessionSpec::fork_thread`]).
@@ -334,6 +345,12 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// Read a complete catalogue from one line printed by the probe.
     fn parse_model_catalogue(&self, _line: &str) -> Option<Vec<ProviderModel>> {
         None
+    }
+
+    /// Whether the agent runs a model it does not list. Most of those on ACP
+    /// refuse one, and list whatever their own configuration adds.
+    fn takes_unlisted_models(&self) -> bool {
+        false
     }
 
     /// Whether the agent only says what models it has once a conversation is

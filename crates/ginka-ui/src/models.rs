@@ -53,6 +53,27 @@ pub fn matching_models(agent: &AgentStatus, query: &str) -> Vec<ProviderModel> {
     scored.into_iter().map(|(_, model)| model).collect()
 }
 
+/// The id to offer adding for a search: one `agent` does not list but may
+/// run.
+pub fn new_model_candidate(agent: &AgentStatus, query: &str) -> Option<String> {
+    let id = query.trim();
+    let known = agent
+        .models
+        .iter()
+        .any(|model| model.id == id || model.label.eq_ignore_ascii_case(id));
+    (agent.takes_unlisted_models && ginka_protocol::provider::is_model_id(id) && !known)
+        .then(|| id.to_string())
+}
+
+/// Every model the user added, with the agent it was added to.
+pub fn added_models(agents: &[AgentStatus]) -> Vec<(&AgentStatus, &ProviderModel)> {
+    agents
+        .iter()
+        .flat_map(|agent| agent.models.iter().map(move |model| (agent, model)))
+        .filter(|(_, model)| model.added)
+        .collect()
+}
+
 /// Human-readable effort for the selected model, if the id is still valid.
 pub fn effort_label<'a>(model: &'a ProviderModel, effort: Option<&str>) -> Option<&'a str> {
     let effort = effort?;
@@ -69,6 +90,7 @@ mod tests {
 
     fn agent(id: &str, installed: bool, authenticated: Option<bool>) -> AgentStatus {
         AgentStatus {
+            takes_unlisted_models: false,
             id: id.into(),
             display_name: id.into(),
             program: id.into(),
@@ -104,6 +126,26 @@ mod tests {
         );
         assert!(!signed_out(providers[0]));
         assert!(signed_out(providers[1]));
+    }
+
+    #[test]
+    fn a_search_for_a_model_that_is_not_listed_offers_to_add_it() {
+        let mut claude = agent("claude", true, Some(true));
+        assert_eq!(new_model_candidate(&claude, "opus-5"), None);
+        claude.takes_unlisted_models = true;
+        assert_eq!(
+            new_model_candidate(&claude, " opus-5[1m] ").as_deref(),
+            Some("opus-5[1m]")
+        );
+        for query in ["", "sonnet-4.6", "opus 4.1", "opus 5", "-p"] {
+            assert_eq!(new_model_candidate(&claude, query), None, "{query:?}");
+        }
+        assert!(added_models(std::slice::from_ref(&claude)).is_empty());
+        claude.models[1].added = true;
+        let agents = [claude];
+        let added = added_models(&agents);
+        assert_eq!(added.len(), 1);
+        assert_eq!((&*added[0].0.id, &*added[0].1.id), ("claude", "opus-4.1"));
     }
 
     #[test]

@@ -176,6 +176,7 @@ mod setup_tests {
 
     fn agent(id: &str, installed: bool, authenticated: Option<bool>) -> AgentStatus {
         AgentStatus {
+            takes_unlisted_models: false,
             id: id.into(),
             display_name: id.to_uppercase(),
             program: id.into(),

@@ -48,6 +48,31 @@ pub fn learn(conn: &Connection, agent: &str, seen: SeenModels) -> Result<bool> {
     Ok(true)
 }
 
+/// Put what the user `added` after what an agent lists. One it has come to
+/// list by itself is its own. With `like_default` they get the reasoning
+/// levels of the default model.
+pub fn add(
+    models: &mut Vec<ProviderModel>,
+    added: &std::collections::BTreeSet<String>,
+    like_default: bool,
+) {
+    let efforts = models
+        .iter()
+        .find(|model| model.is_default)
+        .or(models.first())
+        .filter(|_| like_default)
+        .map(|model| model.reasoning_efforts.clone())
+        .unwrap_or_default();
+    for id in added {
+        if models.iter().any(|model| model.id == *id) {
+            continue;
+        }
+        let mut model = ProviderModel::new(id, id).with_reasoning_efforts(efforts.clone());
+        model.added = true;
+        models.push(model);
+    }
+}
+
 /// Open a conversation in `cwd` to see what models `driver` offers. Blocks
 /// for as long as the agent takes; `None` when it opened none, as one that is
 /// signed out does not.

@@ -117,6 +117,10 @@ impl AgentDriver for ClaudeDriver {
         "claude"
     }
 
+    fn takes_unlisted_models(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> &'static str {
         "Claude Code"
     }

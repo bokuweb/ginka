@@ -561,6 +561,9 @@ as *Off*, 7, 14 and 30, plus whatever the CLI set, and the days after which an
 archived workspace's folder goes, offered the same way.
 The Always allowed section lists what the user allowed for good, with its
 project and agent, and *Ask again* to take each back.
+The Added models section lists the models the user added to an agent's own, each
+with Delete; it is there only while there are some. They are added in the model
+picker, whose search ends in *Add “…”* for a name the agent does not list.
 The Model prices section lists what the user said models cost, each with
 Delete, and takes a model with its input and output price.
 The Logins section lists every Claude and Codex login: label and provider, who

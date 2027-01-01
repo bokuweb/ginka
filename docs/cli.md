@@ -353,6 +353,7 @@ The daemon's settings: show them, or change one
 - `ginka approval list` — What agents may always do without asking, by project (`ginka approval list [PROJECT]`)
 - `ginka approval forget` — Take one back; the agent asks again next time (`ginka approval forget <ID>`)
 - `ginka settings price` — Say what a model costs, in US dollars per million tokens, for the turns its vendor does not price (`ginka settings price <MODEL> --input 3 --output 15 [--cache-read 0.3] [--cache-write 3.75]`). `--as <MODEL>` counts it as another model instead; `--clear` forgets what was said
+- `ginka settings model` — Add a model Claude, Codex or Gemini takes but does not list, to choose it like any other (`ginka settings model <AGENT> <MODEL>`). The other agents refuse what they do not list. `--remove` forgets it; `ginka agents --models` marks the ones added
 - `ginka settings set` — Change one top-level setting. The value is JSON — `false`, `7`, `["codex"]` — and anything that is not is taken as a string (`ginka settings set <KEY> <VALUE>`)
 
 ## `ginka terminal`

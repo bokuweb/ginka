@@ -835,6 +835,17 @@ enum SettingsCommand {
         #[arg(long, conflicts_with_all = ["input", "same_as"], required_unless_present_any = ["input", "same_as"])]
         clear: bool,
     },
+    /// Add a model Claude, Codex or Gemini takes but does not list, to choose
+    /// it like any other. `agents --models` marks the ones added.
+    Model {
+        /// The agent, as `ginka agents` names it.
+        agent: String,
+        /// The model, as the agent's own CLI takes it.
+        model: String,
+        /// Forget one that was added.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Change one top-level setting. The value is JSON — `false`, `7`,
     /// `["codex"]` — and anything that is not is taken as a string.
     Set {
@@ -2412,6 +2423,15 @@ fn request_for(command: Command) -> Result<Request> {
                 }),
             same_as,
         },
+        Command::Settings(SettingsCommand::Model {
+            agent,
+            model,
+            remove,
+        }) => Request::SetAddedModel {
+            agent,
+            model,
+            added: !remove,
+        },
         Command::Settings(SettingsCommand::Set { key, value }) => Request::UpdateDaemonSettings {
             key,
             value: if serde_json::from_str::<serde_json::Value>(&value).is_ok() {
@@ -2833,6 +2853,8 @@ fn agent_models(paths: &Paths) -> Result<()> {
                 .collect();
             let note = if model.is_default {
                 rust_i18n::t!("cli.agents.default_model").to_string()
+            } else if model.added {
+                rust_i18n::t!("cli.agents.added_model").to_string()
             } else {
                 String::new()
             };

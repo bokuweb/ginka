@@ -148,6 +148,15 @@ composer.model.search:
 composer.model.empty:
   en: No models match this search.
   ja: 一致するモデルはありません。
+composer.model.add:
+  en: "Add “%{model}”"
+  ja: "「%{model}」を追加"
+composer.model.add.note:
+  en: not listed
+  ja: 一覧にないモデル
+composer.model.added:
+  en: added
+  ja: 追加
 composer.model.signed_out:
   en: "%{agent} is not signed in. Sign in with the %{program} CLI in a terminal; these models run once it is."
   ja: "%{agent} はサインインしていません。ターミナルで %{program} CLI からサインインすると、これらのモデルが使えます。"
@@ -2424,6 +2433,9 @@ cli.agents.unknown_latest:
 cli.agents.no_models:
   en: "no models known yet; signing in and sending a first message lists them"
   ja: "モデルはまだ分かりません。サインインして最初のメッセージを送ると一覧に出ます"
+cli.agents.added_model:
+  en: added
+  ja: 追加
 cli.agents.default_model:
   en: default
   ja: 既定
@@ -2799,6 +2811,12 @@ settings.approvals.note:
 settings.approvals.forget:
   en: Ask again
   ja: 次から確認
+settings.added_models:
+  en: Added models
+  ja: 追加したモデル
+settings.added_models.note:
+  en: Models you added because the agent does not list them. Type a name in the composer's model search to add another.
+  ja: エージェントの一覧になく、自分で追加したモデルです。入力欄のモデル検索に名前を入れると追加できます。
 settings.prices:
   en: Model prices
   ja: モデルの料金

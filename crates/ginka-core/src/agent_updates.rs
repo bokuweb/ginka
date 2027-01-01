@@ -150,6 +150,7 @@ mod tests {
         assert_eq!(latest_from_registry("not json"), None);
 
         let agent = |id: &str, version: Option<&str>, installed: bool| AgentStatus {
+            takes_unlisted_models: false,
             id: id.into(),
             display_name: id.into(),
             program: id.into(),

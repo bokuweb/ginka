@@ -336,6 +336,9 @@ pub struct DaemonSettings {
     pub model_prices: BTreeMap<String, ginka_protocol::model::ModelPrice>,
     /// Models counted and priced as another, by model id.
     pub model_aliases: BTreeMap<String, String>,
+    /// Models the user added, by driver id: ones an agent takes but does not
+    /// list. Offered beside what it does.
+    pub added_models: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Read Claude Code's and Codex's own session logs for what agents run
     /// outside Ginka spent, so Reports covers the whole plan. Read only.
     pub scan_vendor_logs: bool,
@@ -468,6 +471,7 @@ impl Default for DaemonSettings {
             fetch_rates: true,
             model_prices: BTreeMap::new(),
             model_aliases: BTreeMap::new(),
+            added_models: BTreeMap::new(),
             scan_vendor_logs: true,
             disabled_providers: Vec::new(),
             agents: BTreeMap::new(),
