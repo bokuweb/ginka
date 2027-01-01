@@ -193,6 +193,9 @@ enum Command {
         /// How many days back to look.
         #[arg(long, default_value_t = 30)]
         days: u32,
+        /// Count only this model; repeat it for several.
+        #[arg(long = "model", value_name = "MODEL")]
+        models: Vec<String>,
     },
     /// Show what has changed in a workspace.
     Changes {
@@ -1983,7 +1986,10 @@ fn request_for(command: Command) -> Result<Request> {
         Command::Account(AccountCommand::Login { .. }) => {
             unreachable!("a login is run here, not asked of the daemon")
         }
-        Command::Usage { days } => Request::Usage { days: Some(days) },
+        Command::Usage { days, models } => Request::Usage {
+            days: Some(days),
+            models,
+        },
         Command::Workspace(WorkspaceCommand::Branches { workspace }) => Request::ListBranches {
             workspace: WorkspaceId(workspace),
         },
@@ -3464,11 +3470,20 @@ fn print(response: Response, patch: bool) {
             by_account,
             plans,
             rates_fetched_at: _,
-            by_model,
+            mut by_model,
             by_project,
+            models,
         } => {
-            print_usage(&by_day, &by_agent, &by_account, &plans);
-            print_usage_rows(&by_project);
+            if by_day.is_empty() && !by_model.is_empty() {
+                // Only the models asked for can leave the days empty then.
+                println!("{}", rust_i18n::t!("cli.usage.no_such_model"));
+            } else {
+                print_usage(&by_day, &by_agent, &by_account, &plans);
+                print_usage_rows(&by_project);
+            }
+            if !models.is_empty() {
+                by_model.retain(|row| models.contains(&row.label));
+            }
             print_usage_rows(&by_model);
         }
         Response::ReviewComments { comments } => {

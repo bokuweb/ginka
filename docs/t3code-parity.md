@@ -119,7 +119,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | T3 Code | Ginka |
 | --- | --- |
 | Tokens and cost by model, project and day, from the vendors' logs | **Done.** |
-| Custom prices, model mapping, model filters | **Done**, *new*: `settings price`, and Settings; mapping from the CLI. No filters. |
+| Custom prices, model mapping, model filters | **Done**, *new*: `settings price`, and Settings; mapping from the CLI; filters in Reports and `usage --model`. |
 | Rebindable shortcuts | **Done.** |
 | Custom and imported themes, CSS, background images | **Partial**: light and dark. |
 | Keep awake while agents work | **Done.** |
@@ -133,9 +133,6 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 ## Next, in order
 
-What is left that is cheap:
-
-1. Filters for the usage report by model.
-
-Each of the large ones — remote clients, workflows, devices, several
-repositories per project — is a milestone and needs its own design.
+Nothing cheap is left that daily use would notice. Each of the large ones —
+remote clients, workflows, devices, several repositories per project — is a
+milestone and needs its own design.

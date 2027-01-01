@@ -451,7 +451,7 @@ fn own_entry<'a, T>(entries: &'a BTreeMap<String, T>, key: &str) -> Option<&'a T
 }
 
 /// Vendors prefix their own name and suffix a build date onto the same model.
-fn normalize_model(model: &str) -> String {
+pub(super) fn normalize_model(model: &str) -> String {
     model
         .rsplit('/')
         .next()

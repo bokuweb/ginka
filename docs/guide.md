@@ -154,7 +154,8 @@ existing conversation instead of a new one. *History* on a job (or
 **Reports** shows tokens and cost by day, agent, login, model and project —
 including agents you ran in a terminal outside Ginka, read from their own
 session logs. A cost marked ≈ is estimated from the public rate table
-rather than reported by the vendor.
+rather than reported by the vendor. Tick models under *By model* to count only
+those, or use `ginka usage --model <model>`.
 
 ## Several logins
 

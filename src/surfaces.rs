@@ -223,6 +223,8 @@ pub struct SurfacePanel {
     /// What the work cost and where each login stands, as the shell last
     /// read it. `None` until the Reports surface has been opened.
     usage: Option<ginka_ui::reports::UsageReport>,
+    /// The models the report is narrowed to; everything when empty.
+    usage_models: Vec<String>,
     /// The selected project's skills plus the user's own, as last read from
     /// the daemon. `None` while the first read is in flight.
     skills: Option<Vec<Skill>>,
@@ -256,6 +258,8 @@ pub enum CommitThen {
 }
 
 pub enum SurfaceEvent {
+    /// Read the usage report again, for other models.
+    UsageModelsChanged,
     /// Re-read the current diff with a different number of surrounding lines.
     DiffContextChanged {
         commit: Option<GitCommit>,
@@ -556,6 +560,7 @@ impl SurfacePanel {
             generated: None,
             complaint: None,
             usage: None,
+            usage_models: Vec::new(),
             skills: None,
             skill_finder,
             skill_name,
@@ -624,11 +629,32 @@ impl SurfacePanel {
 
     /// Hand the panel the usage report. Called from the shell's refresh while
     /// the Reports surface is open.
+    ///
+    /// One that was asked for before the choice of models changed is dropped;
+    /// the one that answers the choice is on its way.
     pub fn set_usage(&mut self, usage: ginka_ui::reports::UsageReport, cx: &mut Context<Self>) {
+        if usage.asked != self.usage_models {
+            return;
+        }
         if self.usage.as_ref() != Some(&usage) {
             self.usage = Some(usage);
             cx.notify();
         }
+    }
+
+    /// Whether the Git surface is on screen with no diff read for it yet.
+    pub fn awaits_changes(&self) -> bool {
+        self.changes.is_none() && self.shows(ginka_ui::surface::Surface::Git)
+    }
+
+    /// Whether the report is on screen with nothing read for it yet.
+    pub fn awaits_usage(&self) -> bool {
+        self.usage.is_none() && self.shows(ginka_ui::surface::Surface::Reports)
+    }
+
+    /// The models to ask the usage report for.
+    pub fn usage_models(&self) -> Vec<String> {
+        self.usage_models.clone()
     }
 
     /// A login's windows were read again: the report shows the new reading
@@ -3510,6 +3536,8 @@ impl SurfacePanel {
                 this.commit_refused = false;
                 cx.notify();
             }));
+        let selected = self.commit_selection.contains(&file.path);
+        let selection = ginka_ui::field::outlined(selection, selected, cx);
 
         v_flex()
             .w_full()
@@ -3980,6 +4008,45 @@ impl SurfacePanel {
                 })
                 .collect::<Vec<_>>()
         };
+        let model_name = |model: &str| {
+            if model.is_empty() {
+                rust_i18n::t!("surface.reports.unnamed_model").to_string()
+            } else {
+                model.to_string()
+            }
+        };
+        // Each can be ticked, which narrows everything above and below.
+        let model_rows: Vec<AnyElement> = usage
+            .by_model
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let model = entry.label.clone();
+                let ticked = self.usage_models.contains(&model);
+                h_flex()
+                    .w_full()
+                    .pl_3()
+                    .items_center()
+                    .child(ginka_ui::field::outlined(
+                        Checkbox::new(("report-model", index))
+                            .checked(ticked)
+                            .accessibility_label(model_name(&model))
+                            .tooltip(rust_i18n::t!("surface.reports.only_this").to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                ginka_ui::reports::toggle_model(&mut this.usage_models, &model);
+                                cx.emit(SurfaceEvent::UsageModelsChanged);
+                                cx.notify();
+                            })),
+                        ticked,
+                        cx,
+                    ))
+                    .child(div().flex_1().min_w_0().child(row(
+                        model_name(&entry.label),
+                        ginka_ui::reports::totals_line(&entry.totals),
+                    )))
+                    .into_any_element()
+            })
+            .collect();
         let at_the_wall = rust_i18n::t!("composer.account.at_wall").to_string();
         let plan_rows: Vec<AnyElement> = usage
             .plans
@@ -4018,6 +4085,48 @@ impl SurfacePanel {
                     .text_color(tokens.colors().text_muted)
                     .child(rust_i18n::t!("surface.reports.no_reading").to_string())
             }))
+            .children((!self.usage_models.is_empty()).then(|| {
+                let models = self
+                    .usage_models
+                    .iter()
+                    .map(|model| model_name(model))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                h_flex()
+                    .mx_3()
+                    .mt_3()
+                    .pl_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(tokens.radius.row))
+                    .bg(tokens.colors().row_active())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(tokens.colors().text_primary)
+                            .child(
+                                rust_i18n::t!("surface.reports.only_models", models = models)
+                                    .to_string(),
+                            ),
+                    )
+                    .child(
+                        Button::new("reports-all-models")
+                            .ghost()
+                            .compact()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .child(rust_i18n::t!("surface.reports.all_models").to_string()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.usage_models.clear();
+                                cx.emit(SurfaceEvent::UsageModelsChanged);
+                                cx.notify();
+                            })),
+                    )
+            }))
             .child(heading(
                 rust_i18n::t!("surface.reports.by_account").to_string(),
             ))
@@ -4033,7 +4142,7 @@ impl SurfacePanel {
             .child(heading(
                 rust_i18n::t!("surface.reports.by_model").to_string(),
             ))
-            .children(usage_rows(&usage.by_model))
+            .children(model_rows)
             .child(heading(rust_i18n::t!("surface.reports.by_day").to_string()))
             .children(usage_rows(&usage.by_day))
             // Where the estimates came from, so a `≈` is never unexplained.

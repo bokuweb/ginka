@@ -1031,6 +1031,7 @@ impl Shell {
             &surfaces,
             window,
             |this, _, event, window, cx| match event {
+                crate::surfaces::SurfaceEvent::UsageModelsChanged => this.refresh_usage(cx),
                 crate::surfaces::SurfaceEvent::DiffContextChanged { commit, turn } => {
                     this.refresh_changes(cx);
                     if let Some(commit) = commit {
@@ -1042,6 +1043,13 @@ impl Shell {
                 crate::surfaces::SurfaceEvent::Arranged => {
                     this.persist_surfaces(cx);
                     this.follow_terminal_placement(cx);
+                    // Not at the next refresh, which is seconds away.
+                    if this.surfaces.read(cx).awaits_changes() {
+                        this.refresh_changes(cx);
+                    }
+                    if this.surfaces.read(cx).awaits_usage() {
+                        this.refresh_usage(cx);
+                    }
                 }
                 crate::surfaces::SurfaceEvent::ToggleMaximized => {
                     let maximized = !this.surfaces_maximized;
@@ -3723,7 +3731,8 @@ impl Shell {
         let link = self.link.clone();
         let surfaces = self.surfaces.clone();
         let context_lines = surfaces.read(cx).diff_context();
-        cx.spawn(async move |_, cx| {
+        let asked = workspace.clone();
+        cx.spawn(async move |this, cx| {
             let (changes, staged_changes, comments) = cx
                 .background_spawn(async move {
                     let changes = link
@@ -3744,6 +3753,14 @@ impl Shell {
                     (changes, staged_changes, comments)
                 })
                 .await;
+            let still_shown = this
+                .read_with(cx, |this, _| {
+                    this.session.as_ref().map(|row| &row.workspace) == Some(&asked)
+                })
+                .unwrap_or(false);
+            if !still_shown {
+                return;
+            }
             surfaces.update(cx, |surfaces, cx| {
                 if surfaces.diff_context() != context_lines {
                     return;
@@ -6071,6 +6088,25 @@ impl Shell {
         })
         .detach();
         self.refresh_daemon_toggles(cx);
+    }
+
+    /// Read the usage report again, for the models the reader chose.
+    fn refresh_usage(&mut self, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        let models = self.surfaces.read(cx).usage_models();
+        cx.spawn(async move |this, cx| {
+            let usage = cx
+                .background_spawn(async move { link.usage(30, models).await })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(usage) = usage {
+                    this.surfaces
+                        .update(cx, |surfaces, cx| surfaces.set_usage(usage, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Read the daemon's on/off settings for the settings page.
@@ -16078,7 +16114,7 @@ async fn pull_rows(
     let listing = link.clone();
     // A request to the daemon, which does the storage and one `git status` per
     // worktree: off the main thread, or the window stalls on every refresh.
-    let (showing, wants_changes, wants_usage, wants_history, context_lines) = this
+    let (showing, wants_changes, wants_usage, usage_models, wants_history, context_lines) = this
         .update(cx, |this, cx| {
             let surfaces = this.surfaces.read(cx);
             let git = surfaces.shows(ginka_ui::surface::Surface::Git);
@@ -16089,6 +16125,7 @@ async fn pull_rows(
                 // is looking at is not worth that on every tick.
                 git,
                 surfaces.shows(ginka_ui::surface::Surface::Reports),
+                surfaces.usage_models(),
                 git && surfaces.history_is_open(),
                 surfaces.diff_context(),
             )
@@ -16124,7 +16161,7 @@ async fn pull_rows(
             let accounts = listing.accounts().await;
             let plans = listing.plans().await;
             let usage = if wants_usage {
-                listing.usage(30).await
+                listing.usage(30, usage_models).await
             } else {
                 None
             };

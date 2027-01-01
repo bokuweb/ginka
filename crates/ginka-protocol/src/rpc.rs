@@ -1053,6 +1053,10 @@ pub enum Request {
     Usage {
         /// How many days back to count; 30 when absent.
         days: Option<u32>,
+        /// Count only these models, as the rows by model name them; all of
+        /// them when empty.
+        #[serde(default)]
+        models: Vec<String>,
     },
 
     /// A changed image as it was and as it is under `source` (Orca's image
@@ -1763,9 +1767,14 @@ pub enum Response {
         /// when there is none, and nothing was estimated.
         #[serde(default)]
         rates_fetched_at: Option<i64>,
-        /// What each model cost, including agents run outside Ginka.
+        /// What each model cost, including agents run outside Ginka. Every
+        /// model, also when only some were asked for: these are the choices.
         #[serde(default)]
         by_model: Vec<UsageRow>,
+        /// The models asked for that there are rows of; the other reports
+        /// count these alone. Empty when all were asked for.
+        #[serde(default)]
+        models: Vec<String>,
         /// What each project cost, including agents run in its folders
         /// outside Ginka.
         #[serde(default)]

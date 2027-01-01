@@ -2621,7 +2621,10 @@ fn what_a_turn_cost_is_kept_rather_than_watched_and_forgotten() {
     );
     assert_eq!(fixture.settle(&session), SessionState::Finished);
 
-    match fixture.ask(Request::Usage { days: Some(30) }) {
+    match fixture.ask(Request::Usage {
+        days: Some(30),
+        models: Vec::new(),
+    }) {
         Response::Usage {
             by_day,
             by_agent,
@@ -3432,7 +3435,10 @@ fn a_session_on_a_named_account_runs_with_that_accounts_directory() {
     assert_eq!(default.account.0, "claude", "the provider's own id");
 
     // The cost is filed against the login that paid it.
-    match fixture.ask(Request::Usage { days: Some(30) }) {
+    match fixture.ask(Request::Usage {
+        days: Some(30),
+        models: Vec::new(),
+    }) {
         Response::Usage { by_account, .. } => {
             let work = by_account
                 .iter()
@@ -3626,7 +3632,10 @@ fn the_windows_a_turn_reports_are_kept_per_account_and_pushed() {
         Some("5h")
     );
 
-    match fixture.ask(Request::Usage { days: Some(30) }) {
+    match fixture.ask(Request::Usage {
+        days: Some(30),
+        models: Vec::new(),
+    }) {
         Response::Usage { plans, .. } => {
             assert_eq!(plans, vec![pushed]);
         }

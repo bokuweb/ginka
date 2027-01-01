@@ -2303,14 +2303,14 @@ impl Service {
                 session::set_draft(&self.conn(), &workspace, &text, now()).map_err(failed)?;
                 Ok(Response::Ack)
             }
-            Request::Usage { days } => {
+            Request::Usage { days, models } => {
                 let days = days.unwrap_or(30);
                 // Read before the connection is held: it asks the database too.
                 let folders = self.project_folders();
                 let rates = self.rates_with_own();
                 let conn = self.conn();
-                let report =
-                    crate::usage::report(&conn, days, rates.as_ref(), &folders).map_err(failed)?;
+                let report = crate::usage::report(&conn, days, rates.as_ref(), &folders, &models)
+                    .map_err(failed)?;
                 Ok(Response::Usage {
                     by_day: report.by_day,
                     by_agent: report.by_agent,
@@ -2318,6 +2318,7 @@ impl Service {
                     plans: crate::usage::plans(&conn).map_err(failed)?,
                     rates_fetched_at: self.rates.as_ref().map(|rates| rates.fetched_at),
                     by_model: report.by_model,
+                    models: report.models,
                     by_project: report.by_project,
                 })
             }

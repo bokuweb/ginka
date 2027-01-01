@@ -357,9 +357,20 @@ impl DaemonLink {
         }
     }
 
-    /// What the work cost over `days`, and where each login stands.
-    pub async fn usage(&self, days: u32) -> Option<ginka_ui::reports::UsageReport> {
-        match self.ask(Request::Usage { days: Some(days) }).await {
+    /// What the work cost over `days`, counting only `asked` models unless it
+    /// is empty, and where each login stands.
+    pub async fn usage(
+        &self,
+        days: u32,
+        asked: Vec<String>,
+    ) -> Option<ginka_ui::reports::UsageReport> {
+        match self
+            .ask(Request::Usage {
+                days: Some(days),
+                models: asked.clone(),
+            })
+            .await
+        {
             Some(Response::Usage {
                 by_day,
                 by_agent,
@@ -368,6 +379,7 @@ impl DaemonLink {
                 rates_fetched_at,
                 by_model,
                 by_project,
+                models: _,
             }) => Some(ginka_ui::reports::UsageReport {
                 by_day,
                 by_agent,
@@ -376,6 +388,7 @@ impl DaemonLink {
                 rates_fetched_at,
                 by_model,
                 by_project,
+                asked,
             }),
             _ => None,
         }
@@ -502,7 +515,13 @@ impl DaemonLink {
     /// composer wants; the totals are asked for a day so the rest stays
     /// small.
     pub async fn plans(&self) -> Vec<PlanSnapshot> {
-        match self.ask(Request::Usage { days: Some(1) }).await {
+        match self
+            .ask(Request::Usage {
+                days: Some(1),
+                models: Vec::new(),
+            })
+            .await
+        {
             Some(Response::Usage { plans, .. }) => plans,
             _ => Vec::new(),
         }

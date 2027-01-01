@@ -2760,7 +2760,10 @@ fn reports_count_what_agents_spent_outside_ginka_by_model_and_by_project() {
     .unwrap();
     assert_eq!(fixture.service.scan_outside_now(), 1);
 
-    let (by_model, by_project) = match fixture.ask(Request::Usage { days: Some(30) }) {
+    let (by_model, by_project) = match fixture.ask(Request::Usage {
+        days: Some(30),
+        models: Vec::new(),
+    }) {
         Response::Usage {
             by_model,
             by_project,

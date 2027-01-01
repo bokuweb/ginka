@@ -205,7 +205,9 @@ The Slack connector: a bound channel starts an agent here, and the answer goes b
 
 Report what the work has cost
 
-`ginka usage`
+`ginka usage [--days 30] [--model <MODEL>]...`
+
+`--model` counts only that model, as the last table names it; repeat it for several.
 
 ## `ginka changes`
 

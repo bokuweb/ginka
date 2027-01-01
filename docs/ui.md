@@ -464,7 +464,11 @@ Dragging across the terminal grid selects exact character cells in either direct
 - **Reports** — a cost priced from the public rate table rather than by the
   vendor reads `≈$1.25`; sessions nothing could price are counted as
   `N unpriced` and left out of the total; a footnote says when the table
-  was fetched.
+  was fetched. Each row of *By model* has a checkbox: ticking some counts only
+  those in every other list, and a bar above the lists names them, with *All
+  models* to undo it. That list itself always shows every model, and the
+  rate-limit windows are not about models. The choice lasts as long as the
+  window.
 - **Notifications** — each kind of news has its own sound (Settings turns
   them off), and the Dock badge counts the sessions waiting on the reader.
 - **Quick commands** — the terminal dock's ▶ lists saved commands for the

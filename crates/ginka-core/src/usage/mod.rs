@@ -338,15 +338,48 @@ pub fn report(
     days: u32,
     rates: Option<&RateTable>,
     projects: &[(String, std::path::PathBuf)],
+    models: &[String],
 ) -> Result<Report> {
-    let spent = spent(conn, days)?;
+    let mut spent = spent(conn, days)?;
+    let by_model = fold(&spent, &Grouping::Model, rates);
+    let chosen = chosen_models(&by_model, models);
+    if !models.is_empty() {
+        spent.retain(|session| chosen.contains(&model_label(session, rates)));
+    }
     Ok(Report {
         by_day: fold(&spent, &Grouping::Day, rates),
         by_agent: fold(&spent, &Grouping::Agent, rates),
         by_account: fold(&spent, &Grouping::Account, rates),
-        by_model: fold(&spent, &Grouping::Model, rates),
+        by_model,
+        models: chosen,
         by_project: fold(&spent, &Grouping::Project(projects), rates),
     })
+}
+
+/// What a session's model is called in the reports: the one it is counted as.
+fn model_label(spent: &Spent, rates: Option<&RateTable>) -> String {
+    let model = spent.model.as_deref().unwrap_or_default();
+    rates
+        .map_or(model, |rates| rates.counted_as(model))
+        .to_string()
+}
+
+/// The rows `wanted` names: by their label, or else however a vendor spells
+/// the same model.
+fn chosen_models(rows: &[UsageRow], wanted: &[String]) -> Vec<String> {
+    let is_label = |name: &String| rows.iter().any(|row| row.label == *name);
+    let wants = |label: &String| {
+        wanted.iter().any(|name| {
+            name == label
+                || (!is_label(name)
+                    && pricing::normalize_model(name) == pricing::normalize_model(label))
+        })
+    };
+    rows.iter()
+        .map(|row| &row.label)
+        .filter(|label| wants(label))
+        .cloned()
+        .collect()
 }
 
 /// The usage page's reports.
@@ -358,8 +391,12 @@ pub struct Report {
     pub by_agent: Vec<UsageRow>,
     /// Cost per login, as [`by_account`]; work outside Ginka is absent.
     pub by_account: Vec<UsageRow>,
-    /// Cost per model, as [`by_model`] returns it.
+    /// Cost per model, as [`by_model`] returns it: all of them, whichever
+    /// were chosen.
     pub by_model: Vec<UsageRow>,
+    /// The chosen models that were used, which the other reports are of.
+    /// Empty when none were chosen and they are of everything.
+    pub models: Vec<String>,
     /// Cost per project, as [`by_project`] places it.
     pub by_project: Vec<UsageRow>,
 }
@@ -468,12 +505,12 @@ fn fold(spent: &[Spent], grouping: &Grouping<'_>, rates: Option<&RateTable>) -> 
     let mut groups: std::collections::BTreeMap<String, UsageTotals> = Default::default();
     let mut unpriced: std::collections::BTreeSet<(String, String)> = Default::default();
     for session in spent {
-        let Some(label) = grouping.label(session) else {
-            continue;
-        };
-        let label = match (grouping, rates) {
-            (Grouping::Model, Some(rates)) => rates.counted_as(&label).to_string(),
-            _ => label,
+        let label = match grouping {
+            Grouping::Model => model_label(session, rates),
+            _ => match grouping.label(session) {
+                Some(label) => label,
+                None => continue,
+            },
         };
         let cost = session
             .totals
@@ -1150,6 +1187,31 @@ mod tests {
         // Models and projects lead with what spent the most.
         assert_eq!(models[0].label, "gpt-6-sol", "{models:?}");
         assert_eq!(by_project[0].label, "/elsewhere", "{by_project:?}");
+
+        // Narrowed to some models, every report is of those alone, except
+        // the one the choice is made from.
+        let narrowed = |rates: Option<&RateTable>, models: &[&str]| {
+            let models: Vec<String> = models.iter().map(|model| model.to_string()).collect();
+            report(&conn, 30, rates, &projects, &models).unwrap()
+        };
+        let input = |rows: &[UsageRow]| -> u64 { rows.iter().map(|r| r.totals.input_tokens).sum() };
+        let all = narrowed(None, &[]);
+        assert!(all.models.is_empty());
+        let one = narrowed(None, &["openai/GPT-6-Sol"]);
+        assert_eq!(one.models, ["gpt-6-sol"], "however it is spelled");
+        for rows in [&one.by_day, &one.by_agent, &one.by_project] {
+            assert_eq!(input(rows), 5_000);
+        }
+        assert!(one.by_account.is_empty());
+        assert_eq!(one.by_model, all.by_model);
+        let none = narrowed(None, &["never-used"]);
+        assert!(none.by_day.is_empty() && none.models.is_empty());
+
+        // A model counted as another is chosen with it.
+        let aliases = [("gpt-6-sol".to_string(), "claude-opus-5-5".to_string())].into();
+        let rates = RateTable::empty(0).with_own(&Default::default(), &aliases);
+        let both = narrowed(Some(&rates), &["claude-opus-5-5"]);
+        assert_eq!(input(&both.by_day), 1_000 + 2_000 + 5_000);
 
         // Nothing run outside Ginka has an account to file it under.
         let accounts = by_account(&conn, 30, None).unwrap();

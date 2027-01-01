@@ -1323,6 +1323,18 @@ surface.reports.by_project:
 surface.reports.by_model:
   en: By model
   ja: モデル別
+surface.reports.only_this:
+  en: Count only this model
+  ja: このモデルだけを集計
+surface.reports.only_models:
+  en: "Only %{models}"
+  ja: "%{models} だけを集計中"
+surface.reports.all_models:
+  en: All models
+  ja: すべてのモデル
+surface.reports.unnamed_model:
+  en: no model named
+  ja: モデル名なし
 surface.reports.rates:
   en: "≈ is priced from the public rate table, fetched %{age} ago; the vendor's own figure has no mark. Unpriced sessions are left out of the total."
   ja: "≈ は公開レート表（%{age}前に取得）からの見積もりです。印のないものはベンダー自身の金額です。価格不明のセッションは合計に含めていません。"
@@ -1386,6 +1398,9 @@ cli.skills.truncated:
 cli.commands.empty:
   en: "this workspace defines no commands; they live in .claude/commands"
   ja: "このワークスペースにコマンドはありません（.claude/commands に置きます）"
+cli.usage.no_such_model:
+  en: "no such model was used in that time; these were:"
+  ja: "その期間に該当するモデルは使われていません。使われたのは次のモデルです:"
 cli.usage.empty:
   en: no agent has run yet
   ja: まだエージェントは実行されていません

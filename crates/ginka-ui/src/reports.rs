@@ -26,12 +26,25 @@ pub struct UsageReport {
     pub by_model: Vec<UsageRow>,
     /// By project, including agents run outside Ginka.
     pub by_project: Vec<UsageRow>,
+    /// The models that were asked for; everything when empty.
+    pub asked: Vec<String>,
+}
+
+/// Choose `model` for the report, or leave it out again.
+pub fn toggle_model(chosen: &mut Vec<String>, model: &str) {
+    let before = chosen.len();
+    chosen.retain(|name| name != model);
+    if chosen.len() == before {
+        chosen.push(model.to_string());
+    }
 }
 
 impl UsageReport {
     /// Whether there is anything to draw at all.
     pub fn is_empty(&self) -> bool {
-        self.by_day.is_empty() && self.plans.is_empty()
+        // A choice of models can leave the days empty, and has to stay
+        // visible to be undone.
+        self.by_day.is_empty() && self.plans.is_empty() && self.asked.is_empty()
     }
 
     /// Replace one login's reading, or add it: what a push carries.
@@ -122,6 +135,16 @@ pub fn can_compact_context(usage: Option<&ContextUsage>, session_busy: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_is_chosen_and_left_out_again() {
+        let mut chosen = Vec::new();
+        toggle_model(&mut chosen, "opus");
+        toggle_model(&mut chosen, "sol");
+        assert_eq!(chosen, ["opus", "sol"]);
+        toggle_model(&mut chosen, "opus");
+        assert_eq!(chosen, ["sol"]);
+    }
     use ginka_protocol::AccountId;
     use ginka_protocol::model::{PlanSource, PlanUsage, PlanWindow};
 
@@ -274,6 +297,11 @@ mod tests {
             observed_at: 0,
             source: PlanSource::Reported,
         };
+        let narrowed = UsageReport {
+            asked: vec!["opus".into()],
+            ..UsageReport::default()
+        };
+        assert!(!narrowed.is_empty(), "the choice can be undone");
         let mut report = UsageReport::default();
         assert!(report.is_empty());
         report.set_plan(reading(40.0));
