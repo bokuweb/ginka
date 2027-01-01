@@ -669,9 +669,6 @@ import.empty:
 import.refused:
   en: This folder could not be added as a project
   ja: このフォルダをプロジェクトとして追加できませんでした
-import.inside:
-  en: "inside %{root}, so it cannot be imported"
-  ja: "%{root} の内側にあるため取り込めません"
 import.detail:
   en: "%{agents} · %{sessions} conversations · %{age}"
   ja: "%{agents} · 会話 %{sessions} 件 · %{age}"
@@ -696,6 +693,45 @@ palette.session.copy-cli:
 composer.account.apart:
   en: conversations kept apart
   ja: 会話は共有していません
+account.reset.done:
+  en: One reset spent; the limits are open again
+  ja: リセットを1回使い、上限が解除されました
+account.reset.nothing:
+  en: No limit is far enough along to reset; nothing was spent
+  ja: リセットできる上限がないため、何も使っていません
+account.reset.none:
+  en: This login has no resets to spend
+  ja: このログインには使えるリセットがありません
+account.reset.held:
+  en: "resets to spend: %{count}"
+  ja: "使えるリセット %{count} 回"
+settings.logins:
+  en: Logins
+  ja: ログイン
+settings.logins.sign_in:
+  en: Sign in
+  ja: サインイン
+settings.logins.no_workspace:
+  en: "Open a workspace first: the sign-in runs in its terminal"
+  ja: サインインはワークスペースのターミナルで行います。先にワークスペースを開いてください
+settings.logins.share:
+  en: Share conversations
+  ja: 会話を共有
+settings.logins.shared:
+  en: "%{login} now shares its conversations"
+  ja: "%{login} の会話を共有しました"
+settings.logins.reset:
+  en: Spend a reset
+  ja: リセットを使う
+settings.logins.reset_confirm:
+  en: Spend one? It cannot be undone
+  ja: 1回使いますか？元に戻せません
+settings.logins.remove:
+  en: Remove
+  ja: 削除
+settings.logins.remove_confirm:
+  en: Remove? Its folder is kept
+  ja: 削除しますか？フォルダーは残ります
 composer.account.switched:
   en: "This conversation now runs on %{account}"
   ja: "この会話は %{account} で続きます"
@@ -1359,9 +1395,6 @@ cli.import.empty:
 cli.import.done:
   en: "%{count} conversations imported"
   ja: "%{count} 件の会話を取り込みました"
-cli.import.inside:
-  en: "skipped: it is inside the repository %{root}, and its conversations can only be resumed from where they were started"
-  ja: "スキップしました: リポジトリ %{root} の内側にあり、会話は開始したディレクトリでしか再開できません"
 cli.import.failed:
   en: "%{count} could not be read"
   ja: "%{count} 件は読み取れませんでした"

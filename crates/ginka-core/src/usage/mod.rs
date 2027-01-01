@@ -76,19 +76,21 @@ pub fn record_plan(
     source: PlanSource,
 ) -> Result<PlanSnapshot> {
     conn.execute(
-        "INSERT INTO plan_snapshots (account_id, plan, windows, observed_at, source)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO plan_snapshots (account_id, plan, windows, observed_at, source, reset_credits)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(account_id) DO UPDATE SET
              plan = excluded.plan,
              windows = excluded.windows,
              observed_at = excluded.observed_at,
-             source = excluded.source",
+             source = excluded.source,
+             reset_credits = excluded.reset_credits",
         rusqlite::params![
             account.0,
             usage.plan,
             serde_json::to_string(&usage.windows)?,
             at,
             source_str(source),
+            usage.reset_credits,
         ],
     )?;
     Ok(PlanSnapshot {
@@ -113,6 +115,7 @@ pub fn record_reported(
     let mut merged = usage.clone();
     if let Some(known) = plan_for(conn, account)? {
         merged.plan = merged.plan.or(known.usage.plan);
+        merged.reset_credits = merged.reset_credits.or(known.usage.reset_credits);
         let unnamed = known.usage.windows.into_iter().filter(|window| {
             window.resets_at.is_some_and(|resets| resets > at)
                 && !usage.windows.iter().any(|new| new.label == window.label)
@@ -125,7 +128,7 @@ pub fn record_reported(
 /// The latest reading of every account that has one, newest first.
 pub fn plans(conn: &Connection) -> Result<Vec<PlanSnapshot>> {
     let mut statement = conn.prepare(
-        "SELECT account_id, plan, windows, observed_at, source
+        "SELECT account_id, plan, windows, observed_at, source, reset_credits
            FROM plan_snapshots
           ORDER BY observed_at DESC",
     )?;
@@ -136,7 +139,7 @@ pub fn plans(conn: &Connection) -> Result<Vec<PlanSnapshot>> {
 /// The latest reading of one account, if it has ever been read.
 pub fn plan_for(conn: &Connection, account: &AccountId) -> Result<Option<PlanSnapshot>> {
     let mut statement = conn.prepare(
-        "SELECT account_id, plan, windows, observed_at, source
+        "SELECT account_id, plan, windows, observed_at, source, reset_credits
            FROM plan_snapshots
           WHERE account_id = ?1",
     )?;
@@ -148,6 +151,7 @@ fn read_plan(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlanSnapshot> {
     Ok(PlanSnapshot {
         account: AccountId(row.get(0)?),
         usage: ginka_protocol::model::PlanUsage {
+            reset_credits: row.get(5)?,
             plan: row.get(1)?,
             windows: serde_json::from_str(&windows).map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -887,6 +891,7 @@ mod tests {
         let conn = db::open_in_memory().unwrap();
         let account = AccountId("codex".into());
         let first = PlanUsage {
+            reset_credits: None,
             plan: Some("pro".into()),
             windows: vec![PlanWindow {
                 label: "week".into(),

@@ -1334,6 +1334,7 @@ impl Service {
                 cols,
             } => self.login_account(&id, &workspace, rows, cols),
             Request::RefreshPlanUsage { account } => self.refresh_plan_usage(&account),
+            Request::SpendResetCredit { account } => self.spend_reset_credit(&account),
             Request::ListSessions { workspace, origin } => Ok(Response::Sessions {
                 sessions: match origin {
                     Some(origin) => session::find_by_origin(&self.conn(), &origin)
@@ -2685,6 +2686,35 @@ impl Service {
         })
     }
 
+    /// Spend one of an account's earned resets, and read its windows again.
+    fn spend_reset_credit(
+        &mut self,
+        account: &ginka_protocol::AccountId,
+    ) -> Result<Response, RpcError> {
+        let (driver, env) = self.account_env(account)?;
+        let attempt = uuid::Uuid::new_v4().to_string();
+        if driver.reset_credit_probe(&attempt).is_none() {
+            return Err(RpcError::failed(format!(
+                "{} has no resets to spend",
+                driver.display_name()
+            )));
+        }
+        let outcome = crate::driver::probe::spend_reset_credit(driver.as_ref(), &env, &attempt)
+            .ok_or_else(|| {
+                RpcError::failed(
+                    "the provider did not answer, so a reset may or may not have been spent; \
+                     refresh the login to see",
+                )
+            })?
+            .map_err(RpcError::failed)?;
+        // The reset stands whether or not the reading after it arrives.
+        let snapshot = match self.refresh_plan_usage(account) {
+            Ok(Response::PlanUsage { snapshot }) => snapshot,
+            _ => None,
+        };
+        Ok(Response::ResetCredit { outcome, snapshot })
+    }
+
     /// Write the settings back, so a change made through a request survives
     /// the daemon.
     fn save_settings(&self) -> Result<(), RpcError> {
@@ -2953,6 +2983,7 @@ impl Service {
                     .map_err(failed)?;
             }
             session::copy_transcript(&tx, &original.id, &replacement.id, None).map_err(failed)?;
+            session::copy_subdirectory(&tx, &original.id, &replacement.id).map_err(failed)?;
             let carried = session::transcript(&tx, &replacement.id, None, None).map_err(failed)?;
             let digest =
                 crate::handoff::digest(&carried, &original.agent, crate::handoff::DEFAULT_BUDGET);
@@ -3071,6 +3102,7 @@ impl Service {
             let conn = self.conn();
             session::insert(&conn, &fork).map_err(failed)?;
             session::copy_transcript(&conn, id, &fork.id, after).map_err(failed)?;
+            session::copy_subdirectory(&conn, id, &fork.id).map_err(failed)?;
             if fork.vendor_session_id.is_some() {
                 // Shares the original's thread until its first turn branches it.
                 session::set_fork_thread(&conn, &fork.id, true).map_err(failed)?;
@@ -3130,19 +3162,20 @@ impl Service {
     fn cli_directories(&mut self) -> Result<Response, RpcError> {
         let known = session::vendor_ids(&self.conn()).map_err(failed)?;
         let stores = self.cli_stores();
-        let mut directories =
-            crate::cli_sessions::directories(&mut self.cli_index, &stores, &known);
         let mut owners = std::collections::HashMap::new();
         for project in self.projects()? {
             for worktree in project::list_worktrees(&self.conn(), &project.name).map_err(failed)? {
                 owners.insert(worktree.path, project.name.clone());
             }
         }
+        let mut directories = crate::cli_sessions::directories(
+            &mut self.cli_index,
+            &stores,
+            &known,
+            &owners.keys().cloned().collect(),
+        );
         for directory in &mut directories {
             directory.project = owners.get(&directory.path).cloned();
-            if directory.project.is_none() {
-                directory.inside = crate::cli_sessions::enclosing_repository(&directory.path);
-            }
         }
         Ok(Response::CliDirectories { directories })
     }
@@ -3267,6 +3300,9 @@ impl Service {
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(failed)?;
         session::insert(&tx, &held).map_err(failed)?;
+        if let Some(below) = &found.session.subdirectory {
+            session::set_subdirectory(&tx, &held.id, below).map_err(failed)?;
+        }
         for (said, payload) in &imported {
             // An entry the vendor did not date is placed with the session.
             let said = if *said > 0 { *said } else { at };
@@ -3300,16 +3336,13 @@ impl Service {
             let turns = session::turns_completed(&conn, &stored.id).map_err(failed)?;
             (last, turns)
         };
-        let worktree = self.worktree(&stored.workspace)?;
         let driver = self.driver(&stored.agent)?;
         if driver.shared_state().is_none() {
             return Ok(0);
         }
         let Some(path) = self
             .account_home(driver.as_ref(), &stored.account)
-            .and_then(|home| {
-                crate::cli_sessions::locate(&stored.agent, &home, &worktree.path, vendor_id)
-            })
+            .and_then(|home| crate::cli_sessions::locate(&stored.agent, &home, vendor_id))
         else {
             return Ok(0);
         };
@@ -3327,6 +3360,21 @@ impl Service {
             });
         }
         Ok(u32::try_from(said.len()).unwrap_or(u32::MAX))
+    }
+
+    /// Where a session's agent runs: the directory its conversation was begun
+    /// in, or the top of the worktree — also when that directory is not in
+    /// what is checked out, since either CLI finds the thread by its id.
+    fn session_dir(
+        &self,
+        id: &SessionId,
+        worktree: &std::path::Path,
+    ) -> Result<std::path::PathBuf, RpcError> {
+        Ok(session::subdirectory(&self.conn(), id)
+            .map_err(failed)?
+            .map(|below| worktree.join(below))
+            .filter(|place| place.is_dir())
+            .unwrap_or_else(|| worktree.to_path_buf()))
     }
 
     /// What a person would type to carry a session on in the vendor's CLI.
@@ -3370,7 +3418,7 @@ impl Service {
         Ok(ginka_protocol::model::ResumeCommand {
             program: command.program,
             args: command.args,
-            cwd: worktree.path,
+            cwd: self.session_dir(id, &worktree.path)?,
             env,
         })
     }
@@ -3730,6 +3778,7 @@ impl Service {
                     let conn = self.conn();
                     session::insert(&conn, &side).map_err(failed)?;
                     session::set_handoff(&conn, &side.id, &preamble).map_err(failed)?;
+                    session::copy_subdirectory(&conn, id, &side.id).map_err(failed)?;
                     conversation::link_side(&conn, &side.id, id, "side").map_err(failed)?;
                     self.events.emit(DaemonEvent::SessionStarted {
                         session: Box::new(side.clone()),
@@ -3827,7 +3876,8 @@ impl Service {
             Some(narrower) if narrower.is_narrower_than(stored.access_mode) => narrower,
             _ => stored.access_mode,
         };
-        let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&text))
+        let place = self.session_dir(id, &worktree.path)?;
+        let mut spec = SessionSpec::new(place, self.expand_attachments(&text))
             .with_model(stored.model.clone())
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
@@ -4027,7 +4077,7 @@ impl Service {
         let vendor_session_id = stored.vendor_session_id.as_deref().expect("checked above");
         let worktree = self.worktree(&stored.workspace)?;
         let driver = self.driver(&stored.agent)?;
-        let mut spec = SessionSpec::new(&worktree.path, "")
+        let mut spec = SessionSpec::new(self.session_dir(id, &worktree.path)?, "")
             .with_model(stored.model.clone())
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())

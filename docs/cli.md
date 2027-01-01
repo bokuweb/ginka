@@ -69,6 +69,7 @@ Manage logins: several per provider, each in a directory of its own
 
 - `ginka account list` — List every login, with whether it is signed in and the latest reading of its rate-limit windows
 - `ginka account add` — Add a login for a provider (`ginka account add --provider <PROVIDER> <ID>`). It shares conversations with the provider's default login, so any of them can be carried on from either; `--isolated` keeps them apart. `--home ~/.claude_personal` uses a directory that already holds a login
+- `ginka account reset` — Spend one of the resets a login has earned, opening its rate-limit windows early (Codex) (`ginka account reset <ID>`)
 - `ginka account share` — Let an isolated login share the provider's conversations, moving the ones it has over to them (`ginka account share <ID>`)
 - `ginka account remove` — Forget a login. Its directory — the vendor's sign-in — is kept unless asked otherwise (`ginka account remove <ID>`)
 - `ginka account select` — Select the login future sessions of its provider use (`ginka account select <ID>`)

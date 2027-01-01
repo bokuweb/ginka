@@ -136,10 +136,17 @@ when adding one (or pass `--isolated`) to keep its conversations apart. If you
 already have a second login in a directory of its own, such as
 `~/.claude_personal`, name it and it is used as it is.
 
+**Settings → Logins** lists them all, to add, sign in, share or remove one.
+Removing a login keeps its folder. Where Codex has given you resets to spend,
+the count is there, and *Spend a reset* opens the limits early; it asks first,
+because it cannot be undone.
+
 ## With `claude` and `codex` in a terminal
 
 - *Import conversations from the CLIs* in the palette, or `ginka import`,
   lists every folder they have been run in and brings the conversations in.
+  One started in a subdirectory of a repository comes in with the repository,
+  and the agent goes on working in that subdirectory.
 - *Continue this conversation in the agent's own CLI* opens it in a terminal
   tab; *Copy the command…* gives you the command for a terminal of your own.
   What you say there is in Ginka's transcript when you come back.

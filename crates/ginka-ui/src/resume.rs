@@ -46,13 +46,9 @@ pub fn directory_detail(directory: &CliDirectory, now: i64) -> String {
         sessions = directory.sessions,
         age = relative_age(now, directory.updated_at)
     );
-    match (&directory.project, &directory.inside) {
-        (Some(project), _) => format!("{detail} · {project}"),
-        (None, Some(root)) => format!(
-            "{detail} · {}",
-            rust_i18n::t!("import.inside", root = root.display())
-        ),
-        (None, None) => detail.to_string(),
+    match &directory.project {
+        Some(project) => format!("{detail} · {project}"),
+        None => detail.to_string(),
     }
 }
 
@@ -76,13 +72,16 @@ pub fn agent_name(agent: &str) -> &str {
 
 /// The line under a row's title: which CLI, how long, how recent.
 pub fn detail(session: &CliSession, now: i64) -> String {
-    rust_i18n::t!(
+    let detail = rust_i18n::t!(
         "resume.detail",
         agent = agent_name(&session.agent),
         prompts = session.prompts,
         age = relative_age(now, session.updated_at)
-    )
-    .to_string()
+    );
+    match &session.subdirectory {
+        Some(below) => format!("{detail} · {}", below.display()),
+        None => detail.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -96,6 +95,7 @@ mod tests {
             account: ginka_protocol::AccountId(agent.into()),
             model: None,
             title: title.into(),
+            subdirectory: None,
             prompts: 3,
             updated_at: 1_000,
         }
@@ -128,7 +128,6 @@ mod tests {
         rust_i18n::set_locale("en");
         let directory = |path: &str, agents: &[&str], project: Option<&str>| CliDirectory {
             path: path.into(),
-            inside: None,
             project: project.map(|name| ginka_protocol::ProjectName(name.into())),
             agents: agents.iter().map(|agent| agent.to_string()).collect(),
             sessions: 4,
@@ -145,15 +144,6 @@ mod tests {
             directory_detail(&all[0], 1_000 + 7_200),
             "Claude Code, Codex · 4 conversations · 2h · comet"
         );
-        let within = CliDirectory {
-            inside: Some("/work/notes".into()),
-            ..all[1].clone()
-        };
-        assert!(
-            directory_detail(&within, 1_000).ends_with("cannot be imported"),
-            "{}",
-            directory_detail(&within, 1_000)
-        );
     }
 
     #[test]
@@ -162,6 +152,14 @@ mod tests {
         assert_eq!(
             detail(&session("codex", "x"), 1_000 + 7_200),
             "Codex · 3 prompts · 2h"
+        );
+        let below = CliSession {
+            subdirectory: Some("crates/core".into()),
+            ..session("codex", "x")
+        };
+        assert_eq!(
+            detail(&below, 1_000),
+            "Codex · 3 prompts · now · crates/core"
         );
     }
 }

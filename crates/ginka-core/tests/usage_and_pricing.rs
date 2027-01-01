@@ -217,6 +217,7 @@ fn a_percentage_outside_the_range_is_clamped() {
 #[test]
 fn the_tightest_window_is_the_one_to_show() {
     let usage = PlanUsage {
+        reset_credits: None,
         plan: Some("Pro".into()),
         windows: vec![
             PlanWindow {

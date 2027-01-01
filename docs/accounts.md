@@ -244,8 +244,14 @@ see the same one. Ginka works in both directions:
   transcript when the session is next opened or sent to, when that terminal
   closes, or on `SyncCliSession`. Nothing watches the files.
 
-Conversations are found in the vendors' plain `.jsonl` logs; a rollout Codex
-has compressed is not listed.
+Conversations are found in the vendors' `.jsonl` logs, including the rollouts
+Codex compresses (`.jsonl.zst`) once they have been left alone.
+
+One begun in a directory of a repository belongs to that repository's
+workspace, and the session keeps the directory (`sessions.subdirectory`): its
+agent runs there, as the CLI did. When the branch checked out does not have
+it, the agent runs at the top; either CLI finds a thread by its id. A nested
+checkout or worktree has its own conversations.
 
 ## 6. Headroom: what each provider can tell us
 
@@ -293,6 +299,13 @@ spellings. The exchange and the answer are pinned as fixtures in the driver's
 tests (R6). This is the on-demand refresh: run when the user asks, and when
 the account picker opens on an account whose reading is missing or older than
 the shortest window.
+
+The same answer counts the resets the login has earned
+(`rateLimitResetCredits`). `SpendResetCredit` spends one, through the app
+server's `account/rateLimitResetCredit/consume`, and reads the windows again.
+It cannot be undone, so the window asks twice and no MCP tool offers it: an
+agent does not decide to spend it. A request the vendor never answers is
+reported as unknown, not as unspent.
 
 ### Claude Code
 
@@ -408,7 +421,7 @@ pub struct PlanSnapshot {
 
 Requests: `Accounts`, `AddAccount { id, provider, label, home, isolated }`,
 `ShareAccount { id }`, `SwitchSession { session, account, agent, model }`,
-`RemoveAccount { id, delete_home: bool }`, `LoginAccount { id }` (answers with
+`SpendResetCredit { account }`, `RemoveAccount { id, delete_home: bool }`, `LoginAccount { id }` (answers with
 the terminal it opened), `SelectAccount { id }`,
 `RefreshPlanUsage { account }`. `StartSession` gains
 `account: Option<AccountId>`; `None` means the provider's active account,
@@ -430,6 +443,7 @@ ginka session switch <session> --account work
 ginka account login work                 # the vendor's login, in a daemon terminal
 ginka account select work                # future Codex chats use this login
 ginka account remove work [--delete-home]
+ginka account reset codex                # spend an earned reset (Codex)
 ginka account refresh work               # on-demand headroom, where the provider has it
 ginka chat --account work "…"            # unchanged otherwise
 ginka usage --by account
@@ -482,6 +496,9 @@ Additions to `docs/ui.md`, recorded there too:
   Choosing a row persists it as the provider's active account for every
   client and future chat, and carries the conversation on screen on there when
   it is idle (§5).
+- **Settings → Logins** — every Claude and Codex login with who it is, its
+  headroom and its directory, and what can be done to it: sign in, share its
+  conversations, spend an earned reset, remove it (the directory stays).
 - **Sidebar footer** — the plan label the spec reserves becomes the account in
   use and its headroom.
 - **Reports surface** — a per-account section: every window with its

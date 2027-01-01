@@ -670,6 +670,8 @@ pub struct Shell {
     checking_updates: bool,
     /// The provider executable editor, when open in Settings.
     provider_program: Option<ProviderProgramForm>,
+    /// What Settings is about to do to a login, once asked a second time.
+    login_armed: Option<(LoginAction, ginka_protocol::AccountId)>,
     /// Every login of every provider, as the daemon lists them.
     accounts: Vec<ginka_protocol::model::Account>,
     /// The latest reading of each login's rate-limit windows, followed from
@@ -1955,6 +1957,7 @@ impl Shell {
             agent_updates: None,
             checking_updates: false,
             provider_program: None,
+            login_armed: None,
             accounts: Vec::new(),
             plans: Vec::new(),
             reveal: Reveal::new(),
@@ -5882,7 +5885,10 @@ impl Shell {
                     self.inbox = Some(inbox);
                 }
             }
-            Place::Settings => self.refresh_mcp_servers(cx),
+            Place::Settings => {
+                self.login_armed = None;
+                self.refresh_mcp_servers(cx);
+            }
             Place::Workspace | Place::Board => {}
         }
         let _ = window;
@@ -6128,6 +6134,7 @@ impl Shell {
             }))
             .into_any_element();
         let quick_section = self.quick_settings(cx);
+        let logins_section = self.logins_settings(cx);
         let cron_section = self.cron_settings(cx);
         // MonoCode's Settings → MCP, read-only: what each agent CLI is
         // configured with beside what Ginka hands it.
@@ -6590,6 +6597,7 @@ impl Shell {
                             ))
                             .child(quick_section)
                             .child(provider_section)
+                            .child(logins_section)
                             .child(daemon_section)
                             .child(mcp_section)
                             .child(cron_section),
@@ -17065,6 +17073,250 @@ impl Shell {
     }
 }
 
+/// The providers whose CLI can be pointed at another login's directory.
+const PROVIDERS_WITH_LOGINS: [&str; 2] = ["claude", "codex"];
+
+/// What the Logins section of Settings can do to a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginAction {
+    /// Share the provider's conversations.
+    Share,
+    /// Spend an earned reset.
+    Reset,
+    /// Forget it, keeping its directory.
+    Remove,
+}
+
+impl LoginAction {
+    /// Whether it is asked about a second time, because it cannot be undone
+    /// by pressing another button.
+    fn asks_twice(self) -> bool {
+        self != Self::Share
+    }
+}
+
+impl Shell {
+    /// Settings → Logins: every login of every provider that can have more
+    /// than one, and what can be done to each.
+    fn logins_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Tokens::global(cx).clone();
+        let now = crate::daemon::now();
+        let mut accounts: Vec<&ginka_protocol::model::Account> = self
+            .accounts
+            .iter()
+            .filter(|account| PROVIDERS_WITH_LOGINS.contains(&account.provider.as_str()))
+            .collect();
+        accounts.sort_by_key(|account| (account.provider.to_string(), !account.is_default));
+        let rows: Vec<AnyElement> =
+            accounts
+                .into_iter()
+                .map(|account| {
+                    let credits = ginka_ui::accounts::snapshot_of(&self.plans, &account.id)
+                        .and_then(|snapshot| snapshot.usage.reset_credits)
+                        .filter(|count| *count > 0);
+                    let mut detail: Vec<String> = Vec::new();
+                    detail.extend(account.identity.as_ref().and_then(|who| who.summary()));
+                    detail.extend(self.account_note(account, now));
+                    detail.extend(credits.map(|count| {
+                        rust_i18n::t!("account.reset.held", count = count).to_string()
+                    }));
+                    if !account.shared && !account.is_default {
+                        detail.push(rust_i18n::t!("composer.account.apart").to_string());
+                    }
+                    let mut actions = Vec::new();
+                    if account.signed_in == Some(false) {
+                        let id = account.id.clone();
+                        actions.push(
+                            Button::new(SharedString::from(format!("login-sign-in:{}", id.0)))
+                                .ghost()
+                                .compact()
+                                .small()
+                                .label(rust_i18n::t!("settings.logins.sign_in").to_string())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.sign_in_from_settings(id.clone(), window, cx);
+                                })),
+                        );
+                    }
+                    if !account.shared && !account.is_default {
+                        actions.push(self.login_button(LoginAction::Share, &account.id, cx));
+                    }
+                    if credits.is_some() {
+                        actions.push(self.login_button(LoginAction::Reset, &account.id, cx));
+                    }
+                    if !account.is_default {
+                        actions.push(self.login_button(LoginAction::Remove, &account.id, cx));
+                    }
+                    h_flex()
+                        .w_full()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(tokens.colors().border_subtle)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(tokens.colors().text_primary)
+                                        .truncate()
+                                        .child(format!("{} · {}", account.label, account.provider)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_secondary)
+                                        .truncate()
+                                        .child(detail.join(" · ")),
+                                )
+                                .children(account.home.as_ref().map(|home| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .truncate()
+                                        .child(home.display().to_string())
+                                })),
+                        )
+                        .children(actions)
+                        .into_any_element()
+                })
+                .collect();
+        let add = PROVIDERS_WITH_LOGINS.into_iter().filter_map(|provider| {
+            let agent = self.agents.iter().find(|agent| agent.id == provider)?;
+            Some(
+                Button::new(SharedString::from(format!("login-add:{provider}")))
+                    .ghost()
+                    .compact()
+                    .small()
+                    .label(
+                        rust_i18n::t!("composer.account.add", agent = agent.display_name)
+                            .to_string(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_add_account(provider.to_string(), window, cx);
+                    })),
+            )
+        });
+        v_flex()
+            .w_full()
+            .pt_5()
+            .gap_1()
+            .child(
+                div()
+                    .pb_1()
+                    .text_size(px(11.5))
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.logins").to_string()),
+            )
+            .children(rows)
+            .child(h_flex().gap_2().children(add))
+            .into_any_element()
+    }
+
+    fn login_button(
+        &self,
+        action: LoginAction,
+        account: &ginka_protocol::AccountId,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let armed = self.login_armed.as_ref() == Some(&(action, account.clone()));
+        let label = match (action, armed) {
+            (LoginAction::Share, _) => "settings.logins.share",
+            (LoginAction::Reset, false) => "settings.logins.reset",
+            (LoginAction::Reset, true) => "settings.logins.reset_confirm",
+            (LoginAction::Remove, false) => "settings.logins.remove",
+            (LoginAction::Remove, true) => "settings.logins.remove_confirm",
+        };
+        let account = account.clone();
+        Button::new(SharedString::from(format!(
+            "login-{action:?}:{}",
+            account.0
+        )))
+        .ghost()
+        .compact()
+        .small()
+        .label(rust_i18n::t!(label).to_string())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.act_on_login(action, account.clone(), cx);
+        }))
+    }
+
+    fn act_on_login(
+        &mut self,
+        action: LoginAction,
+        account: ginka_protocol::AccountId,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = (action, account.clone());
+        if action.asks_twice() && self.login_armed.as_ref() != Some(&asked) {
+            self.login_armed = Some(asked);
+            cx.notify();
+            return;
+        }
+        self.login_armed = None;
+        cx.notify();
+        let label = self
+            .accounts
+            .iter()
+            .find(|known| known.id == account)
+            .map_or_else(|| account.0.clone(), |known| known.label.clone());
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            use ginka_protocol::model::ResetOutcome;
+            let notice = cx
+                .background_spawn(async move {
+                    match action {
+                        LoginAction::Share => link.share_account(&account).await.map(|()| {
+                            Some(rust_i18n::t!("settings.logins.shared", login = label).to_string())
+                        }),
+                        LoginAction::Remove => link.remove_account(&account).await.map(|()| None),
+                        LoginAction::Reset => link.spend_reset(&account).await.map(|outcome| {
+                            let key = match outcome {
+                                ResetOutcome::Reset => "account.reset.done",
+                                ResetOutcome::NothingToReset => "account.reset.nothing",
+                                ResetOutcome::NoCredit => "account.reset.none",
+                            };
+                            Some(rust_i18n::t!(key).to_string())
+                        }),
+                    }
+                })
+                .await;
+            // The daemon pushes the list; only what it does not say is said.
+            if let Some(notice) = notice.unwrap_or_else(Some) {
+                this.update(cx, |this, cx| this.show_notice(notice, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Sign a login in from Settings, which covers the terminal it happens
+    /// in: close it first.
+    fn sign_in_from_settings(
+        &mut self,
+        account: ginka_protocol::AccountId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_none() {
+            self.show_notice(
+                rust_i18n::t!("settings.logins.no_workspace").to_string(),
+                cx,
+            );
+            return;
+        }
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_place(crate::sidebar::Place::Workspace, cx)
+        });
+        self.bring_terminals_on_screen(cx);
+        self.sign_in(account, window, cx);
+        cx.notify();
+    }
+}
+
 /// Every directory the agents' CLIs have been run in, while the dialog that
 /// brings their conversations in is open.
 struct ImportCli {
@@ -17170,10 +17422,6 @@ impl Shell {
         directory: ginka_protocol::model::CliDirectory,
         cx: &mut Context<Self>,
     ) {
-        // The row says why.
-        if directory.inside.is_some() {
-            return;
-        }
         let Some(import) = self.import.as_mut().filter(|import| !import.busy) else {
             return;
         };
@@ -17331,7 +17579,6 @@ impl Shell {
             .map(|(index, directory)| {
                 let detail = ginka_ui::resume::directory_detail(&directory, now);
                 let path = directory.path.display().to_string();
-                let importable = directory.inside.is_none();
                 v_flex()
                     .id(("import-row", index))
                     .w_full()
@@ -17342,7 +17589,7 @@ impl Shell {
                     .when(index == chosen, |this| {
                         this.bg(tokens.colors().row_active())
                     })
-                    .when(!busy && importable, |this| {
+                    .when(!busy, |this| {
                         this.cursor_pointer()
                             .hover(|this| this.bg(tokens.colors().row_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -17352,11 +17599,7 @@ impl Shell {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(if importable {
-                                tokens.colors().text_primary
-                            } else {
-                                tokens.colors().text_muted
-                            })
+                            .text_color(tokens.colors().text_primary)
                             .truncate()
                             .child(path),
                     )

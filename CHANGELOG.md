@@ -12,10 +12,15 @@ Notable changes, newest first.
   added before this stay apart until then.
 - `ginka account add --home` uses a directory that already holds a login.
 - Claude's rate-limit windows show a percentage, asked of Claude Code itself.
+- Settings has a Logins section: add, sign in, share conversations, remove.
+- Codex's earned limit resets are counted, and one can be spent from Settings
+  or with `ginka account reset`.
 
 ### With the agents' own CLIs
 - `ginka import`, and *Import conversations from the CLIs* in the palette,
-  bring in everything `claude` and `codex` keep on this machine.
+  bring in everything `claude` and `codex` keep on this machine, including
+  what was started in a subdirectory, which goes on there, and the older
+  conversations Codex has compressed.
 - A conversation can be continued in the agent's own CLI, in a terminal tab
   or with a copied command (`ginka session resume`), and what is said there
   appears in Ginka.

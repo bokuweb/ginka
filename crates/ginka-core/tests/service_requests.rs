@@ -3820,3 +3820,52 @@ fn a_login_kept_apart_can_be_shared_later_with_what_it_has() {
     });
     assert!(own.join(".credentials.json").exists());
 }
+
+#[test]
+fn a_conversation_begun_below_the_root_is_imported_and_carried_on_there() {
+    let mut fixture = Fixture::new();
+    let (project, _, cwd) = folder_project(&mut fixture);
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let below = cwd.join("crates/core");
+    std::fs::create_dir_all(&below).unwrap();
+    claude_conversation(&fixture._home.path().join(".claude"), &below, "c-below");
+
+    match fixture.ask(Request::CliDirectories) {
+        Response::CliDirectories { directories } => {
+            assert_eq!(directories.len(), 1);
+            assert_eq!(directories[0].path, cwd, "counted with the project");
+            assert_eq!(directories[0].project.as_ref(), Some(&project));
+        }
+        other => panic!("expected directories, got {other:?}"),
+    }
+    let session = match fixture.ask(Request::ImportCliSessions {
+        project,
+        days: Some(0),
+    }) {
+        Response::CliImported { sessions, .. } => sessions[0].id.clone(),
+        other => panic!("expected an import, got {other:?}"),
+    };
+    let mut runs_in =
+        |session: &ginka_protocol::SessionId| match fixture.ask(Request::ResumeCommand {
+            session: session.clone(),
+        }) {
+            Response::ResumeCommand { command } => command.cwd,
+            other => panic!("expected a command, got {other:?}"),
+        };
+    assert_eq!(runs_in(&session), below);
+    // Not in the branch that is checked out: the thread is found by its id.
+    std::fs::remove_dir(&below).unwrap();
+    assert_eq!(runs_in(&session), cwd);
+}
+
+#[test]
+fn a_provider_without_earned_resets_says_so() {
+    let mut fixture = Fixture::new();
+    let error = fixture
+        .service
+        .handle(Request::SpendResetCredit {
+            account: ginka_protocol::AccountId("claude".into()),
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("no resets"), "{error}");
+}

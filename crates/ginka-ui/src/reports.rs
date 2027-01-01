@@ -234,6 +234,7 @@ mod tests {
         let snapshot = PlanSnapshot {
             account: AccountId("codex".into()),
             usage: PlanUsage {
+                reset_credits: None,
                 plan: Some("pro".into()),
                 windows: vec![
                     PlanWindow {
@@ -262,6 +263,7 @@ mod tests {
         let reading = |used: f64| PlanSnapshot {
             account: AccountId("codex".into()),
             usage: PlanUsage {
+                reset_credits: None,
                 plan: None,
                 windows: vec![PlanWindow {
                     label: "week".into(),

@@ -1913,6 +1913,7 @@ mod limit_tests {
     #[test]
     fn only_an_exhausted_window_with_a_reset_holds_the_queue() {
         let usage = |windows| PlanUsage {
+            reset_credits: None,
             plan: None,
             windows,
         };

@@ -539,6 +539,11 @@ an immediate enable/disable control. Edit path opens a focused executable field;
 Save applies the trimmed path, Use automatic clears the override, and errors stay
 beside the field. The daemon owns these settings; the window, CLI and MCP use the
 same request to set or clear an executable override.
+The Logins section lists every Claude and Codex login: label and provider, who
+it is with its headroom, and its directory. Each row carries only what applies
+to it — Sign in, Share conversations, Spend a reset, Remove — and the last two
+change their label to a question and act on the second press. Sign in goes back
+to the workspace, where the vendor's command runs in the terminal dock.
 The Daemon section offers the daemon's own switches — keep the Mac awake while
 an agent works, resume after a usage limit resets, fetch the public rate table,
 count agents run outside Ginka — each an on/off control with a line saying what

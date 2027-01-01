@@ -235,6 +235,13 @@ pub enum Request {
         /// The account to read.
         account: AccountId,
     },
+    /// Spend one of the resets a login has earned, which opens its windows
+    /// early. It cannot be taken back, so a client asks the person first.
+    /// Answers with [`Response::ResetCredit`].
+    SpendResetCredit {
+        /// The account whose reset to spend.
+        account: AccountId,
+    },
     /// Sessions, newest first. `workspace` limits it; `origin` limits it to
     /// the session still answering that thread, which is how a connector
     /// finds where a reply belongs.
@@ -1512,6 +1519,13 @@ pub enum Response {
     /// not be asked.
     PlanUsage {
         /// The reading; `None` when the provider could not be asked.
+        snapshot: Option<PlanSnapshot>,
+    },
+    /// Answers [`Request::SpendResetCredit`].
+    ResetCredit {
+        /// What the provider did.
+        outcome: crate::model::ResetOutcome,
+        /// The windows afterwards, when they could be read.
         snapshot: Option<PlanSnapshot>,
     },
     /// Answers [`Request::ListSessions`].

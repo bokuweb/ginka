@@ -122,6 +122,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0028_turn_undo",
         include_str!("../../../db/migrations/0028_turn_undo.sql"),
     ),
+    (
+        "0029_session_subdirectory",
+        include_str!("../../../db/migrations/0029_session_subdirectory.sql"),
+    ),
+    (
+        "0030_reset_credits",
+        include_str!("../../../db/migrations/0030_reset_credits.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

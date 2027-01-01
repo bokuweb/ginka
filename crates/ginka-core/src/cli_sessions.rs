@@ -3,8 +3,9 @@
 //! Someone who ran `claude` or `codex` in a terminal before opening Ginka has
 //! a conversation Ginka never saw. The vendor keeps it on disk — Claude Code
 //! under `~/.claude/projects/<escaped cwd>/<id>.jsonl`, Codex under
-//! `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` — and either CLI resumes it
-//! by id. So a workspace can list the ones started in its directory, and
+//! `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, compressed once it has
+//! been left alone for a while — and either CLI resumes it by id. So a
+//! workspace can list the ones started in it or in a directory below, and
 //! adopting one makes a Ginka session that holds the vendor's id: its next
 //! turn continues that same thread, with the context the agent already has.
 //! Every login's store is looked in, each once: logins that share their
@@ -118,6 +119,8 @@ pub struct Found {
     pub session: CliSession,
     /// The vendor's file. Never leaves the daemon.
     pub path: PathBuf,
+    /// The directory it was started in: the one asked about, or one below it.
+    pub cwd: PathBuf,
 }
 
 /// What was read from each file, kept while the file is unchanged.
@@ -165,7 +168,8 @@ impl Index {
     }
 }
 
-/// The conversations started in `cwd`, newest first, at most `limit`.
+/// The conversations started in `cwd` or below it, newest first, at most
+/// `limit`.
 ///
 /// `known` holds the vendor ids Ginka's own sessions already hold: those are
 /// Ginka's, or were adopted, and are not offered again.
@@ -192,7 +196,8 @@ pub fn list(
     found
 }
 
-/// One conversation by agent and vendor id, if it was started in `cwd`.
+/// One conversation by agent and vendor id, if it was started in `cwd` or
+/// below it.
 ///
 /// The client names a conversation by id, never by path: the file is found
 /// again here, so a request cannot point the daemon at anything else.
@@ -216,11 +221,17 @@ pub fn find(
 
 /// Every directory the CLIs have been run in that still exists, newest first,
 /// counting the conversations not in `known`.
+///
+/// One inside a repository is counted with that repository, which is what an
+/// import makes a project of — unless it is one of `roots`, the directories
+/// Ginka already has.
 pub fn directories(
     index: &mut Index,
     stores: &[Store],
     known: &HashSet<String>,
+    roots: &HashSet<PathBuf>,
 ) -> Vec<CliDirectory> {
+    let mut places: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     let mut directories: HashMap<PathBuf, CliDirectory> = HashMap::new();
     let mut ids = HashSet::new();
     for store in stores {
@@ -237,13 +248,22 @@ pub fn directories(
             if known.contains(&origin.id) || !ids.insert(origin.id.clone()) {
                 continue;
             }
+            let place = places.entry(origin.cwd).or_insert_with_key(|cwd| {
+                let root = (!roots.contains(cwd))
+                    .then(|| repository_of(cwd))
+                    .flatten()
+                    .unwrap_or_else(|| cwd.clone());
+                cwd.is_dir().then_some(root)
+            });
+            let Some(place) = place.clone() else {
+                continue;
+            };
             let at = modified(&path);
             let entry = directories
-                .entry(origin.cwd.clone())
+                .entry(place.clone())
                 .or_insert_with(|| CliDirectory {
-                    path: origin.cwd,
+                    path: place,
                     project: None,
-                    inside: None,
                     agents: Vec::new(),
                     sessions: 0,
                     updated_at: at,
@@ -255,42 +275,56 @@ pub fn directories(
             }
         }
     }
-    let mut directories: Vec<CliDirectory> = directories
-        .into_values()
-        .filter(|directory| directory.path.is_dir())
-        .collect();
+    let mut directories: Vec<CliDirectory> = directories.into_values().collect();
     directories.sort_by(|a, b| (b.updated_at, &a.path).cmp(&(a.updated_at, &b.path)));
     directories
 }
 
-/// The repository a directory is a subdirectory of, if it is one.
+/// The repository a directory is in, itself included.
 ///
 /// Read from the directories alone: a list of hundreds is not worth a `git`
 /// process each.
-pub fn enclosing_repository(path: &Path) -> Option<PathBuf> {
-    let root = path.ancestors().find(|up| up.join(".git").exists())?;
-    (root != path).then(|| root.to_path_buf())
+pub fn repository_of(path: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .find(|up| up.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Whether a conversation started in `cwd` is one of the workspace at `root`:
+/// started there, or in a directory of that same checkout. A repository or a
+/// worktree nested inside has its own.
+fn belongs(cwd: &Path, root: &Path) -> bool {
+    cwd == root
+        || (cwd.starts_with(root) && cwd.is_dir() && repository_of(cwd).as_deref() == Some(root))
 }
 
 /// The file a thread is in, found by its name: for a thread whose id is
 /// known, without reading any other.
-pub fn locate(agent: &str, home: &Path, cwd: &Path, vendor_id: &str) -> Option<PathBuf> {
+pub fn locate(agent: &str, home: &Path, vendor_id: &str) -> Option<PathBuf> {
     if !is_vendor_id(vendor_id) {
         return None;
     }
     match agent {
-        "claude" => Some(
-            home.join("projects")
-                .join(claude_project_dir(cwd))
-                .join(format!("{vendor_id}.jsonl")),
-        )
-        .filter(|path| path.is_file()),
+        "claude" => std::fs::read_dir(home.join("projects"))
+            .ok()?
+            .flatten()
+            .map(|project| project.path().join(format!("{vendor_id}.jsonl")))
+            .filter(|path| path.is_file())
+            .max_by_key(|path| modified(path)),
         "codex" => {
             let suffix = format!("-{vendor_id}.jsonl");
-            codex_files(home, usize::MAX).into_iter().find(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().ends_with(&suffix))
-            })
+            codex_files(home, usize::MAX)
+                .into_iter()
+                .filter(|path| {
+                    path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        name.strip_suffix(COMPRESSED)
+                            .unwrap_or(&name)
+                            .ends_with(&suffix)
+                    })
+                })
+                // The one being written to is never the compressed one.
+                .min_by_key(|path| is_compressed(path))
         }
         _ => None,
     }
@@ -324,6 +358,9 @@ fn sessions(index: &mut Index, store: &Store, cwd: &Path) -> Vec<Found> {
         "codex" => codex_sessions(index, &store.home, cwd),
         _ => Vec::new(),
     };
+    // Asked every time, not remembered with the file: a directory comes and
+    // goes with the branch that is checked out.
+    found.retain(|found| belongs(&found.cwd, cwd));
     for found in &mut found {
         found.session.account = store.account.clone();
     }
@@ -447,9 +484,15 @@ struct Read {
 
 impl Read {
     fn into_found(self, agent: &str, path: &Path, cwd: &Path) -> Option<Found> {
-        if self.subagent || self.cwd.as_deref().map(Path::new) != Some(cwd) {
+        let started = PathBuf::from(self.cwd?);
+        if self.subagent || !started.starts_with(cwd) {
             return None;
         }
+        let subdirectory = started
+            .strip_prefix(cwd)
+            .ok()
+            .filter(|below| !below.as_os_str().is_empty())
+            .map(Path::to_path_buf);
         let id = self.id?;
         let prompts = self
             .messages
@@ -478,8 +521,10 @@ impl Read {
                 // Said by the store it is found in.
                 account: AccountId(agent.to_string()),
                 model: self.model,
+                subdirectory,
             },
             path: path.to_path_buf(),
+            cwd: started,
         })
     }
 }
@@ -491,8 +536,8 @@ impl Index {
         if let Some(origin) = self.origins.get(path) {
             return Some(origin.clone());
         }
-        let lines = BufReader::new(std::fs::File::open(path).ok()?)
-            .lines()
+        let lines = lines_of(path, None)
+            .ok()?
             .take(PEEK_LINES)
             .map_while(Result::ok);
         let mut read = Read::default();
@@ -540,7 +585,27 @@ fn jsonl_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn claude_sessions(index: &mut Index, root: &Path, cwd: &Path) -> Vec<Found> {
-    jsonl_in(&root.join("projects").join(claude_project_dir(cwd)))
+    let Ok(projects) = std::fs::read_dir(root.join("projects")) else {
+        return Vec::new();
+    };
+    let own = claude_project_dir(cwd);
+    let below = format!("{own}-");
+    let mut files = Vec::new();
+    for project in projects.flatten() {
+        let name = project.file_name().to_string_lossy().into_owned();
+        if name == own {
+            files.extend(jsonl_in(&project.path()));
+        } else if name.starts_with(&below) {
+            // `comet-two` beside `comet` is named as `comet/two` would be;
+            // the first lines say which, without reading the whole file.
+            files.extend(jsonl_in(&project.path()).into_iter().filter(|path| {
+                index
+                    .origin("claude", path)
+                    .is_some_and(|origin| origin.cwd.starts_with(cwd))
+            }));
+        }
+    }
+    files
         .into_iter()
         .filter_map(|path| {
             index.read(&path, cwd, || {
@@ -552,13 +617,23 @@ fn claude_sessions(index: &mut Index, root: &Path, cwd: &Path) -> Vec<Found> {
         .collect()
 }
 
+/// What Codex adds to the name of a rollout it has compressed.
+const COMPRESSED: &str = ".zst";
+
+fn is_compressed(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+}
+
 /// The lines of a file, or of its last `tail` bytes without the line that
-/// was cut.
-fn lines_of(
-    path: &Path,
-    tail: Option<u64>,
-) -> std::io::Result<impl Iterator<Item = std::io::Result<String>> + use<>> {
+/// was cut. A compressed file has no end to start from, and is read whole.
+fn lines_of(path: &Path, tail: Option<u64>) -> std::io::Result<Lines> {
     let mut file = std::fs::File::open(path)?;
+    if is_compressed(path) {
+        let text = ruzstd::decoding::StreamingDecoder::new(BufReader::new(file))
+            .map_err(std::io::Error::other)?;
+        let reader: Box<dyn BufRead> = Box::new(BufReader::new(text));
+        return Ok(reader.lines());
+    }
     let skip = match tail {
         Some(tail) if file.metadata()?.len() > tail => {
             file.seek(SeekFrom::End(-i64::try_from(tail).unwrap_or(i64::MAX)))?;
@@ -566,13 +641,15 @@ fn lines_of(
         }
         _ => false,
     };
-    let mut reader = BufReader::new(file);
+    let mut reader: Box<dyn BufRead> = Box::new(BufReader::new(file));
     if skip {
         // Read as bytes: the cut can fall inside a character.
         reader.read_until(b'\n', &mut Vec::new())?;
     }
     Ok(reader.lines())
 }
+
+type Lines = std::io::Lines<Box<dyn BufRead>>;
 
 fn read_claude(path: &Path, replies: Replies, tail: Option<u64>) -> std::io::Result<Read> {
     let mut read = Read::default();
@@ -711,13 +788,15 @@ fn codex_sessions(index: &mut Index, root: &Path, cwd: &Path) -> Vec<Found> {
     let files = codex_files(root, CODEX_SCAN_LIMIT);
     let names = codex_names(root);
     // The first line also carries the whole system prompt; one that does
-    // not mention the directory is not parsed.
-    let needle = serde_json::to_string(&cwd.to_string_lossy()).unwrap_or_default();
+    // not mention the directory is not parsed. Without the closing quote, so
+    // that a directory below it is mentioned too.
+    let mut needle = serde_json::to_string(&cwd.to_string_lossy()).unwrap_or_default();
+    needle.pop();
     files
         .into_iter()
         .filter_map(|path| {
             index.read(&path, cwd, || {
-                if codex_cwd(&path, &needle).as_deref().map(Path::new) != Some(cwd) {
+                if !Path::new(&codex_cwd(&path, &needle)?).starts_with(cwd) {
                     return None;
                 }
                 read_codex(&path, Replies::Skip, None)
@@ -752,7 +831,13 @@ fn collect_rollouts(dir: &Path, depth: usize, limit: usize, files: &mut Vec<Path
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+                .is_some_and(|name| {
+                    name.starts_with("rollout-")
+                        && name
+                            .strip_suffix(COMPRESSED)
+                            .unwrap_or(name)
+                            .ends_with(".jsonl")
+                })
         {
             files.push(path);
         }
@@ -765,10 +850,7 @@ fn collect_rollouts(dir: &Path, depth: usize, limit: usize, files: &mut Vec<Path
 /// The directory a rollout was started in, from its first line alone, when
 /// that line mentions `needle` at all.
 fn codex_cwd(path: &Path, needle: &str) -> Option<String> {
-    let mut first = String::new();
-    BufReader::new(std::fs::File::open(path).ok()?)
-        .read_line(&mut first)
-        .ok()?;
+    let first = lines_of(path, None).ok()?.next()?.ok()?;
     if !first.contains(needle) {
         return None;
     }
@@ -899,19 +981,6 @@ fn cut(text: &str, chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_subdirectory_of_a_repository_is_told_from_a_directory_of_its_own() {
-        let dir = tempfile::tempdir().unwrap();
-        let repository = dir.path().join("comet");
-        std::fs::create_dir_all(repository.join(".git")).unwrap();
-        std::fs::create_dir_all(repository.join("crates/core")).unwrap();
-        assert_eq!(enclosing_repository(&repository), None);
-        assert_eq!(
-            enclosing_repository(&repository.join("crates/core")),
-            Some(repository)
-        );
-    }
 
     const CWD: &str = "/work/my.app";
 
@@ -1389,8 +1458,8 @@ mod tests {
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].session.title, "Second");
-        assert!(locate("codex", root.path(), Path::new(CWD), "x-1").is_some());
-        assert!(locate("codex", root.path(), Path::new(CWD), "../x-1").is_none());
+        assert!(locate("codex", root.path(), "x-1").is_some());
+        assert!(locate("codex", root.path(), "../x-1").is_none());
     }
 
     #[test]
@@ -1445,5 +1514,139 @@ mod tests {
                 event: AgentEvent::TurnEnd { turn: 4 }
             }
         );
+    }
+
+    /// A repository with a directory in it, and both CLIs run in that one.
+    fn run_below_the_root(dir: &Path) -> (PathBuf, Vec<Store>) {
+        let root = dir.join("comet");
+        let below = root.join("crates/core");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&below).unwrap();
+        let home = dir.join("home");
+        write(
+            &home.join(format!("projects/{}/c-5.jsonl", claude_project_dir(&below))),
+            &[
+                serde_json::json!({"type": "user", "sessionId": "c-5", "cwd": below,
+                "message": {"role": "user", "content": "hello"}}),
+            ],
+        );
+        codex_fixture(&home, "25", "x-5", &below.to_string_lossy());
+        let stores = stores(&Roots {
+            claude: Some(home.clone()),
+            codex: Some(home),
+        });
+        (root, stores)
+    }
+
+    fn ids(stores: &[Store], cwd: &Path) -> Vec<String> {
+        let found = list(
+            &mut Index::default(),
+            stores,
+            cwd,
+            &HashSet::new(),
+            LIST_LIMIT,
+        );
+        let mut ids: Vec<String> = found
+            .into_iter()
+            .map(|found| found.session.vendor_session_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn a_conversation_started_below_the_root_is_the_repositorys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, stores) = run_below_the_root(dir.path());
+        assert_eq!(ids(&stores, &root), ["c-5", "x-5"]);
+        let found = find(&mut Index::default(), &stores, &root, "claude", "c-5").unwrap();
+        assert_eq!(found.cwd, root.join("crates/core"));
+        assert_eq!(
+            found.session.subdirectory.as_deref(),
+            Some(Path::new("crates/core"))
+        );
+        let listed = |roots: &HashSet<PathBuf>| {
+            directories(&mut Index::default(), &stores, &HashSet::new(), roots)
+        };
+        let all = listed(&HashSet::new());
+        assert_eq!(all.len(), 1);
+        assert_eq!((&all[0].path, all[0].sessions), (&root, 2));
+        // A project Ginka already has there keeps its own row.
+        let below = root.join("crates/core");
+        assert_eq!(listed(&[below.clone()].into())[0].path, below);
+    }
+
+    #[test]
+    fn a_nested_checkout_and_a_directory_that_is_gone_are_not_the_repositorys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, stores) = run_below_the_root(dir.path());
+        // A linked worktree has a `.git` file.
+        std::fs::write(root.join("crates/.git"), "gitdir: elsewhere").unwrap();
+        assert!(ids(&stores, &root).is_empty());
+        std::fs::remove_file(root.join("crates/.git")).unwrap();
+        std::fs::remove_dir(root.join("crates/core")).unwrap();
+        assert!(ids(&stores, &root).is_empty());
+    }
+
+    #[test]
+    fn a_sibling_whose_name_goes_on_from_the_roots_is_another_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("comet");
+        let sibling = dir.path().join("comet-two");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let home = dir.path().join("home");
+        write(
+            &home.join(format!(
+                "projects/{}/c-6.jsonl",
+                claude_project_dir(&sibling)
+            )),
+            &[
+                serde_json::json!({"type": "user", "sessionId": "c-6", "cwd": sibling,
+                "message": {"role": "user", "content": "hello"}}),
+            ],
+        );
+        codex_fixture(&home, "25", "x-6", &sibling.to_string_lossy());
+        let stores = stores(&Roots {
+            claude: Some(home.clone()),
+            codex: Some(home),
+        });
+        assert!(ids(&stores, &root).is_empty());
+        assert_eq!(ids(&stores, &sibling), ["c-6", "x-6"]);
+    }
+
+    #[test]
+    fn a_rollout_codex_has_compressed_is_read_like_any_other() {
+        let root = tempfile::tempdir().unwrap();
+        let plain = codex_fixture(root.path(), "25", "x-1", CWD);
+        let packed = PathBuf::from(format!("{}{COMPRESSED}", plain.display()));
+        let text = std::fs::read(&plain).unwrap();
+        std::fs::write(
+            &packed,
+            ruzstd::encoding::compress_to_vec(
+                text.as_slice(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            ),
+        )
+        .unwrap();
+        // While both are there, the plain one is the one in use.
+        assert_eq!(locate("codex", root.path(), "x-1"), Some(plain.clone()));
+        std::fs::remove_file(&plain).unwrap();
+        assert_eq!(locate("codex", root.path(), "x-1"), Some(packed.clone()));
+        let stores = stores(&Roots {
+            claude: None,
+            codex: Some(root.path().to_path_buf()),
+        });
+        let found = find(
+            &mut Index::default(),
+            &stores,
+            Path::new(CWD),
+            "codex",
+            "x-1",
+        )
+        .unwrap();
+        assert_eq!(found.session.title, "Add a dark mode");
+        assert_eq!(transcript(&found).unwrap().len(), 3);
+        assert_eq!(since("codex", &packed, 0, 1).unwrap().len(), 3);
     }
 }

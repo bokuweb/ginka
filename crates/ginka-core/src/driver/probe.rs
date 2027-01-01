@@ -5,8 +5,8 @@
 //! manager, a nix profile, a checkout — the settings override is the way out,
 //! and it wins outright (`docs/roadmap.md` §3.3 N14).
 
-use super::{AgentDriver, CommandSpec};
-use ginka_protocol::model::{AgentStatus, PlanUsage};
+use super::{AgentDriver, CommandSpec, PlanUsageProbe};
+use ginka_protocol::model::{AgentStatus, PlanUsage, ResetOutcome};
 use ginka_protocol::provider::{ProviderKind, ProviderModel};
 use std::time::Duration;
 
@@ -284,9 +284,32 @@ const PLAN_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 /// answered with nothing the driver could read — and none of those is a
 /// reading of zero.
 pub fn probe_plan_usage(driver: &dyn AgentDriver, env: &[(String, String)]) -> Option<PlanUsage> {
+    ask(&driver.plan_usage_probe()?, env, |line| {
+        driver.parse_plan_usage(line)
+    })
+}
+
+/// Spend one of the resets an account has earned. `None` when the provider
+/// has none to spend or did not answer, which leaves it unknown whether one
+/// was spent.
+pub fn spend_reset_credit(
+    driver: &dyn AgentDriver,
+    env: &[(String, String)],
+    attempt: &str,
+) -> Option<Result<ResetOutcome, String>> {
+    ask(&driver.reset_credit_probe(attempt)?, env, |line| {
+        driver.parse_reset_credit(line)
+    })
+}
+
+/// Run a probe until a line of what it prints is the answer.
+fn ask<T>(
+    probe: &PlanUsageProbe,
+    env: &[(String, String)],
+    read: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
     use std::io::{BufRead as _, Write as _};
 
-    let probe = driver.plan_usage_probe()?;
     let mut process = std::process::Command::new(&probe.command.program);
     process.args(&probe.command.args);
     crate::agent::sanitize(&mut process);
@@ -335,7 +358,7 @@ pub fn probe_plan_usage(driver: &dyn AgentDriver, env: &[(String, String)]) -> O
             break;
         }
         match lines.recv_timeout(deadline - now) {
-            Ok(line) => answer = driver.parse_plan_usage(&line),
+            Ok(line) => answer = read(&line),
             Err(_) => break,
         }
     }

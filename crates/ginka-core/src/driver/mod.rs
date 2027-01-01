@@ -32,7 +32,7 @@ pub use process::AgentProcess;
 pub use spec::SessionSpec as ProcessSessionSpec;
 
 use anyhow::Result;
-use ginka_protocol::model::PlanUsage;
+use ginka_protocol::model::{PlanUsage, ResetOutcome};
 pub use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::provider::{AccessMode, OptionOutcome, SessionOptions};
 use std::path::PathBuf;
@@ -460,6 +460,19 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// Read the windows out of one line the probe printed, if this is the
     /// line that carries them.
     fn parse_plan_usage(&self, _line: &str) -> Option<PlanUsage> {
+        None
+    }
+
+    /// How to spend one of the resets an account has earned. `attempt` names
+    /// this one request, so that the provider never counts it twice. `None`
+    /// for a provider that has no such thing.
+    fn reset_credit_probe(&self, _attempt: &str) -> Option<PlanUsageProbe> {
+        None
+    }
+
+    /// Read what became of it out of one line the probe printed: the outcome,
+    /// or the provider's own refusal.
+    fn parse_reset_credit(&self, _line: &str) -> Option<Result<ResetOutcome, String>> {
         None
     }
 }

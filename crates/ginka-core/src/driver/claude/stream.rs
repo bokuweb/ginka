@@ -452,6 +452,7 @@ fn limit_reached(text: &str) -> Option<PlanUsage> {
         .and_then(|(_, tail)| tail.trim().parse::<i64>().ok())
         .filter(|seconds| *seconds > 0);
     Some(PlanUsage {
+        reset_credits: None,
         plan: None,
         windows: vec![PlanWindow {
             label: label.to_string(),

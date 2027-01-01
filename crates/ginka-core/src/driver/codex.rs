@@ -16,7 +16,7 @@ use super::{
     PlanUsageProbe, ProviderModel, SessionSpec,
 };
 use crate::account::share::{SharedRest, SharedState};
-use ginka_protocol::model::{PlanUsage, PlanWindow, SessionState};
+use ginka_protocol::model::{PlanUsage, PlanWindow, ResetOutcome, SessionState};
 use ginka_protocol::provider::{OptionOutcome, ProviderOption, SessionOptions};
 use ginka_protocol::{AgentEvent, ContextUsage, Usage};
 use serde_json::Value;
@@ -38,6 +38,23 @@ impl Default for CodexDriver {
 }
 
 impl CodexDriver {
+    /// One request to a short-lived app server, answered as id 2.
+    fn ask_app_server(&self, method: &str, params: Value) -> PlanUsageProbe {
+        PlanUsageProbe {
+            command: CommandSpec::new(&self.program).arg("app-server"),
+            input: vec![
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"clientInfo": {"name": "ginka", "title": "Ginka", "version": env!("CARGO_PKG_VERSION")}}
+                })
+                .to_string(),
+                serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}).to_string(),
+                serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
+                    .to_string(),
+            ],
+        }
+    }
+
     /// A driver that runs `program` instead of whatever is on `PATH`.
     pub fn with_program(program: impl Into<String>) -> Self {
         Self {
@@ -343,26 +360,43 @@ impl AgentDriver for CodexDriver {
     /// the modern `exec --json` stream turned out to carry no rate limits:
     /// this is the way to a reading, not a fallback.
     fn plan_usage_probe(&self) -> Option<PlanUsageProbe> {
-        Some(PlanUsageProbe {
-            command: CommandSpec::new(&self.program).arg("app-server"),
-            input: vec![
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {"clientInfo": {"name": "ginka", "title": "Ginka", "version": env!("CARGO_PKG_VERSION")}}
-                })
-                .to_string(),
-                serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}).to_string(),
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}
-                })
-                .to_string(),
-            ],
-        })
+        Some(self.ask_app_server("account/rateLimits/read", serde_json::json!({})))
     }
 
     fn parse_plan_usage(&self, line: &str) -> Option<PlanUsage> {
         let value: Value = serde_json::from_str(line.trim()).ok()?;
-        plan_usage_from(value.get("result")?.get("rateLimits")?)
+        let result = value.get("result")?;
+        let mut usage = plan_usage_from(result.get("rateLimits")?)?;
+        usage.reset_credits = result["rateLimitResetCredits"]["availableCount"]
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok());
+        Some(usage)
+    }
+
+    /// Read from the protocol 0.180.0 generates; the exchange is the one the
+    /// windows are read with.
+    fn reset_credit_probe(&self, attempt: &str) -> Option<PlanUsageProbe> {
+        Some(self.ask_app_server(
+            "account/rateLimitResetCredit/consume",
+            serde_json::json!({"idempotencyKey": attempt}),
+        ))
+    }
+
+    fn parse_reset_credit(&self, line: &str) -> Option<Result<ResetOutcome, String>> {
+        let value: Value = serde_json::from_str(line.trim()).ok()?;
+        if value["id"] != 2 {
+            return None;
+        }
+        if let Some(error) = value.get("error") {
+            let said = error["message"].as_str().unwrap_or("codex refused");
+            return Some(Err(said.to_string()));
+        }
+        Some(match value["result"]["outcome"].as_str()? {
+            "reset" | "alreadyRedeemed" => Ok(ResetOutcome::Reset),
+            "nothingToReset" => Ok(ResetOutcome::NothingToReset),
+            "noCredit" => Ok(ResetOutcome::NoCredit),
+            other => Err(format!("codex answered {other}")),
+        })
     }
 
     fn begin(
@@ -766,6 +800,7 @@ pub(super) fn plan_usage_from(limits: &Value) -> Option<PlanUsage> {
         return None;
     }
     Some(PlanUsage {
+        reset_credits: None,
         plan: limits
             .get("plan_type")
             .or_else(|| limits.get("planType"))
@@ -1432,6 +1467,35 @@ mod tests {
                 used_percent: 40.0,
                 resets_at: Some(1_789_141_311),
             }]
+        );
+    }
+
+    #[test]
+    fn earned_resets_are_counted_and_spending_one_says_what_became_of_it() {
+        let driver = CodexDriver::default();
+        let usage = driver
+            .parse_plan_usage(
+                r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":100}},"rateLimitResetCredits":{"availableCount":2,"credits":null}}}"#,
+            )
+            .unwrap();
+        assert_eq!(usage.reset_credits, Some(2));
+
+        let probe = driver.reset_credit_probe("attempt-1").unwrap();
+        let asked: Value = serde_json::from_str(&probe.input[2]).unwrap();
+        assert_eq!(asked["params"]["idempotencyKey"], "attempt-1");
+        let read = |line: &str| driver.parse_reset_credit(line);
+        assert_eq!(read(r#"{"id":1,"result":{}}"#), None);
+        assert_eq!(
+            read(r#"{"id":2,"result":{"outcome":"reset"}}"#),
+            Some(Ok(ResetOutcome::Reset))
+        );
+        assert_eq!(
+            read(r#"{"id":2,"result":{"outcome":"noCredit"}}"#),
+            Some(Ok(ResetOutcome::NoCredit))
+        );
+        assert_eq!(
+            read(r#"{"id":2,"error":{"code":-32600,"message":"sign in first"}}"#),
+            Some(Err("sign in first".into()))
         );
     }
 

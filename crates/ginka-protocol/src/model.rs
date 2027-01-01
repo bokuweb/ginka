@@ -614,6 +614,10 @@ pub struct PlanUsage {
     pub plan: Option<String>,
     /// Each window the vendor reported, in its order.
     pub windows: Vec<PlanWindow>,
+    /// How many resets the login has earned and not spent, each of which
+    /// opens its windows early. `None` when the provider did not say.
+    #[serde(default)]
+    pub reset_credits: Option<u32>,
 }
 
 impl PlanUsage {
@@ -625,6 +629,19 @@ impl PlanUsage {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
     }
+}
+
+/// What became of asking to spend one of a login's earned resets.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetOutcome {
+    /// One was spent, and the windows are open again.
+    Reset,
+    /// No window is far enough along to be reset; nothing was spent.
+    NothingToReset,
+    /// The login has none to spend.
+    NoCredit,
 }
 
 /// Where a reading of an account's windows came from.
@@ -819,6 +836,10 @@ pub struct CliSession {
     pub model: Option<String>,
     /// The title the CLI gave it, or else its opening prompt, cut short.
     pub title: String,
+    /// Where in the workspace it was started, when not at the top. It is
+    /// carried on there.
+    #[serde(default)]
+    pub subdirectory: Option<PathBuf>,
     /// How many prompts the user sent in it.
     pub prompts: u32,
     /// Unix seconds of the last thing written to it.
@@ -830,15 +851,11 @@ pub struct CliSession {
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliDirectory {
-    /// The directory the conversations were started in. A daemon-host path.
+    /// The directory the conversations were started in, or the repository that
+    /// directory is in. A daemon-host path.
     pub path: PathBuf,
     /// The project it already belongs to, when Ginka has one.
     pub project: Option<ProjectName>,
-    /// The repository it is a subdirectory of. Its conversations cannot be
-    /// imported: the CLIs resume one only where it was started, and Ginka's
-    /// workspaces are whole repositories.
-    #[serde(default)]
-    pub inside: Option<PathBuf>,
     /// Which agents have been run there, as driver ids.
     pub agents: Vec<String>,
     /// How many conversations are there that Ginka does not hold.

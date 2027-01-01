@@ -179,6 +179,7 @@ mod tests {
         PlanSnapshot {
             account: AccountId(id.into()),
             usage: PlanUsage {
+                reset_credits: None,
                 plan: Some("pro".into()),
                 windows: vec![
                     PlanWindow {

@@ -48,6 +48,7 @@ pub fn answer(line: &str) -> Option<PlanUsage> {
         }
     }
     (!windows.is_empty()).then(|| PlanUsage {
+        reset_credits: None,
         plan: usage["subscription_type"].as_str().map(str::to_string),
         windows,
     })
@@ -83,6 +84,7 @@ pub fn event(message: &Value) -> Option<PlanUsage> {
         info["utilization"].as_f64()? * 100.0
     };
     Some(PlanUsage {
+        reset_credits: None,
         plan: None,
         windows: vec![PlanWindow {
             label,

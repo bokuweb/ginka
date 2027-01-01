@@ -678,6 +678,12 @@ enum AccountCommand {
         /// The login's id, as shown by `account list`.
         id: String,
     },
+    /// Spend one of the resets a login has earned, opening its rate-limit
+    /// windows early (Codex). It cannot be taken back.
+    Reset {
+        /// The login's id, as shown by `account list`.
+        id: String,
+    },
 }
 
 /// `ginka slack …`.
@@ -1876,6 +1882,9 @@ fn request_for(command: Command) -> Result<Request> {
             Request::SelectAccount { id: AccountId(id) }
         }
         Command::Account(AccountCommand::Refresh { id }) => Request::RefreshPlanUsage {
+            account: AccountId(id),
+        },
+        Command::Account(AccountCommand::Reset { id }) => Request::SpendResetCredit {
             account: AccountId(id),
         },
         Command::Account(AccountCommand::Login { .. }) => {
@@ -3106,6 +3115,16 @@ fn print(response: Response, patch: bool) {
             Some(snapshot) => print_plans(std::slice::from_ref(&snapshot)),
             None => println!("{}", rust_i18n::t!("cli.plan.unanswered")),
         },
+        Response::ResetCredit { outcome, snapshot } => {
+            use ginka_protocol::model::ResetOutcome;
+            let said = match outcome {
+                ResetOutcome::Reset => rust_i18n::t!("account.reset.done"),
+                ResetOutcome::NothingToReset => rust_i18n::t!("account.reset.nothing"),
+                ResetOutcome::NoCredit => rust_i18n::t!("account.reset.none"),
+            };
+            println!("{said}");
+            print_plans(snapshot.as_slice());
+        }
         Response::Sessions { sessions } => print_sessions(&sessions),
         Response::SessionMatches { matches } => print_matches(&matches),
         Response::CliSessions { sessions } => print_cli_sessions(&sessions),
@@ -3649,33 +3668,25 @@ async fn import_directory(client: &Client, path: &Path, days: u32) -> Result<(us
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))
     };
-    let held = match ask(Request::ListWorkspaces { project: None }).await? {
-        Response::Workspaces { workspaces } => workspaces
-            .into_iter()
-            .find(|workspace| workspace.worktree.path == path)
-            .map(|workspace| workspace.worktree.project),
+    let workspaces = match ask(Request::ListWorkspaces { project: None }).await? {
+        Response::Workspaces { workspaces } => workspaces,
         other => anyhow::bail!("unexpected answer {other:?}"),
     };
-    // The CLIs file a conversation by the directory it was started in, and
-    // resume it only there; Ginka's workspaces are whole repositories.
-    if held.is_none()
-        && ginka_core::git::is_repository(path)
-        && let Ok(root) = ginka_core::git::top_level(path)
-        && root != path
-    {
-        anyhow::bail!(
-            "{}",
-            rust_i18n::t!("cli.import.inside", root = root.display())
-        );
-    }
+    let project_at = |path: &Path| {
+        workspaces
+            .iter()
+            .find(|workspace| workspace.worktree.path == path)
+            .map(|workspace| workspace.worktree.project.clone())
+    };
+    // A directory of a repository is brought in with the repository.
+    let root = ginka_core::cli_sessions::repository_of(path);
+    let (held, path) = match (project_at(path), root) {
+        (None, Some(root)) => (project_at(&root), root),
+        (held, _) => (held, path.to_path_buf()),
+    };
     let project = match held {
         Some(project) => project,
-        None => match ask(Request::AddProject {
-            path: path.to_path_buf(),
-            label: None,
-        })
-        .await?
-        {
+        None => match ask(Request::AddProject { path, label: None }).await? {
             Response::Project { project } => project.name,
             other => anyhow::bail!("unexpected answer {other:?}"),
         },
@@ -3894,6 +3905,9 @@ fn plan_line(snapshot: &PlanSnapshot, now: i64) -> String {
         } else {
             format!("{} {:.0}% {reset}", window.label, window.used_percent)
         });
+    }
+    if let Some(count) = snapshot.usage.reset_credits.filter(|count| *count > 0) {
+        parts.push(rust_i18n::t!("account.reset.held", count = count).to_string());
     }
     parts.push(
         rust_i18n::t!("cli.plan.age", age = age_label(now - snapshot.observed_at)).to_string(),

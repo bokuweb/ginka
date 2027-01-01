@@ -12,6 +12,7 @@ use ginka_protocol::model::{
 use ginka_protocol::provider::AccessMode;
 use ginka_protocol::{SessionId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension as _};
+use std::path::{Path, PathBuf};
 
 /// Store a new session.
 pub fn insert(conn: &Connection, session: &Session) -> Result<()> {
@@ -256,6 +257,41 @@ pub fn set_fork_thread(conn: &Connection, id: &SessionId, fork: bool) -> Result<
     conn.execute(
         "UPDATE sessions SET fork_thread = ?1 WHERE id = ?2",
         rusqlite::params![fork, id.0],
+    )?;
+    Ok(())
+}
+
+/// Note that a session runs in a directory below its workspace's root, where
+/// its conversation was started.
+pub fn set_subdirectory(conn: &Connection, id: &SessionId, below: &Path) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET subdirectory = ?1 WHERE id = ?2",
+        rusqlite::params![below.to_string_lossy(), id.0],
+    )?;
+    Ok(())
+}
+
+/// Where below its workspace's root a session runs, when it does
+/// ([`set_subdirectory`]).
+pub fn subdirectory(conn: &Connection, id: &SessionId) -> Result<Option<PathBuf>> {
+    Ok(conn
+        .query_row(
+            "SELECT subdirectory FROM sessions WHERE id = ?1",
+            [&id.0],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .map(PathBuf::from))
+}
+
+/// Run `to` where `from` runs: a conversation taken from another is about the
+/// same files.
+pub fn copy_subdirectory(conn: &Connection, from: &SessionId, to: &SessionId) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET subdirectory =
+             (SELECT subdirectory FROM sessions WHERE id = ?1) WHERE id = ?2",
+        [&from.0, &to.0],
     )?;
     Ok(())
 }

@@ -522,6 +522,41 @@ impl DaemonLink {
         }
     }
 
+    /// Make an isolated login share the provider's conversations.
+    pub async fn share_account(&self, account: &AccountId) -> Result<(), String> {
+        self.ask_result(Request::ShareAccount {
+            id: account.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Forget a login. Its directory, and the sign-in in it, stay.
+    pub async fn remove_account(&self, account: &AccountId) -> Result<(), String> {
+        self.ask_result(Request::RemoveAccount {
+            id: account.clone(),
+            delete_home: false,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Spend one of the resets a login has earned.
+    pub async fn spend_reset(
+        &self,
+        account: &AccountId,
+    ) -> Result<ginka_protocol::model::ResetOutcome, String> {
+        match self
+            .ask_result(Request::SpendResetCredit {
+                account: account.clone(),
+            })
+            .await?
+        {
+            Response::ResetCredit { outcome, .. } => Ok(outcome),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
     /// Run the vendor's own sign-in for an account in a terminal in the
     /// workspace's dock, and return the terminal.
     pub async fn login_account(

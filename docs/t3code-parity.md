@@ -29,12 +29,14 @@ written here, on its own architecture.
 | — | *New*, beyond it: a session continued in the vendor's CLI, and what is said there read back. |
 | Sign in from the app, with a pasted code on a remote host | **Done** as the vendor's own sign-in in a terminal. |
 | Subscription windows per login, with percentages | **Done**; Claude's percentage is *new*. |
-| Spend banked reset credits; CLIProxyAPI hub and HTTP quota sources | **Missing.** |
+| See and spend banked reset credits | **Done** for Codex, *new*: `account reset`, and Settings. |
+| CLIProxyAPI hub and HTTP quota sources | **Missing.** |
+| Manage logins in Settings | **Done**, *new*: add, sign in, share, remove. |
 | Resume at reset after a usage limit | **Done.** |
 
-Known limits: a rollout Codex has compressed (`.jsonl.zst`) is not listed, and
-a conversation started in a subdirectory of a repository is not imported with
-the repository.
+A conversation started in a subdirectory comes in with its repository and is
+carried on in that subdirectory; rollouts Codex has compressed are read too.
+Known limit: a conversation whose directory no longer exists is not listed.
 
 ## Providers
 
