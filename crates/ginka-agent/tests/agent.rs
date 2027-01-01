@@ -1277,3 +1277,210 @@ async fn a_picture_an_mcp_tool_gives_is_shown_to_the_model() {
         ["a gap".to_string(), format!("data:image/png;base64,{DOT}")]
     );
 }
+
+impl Client {
+    /// Send a message into the running turn, without waiting for its answer.
+    async fn steer(&mut self, text: &str) -> u64 {
+        let prompt = json!({"prompt": [{"type": "text", "text": text}]});
+        self.ask("_ginka/steer", prompt).await
+    }
+
+    /// Read on until an update that `wanted` takes.
+    async fn until(&mut self, wanted: impl Fn(&Value) -> bool) {
+        loop {
+            let message = self.read().await;
+            let update = &message["params"]["update"];
+            if wanted(update) {
+                return;
+            }
+        }
+    }
+}
+
+/// The words of the last message the user is shown to have sent.
+fn last_asked(request: &Value) -> String {
+    let asked = request["input"].as_array().unwrap().iter().rev();
+    asked
+        .filter(|item| item["role"] == "user")
+        .filter_map(|item| item["content"].as_str())
+        .find(|text| !text.starts_with("Harness state"))
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_into_a_turn_is_read_after_the_step_that_is_running() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![
+                call(
+                    "c1",
+                    "run_command",
+                    json!({"command": "while [ ! -e go ]; do sleep 0.05; done; echo ran"}),
+                ),
+                call(
+                    "c2",
+                    "write_file",
+                    json!({"path": "b.txt", "contents": "b"}),
+                ),
+            ]),
+            Reply::Items(vec![said("Stopped at that.")]),
+        ],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Auto);
+    let session = client.open(&place.worktree).await;
+    let turn = client
+        .ask(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "Go"}]}),
+        )
+        .await;
+    client
+        .until(|update| update["sessionUpdate"] == "tool_call")
+        .await;
+    let first = client.steer("Leave b.txt alone").await;
+    let second = client.steer("And be brief").await;
+    // An unknown request is answered at once, so the two were taken by now.
+    let marker = client.ask("no/such", json!({})).await;
+    assert_eq!(client.read().await["id"], marker, "neither is answered yet");
+    std::fs::write(place.worktree.join("go"), "").unwrap();
+
+    assert!(client.answer(first).await["result"].is_object());
+    assert!(client.answer(second).await["result"].is_object());
+    assert_eq!(client.said(), "", "answered before the model goes on");
+    let ended = client.answer(turn).await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert_eq!(client.said(), "Stopped at that.");
+    assert_eq!(client.ended("c1").0, "completed");
+    assert!(
+        !place.worktree.join("b.txt").exists(),
+        "a step that had not begun is left out"
+    );
+    let seen = server.seen();
+    assert_eq!(last_asked(&seen[1]), "And be brief");
+    assert!(seen[1].to_string().contains("Leave b.txt alone"));
+    assert!(result_of(&seen[1], "c2").contains("TOOL_NOT_STARTED"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_while_the_model_thinks_makes_it_start_again() {
+    let server = Server::start(
+        models(),
+        vec![Reply::Silence, Reply::Items(vec![said("Blue, then.")])],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Ask);
+    // Sent before there is a conversation: it waits for the first prompt.
+    let early = client.steer("Use tabs").await;
+    let session = client.open(&place.worktree).await;
+    let turn = client
+        .ask(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "Red"}]}),
+        )
+        .await;
+    assert!(client.answer(early).await["result"].is_object());
+    while server.seen().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let blue = client.steer("No, blue").await;
+    assert!(client.answer(blue).await["result"].is_object());
+    let ended = client.answer(turn).await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert_eq!(client.said(), "Blue, then.");
+    let seen = server.seen();
+    assert_eq!(last_asked(&seen[0]), "Use tabs");
+    assert_eq!(last_asked(&seen[1]), "No, blue");
+
+    // The turn is over, and the client is told so rather than left waiting.
+    let late = client.steer("Or green").await;
+    assert!(client.answer(late).await["error"].is_object());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_the_model_was_never_given_is_handed_back() {
+    let server = Server::start(
+        models(),
+        vec![Reply::Items(vec![call(
+            "c1",
+            "run_command",
+            json!({"command": "sleep 60"}),
+        )])],
+    );
+    let place = Place::new();
+    let mut client = place.client(&server, Access::Auto);
+    let session = client.open(&place.worktree).await;
+    let turn = client
+        .ask(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "Go"}]}),
+        )
+        .await;
+    client
+        .until(|update| update["sessionUpdate"] == "tool_call")
+        .await;
+    let steered = client.steer("Something else").await;
+    client
+        .write(json!({"jsonrpc": "2.0", "method": "session/cancel",
+            "params": {"sessionId": session}}))
+        .await;
+    assert!(client.answer(steered).await["error"].is_object());
+    assert_eq!(
+        client.answer(turn).await["result"]["stopReason"],
+        "cancelled"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_sent_into_a_turn_can_be_read_and_a_picture_seen() {
+    let place = Place::new();
+    let given = place.home.join("given.txt");
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Silence,
+            Reply::Items(vec![call("c1", "read_file", json!({"path": given}))]),
+            Reply::Items(vec![said("Read.")]),
+        ],
+    );
+    let mut client = place.client(&server, Access::Ask);
+    std::fs::write(&given, "for you\n").unwrap();
+    let session = client.open(&place.worktree).await;
+    let turn = client
+        .ask(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "Go"}]}),
+        )
+        .await;
+    while server.seen().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let uri = url::Url::from_file_path(&given).unwrap();
+    client
+        .ask(
+            "_ginka/steer",
+            json!({"prompt": [
+                {"type": "text", "text": "See these"},
+                {"type": "resource_link", "name": "given.txt", "uri": uri.as_str()},
+                {"type": "image", "mimeType": "image/png", "data": DOT},
+            ]}),
+        )
+        .await;
+    client.answer(turn).await;
+    assert_eq!(client.ended("c1"), ("completed", "1\tfor you\n"));
+    assert_eq!(
+        parts(&server.seen()[1])[1],
+        format!("data:image/png;base64,{DOT}")
+    );
+    let kept = place
+        .home
+        .join("sessions")
+        .join(&session)
+        .join("session.json");
+    assert!(
+        std::fs::read_to_string(kept).unwrap().contains("given.txt"),
+        "it can be read in later turns too"
+    );
+}

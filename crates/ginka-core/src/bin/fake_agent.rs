@@ -182,10 +182,36 @@ fn acp_agent() {
                     continue;
                 }
                 send(chunk(&session, &format!("[acp:{session}:{text}]")));
+                if text.contains("wait for more") {
+                    pending_prompt = Some((id, session, text));
+                    continue;
+                }
                 if text.contains("model") {
                     send(chunk(&session, &format!("[on:{model}:{effort}]")));
                 }
                 send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}));
+            }
+            // The built-in agent's: taken, never answered, or too late.
+            Some("_ginka/steer") => {
+                let text = message["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                if text.contains("unanswered") {
+                    continue;
+                }
+                let Some((prompt, session, _)) = pending_prompt.take() else {
+                    continue;
+                };
+                let late = text.contains("late");
+                if !late {
+                    send(json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+                    send(chunk(&session, &format!("[steered:{text}]")));
+                }
+                send(json!({"jsonrpc": "2.0", "id": prompt, "result": {"stopReason": "end_turn"}}));
+                if late {
+                    send(json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32602, "message": "no turn is running"}}));
+                }
             }
             None => {
                 if let Some((prompt, session, _)) = pending_prompt.take() {

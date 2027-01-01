@@ -174,8 +174,9 @@ fn signal(pid: u32, name: &str) {
 
 /// What the conversation has beside the worktree.
 pub struct Given {
-    /// Files that came with a prompt, which can be read.
-    pub files: Vec<PathBuf>,
+    /// Files that came with a prompt, which can be read. A message into the
+    /// running turn can add to them.
+    pub files: Arc<Mutex<Vec<PathBuf>>>,
     /// Where its pictures are kept.
     pub images: Images,
 }
@@ -272,10 +273,10 @@ impl Tools {
     /// The same for a path that is only read, which can also be one of the
     /// files that came with a prompt.
     fn readable(&self, path: &str) -> std::result::Result<PathBuf, Refusal> {
-        let given = Path::new(path)
-            .canonicalize()
-            .ok()
-            .filter(|real| Path::new(path).is_absolute() && self.given.files.contains(real));
+        let given = Path::new(path).canonicalize().ok().filter(|real| {
+            let files = self.given.files.lock().unwrap_or_else(|e| e.into_inner());
+            Path::new(path).is_absolute() && files.contains(real)
+        });
         match given {
             Some(real) => Ok(real),
             None => self.inside(path),

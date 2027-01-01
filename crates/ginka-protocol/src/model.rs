@@ -417,6 +417,11 @@ pub struct QueuedMessage {
     pub id: u64,
     /// Prompt text that will be recorded when this message is dispatched.
     pub text: String,
+    /// It is with the agent, which has not put it to the model yet. Until it
+    /// does, the message can no longer be changed but is not lost either: a
+    /// turn that ends first leaves it here, to go next.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sent: bool,
 }
 
 /// One recorded position in a session's transcript.

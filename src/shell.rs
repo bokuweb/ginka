@@ -12383,7 +12383,8 @@ impl Shell {
                 let remove_id = message.id;
                 let earlier_id = message.id;
                 let later_id = message.id;
-                h_flex()
+                let sent = message.sent;
+                let row = h_flex()
                     .w_full()
                     .min_h(px(42.))
                     .gap_2()
@@ -12416,61 +12417,66 @@ impl Shell {
                                     cx,
                                 )
                             })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-now-{send_id}")))
-                            .ghost()
-                            .compact()
-                            .disabled(!self.queue_can_send_now)
-                            .label(rust_i18n::t!("composer.queue.send_now").to_string())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send_queued_message_now(send_id, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-earlier-{earlier_id}")))
-                            .ghost()
-                            .compact()
-                            .disabled(index == 0)
-                            .tooltip(rust_i18n::t!("composer.queue.earlier").to_string())
-                            .child(Icon::new(IconName::ArrowUp).size_3())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.move_queued_message(
-                                    earlier_id,
-                                    index.saturating_sub(1) as u32,
-                                    cx,
-                                )
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-later-{later_id}")))
-                            .ghost()
-                            .compact()
-                            .disabled(index + 1 >= count)
-                            .tooltip(rust_i18n::t!("composer.queue.later").to_string())
-                            .child(Icon::new(IconName::ArrowDown).size_3())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.move_queued_message(later_id, (index + 1) as u32, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-edit-{edit_id}")))
-                            .ghost()
-                            .compact()
-                            .label(rust_i18n::t!("composer.queue.edit").to_string())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.edit_queued_message(edit_id, edit_text.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-remove-{remove_id}")))
-                            .ghost()
-                            .compact()
-                            .label(rust_i18n::t!("composer.queue.remove").to_string())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_queued_message(remove_id, cx)
-                            })),
-                    )
+                    );
+                // With the agent: it cannot be changed any more, only forced.
+                if sent {
+                    return row.child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(rust_i18n::t!("composer.queue.sent").to_string()),
+                    );
+                }
+                row.child(
+                    Button::new(SharedString::from(format!("queue-now-{send_id}")))
+                        .ghost()
+                        .compact()
+                        .disabled(!self.queue_can_send_now)
+                        .label(rust_i18n::t!("composer.queue.send_now").to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send_queued_message_now(send_id, cx)
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("queue-earlier-{earlier_id}")))
+                        .ghost()
+                        .compact()
+                        .disabled(index == 0)
+                        .tooltip(rust_i18n::t!("composer.queue.earlier").to_string())
+                        .child(Icon::new(IconName::ArrowUp).size_3())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.move_queued_message(earlier_id, index.saturating_sub(1) as u32, cx)
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("queue-later-{later_id}")))
+                        .ghost()
+                        .compact()
+                        .disabled(index + 1 >= count)
+                        .tooltip(rust_i18n::t!("composer.queue.later").to_string())
+                        .child(Icon::new(IconName::ArrowDown).size_3())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.move_queued_message(later_id, (index + 1) as u32, cx)
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("queue-edit-{edit_id}")))
+                        .ghost()
+                        .compact()
+                        .label(rust_i18n::t!("composer.queue.edit").to_string())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_queued_message(edit_id, edit_text.clone(), window, cx)
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("queue-remove-{remove_id}")))
+                        .ghost()
+                        .compact()
+                        .label(rust_i18n::t!("composer.queue.remove").to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_queued_message(remove_id, cx)
+                        })),
+                )
             })
             .collect::<Vec<_>>();
         Some(

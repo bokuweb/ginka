@@ -171,6 +171,21 @@ impl AcpDriver {
     }
 }
 
+/// A prompt as ACP's content blocks: the words, and a link to each attachment.
+fn blocks(text: &str, attached: &[std::path::PathBuf]) -> Value {
+    let links = attached.iter().filter_map(|file| {
+        let uri = url::Url::from_file_path(file).ok()?;
+        let name = file.file_name()?.to_string_lossy();
+        Some(json!({"type": "resource_link", "uri": uri.as_str(), "name": name}))
+    });
+    std::iter::once(json!({"type": "text", "text": text}))
+        .chain(links)
+        .collect()
+}
+
+/// What the id of a steering request starts with; the message's own follows.
+const STEER: &str = "steer-";
+
 /// This driver's half of one turn's exchange.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpState {
@@ -445,16 +460,7 @@ impl AcpState {
     }
 
     fn send_prompt(&mut self, session: &str, state: &mut ParseState) {
-        let mut blocks = vec![json!({"type": "text", "text": self.prompt})];
-        for file in &self.attached {
-            if let (Ok(uri), Some(name)) = (url::Url::from_file_path(file), file.file_name()) {
-                blocks.push(json!({
-                    "type": "resource_link",
-                    "uri": uri.as_str(),
-                    "name": name.to_string_lossy(),
-                }));
-            }
-        }
+        let blocks = blocks(&self.prompt, &self.attached);
         let (id, line) = self.request(
             "session/prompt",
             json!({"sessionId": session, "prompt": blocks}),
@@ -684,6 +690,37 @@ impl AgentDriver for AcpDriver {
         true
     }
 
+    fn confirms_steer(&self) -> bool {
+        self.is_built_in()
+    }
+
+    /// ACP has no message for a turn that is running, so this is one of
+    /// ours, which only the built-in agent knows. It leaves out the
+    /// conversation: a process is given one turn, and the message can be
+    /// sent before its conversation is open.
+    fn encode_steer(
+        &self,
+        id: u64,
+        text: &str,
+        attachments: Option<&std::path::Path>,
+    ) -> Option<String> {
+        if !self.is_built_in() {
+            return None;
+        }
+        let attached = attachments
+            .map(|root| crate::attachment::mentioned(text, root))
+            .unwrap_or_default();
+        Some(
+            json!({
+                "jsonrpc": "2.0",
+                "id": format!("{STEER}{id}"),
+                "method": "_ginka/steer",
+                "params": {"prompt": blocks(text, &attached)},
+            })
+            .to_string(),
+        )
+    }
+
     /// `request_id` is the one [`permission_request`] made: the JSON-RPC id
     /// and the options offered, so the answer can name the option chosen.
     fn encode_response(&self, request_id: &str, response: &str) -> Option<String> {
@@ -720,7 +757,15 @@ impl AgentDriver for AcpDriver {
         let method = value.get("method").and_then(Value::as_str);
         let id = value.get("id").filter(|id| !id.is_null());
         match (method, id) {
-            (None, Some(id)) => answer(id.as_u64(), &value, state),
+            (None, Some(id)) => {
+                let steered = id.as_str().and_then(|id| id.strip_prefix(STEER));
+                if let Some(message) = steered.and_then(|id| id.parse().ok()) {
+                    let given = value.get("result").is_some();
+                    state.steered.push((message, given));
+                    return Vec::new();
+                }
+                answer(id.as_u64(), &value, state)
+            }
             (Some("session/request_permission"), Some(id)) => {
                 permission_request(id, &value["params"], state)
             }

@@ -3817,10 +3817,15 @@ fn print(response: Response, patch: bool) {
             }
             for (index, message) in messages.into_iter().enumerate() {
                 println!(
-                    "{}\t{}\t{}",
+                    "{}\t{}\t{}{}",
                     index,
                     message.id,
-                    message.text.replace(['\r', '\n'], " ")
+                    message.text.replace(['\r', '\n'], " "),
+                    if message.sent {
+                        format!("\t{}", rust_i18n::t!("cli.queue.sent"))
+                    } else {
+                        String::new()
+                    }
                 );
             }
         }

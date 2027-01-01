@@ -307,6 +307,9 @@ pub struct Transcript {
     /// When the prompt being answered was sent, so the turn's end can say
     /// how long it took.
     asked_at: Option<i64>,
+    /// When the last prompt was sent: the one being answered, or one sent
+    /// into its turn, which does not start the clock again.
+    prompted_at: Option<i64>,
     /// When the entry being folded was recorded.
     folding_at: i64,
     /// How long each turn took and when it ended, by the index of its
@@ -531,7 +534,8 @@ impl Transcript {
 
         let block = match &entry.payload {
             TranscriptPayload::User { text } => {
-                self.asked_at = Some(entry.at);
+                self.prompted_at = Some(entry.at);
+                self.asked_at.get_or_insert(entry.at);
                 self.blocks.push(Block::User { text: text.clone() });
                 let index = self.blocks.len() - 1;
                 self.prompt_indices.push(index);
@@ -755,6 +759,9 @@ impl Transcript {
                 reasoning_effort,
                 service_tier,
             } => {
+                // A turn that was stopped has no end, so the clock can still
+                // be running from its prompt.
+                self.asked_at = self.prompted_at.or(self.asked_at);
                 self.turn_provider.clone_from(provider);
                 self.turn_model.clone_from(model);
                 self.turn_reasoning_effort.clone_from(reasoning_effort);
@@ -1537,6 +1544,30 @@ mod tests {
 
     fn text(seq: u64, text: &str) -> TranscriptEntry {
         agent(seq, AgentEvent::TextDelta { text: text.into() })
+    }
+
+    #[test]
+    fn a_message_into_a_turn_does_not_start_its_clock_again() {
+        let started = || AgentEvent::TurnStarted {
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            service_tier: None,
+        };
+        let at = |at: i64, entry: TranscriptEntry| TranscriptEntry { at, ..entry };
+        let mut transcript = Transcript::new();
+        transcript.extend(&[
+            at(100, user(1, "stopped before its end")),
+            at(100, agent(2, started())),
+            at(200, user(3, "go")),
+            at(200, agent(4, started())),
+            at(225, user(5, "use tabs")),
+            at(230, agent(6, AgentEvent::TurnEnd { turn: 1 })),
+        ]);
+        let end = transcript.blocks().len() - 1;
+        let timing = transcript.turn_timing(end).unwrap();
+        assert_eq!(timing.seconds, Some(30));
+        assert_eq!(transcript.working_for(240), None);
     }
 
     #[test]

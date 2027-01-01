@@ -10,7 +10,9 @@ Notable changes, newest first.
   reads, edits and searches the worktree and runs commands, with the same
   permission questions as the rest. Ginka's own tools, the browser and your MCP
   servers work in it. It sees attached images and pictures in the
-  worktree.
+  worktree, and reads what you send while it works.
+- A message sent into a running turn no longer makes the turn look shorter than it
+  was.
 - Ginka's MCP tools that return an image return it as one, so Claude Code and
   Codex can look at it too.
 - GitHub Copilot, Grok, Kimi Code and Qwen Code can be used, over the Agent

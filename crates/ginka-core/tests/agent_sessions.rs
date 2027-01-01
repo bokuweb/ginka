@@ -313,6 +313,9 @@ impl Fixture {
         drivers.insert(Arc::new(
             ginka_core::driver::acp::AcpDriver::gemini().with_program(FAKE_AGENT),
         ));
+        drivers.insert(Arc::new(
+            ginka_core::driver::acp::AcpDriver::built_in().with_program(FAKE_AGENT),
+        ));
         drivers
     }
 
@@ -3989,6 +3992,140 @@ fn an_acp_agent_is_prompted_once_it_has_opened_a_session_and_reloaded_after() {
         !spoken(&transcript).contains("[replayed]"),
         "a reloaded conversation is not recorded twice"
     );
+}
+
+/// The queue as it stands: each message, and whether it is with the agent.
+fn waiting(fixture: &mut Fixture, session: &SessionId) -> Vec<(u64, String, bool)> {
+    match fixture.ask(Request::QueuedMessages {
+        session: session.clone(),
+    }) {
+        Response::QueuedMessages { messages, .. } => messages
+            .into_iter()
+            .map(|message| (message.id, message.text, message.sent))
+            .collect(),
+        other => panic!("expected queued messages, got {other:?}"),
+    }
+}
+
+/// Wait for the agent to say `text` in a turn that goes on.
+fn wait_while_running(fixture: &mut Fixture, session: &SessionId, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !spoken(&fixture.transcript(session)).contains(text) {
+        assert!(Instant::now() < deadline, "the agent never said {text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The user's messages and what the agent said, in the transcript's order.
+fn exchange(transcript: &[TranscriptPayload]) -> Vec<String> {
+    transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptPayload::User { text } => Some(format!("you: {text}")),
+            TranscriptPayload::Agent {
+                event: AgentEvent::TextDelta { text },
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_message_the_model_was_given_joins_the_turn_where_it_read_it() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with("ginka", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[acp:acp-1:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "unanswered".into(),
+    });
+    let rows = waiting(&mut fixture, &session);
+    assert_eq!(rows[0].1, "unanswered");
+    assert!(rows[0].2, "it is with the agent");
+    for request in [
+        Request::EditQueuedMessage {
+            session: session.clone(),
+            id: rows[0].0,
+            text: "other".into(),
+        },
+        Request::RemoveQueuedMessage {
+            session: session.clone(),
+            id: rows[0].0,
+        },
+        Request::SendQueuedMessageNow {
+            session: session.clone(),
+            id: rows[0].0,
+        },
+    ] {
+        assert!(fixture.service.handle(request).is_err(), "already sent");
+    }
+    fixture.ask(Request::ClearQueue {
+        session: session.clone(),
+    });
+    assert_eq!(waiting(&mut fixture, &session).len(), 1);
+
+    // One that was queued can be sent along too.
+    fixture.ask(Request::QueueMessage {
+        session: session.clone(),
+        text: "go on".into(),
+    });
+    let rows = waiting(&mut fixture, &session);
+    assert!(!rows[1].2, "only queued");
+    fixture.ask(Request::SendQueuedMessageNow {
+        session: session.clone(),
+        id: rows[1].0,
+    });
+    // The turn ended with the first message unread, so that is the next turn.
+    let transcript = fixture.wait_for_said(&session, "[acp:acp-1:unanswered]");
+    assert_eq!(
+        exchange(&transcript),
+        [
+            "you: wait for more",
+            "[acp:acp-1:wait for more]",
+            "you: go on",
+            "[steered:go on]",
+            "you: unanswered",
+            "[acp:acp-1:unanswered]",
+        ]
+    );
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    assert!(waiting(&mut fixture, &session).is_empty());
+}
+
+#[test]
+fn a_message_that_came_too_late_for_the_turn_is_the_next_one() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with("ginka", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[acp:acp-1:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "too late".into(),
+    });
+    let transcript = fixture.wait_for_said(&session, "[acp:acp-1:too late]");
+    assert_eq!(
+        exchange(&transcript)[2..],
+        ["you: too late", "[acp:acp-1:too late]"],
+        "said once"
+    );
+}
+
+#[test]
+fn stopping_the_turn_keeps_a_message_the_model_has_not_read() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with("ginka", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[acp:acp-1:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "unanswered".into(),
+    });
+    fixture.ask(Request::CancelSession {
+        session: session.clone(),
+    });
+    assert_eq!(fixture.settle(&session), SessionState::Cancelled);
+    let rows = waiting(&mut fixture, &session);
+    assert_eq!((rows[0].1.as_str(), rows[0].2), ("unanswered", false));
+    let id = rows[0].0;
+    fixture.ask(Request::RemoveQueuedMessage { session, id });
 }
 
 #[test]

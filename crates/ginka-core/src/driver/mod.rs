@@ -328,6 +328,9 @@ pub struct ParseState {
     /// conversation — ACP answers `session/new` before it can be prompted —
     /// replies without the parser doing any I/O.
     pub outbox: Vec<String>,
+    /// What became of messages sent into the turn, by their id: whether the
+    /// model was given it. Taken by the supervisor after every line.
+    pub steered: Vec<(u64, bool)>,
     /// The models the agent just said it offers, taken by whoever keeps them.
     pub seen_models: Option<SeenModels>,
     /// The ACP driver's half of the exchange.
@@ -471,6 +474,24 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// line.
     fn supports_steer(&self) -> bool {
         false
+    }
+
+    /// Whether a message sent into a running turn is answered once the model
+    /// has been given it ([`AgentDriver::encode_steer`]).
+    fn confirms_steer(&self) -> bool {
+        false
+    }
+
+    /// The message `id` for the turn that is running, on a transport that
+    /// says what became of it: [`ParseState::steered`] is filled with the
+    /// answers. Attachments are kept in `attachments`.
+    fn encode_steer(
+        &self,
+        _id: u64,
+        _text: &str,
+        _attachments: Option<&std::path::Path>,
+    ) -> Option<String> {
+        None
     }
 
     /// Whether the vendor can resume a thread as a new branch of it

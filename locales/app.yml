@@ -1785,6 +1785,12 @@ composer.queue.interrupt:
 composer.queue.interrupt_tooltip:
   en: Stop the running turn and send this next; the rest keeps its order
   ja: 実行中のターンを止めてこれを次に送ります。残りは順番どおり続きます
+composer.queue.sent:
+  en: Sent — read after the current step
+  ja: 送信済み — 今の処理のあとに読まれます
+cli.queue.sent:
+  en: "(sent, not read yet)"
+  ja: "（送信済み・未読）"
 composer.queue.held:
   en: Held
   ja: 保留中

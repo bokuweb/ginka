@@ -17,11 +17,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use kirin_core::{
     Budget, BudgetData, Checkpoint, CheckpointObserver, Engine, EngineOptions, Error, Event,
-    EventSink, MessageData, ModelDeltaData, RunInput, Scope, ScopeData, StepStatus, TaskState,
-    Termination,
+    EventSink, MessageData, ModelDeltaData, RunInput, Scope, ScopeData, Steering, StepStatus,
+    TaskState, Termination,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -112,10 +112,34 @@ struct Agent {
     asked: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     next_id: AtomicU64,
     open: Mutex<HashMap<String, Open>>,
-    /// The prompt being worked on, and how to stop it.
-    turn: Mutex<Option<(String, CancellationToken)>>,
+    /// The prompt being worked on.
+    turn: Mutex<Option<Work>>,
+    /// Messages for the first turn that came before its prompt; `None` once
+    /// there was one.
+    early: Mutex<Option<Vec<(Value, Value)>>>,
     running: Running,
 }
+
+/// A prompt being worked on, as the rest of the agent reaches it.
+#[derive(Clone)]
+struct Work {
+    session: String,
+    cancel: CancellationToken,
+    steer: Arc<Steer>,
+}
+
+/// The way into a turn that is running.
+struct Steer {
+    scope: Scope,
+    queue: Steering,
+    /// The requests behind what is in `queue`, in the same order.
+    asked: Mutex<VecDeque<Value>>,
+    /// The files that came with the conversation's prompts.
+    files: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+/// How many messages wait for the model at most.
+const MOST_WAITING: usize = 100;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -137,6 +161,7 @@ pub async fn serve(
         next_id: AtomicU64::new(0),
         open: Mutex::default(),
         turn: Mutex::default(),
+        early: Mutex::new(Some(Vec::new())),
         running,
     });
     let mut turns = tokio::task::JoinSet::new();
@@ -149,16 +174,20 @@ pub async fn serve(
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         match (message.get("method").and_then(Value::as_str), id) {
             (Some("session/prompt"), Some(id)) => match agent.begin(&params) {
-                Ok((session, cancel)) => {
+                Ok(work) => {
                     let agent = agent.clone();
                     turns.spawn(async move {
-                        let answer = agent.prompt(&session, &params, cancel).await;
+                        let answer = agent.prompt(&work, &params).await;
+                        // From here on a message is too late, and what the
+                        // model was not given goes back to the client.
                         lock(&agent.turn).take();
+                        agent.refuse_rest(&work.steer);
                         agent.answer(id, answer);
                     });
                 }
                 Err(refused) => agent.answer(id, Err(refused)),
             },
+            (Some("_ginka/steer"), Some(id)) => agent.steer(id, params),
             (Some(method), Some(id)) => {
                 let answer = agent.request(method, &params).await;
                 agent.answer(id, answer);
@@ -175,6 +204,9 @@ pub async fn serve(
     }
     agent.cancel();
     while turns.join_next().await.is_some() {}
+    for (id, _) in lock(&agent.early).take().into_iter().flatten() {
+        agent.answer(id, Err(no_turn()));
+    }
     Ok(())
 }
 
@@ -195,8 +227,56 @@ impl Agent {
     }
 
     fn cancel(&self) {
-        if let Some((_, cancel)) = &*lock(&self.turn) {
-            cancel.cancel();
+        if let Some(work) = &*lock(&self.turn) {
+            work.cancel.cancel();
+        }
+    }
+
+    /// Take a message for the turn that is running. It is answered once the
+    /// model has been given it, or when the turn ends without that.
+    fn steer(&self, id: Value, params: Value) {
+        if let Some(early) = &mut *lock(&self.early) {
+            early.push((id, params));
+            return;
+        }
+        let turn = lock(&self.turn);
+        let images = turn.as_ref().and_then(|work| {
+            let conversations = lock(&self.open);
+            Some((work, conversations.get(&work.session)?.session.images()))
+        });
+        let Some((work, images)) = images else {
+            drop(turn);
+            return self.answer(id, Err(no_turn()));
+        };
+        let steer = &work.steer;
+        let text = prompted(&params["prompt"], &images, &mut lock(&steer.files));
+        // Held over both, so that the two stay in step.
+        let mut asked = lock(&steer.asked);
+        match steer.queue.try_submit(text) {
+            Ok(()) => asked.push_back(id),
+            Err(error) => {
+                drop(asked);
+                self.answer(id, Err(Refused::new(INVALID_PARAMS, error.to_string())));
+            }
+        }
+    }
+
+    /// Answer for the messages the model has been given since.
+    fn given(&self, steer: &Steer) {
+        let mut asked = lock(&steer.asked);
+        let waiting = steer.queue.pending_messages().len();
+        while asked.len() > waiting {
+            if let Some(id) = asked.pop_front() {
+                self.answer(id, Ok(json!({})));
+            }
+        }
+    }
+
+    /// Answer for the messages it was never given.
+    fn refuse_rest(&self, steer: &Steer) {
+        self.given(steer);
+        for id in lock(&steer.asked).drain(..) {
+            self.answer(id, Err(no_turn()));
         }
     }
 
@@ -223,7 +303,7 @@ impl Agent {
                 let id = string(params, "sessionId")?;
                 if lock(&self.turn)
                     .as_ref()
-                    .is_some_and(|(turn, _)| turn == id)
+                    .is_some_and(|work| work.session == id)
                 {
                     return Err(Refused::new(INVALID_PARAMS, "the conversation is in use"));
                 }
@@ -359,18 +439,43 @@ impl Agent {
     }
 
     /// Take the one place there is for a turn.
-    fn begin(&self, params: &Value) -> Result<(String, CancellationToken), Refused> {
+    fn begin(&self, params: &Value) -> Result<Work, Refused> {
         let id = string(params, "sessionId")?;
-        if !lock(&self.open).contains_key(id) {
-            return Err(Refused::new(INVALID_PARAMS, "the conversation is not open"));
+        let files = lock(&self.open)
+            .get(id)
+            .map(|open| open.settings.files.clone())
+            .ok_or_else(|| Refused::new(INVALID_PARAMS, "the conversation is not open"))?;
+        let scope = Scope::try_new(ScopeData {
+            principal: "user".to_string(),
+            tenant: "local".to_string(),
+            session: id.to_string(),
+        })
+        .map_err(internal)?;
+        let queue = Steering::try_with_capacity(scope.clone(), MOST_WAITING)
+            .map_err(internal)?
+            .with_batch_interruption();
+        let work = Work {
+            session: id.to_string(),
+            cancel: CancellationToken::new(),
+            steer: Arc::new(Steer {
+                scope,
+                queue,
+                asked: Mutex::default(),
+                files: Arc::new(Mutex::new(files)),
+            }),
+        };
+        {
+            let mut turn = lock(&self.turn);
+            if turn.is_some() {
+                return Err(Refused::new(INVALID_PARAMS, "a turn is already running"));
+            }
+            *turn = Some(work.clone());
         }
-        let mut turn = lock(&self.turn);
-        if turn.is_some() {
-            return Err(Refused::new(INVALID_PARAMS, "a turn is already running"));
+        let early = lock(&self.early).take();
+        for (id, params) in early.into_iter().flatten() {
+            self.steer(id, params);
         }
-        let cancel = CancellationToken::new();
-        *turn = Some((id.to_string(), cancel.clone()));
-        Ok((id.to_string(), cancel))
+        Ok(work)
     }
 
     /// The conversation's MCP servers, started if they are not running. One
@@ -436,13 +541,13 @@ impl Agent {
         Some(servers)
     }
 
-    async fn prompt(
-        self: &Arc<Self>,
-        id: &str,
-        params: &Value,
-        cancel: CancellationToken,
-    ) -> Answer {
-        let (session, cwd, mut settings) = {
+    async fn prompt(self: &Arc<Self>, work: &Work, params: &Value) -> Answer {
+        let Work {
+            session: id,
+            cancel,
+            steer,
+        } = work;
+        let (session, cwd, settings) = {
             let conversations = lock(&self.open);
             let open = conversations
                 .get(id)
@@ -453,9 +558,13 @@ impl Agent {
                 open.settings.clone(),
             )
         };
-        let prompt = prompted(&params["prompt"], &session.images(), &mut settings.files);
+        let prompt = prompted(
+            &params["prompt"],
+            &session.images(),
+            &mut lock(&steer.files),
+        );
         let given = Given {
-            files: settings.files.clone(),
+            files: steer.files.clone(),
             images: session.images(),
         };
         let model = OpenAi::new(
@@ -476,8 +585,9 @@ impl Agent {
                     .and_then(|checkpoint| checkpoint.task.clone()),
             ),
             used: Mutex::new(settings),
+            steer: steer.clone(),
         });
-        let Some(servers) = self.servers(id, &cwd, &turn, &cancel).await else {
+        let Some(servers) = self.servers(id, &cwd, &turn, cancel).await else {
             return Ok(json!({"stopReason": "cancelled"}));
         };
         let tools = Tools::new(
@@ -489,12 +599,6 @@ impl Agent {
             cancel.clone(),
             self.running.clone(),
         )
-        .map_err(internal)?;
-        let scope = Scope::try_new(ScopeData {
-            principal: "user".to_string(),
-            tenant: "local".to_string(),
-            session: id.to_string(),
-        })
         .map_err(internal)?;
         let run = async {
             let options = EngineOptions {
@@ -511,13 +615,18 @@ impl Agent {
                 .with_repetition_guard()
                 .with_output_limit_recovery()
                 .with_empty_answer_recovery()
-                .run(RunInput::try_prompt(scope, prompt)?, cancel.clone())
+                .with_steering(&steer.queue)
+                .run(
+                    RunInput::try_prompt(steer.scope.clone(), prompt)?,
+                    cancel.clone(),
+                )
                 .await
         };
         let result = run.await;
 
         // What was spent is spent, however it ended.
-        let used = lock(&turn.used).clone();
+        let mut used = lock(&turn.used).clone();
+        used.files.clone_from(&lock(&steer.files));
         if let Some(open) = lock(&self.open).get_mut(id) {
             open.settings = used.clone();
         }
@@ -674,6 +783,7 @@ struct Turn {
     task: Mutex<Option<TaskState>>,
     /// The conversation's settings, with what this turn uses added.
     used: Mutex<Settings>,
+    steer: Arc<Steer>,
 }
 
 impl Turn {
@@ -692,6 +802,9 @@ impl Turn {
 
 impl EventSink for Turn {
     fn emit(&self, event: Event) {
+        if event.kind == "steering_applied" {
+            self.agent.given(&self.steer);
+        }
         match event.model_delta.as_deref() {
             Some(ModelDeltaData::Text { text }) => self.say(text),
             Some(ModelDeltaData::Usage {
@@ -881,6 +994,10 @@ fn why(error: &Error, model: &OpenAi) -> String {
 /// The level a conversation starts at, for a model that has them.
 fn usual_effort(model: &str) -> Option<String> {
     reasons(model).then(|| "medium".to_string())
+}
+
+fn no_turn() -> Refused {
+    Refused::new(INVALID_PARAMS, "the turn is over")
 }
 
 fn internal(error: impl std::fmt::Display) -> Refused {
