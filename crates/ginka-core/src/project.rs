@@ -94,7 +94,8 @@ pub fn list_projects(conn: &Connection) -> Result<Vec<Project>> {
 /// Every worktree stored for `project`, pinned ones first.
 pub fn list_worktrees(conn: &Connection, project: &ProjectName) -> Result<Vec<Worktree>> {
     let mut statement = conn.prepare(
-        "SELECT project_name, name, branch, path, head, pinned, archived, folder
+        "SELECT project_name, name, branch, path, head, pinned, archived, folder, snoozed_until,
+                cleaned_at
          FROM worktrees
          WHERE project_name = ?1
          ORDER BY archived, pinned DESC, name",
@@ -109,6 +110,8 @@ pub fn list_worktrees(conn: &Connection, project: &ProjectName) -> Result<Vec<Wo
             pinned: row.get(5)?,
             archived: row.get(6)?,
             folder: row.get(7)?,
+            snoozed_until: row.get(8)?,
+            cleaned_at: row.get(9)?,
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -133,6 +136,174 @@ pub fn find_worktree(conn: &Connection, workspace: &WorkspaceId) -> Result<Optio
         .find(|worktree| worktree.name == name))
 }
 
+/// The archived workspaces of `project` whose folder is still there, with
+/// when each was archived.
+pub fn list_archived(conn: &Connection, project: &ProjectName) -> Result<Vec<(Worktree, i64)>> {
+    let mut statement = conn.prepare(
+        "SELECT coalesce(archived_at, unixepoch()) FROM worktrees
+          WHERE project_name = ?1 AND name = ?2",
+    )?;
+    list_worktrees(conn, project)?
+        .into_iter()
+        .filter(|worktree| worktree.archived && worktree.cleaned_at.is_none())
+        .map(|worktree| {
+            let at = statement.query_row([&project.0, &worktree.name], |row| row.get(0))?;
+            Ok((worktree, at))
+        })
+        .collect()
+}
+
+/// Whether an enabled scheduled job runs in a workspace, or in one of its
+/// conversations.
+pub fn is_scheduled(conn: &Connection, workspace: &WorkspaceId) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM cron_jobs c LEFT JOIN sessions t ON t.id = c.session
+             WHERE c.enabled AND ?1 IN (c.workspace, t.workspace_id))",
+        [&workspace.0],
+        |row| row.get(0),
+    )?)
+}
+
+/// Record when a workspace's folder was cleaned up, or that it is there.
+pub fn set_cleaned(conn: &Connection, workspace: &WorkspaceId, at: Option<i64>) -> Result<()> {
+    if let Some((project, name)) = workspace.parts() {
+        conn.execute(
+            "UPDATE worktrees SET cleaned_at = ?1 WHERE project_name = ?2 AND name = ?3",
+            rusqlite::params![at, project.0, name],
+        )?;
+    }
+    Ok(())
+}
+
+/// Forget a workspace whose folder is gone. Its conversations stay.
+pub fn forget_worktree(conn: &Connection, workspace: &WorkspaceId) -> Result<()> {
+    if let Some((project, name)) = workspace.parts() {
+        conn.execute(
+            "DELETE FROM worktrees WHERE project_name = ?1 AND name = ?2",
+            [project.0.as_str(), name],
+        )?;
+    }
+    Ok(())
+}
+
+/// Put a workspace aside until `until`, or wake it. Returns whether a row
+/// was affected.
+pub fn set_snooze(conn: &Connection, workspace: &WorkspaceId, until: Option<i64>) -> Result<bool> {
+    let Some((project, name)) = workspace.parts() else {
+        return Ok(false);
+    };
+    let updated = conn.execute(
+        "UPDATE worktrees SET snoozed_until = ?1,
+                active_at = CASE WHEN ?1 IS NULL THEN unixepoch() ELSE active_at END
+          WHERE project_name = ?2 AND name = ?3",
+        rusqlite::params![until, project.0, name],
+    )?;
+    Ok(updated > 0)
+}
+
+/// Bring back a workspace that is put aside or that a rule archived; true
+/// when it was either.
+pub fn wake(conn: &Connection, workspace: &WorkspaceId) -> Result<bool> {
+    let Some((project, name)) = workspace.parts() else {
+        return Ok(false);
+    };
+    let woken = conn.execute(
+        "UPDATE worktrees
+            SET snoozed_until = NULL, archived = archived AND NOT archived_by_rule,
+                archived_at = CASE WHEN archived_by_rule THEN NULL ELSE archived_at END,
+                archived_by_rule = 0, active_at = unixepoch()
+          WHERE project_name = ?1 AND name = ?2 AND cleaned_at IS NULL
+            AND (snoozed_until IS NOT NULL OR archived_by_rule)",
+        rusqlite::params![project.0, name],
+    )?;
+    Ok(woken > 0)
+}
+
+/// Wake every workspace whose time has come, and say in which projects.
+pub fn wake_due(conn: &Connection, now: i64) -> Result<Vec<ProjectName>> {
+    let mut statement = conn.prepare(
+        "UPDATE worktrees SET snoozed_until = NULL, active_at = ?1
+          WHERE snoozed_until <= ?1 RETURNING project_name",
+    )?;
+    let woken = statement
+        .query_map([now], |row| row.get(0).map(ProjectName))?
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+    Ok(woken.into_iter().collect())
+}
+
+/// How long a workspace has to have been quiet before the end of its pull
+/// request archives it, in seconds: whoever merged it may still be there.
+pub const QUIET_AFTER_CLOSE: i64 = 60 * 60;
+
+/// Archive what the rules say is done with, and say which workspaces those
+/// were: with `idle_since`, any nothing has happened in since; and any of
+/// `closed`, workspaces with when their pull request was merged or closed,
+/// that nobody has come back to since.
+///
+/// A project's own checkout, a pinned or snoozed workspace, one with an agent
+/// at work, asking or with messages waiting, and one a scheduled job runs in
+/// are left alone.
+pub fn archive_due(
+    conn: &Connection,
+    now: i64,
+    idle_since: Option<i64>,
+    closed: &std::collections::HashMap<WorkspaceId, i64>,
+) -> Result<Vec<WorkspaceId>> {
+    if idle_since.is_none() && closed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare(
+        "SELECT w.project_name, w.name,
+                coalesce(w.active_at, min(s.created_at)),
+                max(coalesce(w.active_at, 0), coalesce(max(s.updated_at), 0))
+           FROM worktrees w
+           JOIN projects p ON p.name = w.project_name
+           LEFT JOIN sessions s ON s.workspace_id = w.project_name || '/' || w.name
+          WHERE NOT w.archived AND NOT w.pinned AND w.snoozed_until IS NULL
+            AND w.path <> p.path
+            AND NOT EXISTS (
+                SELECT 1 FROM cron_jobs c
+                  LEFT JOIN sessions t ON t.id = c.session
+                 WHERE c.enabled
+                   AND w.project_name || '/' || w.name IN (c.workspace, t.workspace_id))
+          GROUP BY w.project_name, w.name
+         HAVING coalesce(w.active_at, min(s.created_at)) IS NOT NULL
+            AND coalesce(sum(s.state IN ('starting', 'running', 'awaiting_input')
+                 OR EXISTS (SELECT 1 FROM queued_messages q WHERE q.session_id = s.id)), 0) = 0",
+    )?;
+    let quiet = statement
+        .query_map([], |row| {
+            let (project, name): (String, String) = (row.get(0)?, row.get(1)?);
+            Ok((
+                WorkspaceId::new(&ProjectName(project), &name),
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut archived = Vec::new();
+    for (workspace, since, last) in quiet {
+        let idle = idle_since.is_some_and(|idle_since| last <= idle_since);
+        let over = closed
+            .get(&workspace)
+            .is_some_and(|closed| *closed > since && last <= now - QUIET_AFTER_CLOSE);
+        if !idle && !over {
+            continue;
+        }
+        let Some((project, name)) = workspace.parts() else {
+            continue;
+        };
+        conn.execute(
+            "UPDATE worktrees SET archived = 1, archived_by_rule = 1, archived_at = ?3
+              WHERE project_name = ?1 AND name = ?2",
+            rusqlite::params![project.0, name, now],
+        )?;
+        archived.push(workspace);
+    }
+    Ok(archived)
+}
+
 /// Pin or unpin a workspace. Returns whether a row was affected.
 ///
 /// Pinning is ours rather than git's, so it lives only here and reconciliation
@@ -142,7 +313,9 @@ pub fn set_pinned(conn: &Connection, workspace: &WorkspaceId, pinned: bool) -> R
         return Ok(false);
     };
     let updated = conn.execute(
-        "UPDATE worktrees SET pinned = ?1 WHERE project_name = ?2 AND name = ?3",
+        "UPDATE worktrees SET pinned = ?1,
+                    active_at = CASE WHEN ?1 THEN active_at ELSE unixepoch() END
+              WHERE project_name = ?2 AND name = ?3",
         rusqlite::params![pinned, project.0, name],
     )?;
     Ok(updated > 0)
@@ -161,7 +334,9 @@ pub fn set_pins(
     let tx = conn.unchecked_transaction()?;
     for name in batch_names(&tx, project, workspaces)? {
         tx.execute(
-            "UPDATE worktrees SET pinned = ?1 WHERE project_name = ?2 AND name = ?3",
+            "UPDATE worktrees SET pinned = ?1,
+                    active_at = CASE WHEN ?1 THEN active_at ELSE unixepoch() END
+              WHERE project_name = ?2 AND name = ?3",
             rusqlite::params![pinned, project.0, name],
         )?;
     }
@@ -182,7 +357,12 @@ pub fn set_archives(
     let tx = conn.unchecked_transaction()?;
     for name in batch_names(&tx, project, workspaces)? {
         tx.execute(
-            "UPDATE worktrees SET archived = ?1 WHERE project_name = ?2 AND name = ?3",
+            "UPDATE worktrees SET archived = ?1, archived_by_rule = 0,
+                    archived_at = CASE WHEN NOT ?1 THEN NULL
+                                       WHEN archived THEN coalesce(archived_at, unixepoch())
+                                       ELSE unixepoch() END,
+                    active_at = CASE WHEN ?1 THEN active_at ELSE unixepoch() END
+              WHERE project_name = ?2 AND name = ?3",
             rusqlite::params![archived, project.0, name],
         )?;
     }
@@ -308,7 +488,12 @@ pub fn set_archived(conn: &Connection, workspace: &WorkspaceId, archived: bool) 
         return Ok(false);
     };
     let updated = conn.execute(
-        "UPDATE worktrees SET archived = ?1 WHERE project_name = ?2 AND name = ?3",
+        "UPDATE worktrees SET archived = ?1, archived_by_rule = 0,
+                    archived_at = CASE WHEN NOT ?1 THEN NULL
+                                       WHEN archived THEN coalesce(archived_at, unixepoch())
+                                       ELSE unixepoch() END,
+                    active_at = CASE WHEN ?1 THEN active_at ELSE unixepoch() END
+              WHERE project_name = ?2 AND name = ?3",
         rusqlite::params![archived, project.0, name],
     )?;
     Ok(updated > 0)

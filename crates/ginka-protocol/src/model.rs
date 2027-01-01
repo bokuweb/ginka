@@ -102,6 +102,49 @@ pub struct Worktree {
     /// A project-local sidebar folder; this never changes the filesystem path.
     #[serde(default)]
     pub folder: Option<String>,
+    /// Until when the workspace is put aside, in Unix seconds;
+    /// [`SNOOZED_INDEFINITELY`] until it is woken, absent when it is not.
+    #[serde(default)]
+    pub snoozed_until: Option<i64>,
+    /// When the cleanup rule removed the folder at `path`, in Unix seconds;
+    /// absent while it is there. Restoring the workspace makes it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleaned_at: Option<i64>,
+}
+
+/// What the cleanup rule makes of one archived workspace, answering
+/// [`crate::rpc::Request::PreviewCleanup`].
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupCandidate {
+    /// The archived workspace.
+    pub workspace: WorkspaceId,
+    /// The folder that would go. A daemon-host path.
+    pub path: PathBuf,
+    /// From when the rule takes it, in Unix seconds, unless something happens
+    /// in it; absent while the rule is off.
+    pub due_at: Option<i64>,
+    /// Why the folder stays nonetheless; absent when nothing holds it back.
+    pub kept: Option<String>,
+}
+
+/// A [`Worktree::snoozed_until`] with no end of its own.
+pub const SNOOZED_INDEFINITELY: i64 = i64::MAX;
+
+/// What the user says a model costs, in US dollars per million tokens.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelPrice {
+    /// Fresh input tokens.
+    pub input: f64,
+    /// Output tokens.
+    pub output: f64,
+    /// Tokens read from the cache; the input price when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    /// Tokens written to the cache; the input price when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
 }
 
 /// An assigned sidebar folder within the project requested by the client.
@@ -175,6 +218,9 @@ pub struct PullRequest {
     pub url: String,
     /// Where it stands on the host.
     pub state: PullRequestState,
+    /// When it was merged or closed, in Unix seconds, when the host said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
 }
 
 /// One agent conversation, scoped to one workspace and one driver.
@@ -389,6 +435,35 @@ pub struct TranscriptEntry {
     pub payload: TranscriptPayload,
 }
 
+/// What a [`StandingApproval`] lets an agent do.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// Run one command, exactly as written.
+    Command,
+    /// Call one of Ginka's own tools.
+    Tool,
+}
+
+/// Something the user said an agent may always do in a project.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandingApproval {
+    /// What `ForgetApproval` takes.
+    pub id: i64,
+    /// The project it holds in.
+    pub project: crate::ids::ProjectName,
+    /// The provider id of the agent it holds for.
+    pub agent: String,
+    /// What kind of thing was allowed.
+    pub kind: ApprovalKind,
+    /// The command as the agent sent it, or the tool's name.
+    pub subject: String,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
 /// Who produced a transcript entry.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -492,6 +567,11 @@ pub struct Account {
     /// account they started on.
     #[serde(default)]
     pub active: bool,
+    /// Whether it reads and writes the same conversations as the provider's
+    /// default login, so one can be continued on the other and in the
+    /// vendor's own CLI (`docs/accounts.md` §4.1). True of a default.
+    #[serde(default)]
+    pub shared: bool,
     /// The *names* of the variables the account's `env` sets. The values never
     /// cross the wire (`docs/accounts.md` §10).
     pub env_keys: Vec<String>,
@@ -609,6 +689,10 @@ pub struct PlanUsage {
     pub plan: Option<String>,
     /// Each window the vendor reported, in its order.
     pub windows: Vec<PlanWindow>,
+    /// How many resets the login has earned and not spent, each of which
+    /// opens its windows early. `None` when the provider did not say.
+    #[serde(default)]
+    pub reset_credits: Option<u32>,
 }
 
 impl PlanUsage {
@@ -620,6 +704,19 @@ impl PlanUsage {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
     }
+}
+
+/// What became of asking to spend one of a login's earned resets.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetOutcome {
+    /// One was spent, and the windows are open again.
+    Reset,
+    /// No window is far enough along to be reset; nothing was spent.
+    NothingToReset,
+    /// The login has none to spend.
+    NoCredit,
 }
 
 /// Where a reading of an account's windows came from.
@@ -807,12 +904,85 @@ pub struct CliSession {
     pub agent: String,
     /// The vendor's own session id, which is what a resume is built from.
     pub vendor_session_id: String,
+    /// The login an adopted session runs on: the provider's active one when
+    /// it can see the conversation, else the one whose directory holds it.
+    pub account: AccountId,
+    /// The model it was last answered by, as the vendor recorded it.
+    pub model: Option<String>,
     /// The title the CLI gave it, or else its opening prompt, cut short.
     pub title: String,
+    /// Where in the workspace it was started, when not at the top. It is
+    /// carried on there.
+    #[serde(default)]
+    pub subdirectory: Option<PathBuf>,
     /// How many prompts the user sent in it.
     pub prompts: u32,
     /// Unix seconds of the last thing written to it.
     pub updated_at: i64,
+}
+
+/// A directory the agents' CLIs have been run in, and what is there to bring
+/// in: one row of the import list.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliDirectory {
+    /// The directory the conversations were started in, or the repository that
+    /// directory is in. A daemon-host path.
+    pub path: PathBuf,
+    /// The project it already belongs to, when Ginka has one.
+    pub project: Option<ProjectName>,
+    /// Which agents have been run there, as driver ids.
+    pub agents: Vec<String>,
+    /// How many conversations are there that Ginka does not hold.
+    pub sessions: u32,
+    /// Unix seconds of the newest.
+    pub updated_at: i64,
+}
+
+/// How to carry a session on in the vendor's own CLI, in any terminal on the
+/// daemon's host.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeCommand {
+    /// The program to run.
+    pub program: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// Where to run it: the vendors file conversations by directory.
+    pub cwd: PathBuf,
+    /// The variables that point the CLI at the session's login. Directories
+    /// only, never one of the account's own values.
+    pub env: Vec<(String, String)>,
+}
+
+impl ResumeCommand {
+    /// One line for a POSIX shell, quoted.
+    pub fn shell_line(&self) -> String {
+        let mut line = format!("cd {} &&", quoted(&self.cwd.to_string_lossy()));
+        for (name, value) in &self.env {
+            line.push_str(&format!(" {name}={}", quoted(value)));
+        }
+        line.push(' ');
+        line.push_str(&quoted(&self.program));
+        for arg in &self.args {
+            line.push(' ');
+            line.push_str(&quoted(arg));
+        }
+        line
+    }
+}
+
+/// A word a shell reads back as it is.
+fn quoted(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 /// A workspace state snapshotted at a turn boundary, so a transcript position
@@ -871,6 +1041,10 @@ pub struct AgentStatus {
     /// A live CLI catalogue wins; drivers supply a static fallback so the
     /// picker remains useful offline (`docs/roadmap.md` §3.3 N3).
     pub models: Vec<crate::provider::ProviderModel>,
+    /// Whether it also runs models it does not list, so that the user can add
+    /// one ([`crate::rpc::Request::SetAddedModel`]).
+    #[serde(default)]
+    pub takes_unlisted_models: bool,
 }
 
 impl AgentStatus {
@@ -1364,6 +1538,20 @@ impl WorkspaceSummary {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_resume_command_is_a_line_a_shell_reads_back() {
+        let command = ResumeCommand {
+            program: "claude".into(),
+            args: vec!["--resume".into(), "c-1".into()],
+            cwd: "/work/it's here".into(),
+            env: vec![("CLAUDE_CONFIG_DIR".into(), "/home/me/two words".into())],
+        };
+        assert_eq!(
+            command.shell_line(),
+            r"cd '/work/it'\''s here' && CLAUDE_CONFIG_DIR='/home/me/two words' claude --resume c-1"
+        );
+    }
+
     fn worktree() -> Worktree {
         Worktree {
             project: ProjectName("comet".into()),
@@ -1374,6 +1562,8 @@ mod tests {
             pinned: false,
             archived: false,
             folder: None,
+            snoozed_until: None,
+            cleaned_at: None,
         }
     }
 

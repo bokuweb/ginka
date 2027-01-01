@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 /// The plan windows are wire types now — a client draws them — and are kept
 /// reachable from here because this is where they were first written.
+use ginka_protocol::model::ModelPrice;
 pub use ginka_protocol::model::{PlanUsage, PlanWindow};
 use ginka_protocol::provider::ProviderKind;
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,11 @@ pub struct RateTable {
     /// When this copy was fetched, in unix seconds.
     pub fetched_at: i64,
     rates: BTreeMap<String, ModelRate>,
+    /// What the user set; the daemon's settings keep these, not the cache.
+    #[serde(skip)]
+    own: BTreeMap<String, ModelRate>,
+    #[serde(skip)]
+    aliases: BTreeMap<String, String>,
 }
 
 impl RateTable {
@@ -104,7 +110,39 @@ impl RateTable {
         Self {
             fetched_at,
             rates: BTreeMap::new(),
+            own: BTreeMap::new(),
+            aliases: BTreeMap::new(),
         }
+    }
+
+    /// This table with what the user set laid over it.
+    pub fn with_own(
+        mut self,
+        prices: &BTreeMap<String, ModelPrice>,
+        aliases: &BTreeMap<String, String>,
+    ) -> Self {
+        self.own = prices
+            .iter()
+            .map(|(model, price)| {
+                let rate = ModelRate {
+                    input_per_million: price.input,
+                    output_per_million: price.output,
+                    cache_read_per_million: price.cache_read.unwrap_or(price.input),
+                    cache_write_per_million: price.cache_write.unwrap_or(price.input),
+                };
+                (normalize_model(model), rate)
+            })
+            .collect();
+        self.aliases = aliases
+            .iter()
+            .map(|(model, target)| (normalize_model(model), target.clone()))
+            .collect();
+        self
+    }
+
+    /// The model `model` is counted as: itself, unless the user said otherwise.
+    pub fn counted_as<'a>(&'a self, model: &'a str) -> &'a str {
+        own_entry(&self.aliases, &normalize_model(model)).map_or(model, String::as_str)
     }
 
     /// Add or replace a model's rate. The key is normalized (vendor prefix
@@ -138,7 +176,10 @@ impl RateTable {
     }
 
     fn rate_for(&self, model: &str) -> Option<&ModelRate> {
-        let key = normalize_model(model);
+        let key = normalize_model(self.counted_as(model));
+        if let Some(rate) = own_entry(&self.own, &key) {
+            return Some(rate);
+        }
         if let Some(rate) = self.rates.get(&key) {
             return Some(rate);
         }
@@ -389,8 +430,28 @@ pub fn summarize(events: &[UsageEvent], rates: Option<&RateTable>) -> UsageSumma
     }
 }
 
+/// What the user set for `key`, or for the model `key` is a dated build of.
+/// Narrower than the public table's prefix match: a price set for `gpt-5` is
+/// not one for `gpt-5-mini`.
+fn own_entry<'a, T>(entries: &'a BTreeMap<String, T>, key: &str) -> Option<&'a T> {
+    entries.get(key).or_else(|| {
+        entries
+            .iter()
+            .filter(|(stored, _)| {
+                key.strip_prefix(stored.as_str())
+                    .and_then(|rest| rest.strip_prefix(['-', '@']))
+                    .is_some_and(|date| {
+                        date.chars().filter(char::is_ascii_digit).count() == 8
+                            && date.chars().all(|c| c.is_ascii_digit() || c == '-')
+                    })
+            })
+            .max_by_key(|(stored, _)| stored.len())
+            .map(|(_, entry)| entry)
+    })
+}
+
 /// Vendors prefix their own name and suffix a build date onto the same model.
-fn normalize_model(model: &str) -> String {
+pub(super) fn normalize_model(model: &str) -> String {
     model
         .rsplit('/')
         .next()

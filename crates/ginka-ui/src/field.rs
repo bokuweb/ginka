@@ -6,13 +6,33 @@
 //! on and fields opt out here instead.
 
 use gpui::{
-    App, Entity, Focusable as _, IntoElement, RenderOnce, Styled as _, Window,
-    prelude::FluentBuilder as _,
+    App, Entity, Focusable as _, IntoElement, ParentElement as _, RenderOnce, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _,
+    checkbox::Checkbox,
     input::{Input, InputState},
 };
+
+/// Draw an outline around a checkbox that carries no label.
+///
+/// The toolkit draws an empty box in the border colour of fields, which the
+/// theme hides so that a field disappears into its card. An empty box has to
+/// be seen to be ticked.
+pub fn outlined(checkbox: Checkbox, checked: bool, cx: &App) -> impl IntoElement + use<> {
+    let colors = crate::theme::Tokens::global(cx).colors();
+    div()
+        .flex_shrink_0()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(if checked {
+            gpui::transparent_black()
+        } else {
+            colors.text_muted
+        })
+        .child(checkbox)
+}
 
 /// A single-line field that shows focus by tinting its own border.
 #[derive(IntoElement)]

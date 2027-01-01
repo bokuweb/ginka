@@ -4,6 +4,83 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Agents
+- GitHub Copilot, Grok, Kimi Code and Qwen Code can be used, over the Agent
+  Client Protocol.
+- The model and reasoning effort of every ACP agent, Gemini CLI and OpenCode
+  included, can be chosen like Claude's and Codex's: in the composer, with
+  `--model`, or over MCP. The choice holds for that conversation and leaves
+  the CLI's own settings alone. `ginka agents --models` prints what there is.
+- A model Claude, Codex or Gemini takes but does not list can be added: type
+  its name in the model picker's search, or `ginka settings model <agent>
+  <model>`. Settings → Added models forgets it.
+- A permission question from an ACP agent always shows the command, also when
+  the agent titles it only *Bash*.
+- An ACP agent that fails says why instead of *Internal error*, and one that
+  is signed out says which command signs it in.
+
+### Logins
+- A second login shares conversations with the first, so a conversation can
+  move between them without the agent losing its memory of it: pick another
+  login in the composer, or `ginka session switch --account`. `--isolated`
+  keeps a login apart, and `ginka account share` brings one in later. Logins
+  added before this stay apart until then.
+- `ginka account add --home` uses a directory that already holds a login.
+- Claude's rate-limit windows show a percentage, asked of Claude Code itself.
+- Settings has a Logins section: add, sign in, share conversations, remove.
+- Codex's earned limit resets are counted, and one can be spent from Settings
+  or with `ginka account reset`.
+
+### With the agents' own CLIs
+- `ginka import`, and *Import conversations from the CLIs* in the palette,
+  bring in everything `claude` and `codex` keep on this machine, including
+  what was started in a subdirectory, which goes on there, and the older
+  conversations Codex has compressed.
+- A conversation can be continued in the agent's own CLI, in a terminal tab
+  or with a copied command (`ginka session resume`), and what is said there
+  appears in Ginka.
+
+### Conversations
+- `/clear` starts the agent afresh without leaving the conversation.
+- `ginka session switch --agent` moves a conversation to another agent in
+  place, with a digest of what was said.
+- Codex conversations fork with the agent's memory intact, as Claude's do.
+- What you do the moment a turn ends is no longer refused as "still working",
+  and Stop between two turns says so once it has stopped.
+
+### Organizing and writing
+- A workspace can be snoozed from its row menu, the palette, `ginka workspace
+  snooze` or MCP. A question, a failure or a message brings it back early.
+- `⌘S` in the composer puts the prompt aside, and brings it back into an
+  empty one, in any conversation. ↑ in an empty composer recalls sent prompts.
+- A model's price can be set in Settings or with `ginka settings price`,
+  which can also count one model as another.
+- Reports can be narrowed to some models: tick them under *By model*, or use
+  `ginka usage --model <model>`.
+- Opening Git or Reports in the right panel fills it at once. It used to stay
+  empty until the next refresh, up to fifteen seconds later. Empty checkboxes
+  have a visible outline.
+- `/goal` now keeps an agent working, turn after turn, until it says the goal is
+  met or that it needs you, for at most twenty turns. `/goal pause`, or Stop,
+  holds it and `/goal resume` goes on. A goal set before this waits for
+  `/goal resume`.
+- An approval card for a command, or for one of Ginka's own tools, offers
+  *Always allow in this project*. It holds for exactly that command, that
+  project and that agent (Claude or Codex). Settings → Always allowed and
+  `ginka approval` list what was allowed and take it back.
+- Workspaces can be archived by rule: after a number of idle days, or once
+  their pull request is merged or closed and they have been quiet for an hour.
+  Both are off until turned on in Settings → Daemon. A message brings such a
+  workspace back.
+- The folders of workspaces archived long enough can be removed by rule, off
+  until turned on in Settings → Daemon. A folder goes only when nothing in it
+  would be lost; the branch and conversations stay, and restoring the
+  workspace makes it again. `ginka workspace cleanup` shows what would go.
+- The model picker's rows keep their height in a long list.
+- Pull requests are found for a project whose `origin` was added after the
+  project was.
+- The Archived section no longer ends in a *Show 25 more* that did nothing.
+
 ### Window
 - One sidebar holds every project and its conversations, replacing the project
   rail and the separate session list. The selected project is outlined,

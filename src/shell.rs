@@ -36,6 +36,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName,
     InteractiveElementExt as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
@@ -72,7 +73,8 @@ actions!(
         NextSession,
         PreviousSession,
         CloseAllTabs,
-        OpenBoard
+        OpenBoard,
+        StashPrompt
     ]
 );
 
@@ -126,6 +128,14 @@ struct QuickForm {
     kind: ginka_protocol::model::QuickCommandKind,
     /// For the project on screen rather than for every project.
     project_only: bool,
+    error: Option<String>,
+}
+
+/// The settings page's form for a model's price.
+struct PriceForm {
+    model: Entity<InputState>,
+    input: Entity<InputState>,
+    output: Entity<InputState>,
     error: Option<String>,
 }
 
@@ -195,6 +205,7 @@ pub fn apply_keymap(cx: &mut App, overrides: &[ginka_ui::keymap::Override]) {
                 Some("navigate_forward") => KeyBinding::new(keys, NavigateForward, context),
                 Some("open_settings") => KeyBinding::new(keys, OpenSettings, context),
                 Some("open_board") => KeyBinding::new(keys, OpenBoard, context),
+                Some("stash_prompt") => KeyBinding::new(keys, StashPrompt, Some("Composer")),
                 // `ginka_ui::keymap::parse` refused anything else.
                 Some(_) => KeyBinding::new(keys, gpui::NoAction, context),
             }
@@ -209,6 +220,10 @@ pub fn apply_keymap(cx: &mut App, overrides: &[ginka_ui::keymap::Override]) {
 /// this app already has.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-s", StashPrompt, Some("Composer")),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-s", StashPrompt, Some("Composer")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-b", ToggleSidebar, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
@@ -645,6 +660,8 @@ pub struct Shell {
     everywhere: Option<Everywhere>,
     /// Choosing a CLI conversation to bring in, while its dialog is open.
     resume: Option<ResumeCli>,
+    /// The import dialog, while it is open.
+    import: Option<ImportCli>,
     /// Everything the app knows is behind this.
     link: Arc<crate::daemon::DaemonLink>,
     /// The selected session's transcript, folded from the daemon's events.
@@ -668,11 +685,16 @@ pub struct Shell {
     mcp_servers: Vec<ginka_protocol::model::McpServerEntry>,
     /// The daemon's on/off settings the page offers, as last read.
     daemon_toggles: Vec<(&'static str, bool)>,
+    /// After how many idle days the daemon archives a workspace, and the
+    /// choices for it; absent until read.
+    days_rules: Vec<ginka_ui::daemon_settings::DaysRule>,
     /// The last update check's answer, and whether one is on its way.
     agent_updates: Option<Vec<ginka_protocol::model::AgentUpdate>>,
     checking_updates: bool,
     /// The provider executable editor, when open in Settings.
     provider_program: Option<ProviderProgramForm>,
+    /// What Settings is about to do to a login, once asked a second time.
+    login_armed: Option<(LoginAction, ginka_protocol::AccountId)>,
     /// Every login of every provider, as the daemon lists them.
     accounts: Vec<ginka_protocol::model::Account>,
     /// The latest reading of each login's rate-limit windows, followed from
@@ -862,6 +884,14 @@ pub struct Shell {
     quick_menu_open: bool,
     /// The settings page's new-quick-command form.
     quick_form: QuickForm,
+    price_form: PriceForm,
+    /// What the user said models cost, as the settings page lists it.
+    model_prices: Vec<(String, String)>,
+    /// What agents may always do without asking, as Settings lists it.
+    approvals: Vec<ginka_protocol::model::StandingApproval>,
+    /// Which sent prompt the composer is showing, counted back from the
+    /// newest, and its text: once edited, it is a draft like any other.
+    recalled: Option<(usize, String)>,
     /// The scheduled jobs of the project on screen.
     cron_jobs: Vec<ginka_protocol::model::CronJob>,
     /// The job whose run history is open, and its firings, newest first.
@@ -922,6 +952,16 @@ impl Shell {
             }),
             kind: ginka_protocol::model::QuickCommandKind::Shell,
             project_only: true,
+            error: None,
+        };
+        let price_field = |key: &str, window: &mut Window, cx: &mut Context<Self>| {
+            let placeholder = rust_i18n::t!(key).to_string();
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let price_form = PriceForm {
+            model: price_field("settings.prices.model", window, cx),
+            input: price_field("settings.prices.input", window, cx),
+            output: price_field("settings.prices.output", window, cx),
             error: None,
         };
         let cron_form = CronForm {
@@ -999,6 +1039,7 @@ impl Shell {
             &surfaces,
             window,
             |this, _, event, window, cx| match event {
+                crate::surfaces::SurfaceEvent::UsageModelsChanged => this.refresh_usage(cx),
                 crate::surfaces::SurfaceEvent::DiffContextChanged { commit, turn } => {
                     this.refresh_changes(cx);
                     if let Some(commit) = commit {
@@ -1010,6 +1051,13 @@ impl Shell {
                 crate::surfaces::SurfaceEvent::Arranged => {
                     this.persist_surfaces(cx);
                     this.follow_terminal_placement(cx);
+                    // Not at the next refresh, which is seconds away.
+                    if this.surfaces.read(cx).awaits_changes() {
+                        this.refresh_changes(cx);
+                    }
+                    if this.surfaces.read(cx).awaits_usage() {
+                        this.refresh_usage(cx);
+                    }
                 }
                 crate::surfaces::SurfaceEvent::ToggleMaximized => {
                     let maximized = !this.surfaces_maximized;
@@ -1338,6 +1386,14 @@ impl Shell {
                             cx,
                         );
                     }
+                    SidebarEvent::Snooze { workspace, until } => {
+                        let (link, workspace, until) =
+                            (this.link.clone(), workspace.clone(), *until);
+                        this.after_row_change(
+                            async move { link.snooze_workspace(&workspace, until).await },
+                            cx,
+                        );
+                    }
                     SidebarEvent::Archive {
                         workspace,
                         archived,
@@ -1552,18 +1608,19 @@ impl Shell {
                         this.composer
                             .update(cx, |state, cx| state.set_value("", window, cx));
                         this.load_draft(window, cx);
-                        // Read now rather than on the next tick: a
-                        // conversation opens when it is asked for.
-                        if let Some(session) =
-                            this.session.as_ref().and_then(|row| row.session.clone())
-                        {
+                        this.refresh_queue(cx);
+                        // Read now: left to the next refresh, a conversation
+                        // opens empty and stays so for up to its interval.
+                        let opened = this.session.as_ref().and_then(|row| row.session.clone());
+                        if let Some(opened) = opened {
                             let link = this.link.clone();
                             cx.spawn(async move |this, cx| {
-                                pull_transcript(&this, &link, session, cx).await.ok();
+                                if pull_transcript(&this, &link, opened, cx).await.is_ok() {
+                                    pull_rows(&this, &link, cx).await.ok();
+                                }
                             })
                             .detach();
                         }
-                        this.refresh_queue(cx);
                         if changed_workspace {
                             this.tickets.clear();
                             this.ticket_error = None;
@@ -1788,6 +1845,16 @@ impl Shell {
                                 Ok(())
                             }
                         }
+                        // The reader has been talking to the agent in its own
+                        // CLI; what was said is pushed back entry by entry.
+                        DaemonEvent::CliSessionClosed { session } => {
+                            let link = link.clone();
+                            cx.background_spawn(
+                                async move { link.sync_cli_session(&session).await },
+                            )
+                            .detach();
+                            Ok(())
+                        }
                         // A card came or went: re-read them if they are
                         // the shown workspace's.
                         DaemonEvent::TicketsChanged { workspace } => {
@@ -1841,6 +1908,8 @@ impl Shell {
                                     .map_err(|_| ()),
                             }
                         }
+                        // An agent listed other models than before.
+                        DaemonEvent::AgentsChanged => pull_rows(&this, &link, cx).await.map(|_| ()),
                         // The agent's commit message, for the box that asked
                         // for it — if it is still the workspace on screen.
                         DaemonEvent::PullRequestOpened {
@@ -1966,9 +2035,11 @@ impl Shell {
             provider_settings: Vec::new(),
             mcp_servers: Vec::new(),
             daemon_toggles: Vec::new(),
+            days_rules: Vec::new(),
             agent_updates: None,
             checking_updates: false,
             provider_program: None,
+            login_armed: None,
             accounts: Vec::new(),
             plans: Vec::new(),
             reveal: Reveal::new(),
@@ -2019,6 +2090,7 @@ impl Shell {
             pending_transcript_query: None,
             everywhere: None,
             resume: None,
+            import: None,
             start_fresh: false,
             checkpoints: Vec::new(),
             rewinding: None,
@@ -2062,6 +2134,10 @@ impl Shell {
             quick_commands: Vec::new(),
             quick_menu_open: false,
             quick_form,
+            price_form,
+            model_prices: Vec::new(),
+            approvals: Vec::new(),
+            recalled: None,
             cron_jobs: Vec::new(),
             cron_history: None,
             cron_form,
@@ -3679,7 +3755,8 @@ impl Shell {
         let link = self.link.clone();
         let surfaces = self.surfaces.clone();
         let context_lines = surfaces.read(cx).diff_context();
-        cx.spawn(async move |_, cx| {
+        let asked = workspace.clone();
+        cx.spawn(async move |this, cx| {
             let (changes, staged_changes, comments) = cx
                 .background_spawn(async move {
                     let changes = link
@@ -3700,6 +3777,14 @@ impl Shell {
                     (changes, staged_changes, comments)
                 })
                 .await;
+            let still_shown = this
+                .read_with(cx, |this, _| {
+                    this.session.as_ref().map(|row| &row.workspace) == Some(&asked)
+                })
+                .unwrap_or(false);
+            if !still_shown {
+                return;
+            }
             surfaces.update(cx, |surfaces, cx| {
                 if surfaces.diff_context() != context_lines {
                     return;
@@ -5903,7 +5988,10 @@ impl Shell {
                     self.inbox = Some(inbox);
                 }
             }
-            Place::Settings => self.refresh_mcp_servers(cx),
+            Place::Settings => {
+                self.login_armed = None;
+                self.refresh_mcp_servers(cx);
+            }
             Place::Workspace | Place::Board => {}
         }
         let _ = window;
@@ -6026,15 +6114,41 @@ impl Shell {
         self.refresh_daemon_toggles(cx);
     }
 
+    /// Read the usage report again, for the models the reader chose.
+    fn refresh_usage(&mut self, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        let models = self.surfaces.read(cx).usage_models();
+        cx.spawn(async move |this, cx| {
+            let usage = cx
+                .background_spawn(async move { link.usage(30, models).await })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(usage) = usage {
+                    this.surfaces
+                        .update(cx, |surfaces, cx| surfaces.set_usage(usage, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Read the daemon's on/off settings for the settings page.
     fn refresh_daemon_toggles(&mut self, cx: &mut Context<Self>) {
         let link = self.link.clone();
         cx.spawn(async move |this, cx| {
-            let json = cx
-                .background_spawn(async move { link.daemon_settings().await })
+            let (json, approvals) = cx
+                .background_spawn(
+                    async move { (link.daemon_settings().await, link.approvals().await) },
+                )
                 .await;
             this.update(cx, |this, cx| {
+                if let Ok(approvals) = approvals {
+                    this.approvals = approvals;
+                }
                 this.daemon_toggles = ginka_ui::daemon_settings::toggles(&json);
+                this.days_rules = ginka_ui::daemon_settings::days_rules(&json);
+                this.model_prices = ginka_ui::daemon_settings::model_prices(&json);
                 cx.notify();
             })
             .ok();
@@ -6045,13 +6159,15 @@ impl Shell {
     /// Flip one of the daemon's settings, then read them back: what the page
     /// shows is what the daemon took, and a refusal says why.
     fn set_daemon_toggle(&mut self, key: &'static str, on: bool, cx: &mut Context<Self>) {
+        self.set_daemon_setting(key, ginka_ui::daemon_settings::value(on), cx);
+    }
+
+    /// Change one of the daemon's settings to `value`, in JSON.
+    fn set_daemon_setting(&mut self, key: &'static str, value: String, cx: &mut Context<Self>) {
         let link = self.link.clone();
         cx.spawn(async move |this, cx| {
             let set = cx
-                .background_spawn(async move {
-                    link.update_daemon_setting(key, ginka_ui::daemon_settings::value(on))
-                        .await
-                })
+                .background_spawn(async move { link.update_daemon_setting(key, value).await })
                 .await;
             this.update(cx, |this, cx| {
                 if let Err(error) = set {
@@ -6149,6 +6265,10 @@ impl Shell {
             }))
             .into_any_element();
         let quick_section = self.quick_settings(cx);
+        let logins_section = self.logins_settings(cx);
+        let added_models_section = self.added_models_settings(cx);
+        let prices_section = self.prices_settings(cx);
+        let approvals_section = self.approvals_settings(cx);
         let cron_section = self.cron_settings(cx);
         // MonoCode's Settings → MCP, read-only: what each agent CLI is
         // configured with beside what Ginka hands it.
@@ -6236,6 +6356,35 @@ impl Shell {
                     })
             }))
             .child(self.mcp_add_form(cx));
+        // One of the daemon's settings: what it is, what it does, its control.
+        let daemon_row = |key: &str, control: gpui::Div| {
+            h_flex()
+                .w_full()
+                .py_1()
+                .gap_3()
+                .items_center()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(tokens.colors().text_primary)
+                                .child(rust_i18n::t!(format!("settings.daemon.{key}")).to_string()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.colors().text_muted)
+                                .child(
+                                    rust_i18n::t!(format!("settings.daemon.{key}.help"))
+                                        .to_string(),
+                                ),
+                        ),
+                )
+                .child(control)
+        };
         // The daemon's own switches, the ones `ginka settings set` flips.
         let daemon_section = v_flex()
             .w_full()
@@ -6248,6 +6397,29 @@ impl Shell {
                     .text_color(tokens.colors().text_muted)
                     .child(rust_i18n::t!("settings.daemon").to_string()),
             )
+            .children(self.days_rules.iter().map(|rule| {
+                let key = rule.key;
+                let control = h_flex()
+                    .p_0p5()
+                    .gap_0p5()
+                    .rounded(px(tokens.radius.row))
+                    .bg(tokens.colors().bg_surface)
+                    .children(rule.choices.iter().map(|&days| {
+                        choice(
+                            format!("daemon:{key}:{days}"),
+                            if days == 0 {
+                                rust_i18n::t!("settings.off").to_string()
+                            } else {
+                                rust_i18n::t!("settings.daemon.days", days = days).to_string()
+                            },
+                            rule.now == days,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_daemon_setting(key, days.to_string(), cx);
+                        }))
+                    }));
+                daemon_row(key, control)
+            }))
             .children(self.daemon_toggles.iter().map(|&(key, on)| {
                 let control = h_flex()
                     .p_0p5()
@@ -6272,34 +6444,7 @@ impl Shell {
                                 ))
                             }),
                     );
-                h_flex()
-                    .w_full()
-                    .py_1()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(tokens.colors().text_primary)
-                                    .child(
-                                        rust_i18n::t!(format!("settings.daemon.{key}")).to_string(),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(tokens.colors().text_muted)
-                                    .child(
-                                        rust_i18n::t!(format!("settings.daemon.{key}.help"))
-                                            .to_string(),
-                                    ),
-                            ),
-                    )
-                    .child(control)
+                daemon_row(key, control)
             }));
         let provider_section = v_flex()
             .w_full()
@@ -6611,6 +6756,10 @@ impl Shell {
                             ))
                             .child(quick_section)
                             .child(provider_section)
+                            .child(logins_section)
+                            .child(approvals_section)
+                            .children(added_models_section)
+                            .child(prices_section)
                             .child(daemon_section)
                             .child(mcp_section)
                             .child(cron_section),
@@ -8085,6 +8234,9 @@ impl Shell {
             Command::ToggleAppearance => self.toggle_appearance(window, cx),
             Command::SearchEverywhere => self.on_search_everywhere(&SearchEverywhere, window, cx),
             Command::ResumeFromCli => self.open_resume(window, cx),
+            Command::ImportFromCli => self.open_import(window, cx),
+            Command::OpenInCli => self.open_in_cli(window, cx),
+            Command::CopyCliCommand => self.copy_cli_command(cx),
             Command::NewTerminal => {
                 self.bring_terminals_on_screen(cx);
                 self.open_terminal(window, cx);
@@ -8132,6 +8284,7 @@ impl Shell {
             }
             Command::IndexWorkspace => self.index_workspace(window, cx),
             Command::AttachFiles => self.choose_attachments(window, cx),
+            Command::StashPrompt => self.on_stash_prompt(&StashPrompt, window, cx),
             Command::FindTranscript => self.on_find_transcript(&FindTranscript, window, cx),
             Command::TogglePromptOutline => {
                 self.prompt_outline_open = !self.prompt_outline_open;
@@ -11217,6 +11370,8 @@ impl Shell {
                             .text_color(tokens.colors().text_secondary)
                             .child(if name.is_empty() {
                                 rust_i18n::t!("transcript.tool").to_string()
+                            } else if name == ginka_ui::transcript::ALLOWED {
+                                rust_i18n::t!("transcript.allowed").to_string()
                             } else {
                                 name.to_string()
                             }),
@@ -11231,7 +11386,7 @@ impl Shell {
                             .child(input.to_string()),
                     ),
             )
-            .children(output.map(|output| {
+            .children(output.filter(|output| !output.is_empty()).map(|output| {
                 div()
                     .w_full()
                     .px_3()
@@ -11944,7 +12099,19 @@ impl Shell {
                             this.border_color(Tokens::global(cx).colors().accent)
                         })
                     })
+                    .key_context("Composer")
                     .on_action(cx.listener(Self::paste_attachments))
+                    .on_action(cx.listener(Self::on_stash_prompt))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::MoveUp, window, cx| {
+                            this.recall_prompt(true, window, cx);
+                        },
+                    ))
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_component::input::MoveDown, window, cx| {
+                            this.recall_prompt(false, window, cx);
+                        },
+                    ))
                     .children((!attachment_chips.is_empty()).then(|| {
                         h_flex()
                             .w_full()
@@ -12231,6 +12398,11 @@ impl Shell {
                         "fork" if command.scope == ginka_protocol::model::CommandScope::BuiltIn => {
                             rust_i18n::t!("composer.command.fork.description").to_string()
                         }
+                        "clear"
+                            if command.scope == ginka_protocol::model::CommandScope::BuiltIn =>
+                        {
+                            rust_i18n::t!("composer.command.clear.description").to_string()
+                        }
                         _ => command.description.clone(),
                     };
                     self.picker_row(
@@ -12436,6 +12608,7 @@ impl Shell {
             .or_else(|| providers.first().map(|provider| provider.id.clone()))?;
         let active = providers.iter().find(|provider| provider.id == active_id)?;
         let models = ginka_ui::models::matching_models(active, &self.model_filter);
+        let to_add = ginka_ui::models::new_model_candidate(active, &self.model_filter);
         let active_display_name = active.display_name.clone();
 
         let active_signed_out = ginka_ui::models::signed_out(active);
@@ -12548,14 +12721,18 @@ impl Shell {
             let provider = active_id.clone();
             let picked = model.id.clone();
             let chosen = self.model_to_start().as_deref() == Some(model.id.as_str());
-            let note = (!model.reasoning_efforts.is_empty()).then(|| {
-                model
-                    .reasoning_efforts
-                    .iter()
-                    .map(|option| option.label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            });
+            let note = if model.added {
+                Some(rust_i18n::t!("composer.model.added").to_string())
+            } else {
+                (!model.reasoning_efforts.is_empty()).then(|| {
+                    model
+                        .reasoning_efforts
+                        .iter()
+                        .map(|option| option.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+            };
             self.model_row(
                 SharedString::from(format!("model-option:{}:{}", provider, model.id)),
                 model.label,
@@ -12571,6 +12748,19 @@ impl Shell {
                 cx,
             )
         }));
+        if let Some(model) = to_add {
+            let provider = active_id.clone();
+            rows.push(self.model_row(
+                "model-option:add",
+                rust_i18n::t!("composer.model.add", model = model).to_string(),
+                Some(rust_i18n::t!("composer.model.add.note").to_string()),
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    this.add_model(provider.clone(), model.clone(), cx);
+                }),
+                cx,
+            ));
+        }
         if rows.len() == 1 && !self.model_filter.trim().is_empty() {
             rows.push(
                 div()
@@ -12667,6 +12857,8 @@ impl Shell {
             .id(id)
             .w_full()
             .h(px(32.))
+            // A long list scrolls; its rows keep their height.
+            .flex_shrink_0()
             .px(px(10.))
             .gap(px(8.))
             .items_center()
@@ -12937,6 +13129,53 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Add a model the agent does not list, and choose it.
+    fn add_model(&mut self, agent: String, model: String, cx: &mut Context<Self>) {
+        self.picker = None;
+        cx.notify();
+        self.set_added_model(agent, model, true, cx);
+    }
+
+    /// Add or forget a model of the reader's own; one added is chosen.
+    fn set_added_model(
+        &mut self,
+        agent: String,
+        model: String,
+        added: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let (id, name) = (agent.clone(), model.clone());
+            let (set, agents) = cx
+                .background_spawn(async move {
+                    let set = link.set_added_model(id, name, added).await;
+                    (set, link.agents().await)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = set {
+                    this.show_notice(error, cx);
+                    return;
+                }
+                this.agents = agents;
+                if added {
+                    if this.starting_new_session() {
+                        this.chosen_agent = Some(agent.clone());
+                        this.chosen_account = None;
+                    }
+                    // Not if the reader went on to another agent meanwhile.
+                    if this.agent_to_start().as_ref() == Some(&agent) {
+                        this.choose_model(Some(model), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Apply a model choice and preserve the most recent valid effort/tier.
@@ -13307,6 +13546,406 @@ impl Shell {
                 }
             }
         }
+    }
+
+    /// Show a sent prompt in the composer: the one before with `back`, the
+    /// one after without. Only from an empty box, or while what is in it is
+    /// still a prompt brought back; otherwise the key moves the caret.
+    fn recall_prompt(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        let at = match &self.recalled {
+            Some((at, shown)) if *shown == text => Some(*at),
+            _ if text.is_empty() => None,
+            _ => return,
+        };
+        if self.picker.is_some()
+            || self.editing_prompt.is_some()
+            || self.editing_queued_message.is_some()
+        {
+            return;
+        }
+        let outline = self.transcript.prompt_outline();
+        let sent = outline.len();
+        let next = ginka_ui::composer::recall(sent, at, back);
+        if next == at {
+            return;
+        }
+        cx.stop_propagation();
+        self.recalled = next.and_then(|next| {
+            self.transcript
+                .prompt_outline()
+                .nth(sent - 1 - next)
+                .map(|(_, prompt)| (next, prompt.to_string()))
+        });
+        let shown = self
+            .recalled
+            .as_ref()
+            .map(|(_, prompt)| prompt.clone())
+            .unwrap_or_default();
+        self.composer
+            .update(cx, |state, cx| state.set_value(shown, window, cx));
+        cx.notify();
+    }
+
+    /// Put the prompt being written aside, or bring the last one back into
+    /// an empty composer. The daemon keeps them, for any conversation.
+    fn on_stash_prompt(&mut self, _: &StashPrompt, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attachment_busy
+            || self.editing_prompt.is_some()
+            || self.editing_queued_message.is_some()
+        {
+            return;
+        }
+        let draft = self.composer.read(cx).value().to_string();
+        let references = self
+            .attachments
+            .iter()
+            .map(|attachment| attachment.attachment.reference.as_str())
+            .collect::<Vec<_>>();
+        let writing = ginka_ui::composer::submission(&draft, &references);
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let taking = writing.is_none();
+            let done = cx
+                .background_spawn(async move {
+                    match writing {
+                        Some(text) => link.stash_prompt(text).await.map(|_| String::new()),
+                        None => link.take_stashed_prompt().await,
+                    }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let text = match done {
+                    Ok(text) => text,
+                    Err(error) => return this.show_notice(error, cx),
+                };
+                if taking && text.is_empty() {
+                    let none = rust_i18n::t!("composer.stash.empty").to_string();
+                    return this.show_notice(none, cx);
+                }
+                // What was typed while the daemon answered is not written over.
+                if this.composer.read(cx).value().as_ref() != draft {
+                    if taking {
+                        let text = format!("{}\n\n{text}", this.composer.read(cx).value());
+                        this.composer
+                            .update(cx, |state, cx| state.set_value(text, window, cx));
+                    }
+                    return;
+                }
+                this.composer
+                    .update(cx, |state, cx| state.set_value(text, window, cx));
+                this.composer_changed(window, cx);
+                if !taking {
+                    this.attachments.clear();
+                    this.show_notice(rust_i18n::t!("composer.stash.kept").to_string(), cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Keep or forget what a model costs.
+    fn set_model_price(
+        &mut self,
+        model: String,
+        price: Option<ginka_protocol::model::ModelPrice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clear = price.is_some();
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (set, json) = cx
+                .background_spawn(async move {
+                    let set = link.set_model_price(model, price).await;
+                    (set, link.daemon_settings().await)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.model_prices = ginka_ui::daemon_settings::model_prices(&json);
+                this.price_form.error = set.err();
+                if clear && this.price_form.error.is_none() {
+                    let form = &this.price_form;
+                    for field in [&form.model, &form.input, &form.output] {
+                        field.update(cx, |state, cx| state.set_value("", window, cx));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Take back something an agent may always do, and read what is left.
+    fn forget_approval(&mut self, id: i64, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let left = cx
+                .background_spawn(async move {
+                    // One that is already gone is as good as forgotten.
+                    link.forget_approval(id).await.ok();
+                    link.approvals().await
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Ok(left) = left {
+                    this.approvals = left;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Settings → Always allowed: what the reader said agents need not ask
+    /// about again, each with the way to take it back.
+    fn approvals_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Tokens::global(cx).clone();
+        let rows = self
+            .approvals
+            .iter()
+            .map(|one| {
+                let id = one.id;
+                h_flex()
+                    .w_full()
+                    .py_1p5()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(tokens.colors().border_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(tokens.colors().text_primary)
+                            .child(one.subject.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_secondary)
+                            .child(format!("{} · {}", one.project, one.agent)),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("approval-forget-{id}")))
+                            .ghost()
+                            .compact()
+                            .label(rust_i18n::t!("settings.approvals.forget").to_string())
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.forget_approval(id, cx)),
+                            ),
+                    )
+            })
+            .collect::<Vec<_>>();
+        v_flex()
+            .w_full()
+            .pt_5()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.approvals").to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.approvals.note").to_string()),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// Settings → Added models: each with the way to forget it. Nothing
+    /// while there are none; they are added where models are chosen.
+    fn added_models_settings(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tokens = Tokens::global(cx).clone();
+        let rows = ginka_ui::models::added_models(&self.agents)
+            .into_iter()
+            .map(|(agent, model)| {
+                let (agent_id, id) = (agent.id.clone(), model.id.clone());
+                h_flex()
+                    .w_full()
+                    .py_1p5()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(tokens.colors().border_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(tokens.colors().text_primary)
+                            .truncate()
+                            .child(model.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_secondary)
+                            .child(agent.display_name.clone()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("model-forget-{agent_id}-{id}")))
+                            .ghost()
+                            .compact()
+                            .label(rust_i18n::t!("notes.remove").to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_added_model(agent_id.clone(), id.clone(), false, cx);
+                            })),
+                    )
+            })
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .w_full()
+                .pt_5()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(tokens.colors().text_muted)
+                        .child(rust_i18n::t!("settings.added_models").to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(tokens.colors().text_muted)
+                        .child(rust_i18n::t!("settings.added_models.note").to_string()),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    /// Settings → Model prices: what the user set, and a form for another.
+    fn prices_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Tokens::global(cx).clone();
+        let rows = self
+            .model_prices
+            .iter()
+            .map(|(model, said)| {
+                let forgotten = model.clone();
+                h_flex()
+                    .w_full()
+                    .py_1p5()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(tokens.colors().border_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(tokens.colors().text_primary)
+                            .truncate()
+                            .child(model.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_secondary)
+                            .child(said.clone()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("price-remove-{model}")))
+                            .ghost()
+                            .compact()
+                            .label(rust_i18n::t!("notes.remove").to_string())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_model_price(forgotten.clone(), None, window, cx);
+                            })),
+                    )
+            })
+            .collect::<Vec<_>>();
+        v_flex()
+            .w_full()
+            .pt_5()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.prices").to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.prices.note").to_string()),
+            )
+            .children(rows)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(ginka_ui::field::input(&self.price_form.model)),
+                    )
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .child(ginka_ui::field::input(&self.price_form.input)),
+                    )
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .child(ginka_ui::field::input(&self.price_form.output)),
+                    )
+                    .child(
+                        Button::new("price-add")
+                            .label(rust_i18n::t!("settings.quick.add").to_string())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let read = |field: &Entity<InputState>| {
+                                    field.read(cx).value().trim().to_string()
+                                };
+                                let form = &this.price_form;
+                                let model = read(&form.model);
+                                let price = ginka_ui::daemon_settings::price;
+                                let costs =
+                                    price(&read(&form.input)).zip(price(&read(&form.output)));
+                                match costs {
+                                    Some((input, output)) if !model.is_empty() => {
+                                        let price = ginka_protocol::model::ModelPrice {
+                                            input,
+                                            output,
+                                            cache_read: None,
+                                            cache_write: None,
+                                        };
+                                        this.set_model_price(model, Some(price), window, cx);
+                                    }
+                                    _ => {
+                                        this.price_form.error = Some(
+                                            rust_i18n::t!("settings.prices.invalid").to_string(),
+                                        );
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                    ),
+            )
+            .children(self.price_form.error.clone().map(|error| {
+                div()
+                    .text_xs()
+                    .text_color(tokens.colors().status_error)
+                    .child(error)
+            }))
+            .into_any_element()
     }
 
     /// Put a chosen command into the prompt in place of what was typed.
@@ -13887,6 +14526,12 @@ impl Shell {
                     (Some(who), Some(note)) => Some(format!("{who} · {note}")),
                     (who, note) => who.or(note),
                 };
+                let note = if account.shared {
+                    note
+                } else {
+                    let apart = rust_i18n::t!("composer.account.apart").to_string();
+                    Some(note.map_or(apart.clone(), |note| format!("{note} · {apart}")))
+                };
                 self.picker_row(
                     SharedString::from(format!("account-option:{}", account.id.0)),
                     account.label.clone(),
@@ -13895,12 +14540,7 @@ impl Shell {
                     cx.listener(move |this, _, window, cx| {
                         this.chosen_account = Some(id.clone());
                         this.picker = None;
-                        let link = this.link.clone();
-                        let selected = id.clone();
-                        cx.background_spawn(async move {
-                            let _ = link.select_account(&selected).await;
-                        })
-                        .detach();
+                        this.use_account(id.clone(), cx);
                         // Choosing a login that is signed out is asking to
                         // sign in: the vendor's own command opens in the
                         // dock, pointed at the login's directory.
@@ -13916,6 +14556,47 @@ impl Shell {
             .collect();
         rows.extend(self.add_login_row(cx));
         rows
+    }
+
+    /// Use a login from here on: for new conversations, and for the one on
+    /// screen, which carries on where it was (`docs/accounts.md` §5).
+    fn use_account(&mut self, account: ginka_protocol::AccountId, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        let continuing = self
+            .session
+            .as_ref()
+            .filter(|row| !self.start_fresh && row.account.as_ref() != Some(&account))
+            .and_then(|row| row.session.clone());
+        let label = self
+            .accounts
+            .iter()
+            .find(|known| known.id == account)
+            .map_or_else(|| account.0.clone(), |known| known.label.clone());
+        cx.spawn(async move |this, cx| {
+            let switched = cx
+                .background_spawn(async move {
+                    let _ = link.select_account(&account).await;
+                    match continuing {
+                        Some(session) => {
+                            Some(link.switch_account(&session, &account).await.map(|_| ()))
+                        }
+                        None => None,
+                    }
+                })
+                .await;
+            let notice = match switched {
+                None => return,
+                Some(Ok(())) => {
+                    rust_i18n::t!("composer.account.switched", account = label).to_string()
+                }
+                // Still working, most likely: the conversation stays where
+                // it is, and the next one runs on the login chosen.
+                Some(Err(error)) => error,
+            };
+            this.update(cx, |this, cx| this.show_notice(notice, cx))
+                .ok();
+        })
+        .detach();
     }
 
     /// The row that opens the add-login dialog for the chosen agent.
@@ -13972,11 +14653,17 @@ impl Shell {
             InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("composer.account.add.label").to_string())
         });
+        let home = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(rust_i18n::t!("composer.account.add.home").to_string())
+        });
         id.read(cx).focus_handle(cx).focus(window, cx);
         self.add_account = Some(AddAccount {
             provider,
             id,
             label,
+            home,
+            shared: true,
             error: None,
             busy: false,
         });
@@ -13994,6 +14681,9 @@ impl Shell {
         }
         let typed_id = dialog.id.read(cx).value().to_string();
         let typed_label = dialog.label.read(cx).value().to_string();
+        let typed_home = dialog.home.read(cx).value().trim().to_string();
+        let home = (!typed_home.is_empty()).then(|| expand_home(&typed_home));
+        let isolated = !dialog.shared;
         let Some(provider) = ginka_protocol::ProviderKind::parse(&dialog.provider) else {
             dialog.error = Some(rust_i18n::t!("composer.account.add.no_provider").to_string());
             cx.notify();
@@ -14012,7 +14702,7 @@ impl Shell {
             };
             let added = cx
                 .background_spawn(async move {
-                    let added = link.add_account(id, provider, label).await;
+                    let added = link.add_account(id, provider, label, home, isolated).await;
                     if let Ok(account) = &added {
                         // A newly added login is the one the reader is about
                         // to sign into, so future conversations should adopt it.
@@ -14501,6 +15191,7 @@ impl Shell {
                 .size_full()
                 .flex()
                 .justify_center()
+                .items_start()
                 .child(
                     v_flex()
                         .id("add-account")
@@ -14528,11 +15219,31 @@ impl Shell {
                         )
                         .child(ginka_ui::field::input(&dialog.id))
                         .child(ginka_ui::field::input(&dialog.label))
+                        .child(ginka_ui::field::input(&dialog.home))
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(tokens.colors().text_muted)
                                 .child(rust_i18n::t!("composer.account.add.hint").to_string()),
+                        )
+                        .child(
+                            Checkbox::new("add-account-share")
+                                .checked(dialog.shared)
+                                .label(rust_i18n::t!("composer.account.add.share").to_string())
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    if let Some(dialog) = this.add_account.as_mut() {
+                                        dialog.shared = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.colors().text_muted)
+                                .child(
+                                    rust_i18n::t!("composer.account.add.share.hint").to_string(),
+                                ),
                         )
                         .children(dialog.error.clone().map(|error| {
                             div()
@@ -15730,7 +16441,7 @@ async fn pull_rows(
     let listing = link.clone();
     // A request to the daemon, which does the storage and one `git status` per
     // worktree: off the main thread, or the window stalls on every refresh.
-    let (showing, wants_changes, wants_usage, wants_history, context_lines) = this
+    let (showing, wants_changes, wants_usage, usage_models, wants_history, context_lines) = this
         .update(cx, |this, cx| {
             let surfaces = this.surfaces.read(cx);
             let git = surfaces.shows(ginka_ui::surface::Surface::Git);
@@ -15741,6 +16452,7 @@ async fn pull_rows(
                 // is looking at is not worth that on every tick.
                 git,
                 surfaces.shows(ginka_ui::surface::Surface::Reports),
+                surfaces.usage_models(),
                 git && surfaces.history_is_open(),
                 surfaces.diff_context(),
             )
@@ -15776,7 +16488,7 @@ async fn pull_rows(
             let accounts = listing.accounts().await;
             let plans = listing.plans().await;
             let usage = if wants_usage {
-                listing.usage(30).await
+                listing.usage(30, usage_models).await
             } else {
                 None
             };
@@ -15963,8 +16675,10 @@ async fn pull_transcript(
     let asked = session.clone();
     let entries = cx
         .background_spawn(async move {
-            // Opening: the latest page, not the whole history.
+            // Opening: the latest page, not the whole history — once what
+            // was said in the vendor's own CLI meanwhile is part of it.
             if after == 0 {
+                reading.sync_cli_session(&asked).await;
                 reading.transcript_tail(&asked, None, TRANSCRIPT_PAGE).await
             } else {
                 reading.transcript(&asked, after).await
@@ -16245,6 +16959,10 @@ impl Render for Shell {
                     .map(|view| overlay_fade("resume", view)),
             )
             .children(
+                self.import_view(cx)
+                    .map(|view| overlay_fade("import", view)),
+            )
+            .children(
                 self.palette_view(cx)
                     .map(|view| overlay_fade("palette", view)),
             )
@@ -16375,6 +17093,10 @@ struct AddAccount {
     provider: String,
     id: Entity<InputState>,
     label: Entity<InputState>,
+    /// A directory that already holds the login, if the reader has one.
+    home: Entity<InputState>,
+    /// Whether it sees the provider's other conversations.
+    shared: bool,
     /// What the daemon said when it refused, shown until the next attempt.
     error: Option<String>,
     /// Set while the daemon is being asked, so Return twice is one request.
@@ -17154,6 +17876,11 @@ impl Shell {
             _ => None,
         };
         let busy = resume.busy;
+        // One conversation is a click away as it is.
+        let offers_all = resume
+            .sessions
+            .as_ref()
+            .is_some_and(|sessions| sessions.len() > 1);
         let items: Vec<AnyElement> = rows
             .into_iter()
             .enumerate()
@@ -17255,9 +17982,19 @@ impl Shell {
                                         .size_3p5()
                                         .text_color(tokens.colors().text_muted),
                                 )
-                                .child(
-                                    div().flex_1().child(ginka_ui::field::input(&resume.filter)),
-                                ),
+                                .child(div().flex_1().child(ginka_ui::field::input(&resume.filter)))
+                                .when(offers_all, |bar| {
+                                    bar.child(
+                                        Button::new("resume-import-all")
+                                            .ghost()
+                                            .small()
+                                            .disabled(busy)
+                                            .label(rust_i18n::t!("resume.import_all").to_string())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_workspace_project(cx)
+                                            })),
+                                    )
+                                }),
                         )
                         .child(
                             v_flex()
@@ -17278,6 +18015,626 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// The providers whose CLI can be pointed at another login's directory.
+const PROVIDERS_WITH_LOGINS: [&str; 2] = ["claude", "codex"];
+
+/// What the Logins section of Settings can do to a login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginAction {
+    /// Share the provider's conversations.
+    Share,
+    /// Spend an earned reset.
+    Reset,
+    /// Forget it, keeping its directory.
+    Remove,
+}
+
+impl LoginAction {
+    /// Whether it is asked about a second time, because it cannot be undone
+    /// by pressing another button.
+    fn asks_twice(self) -> bool {
+        self != Self::Share
+    }
+}
+
+impl Shell {
+    /// Settings → Logins: every login of every provider that can have more
+    /// than one, and what can be done to each.
+    fn logins_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Tokens::global(cx).clone();
+        let now = crate::daemon::now();
+        let mut accounts: Vec<&ginka_protocol::model::Account> = self
+            .accounts
+            .iter()
+            .filter(|account| PROVIDERS_WITH_LOGINS.contains(&account.provider.as_str()))
+            .collect();
+        accounts.sort_by_key(|account| (account.provider.to_string(), !account.is_default));
+        let rows: Vec<AnyElement> =
+            accounts
+                .into_iter()
+                .map(|account| {
+                    let credits = ginka_ui::accounts::snapshot_of(&self.plans, &account.id)
+                        .and_then(|snapshot| snapshot.usage.reset_credits)
+                        .filter(|count| *count > 0);
+                    let mut detail: Vec<String> = Vec::new();
+                    detail.extend(account.identity.as_ref().and_then(|who| who.summary()));
+                    detail.extend(self.account_note(account, now));
+                    detail.extend(credits.map(|count| {
+                        rust_i18n::t!("account.reset.held", count = count).to_string()
+                    }));
+                    if !account.shared && !account.is_default {
+                        detail.push(rust_i18n::t!("composer.account.apart").to_string());
+                    }
+                    let mut actions = Vec::new();
+                    if account.signed_in == Some(false) {
+                        let id = account.id.clone();
+                        actions.push(
+                            Button::new(SharedString::from(format!("login-sign-in:{}", id.0)))
+                                .ghost()
+                                .compact()
+                                .small()
+                                .label(rust_i18n::t!("settings.logins.sign_in").to_string())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.sign_in_from_settings(id.clone(), window, cx);
+                                })),
+                        );
+                    }
+                    if !account.shared && !account.is_default {
+                        actions.push(self.login_button(LoginAction::Share, &account.id, cx));
+                    }
+                    if credits.is_some() {
+                        actions.push(self.login_button(LoginAction::Reset, &account.id, cx));
+                    }
+                    if !account.is_default {
+                        actions.push(self.login_button(LoginAction::Remove, &account.id, cx));
+                    }
+                    h_flex()
+                        .w_full()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(tokens.colors().border_subtle)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(tokens.colors().text_primary)
+                                        .truncate()
+                                        .child(format!("{} · {}", account.label, account.provider)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_secondary)
+                                        .truncate()
+                                        .child(detail.join(" · ")),
+                                )
+                                .children(account.home.as_ref().map(|home| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .truncate()
+                                        .child(home.display().to_string())
+                                })),
+                        )
+                        .children(actions)
+                        .into_any_element()
+                })
+                .collect();
+        let add = PROVIDERS_WITH_LOGINS.into_iter().filter_map(|provider| {
+            let agent = self.agents.iter().find(|agent| agent.id == provider)?;
+            Some(
+                Button::new(SharedString::from(format!("login-add:{provider}")))
+                    .ghost()
+                    .compact()
+                    .small()
+                    .label(
+                        rust_i18n::t!("composer.account.add", agent = agent.display_name)
+                            .to_string(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_add_account(provider.to_string(), window, cx);
+                    })),
+            )
+        });
+        v_flex()
+            .w_full()
+            .pt_5()
+            .gap_1()
+            .child(
+                div()
+                    .pb_1()
+                    .text_size(px(11.5))
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.logins").to_string()),
+            )
+            .children(rows)
+            .child(h_flex().gap_2().children(add))
+            .into_any_element()
+    }
+
+    fn login_button(
+        &self,
+        action: LoginAction,
+        account: &ginka_protocol::AccountId,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let armed = self.login_armed.as_ref() == Some(&(action, account.clone()));
+        let label = match (action, armed) {
+            (LoginAction::Share, _) => "settings.logins.share",
+            (LoginAction::Reset, false) => "settings.logins.reset",
+            (LoginAction::Reset, true) => "settings.logins.reset_confirm",
+            (LoginAction::Remove, false) => "settings.logins.remove",
+            (LoginAction::Remove, true) => "settings.logins.remove_confirm",
+        };
+        let account = account.clone();
+        Button::new(SharedString::from(format!(
+            "login-{action:?}:{}",
+            account.0
+        )))
+        .ghost()
+        .compact()
+        .small()
+        .label(rust_i18n::t!(label).to_string())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.act_on_login(action, account.clone(), cx);
+        }))
+    }
+
+    fn act_on_login(
+        &mut self,
+        action: LoginAction,
+        account: ginka_protocol::AccountId,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = (action, account.clone());
+        if action.asks_twice() && self.login_armed.as_ref() != Some(&asked) {
+            self.login_armed = Some(asked);
+            cx.notify();
+            return;
+        }
+        self.login_armed = None;
+        cx.notify();
+        let label = self
+            .accounts
+            .iter()
+            .find(|known| known.id == account)
+            .map_or_else(|| account.0.clone(), |known| known.label.clone());
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            use ginka_protocol::model::ResetOutcome;
+            let notice = cx
+                .background_spawn(async move {
+                    match action {
+                        LoginAction::Share => link.share_account(&account).await.map(|()| {
+                            Some(rust_i18n::t!("settings.logins.shared", login = label).to_string())
+                        }),
+                        LoginAction::Remove => link.remove_account(&account).await.map(|()| None),
+                        LoginAction::Reset => link.spend_reset(&account).await.map(|outcome| {
+                            let key = match outcome {
+                                ResetOutcome::Reset => "account.reset.done",
+                                ResetOutcome::NothingToReset => "account.reset.nothing",
+                                ResetOutcome::NoCredit => "account.reset.none",
+                            };
+                            Some(rust_i18n::t!(key).to_string())
+                        }),
+                    }
+                })
+                .await;
+            // The daemon pushes the list; only what it does not say is said.
+            if let Some(notice) = notice.unwrap_or_else(Some) {
+                this.update(cx, |this, cx| this.show_notice(notice, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Sign a login in from Settings, which covers the terminal it happens
+    /// in: close it first.
+    fn sign_in_from_settings(
+        &mut self,
+        account: ginka_protocol::AccountId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.is_none() {
+            self.show_notice(
+                rust_i18n::t!("settings.logins.no_workspace").to_string(),
+                cx,
+            );
+            return;
+        }
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_place(crate::sidebar::Place::Workspace, cx)
+        });
+        self.bring_terminals_on_screen(cx);
+        self.sign_in(account, window, cx);
+        cx.notify();
+    }
+}
+
+/// Every directory the agents' CLIs have been run in, while the dialog that
+/// brings their conversations in is open.
+struct ImportCli {
+    filter: Entity<InputState>,
+    /// `None` until the daemon has answered.
+    directories: Option<Vec<ginka_protocol::model::CliDirectory>>,
+    /// Which row Return imports.
+    chosen: usize,
+    /// An import is under way.
+    busy: bool,
+    error: Option<String>,
+}
+
+impl Shell {
+    /// Open the import dialog and ask what the CLIs keep on this machine.
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.import.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(rust_i18n::t!("import.placeholder").to_string())
+        });
+        filter.read(cx).focus_handle(cx).focus(window, cx);
+        cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change)
+                && let Some(import) = this.import.as_mut()
+            {
+                import.chosen = 0;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.import = Some(ImportCli {
+            filter,
+            directories: None,
+            chosen: 0,
+            busy: false,
+            error: None,
+        });
+        cx.notify();
+        self.read_cli_directories(cx);
+    }
+
+    fn read_cli_directories(&self, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let listed = cx
+                .background_spawn(async move { link.cli_directories().await })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(import) = this.import.as_mut() {
+                    match listed {
+                        Ok(directories) => import.directories = Some(directories),
+                        Err(error) => {
+                            import.directories = Some(Vec::new());
+                            import.error = Some(error);
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The directories the filter leaves.
+    fn import_rows(&self, cx: &App) -> Vec<ginka_protocol::model::CliDirectory> {
+        let Some(import) = self.import.as_ref() else {
+            return Vec::new();
+        };
+        let typed = import.filter.read(cx).value().to_string();
+        ginka_ui::resume::filter_directories(
+            import.directories.as_deref().unwrap_or_default(),
+            &typed,
+        )
+    }
+
+    fn import_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let rows = self.import_rows(cx);
+        let Some(import) = self.import.as_mut() else {
+            return;
+        };
+        match event.keystroke.key.as_str() {
+            "escape" => self.import = None,
+            "down" => import.chosen = (import.chosen + 1).min(rows.len().saturating_sub(1)),
+            "up" => import.chosen = import.chosen.saturating_sub(1),
+            "enter" => {
+                if let Some(chosen) = rows.get(import.chosen).cloned() {
+                    self.import_directory(chosen, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// Bring a directory's conversations in, making it a project first when
+    /// it is not one, and leave the dialog open for the next.
+    fn import_directory(
+        &mut self,
+        directory: ginka_protocol::model::CliDirectory,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(import) = self.import.as_mut().filter(|import| !import.busy) else {
+            return;
+        };
+        import.busy = true;
+        import.error = None;
+        cx.notify();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let imported = cx
+                .background_spawn(async move {
+                    let project = match directory.project {
+                        Some(project) => project,
+                        None => {
+                            link.add_project(directory.path.clone(), None)
+                                .await
+                                .ok_or_else(|| rust_i18n::t!("import.refused").to_string())?
+                                .name
+                        }
+                    };
+                    link.import_cli_sessions(&project).await
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(import) = this.import.as_mut() {
+                    import.busy = false;
+                    import.error = imported.as_ref().err().cloned();
+                }
+                if let Ok(count) = imported {
+                    this.show_notice(rust_i18n::t!("import.done", count = count).to_string(), cx);
+                    this.read_cli_directories(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Bring in everything the CLIs keep for the project on screen, from the
+    /// resume dialog.
+    fn import_workspace_project(&mut self, cx: &mut Context<Self>) {
+        let Some(resume) = self.resume.as_mut().filter(|resume| !resume.busy) else {
+            return;
+        };
+        let Some((project, _)) = resume.workspace.parts() else {
+            return;
+        };
+        resume.busy = true;
+        resume.error = None;
+        cx.notify();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let imported = cx
+                .background_spawn(async move { link.import_cli_sessions(&project).await })
+                .await;
+            this.update(cx, |this, cx| {
+                match imported {
+                    Ok(count) => {
+                        this.resume = None;
+                        this.show_notice(
+                            rust_i18n::t!("import.done", count = count).to_string(),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        if let Some(resume) = this.resume.as_mut() {
+                            resume.busy = false;
+                            resume.error = Some(error);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Carry the conversation on in the agent's own CLI, in a terminal tab.
+    fn open_in_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref().and_then(|row| row.session.clone()) else {
+            return;
+        };
+        self.bring_terminals_on_screen(cx);
+        let (rows, cols) = self.dock_size();
+        let link = self.link.clone();
+        self.terminal_focus.focus(window, cx);
+        cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_spawn(async move { link.open_in_cli(&session, rows, cols).await })
+                .await;
+            this.update(cx, |this, cx| {
+                match opened {
+                    Ok(terminal) => {
+                        let title = this.terminals.tabs().len() + 1;
+                        this.terminal_search = None;
+                        this.terminals
+                            .open(terminal, format!("shell {title}"), rows, cols);
+                        this.resize_terminal(cx);
+                        this.persist();
+                        // The tab takes the name the daemon gave it.
+                        this.adopt_terminals(cx);
+                    }
+                    Err(error) => this.show_notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Put the command that does the same on the clipboard.
+    fn copy_cli_command(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref().and_then(|row| row.session.clone()) else {
+            return;
+        };
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let line = cx
+                .background_spawn(async move { link.resume_command(&session).await })
+                .await;
+            this.update(cx, |this, cx| {
+                let notice = match line {
+                    Ok(line) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(line));
+                        rust_i18n::t!("session.cli.copied").to_string()
+                    }
+                    Err(error) => error,
+                };
+                this.show_notice(notice, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The dialog: a filter, and the directories found.
+    fn import_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let import = self.import.as_ref()?;
+        let tokens = Tokens::global(cx).clone();
+        let rows = self.import_rows(cx);
+        let now = chrono::Utc::now().timestamp();
+        let chosen = import.chosen.min(rows.len().saturating_sub(1));
+        let status = match (&import.directories, &import.error) {
+            (_, Some(error)) => Some(error.clone()),
+            (None, None) => Some(rust_i18n::t!("import.loading").to_string()),
+            (Some(_), None) if rows.is_empty() => Some(rust_i18n::t!("import.empty").to_string()),
+            _ => None,
+        };
+        let busy = import.busy;
+        let items: Vec<AnyElement> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, directory)| {
+                let detail = ginka_ui::resume::directory_detail(&directory, now);
+                let path = directory.path.display().to_string();
+                v_flex()
+                    .id(("import-row", index))
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_0p5()
+                    .rounded(px(tokens.radius.row))
+                    .when(index == chosen, |this| {
+                        this.bg(tokens.colors().row_active())
+                    })
+                    .when(!busy, |this| {
+                        this.cursor_pointer()
+                            .hover(|this| this.bg(tokens.colors().row_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.import_directory(directory.clone(), cx)
+                            }))
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(tokens.colors().text_primary)
+                            .truncate()
+                            .child(path),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(detail),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_start()
+                .child(
+                    v_flex()
+                        .id("import")
+                        .mt(px(110.))
+                        .w(px(560.))
+                        .rounded(px(tokens.radius.card))
+                        .bg(tokens.colors().popover())
+                        .border_1()
+                        .border_color(tokens.colors().border_strong)
+                        .shadow_lg()
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            this.import_key(event, cx)
+                        }))
+                        .child(
+                            v_flex()
+                                .px_3()
+                                .pt_3()
+                                .pb_2()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(tokens.colors().text_primary)
+                                        .child(rust_i18n::t!("import.title").to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .child(rust_i18n::t!("import.subtitle").to_string()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .border_y_1()
+                                .border_color(tokens.colors().border_subtle)
+                                .child(ginka_ui::field::input(&import.filter)),
+                        )
+                        .child(
+                            v_flex()
+                                .id("import-results")
+                                .max_h(px(380.))
+                                .overflow_y_scroll()
+                                .p_1()
+                                .children(items)
+                                .children(status.map(|status| {
+                                    div()
+                                        .px_3()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .child(status)
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// A path as the reader typed it, with a leading `~` spelled out. The daemon
+/// is on this host whenever a directory can be named here.
+fn expand_home(typed: &str) -> PathBuf {
+    match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(typed),
     }
 }
 

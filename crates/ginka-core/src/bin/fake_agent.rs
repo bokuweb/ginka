@@ -64,6 +64,8 @@ fn codex_app_server() {
             ),
             Some("thread/resume") => send(json!({"id": id, "result": {
                 "thread": {"id": message["params"]["threadId"]}, "model": "fake-model"}})),
+            Some("thread/fork") => send(json!({"id": id, "result": {
+                "thread": {"id": "th-branch"}, "model": "fake-model"}})),
             Some("turn/start") => {
                 send(json!({"id": id, "result": {"turn": {"id": "tu-1", "status": "inProgress"}}}));
                 let prompt = message["params"]["input"][0]["text"]
@@ -105,7 +107,8 @@ fn codex_app_server() {
 
 /// Minimal ACP agent: one session, reloadable, that echoes the prompt back.
 /// A prompt that mentions "permission" asks for one first and says which
-/// option came back.
+/// option came back; one that mentions "model" says what it runs on. It
+/// forgets what it was set to with the process, as an agent may.
 fn acp_agent() {
     use serde_json::{Value, json};
     let mut output = std::io::stdout().lock();
@@ -119,6 +122,21 @@ fn acp_agent() {
     };
     let mut lines = std::io::stdin().lock().lines();
     let mut pending_prompt: Option<(Value, String, String)> = None;
+    let (mut model, mut effort) = ("fast".to_string(), "low".to_string());
+    // Only the careful model has levels, as real agents say them.
+    let options = |model: &str, effort: &str| {
+        let mut options = vec![json!({"id": "model", "category": "model", "type": "select",
+            "currentValue": model, "options": [{"value": "fast", "name": "Fast"},
+                                               {"value": "careful", "name": "Careful"}]})];
+        if model == "careful" {
+            options.push(
+                json!({"id": "effort", "category": "thought_level", "type": "select",
+                "currentValue": effort, "options": [{"value": "low", "name": "Low"},
+                                                    {"value": "high", "name": "High"}]}),
+            );
+        }
+        json!(options)
+    };
     while let Some(Ok(line)) = lines.next() {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -127,13 +145,22 @@ fn acp_agent() {
         match message["method"].as_str() {
             Some("initialize") => send(json!({"jsonrpc": "2.0", "id": id, "result": {
                 "protocolVersion": 1, "agentCapabilities": {"loadSession": true}}})),
-            Some("session/new") => {
-                send(json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": "acp-1"}}))
-            }
+            Some("session/new") => send(json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "sessionId": "acp-1", "configOptions": options(&model, &effort)}})),
             Some("session/load") => {
                 let session = message["params"]["sessionId"].as_str().unwrap_or_default();
                 send(chunk(session, "[replayed]"));
-                send(json!({"jsonrpc": "2.0", "id": id, "result": null}));
+                send(json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "configOptions": options(&model, &effort)}}));
+            }
+            Some("session/set_config_option") => {
+                let value = message["params"]["value"].as_str().unwrap_or_default();
+                match message["params"]["configId"].as_str() {
+                    Some("model") => model = value.to_string(),
+                    _ => effort = value.to_string(),
+                }
+                send(json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "configOptions": options(&model, &effort)}}));
             }
             Some("session/prompt") => {
                 let session = message["params"]["sessionId"]
@@ -155,6 +182,9 @@ fn acp_agent() {
                     continue;
                 }
                 send(chunk(&session, &format!("[acp:{session}:{text}]")));
+                if text.contains("model") {
+                    send(chunk(&session, &format!("[on:{model}:{effort}]")));
+                }
                 send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}));
             }
             None => {

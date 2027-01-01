@@ -12,12 +12,12 @@
 
 use crate::driver::{AgentDriver, CommandSpec, ParseState, SessionSpec};
 use crate::service::EventSink;
-use crate::{checkpoint, session};
+use crate::{approval, checkpoint, conversation_commands, session};
 use anyhow::{Context, Result};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufReadExt, StreamExt};
 use ginka_protocol::model::{
-    PlanSource, PlanUsage, QueuedMessage, SessionState, TranscriptEntry, TranscriptPayload,
+    PlanUsage, QueuedMessage, SessionState, TranscriptEntry, TranscriptPayload,
 };
 use ginka_protocol::{AgentEvent, DaemonEvent, SessionId};
 use rusqlite::Connection;
@@ -88,6 +88,66 @@ impl Shared {
         Ok(seq)
     }
 
+    /// What a goal sends next, now that a turn has ended well. A turn that ran
+    /// narrower than its conversation — `/plan` — is waiting to be read.
+    fn continue_goal(
+        &self,
+        session: &SessionId,
+        ran: ginka_protocol::AccessMode,
+    ) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = session::get(&conn, session).ok().flatten()?;
+        if ran.is_narrower_than(stored.access_mode) {
+            return None;
+        }
+        conversation_commands::continue_goal(&conn, session).unwrap_or_else(|error| {
+            tracing::warn!(%error, session = %session, "could not carry the goal on");
+            None
+        })
+    }
+
+    /// Keep a goal from starting turns until it is resumed.
+    fn pause_goal(&self, session: &SessionId) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = conversation_commands::set_goal_turns(&conn, session, 0) {
+            tracing::warn!(%error, session = %session, "could not pause the goal");
+        }
+    }
+
+    /// Where what the user allowed for good holds for a turn. Nowhere for a
+    /// read-only one, which may run nothing, nor for one that works below
+    /// its workspace, where the same command is another.
+    fn approval_scope(
+        &self,
+        session: &SessionId,
+        mode: ginka_protocol::AccessMode,
+    ) -> Option<approval::Scope> {
+        if mode == ginka_protocol::AccessMode::ReadOnly {
+            return None;
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = session::get(&conn, session).ok()??;
+        if session::subdirectory(&conn, session).ok()?.is_some() {
+            return None;
+        }
+        let project = crate::project::find_worktree(&conn, &stored.workspace)
+            .ok()??
+            .project;
+        Some(approval::Scope {
+            project,
+            agent: stored.agent.to_string(),
+        })
+    }
+
+    /// Whether the user has already allowed this for good.
+    fn is_allowed(&self, scope: &approval::Scope, subject: &approval::Subject) -> bool {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        approval::is_allowed(&conn, scope, subject).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read what is allowed for good");
+            false
+        })
+    }
+
     /// How many turns this session has already run.
     fn turns_completed(&self, session: &SessionId) -> u32 {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -119,13 +179,14 @@ impl Shared {
     ///
     /// Filed against the session's account rather than its agent: the
     /// windows are the login's, and two logins of one provider have two.
+    /// A turn may speak of one window only, so the others are kept.
     fn record_plan(&self, session: &SessionId, usage: &PlanUsage) {
         let snapshot = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let Ok(Some(stored)) = session::get(&conn, session) else {
                 return;
             };
-            crate::usage::record_plan(&conn, &stored.account, usage, now(), PlanSource::Reported)
+            crate::usage::record_reported(&conn, &stored.account, usage, now())
         };
         match snapshot {
             Ok(snapshot) => self.events.emit(DaemonEvent::PlanUsageChanged { snapshot }),
@@ -188,16 +249,55 @@ impl Shared {
         }
     }
 
+    /// Keep the models an agent was just seen to offer, for the picker.
+    fn learn_models(&self, agent: &str, seen: crate::driver::SeenModels) {
+        let learned = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            crate::agent_models::learn(&conn, agent, seen)
+        };
+        match learned {
+            Ok(true) => self.events.emit(DaemonEvent::AgentsChanged),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, agent, "could not keep an agent's models"),
+        }
+    }
+
     /// Move a session, and tell every client it moved.
     ///
     /// The push is what lets a window show that an agent is thinking the
     /// moment it starts, rather than on whatever tick notices next.
     fn set_state(&self, session: &SessionId, state: SessionState, summary: Option<&str>) {
-        {
+        self.set_state_if(session, || Some((state, summary)));
+    }
+
+    /// Move a session to what `decide` answers, or leave it where it is.
+    ///
+    /// `decide` runs with the store held, so whoever reads the new state also
+    /// finds whatever `decide` did. The locks go in one order everywhere: the
+    /// store, then the running turns, then the queues.
+    fn set_state_if<'a>(
+        &self,
+        session: &SessionId,
+        decide: impl FnOnce() -> Option<(SessionState, Option<&'a str>)>,
+    ) {
+        let (state, woken) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((state, summary)) = decide() else {
+                return;
+            };
             if let Err(error) = session::update_state(&conn, session, state, summary, now()) {
                 tracing::error!(%error, session = %session, "could not record a session state");
             }
+            // A workspace put aside comes back when it needs its reader.
+            let woken = matches!(state, SessionState::AwaitingInput | SessionState::Failed)
+                .then(|| session::get(&conn, session).ok().flatten())
+                .flatten()
+                .filter(|found| crate::project::wake(&conn, &found.workspace).unwrap_or(false))
+                .and_then(|found| found.workspace.parts().map(|(project, _)| project));
+            (state, woken)
+        };
+        if let Some(project) = woken {
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
         }
         self.events.emit(DaemonEvent::SessionStateChanged {
             session: session.clone(),
@@ -216,6 +316,8 @@ struct Running {
     steer: Arc<Mutex<Option<async_channel::Sender<String>>>>,
     /// Interaction ids raised by this turn and not answered yet.
     requests: Arc<Mutex<HashSet<String>>>,
+    /// Where an approval given for good holds, when this turn can be given one.
+    approvals: Option<approval::Scope>,
     /// The live transport owns the response encoding contract.
     driver: Arc<dyn AgentDriver>,
     /// Set when the user cancelled, so the exit is not reported as a failure.
@@ -414,15 +516,15 @@ fn queue_changed_in(
     session: &SessionId,
 ) {
     {
+        let conn = context
+            .conn
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let queues = queued.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(queue) = queues.get(session) {
-            let conn = context
-                .conn
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Err(error) = save_queue(&conn, session, queue) {
-                tracing::warn!(%error, %session, "could not store the queue");
-            }
+        if let Some(queue) = queues.get(session)
+            && let Err(error) = save_queue(&conn, session, queue)
+        {
+            tracing::warn!(%error, %session, "could not store the queue");
         }
     }
     context.events.emit(DaemonEvent::SessionQueueChanged {
@@ -808,33 +910,27 @@ impl Supervisor {
         spec: SessionSpec,
         vendor_session_id: Option<String>,
     ) -> Result<()> {
-        if self.is_running(&session) {
+        // Held until the message is somewhere, so the turn cannot end in
+        // between and leave it waiting behind nothing.
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = running.get(&session) {
             // Into the running turn where the transport can take it; the queue
             // is what happens when it cannot (§3.3 N1).
-            if let Some(line) = driver.encode_user_message(&spec.prompt) {
-                let sender = self
-                    .running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&session)
-                    .and_then(|entry| {
-                        entry
-                            .steer
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                    });
-                if let Some(sender) = sender
-                    && sender.try_send(line).is_ok()
-                {
-                    self.context.record(
-                        &session,
-                        TranscriptPayload::User {
-                            text: spec.prompt.clone(),
-                        },
-                    )?;
-                    return Ok(());
-                }
+            let steered = driver
+                .encode_user_message(&spec.prompt)
+                .is_some_and(|line| {
+                    entry
+                        .steer
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .is_some_and(|sender| sender.try_send(line).is_ok())
+                });
+            if steered {
+                drop(running);
+                self.context
+                    .record(&session, TranscriptPayload::User { text: spec.prompt })?;
+                return Ok(());
             }
             self.queued
                 .lock()
@@ -842,9 +938,11 @@ impl Supervisor {
                 .entry(session.clone())
                 .or_default()
                 .push(spec.prompt);
+            drop(running);
             self.queue_changed(&session);
             return Ok(());
         }
+        drop(running);
         self.context.record(
             &session,
             TranscriptPayload::User {
@@ -883,7 +981,7 @@ impl Supervisor {
     /// The request id is checked before anything is written, so clicking a
     /// stale card can never turn into an unrelated follow-up.
     pub fn respond(&self, session: &SessionId, request_id: &str, response: &str) -> Result<()> {
-        let (sender, requests, driver) = {
+        let (sender, requests, driver, approvals) = {
             let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             let entry = running
                 .get(session)
@@ -894,7 +992,12 @@ impl Supervisor {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .context("the running transport cannot receive responses")?;
-            (sender, entry.requests.clone(), entry.driver.clone())
+            (
+                sender,
+                entry.requests.clone(),
+                entry.driver.clone(),
+                entry.approvals.clone(),
+            )
         };
 
         if !requests
@@ -904,8 +1007,19 @@ impl Supervisor {
         {
             anyhow::bail!("request {request_id} is not waiting for an answer");
         }
+        // Allowing it for good is remembered here, for every agent alike; the
+        // agent itself is told to go ahead once.
+        let mut answer = response;
+        if response.trim() == approval::ALWAYS
+            && let Some(subject) = driver.standing_request(request_id)
+        {
+            let scope = approvals.context("this turn's approvals cannot be remembered")?;
+            let conn = self.context.conn.lock().unwrap_or_else(|e| e.into_inner());
+            approval::remember(&conn, &scope, &subject, now())?;
+            answer = crate::driver::ALLOW;
+        }
         let line = driver
-            .encode_response(request_id, response)
+            .encode_response(request_id, answer)
             .context("the running transport cannot encode responses")?;
         let state = {
             let mut open = requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -942,16 +1056,15 @@ impl Supervisor {
     /// Marking it cancelled first is what keeps the exit from being reported
     /// as a crash: the process is about to die because we killed it.
     pub fn cancel(&self, session: &SessionId) {
-        let pid = {
+        let (running, pid) = {
             let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-            match running.get(session) {
-                Some(entry) => {
-                    entry.cancelled.store(true, Ordering::SeqCst);
-                    entry.pid
-                }
-                None => None,
+            let entry = running.get(session);
+            if let Some(entry) = entry {
+                entry.cancelled.store(true, Ordering::SeqCst);
             }
+            (entry.is_some(), entry.and_then(|entry| entry.pid))
         };
+        self.context.pause_goal(session);
         // A queued follow-up must not start after a cancel: the queue is
         // held, not thrown away — the reader stopped this turn, not the
         // prompts they lined up after it.
@@ -974,6 +1087,8 @@ impl Supervisor {
 
         match pid {
             Some(pid) => stop_process_tree(pid),
+            // Between two turns: it says it is stopped once it is.
+            None if running => {}
             None => self
                 .context
                 .set_state(session, SessionState::Cancelled, None),
@@ -1063,13 +1178,16 @@ impl Supervisor {
             Ok(child) => child,
             Err(error) => {
                 tracing::error!(%error, agent = driver.id(), "could not start the agent");
-                // `set_state` publishes the move, so there is nothing else to
+                // This publishes the move, so there is nothing else to
                 // announce: the failure is the state.
-                context.set_state(
-                    &session,
-                    SessionState::Failed,
-                    Some(&format!("could not start {}: {error}", command.program)),
-                );
+                let summary = format!("could not start {}: {error}", command.program);
+                context.set_state_if(&session, || {
+                    running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&session);
+                    Some((SessionState::Failed, Some(&summary)))
+                });
                 return;
             }
         };
@@ -1114,16 +1232,21 @@ impl Supervisor {
         }
         let requests = Arc::new(Mutex::new(HashSet::new()));
         let response_driver = driver.clone();
+        let approvals = context.approval_scope(&session, spec.access_mode);
 
+        // Held until the turn is entered below, so that one that is over at
+        // once cannot leave before it was there.
+        let mut entries = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let task = smol::spawn({
             let session = session.clone();
             let cancelled = cancelled.clone();
             let workspace_path = spec.workspace_path.clone();
             let steer = steer.clone();
             let requests = requests.clone();
+            let approvals = approvals.clone();
             async move {
                 let limit_resets_at = AtomicI64::new(0);
-                let state = pump(
+                let (state, summary) = pump(
                     &context,
                     driver.as_ref(),
                     child,
@@ -1139,15 +1262,43 @@ impl Supervisor {
                         cancelled: &cancelled,
                         steer: &steer,
                         requests: &requests,
+                        approvals: approvals.as_ref(),
                         limit_resets_at: &limit_resets_at,
                         parse,
                     },
                 )
                 .await;
-                running
+                // The session counts as running until what comes next is
+                // decided, so a message sent meanwhile queues and a stop is
+                // seen; only the process is gone.
+                if let Some(entry) = running
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&session);
+                    .get_mut(&session)
+                {
+                    entry.pid = None;
+                }
+                // Whoever is told how the turn ended can act on it at once, so
+                // the session stops counting as running in the same step.
+                let leave = |state: SessionState, summary: Option<&str>| {
+                    context.set_state_if(&session, || {
+                        running
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&session);
+                        // What was sent since the queue was looked at waits
+                        // with the rest of it.
+                        if let Some(queue) = queued
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_mut(&session)
+                            && !queue.items.is_empty()
+                        {
+                            queue.paused = true;
+                        }
+                        Some((state, summary))
+                    });
+                };
 
                 // A turn that ended cleanly hands over to whatever the user
                 // sent while it was working.
@@ -1162,6 +1313,7 @@ impl Supervisor {
                         .or_default()
                         .hold_for_limit(resets_at);
                     queue_changed_in(&context, &queued, &session);
+                    leave(state, summary.as_deref());
                     return;
                 }
                 // A stopped or failed turn holds its queue — unless the stop
@@ -1174,38 +1326,64 @@ impl Supervisor {
                         .is_some_and(PendingQueue::after_stop);
                     queue_changed_in(&context, &queued, &session);
                     if !hand_over {
+                        // A goal does not start again what was stopped.
+                        context.pause_goal(&session);
+                        leave(state, summary.as_deref());
                         return;
                     }
+                    // That stop is spent: it is not one for the next turn.
+                    cancelled.store(false, Ordering::SeqCst);
                 }
-                let next = {
+                let take_queued = || {
                     let mut queues = queued.lock().unwrap_or_else(|e| e.into_inner());
-                    match queues.get_mut(&session) {
-                        Some(queue) => {
-                            // A turn that finished before an interrupt reached
-                            // it leaves no interrupt pending: the prompt it
-                            // chose is at the front and goes next anyway.
-                            queue.interrupt_with = None;
-                            if queue.paused {
-                                None
-                            } else {
-                                queue.pop_front()
-                            }
-                        }
-                        None => None,
+                    let queue = queues.get_mut(&session)?;
+                    // A turn that finished before an interrupt reached it
+                    // leaves no interrupt pending: the prompt it chose is at
+                    // the front and goes next anyway, unstopped.
+                    if queue.interrupt_with.take().is_some() {
+                        cancelled.store(false, Ordering::SeqCst);
                     }
+                    if queue.paused {
+                        return None;
+                    }
+                    queue.pop_front().map(|message| message.text)
                 };
-                if let Some(message) = next {
+                let held = queued
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session)
+                    .is_some_and(|queue| queue.paused);
+                // With nothing of the reader's waiting, a goal goes on.
+                let mut next = take_queued();
+                if next.is_none() && !held {
+                    next = context.continue_goal(&session, spec.access_mode);
+                }
+                if next.is_none() {
+                    // Asked once more as the session stops counting as
+                    // running: a message that came while this was being
+                    // decided was queued behind it.
+                    context.set_state_if(&session, || {
+                        let mut entries = running.lock().unwrap_or_else(|e| e.into_inner());
+                        next = take_queued();
+                        if next.is_some() {
+                            return None;
+                        }
+                        entries.remove(&session);
+                        // Stopped with no turn left to stop.
+                        Some(if cancelled.load(Ordering::SeqCst) {
+                            (SessionState::Cancelled, Some("cancelled"))
+                        } else {
+                            (state, summary.as_deref())
+                        })
+                    });
+                }
+                if let Some(text) = next {
+                    context.set_state(&session, state, summary.as_deref());
                     if context
-                        .record(
-                            &session,
-                            TranscriptPayload::User {
-                                text: message.text.clone(),
-                            },
-                        )
+                        .record(&session, TranscriptPayload::User { text: text.clone() })
                         .is_err()
                     {
-                        context.set_state(
-                            &session,
+                        leave(
                             SessionState::Failed,
                             Some("could not record the queued follow-up"),
                         );
@@ -1217,15 +1395,18 @@ impl Supervisor {
                         running,
                         queued,
                     };
-                    let stored = {
+                    let (stored, goal) = {
                         let conn = context.conn.lock().unwrap_or_else(|e| e.into_inner());
-                        session::get(&conn, &session).ok().flatten()
+                        (
+                            session::get(&conn, &session).ok().flatten(),
+                            conversation_commands::goal(&conn, &session).ok().flatten(),
+                        )
                     };
                     let mut next_spec = spec.clone();
-                    next_spec.prompt = message.text;
+                    next_spec.prompt = text;
                     // Whatever the first turn was told, this one was not
-                    // forked from anywhere.
-                    next_spec.preamble = None;
+                    // forked from anywhere; a goal is said on every turn.
+                    next_spec.preamble = goal.as_deref().map(conversation_commands::goal_preamble);
                     // An option change may have landed while this turn was
                     // running. The queued turn is built from the authoritative
                     // session row rather than the previous process's flags.
@@ -1241,24 +1422,31 @@ impl Supervisor {
             }
         });
 
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                session,
-                Running {
-                    pid,
-                    steer,
-                    requests,
-                    driver: response_driver,
-                    cancelled,
-                    _task: task,
-                },
-            );
+        let cancelled_now = cancelled.clone();
+        let previous = entries.insert(
+            session,
+            Running {
+                pid,
+                steer,
+                requests,
+                approvals,
+                driver: response_driver,
+                cancelled,
+                _task: task,
+            },
+        );
+        drop(entries);
+        // Stopped between the turn before and this one, when there was no
+        // process to stop.
+        if previous.is_some_and(|entry| entry.cancelled.load(Ordering::SeqCst))
+            && let Some(pid) = pid
+        {
+            cancelled_now.store(true, Ordering::SeqCst);
+            stop_process_tree(pid);
+        }
     }
 }
 
-/// Read one process to its end, recording everything it said.
 /// What one turn of one session runs with.
 ///
 /// Grouped rather than passed as six positional arguments: they travel
@@ -1283,6 +1471,8 @@ struct Turn<'a> {
     steer: &'a Mutex<Option<async_channel::Sender<String>>>,
     /// Interaction ids this turn is blocked on.
     requests: &'a Mutex<HashSet<String>>,
+    /// Where an approval given for good holds, when this turn can use one.
+    approvals: Option<&'a approval::Scope>,
     /// Set to a window's reset time (Unix seconds) when the vendor reports
     /// that window exhausted during the turn; 0 while none is.
     limit_resets_at: &'a AtomicI64,
@@ -1302,12 +1492,14 @@ pub fn exhausted_until(usage: &PlanUsage) -> Option<i64> {
         .max()
 }
 
+/// Read one process to its end, recording everything it said, and answer how
+/// the turn ended and why. The caller publishes that.
 async fn pump(
     context: &Shared,
     driver: &dyn AgentDriver,
     mut child: smol::process::Child,
     turn: Turn<'_>,
-) -> SessionState {
+) -> (SessionState, Option<String>) {
     let Turn {
         session,
         workspace_path,
@@ -1320,6 +1512,7 @@ async fn pump(
         cancelled,
         steer,
         requests,
+        approvals,
         limit_resets_at,
         parse,
     } = turn;
@@ -1353,7 +1546,36 @@ async fn pump(
         let mut lines = BufReader::new(stdout).lines();
         while let Some(line) = lines.next().await {
             let Ok(line) = line else { break };
-            for event in driver.parse_line(&line, &mut parse) {
+            let events = driver.parse_line(&line, &mut parse);
+            if let Some(seen) = parse.seen_models.take() {
+                context.learn_models(driver.id(), seen);
+            }
+            for mut event in events {
+                if let AgentEvent::AskUser {
+                    id,
+                    question,
+                    options,
+                    ..
+                } = &mut event
+                    && let Some(scope) = approvals
+                    && let Some(subject) = driver.standing_request(id)
+                {
+                    let sender = steer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let went_ahead = context.is_allowed(scope, &subject)
+                        && driver
+                            .encode_response(id, crate::driver::ALLOW)
+                            .zip(sender)
+                            .is_some_and(|(line, sender)| sender.try_send(line).is_ok());
+                    if went_ahead {
+                        event = AgentEvent::PreApproved {
+                            request: std::mem::take(question),
+                        };
+                    } else {
+                        // Before the refusal, which stays last.
+                        let at = options.len().saturating_sub(1);
+                        options.insert(at, approval::ALWAYS.to_string());
+                    }
+                }
                 match &event {
                     AgentEvent::SessionResult { state, summary } => {
                         reported = Some((*state, summary.clone()));
@@ -1436,13 +1658,10 @@ async fn pump(
     let status = child.status().await;
 
     if cancelled.load(Ordering::SeqCst) {
-        context.set_state(session, SessionState::Cancelled, Some("cancelled"));
-        return SessionState::Cancelled;
+        return (SessionState::Cancelled, Some("cancelled".to_string()));
     }
 
-    let (state, summary) = outcome(reported, &parse, status, &complaints);
-    context.set_state(session, state, summary.as_deref());
-    state
+    outcome(reported, &parse, status, &complaints)
 }
 
 /// Decide how a turn ended.
@@ -1505,6 +1724,10 @@ pub(crate) fn is_inherited_session_state(name: &str) -> bool {
         "CLAUDE_PREVIEW_",
         "CODEX_",
         "GEMINI_",
+        "COPILOT_",
+        "GROK_",
+        "KIMI_",
+        "QWEN_",
     ];
     const NAMES: &[&str] = &[
         "CLAUDECODE",
@@ -1518,6 +1741,7 @@ pub(crate) fn is_inherited_session_state(name: &str) -> bool {
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "GOOGLE_API_KEY",
+        "XAI_API_KEY",
     ];
     PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name)
 }
@@ -1912,6 +2136,7 @@ mod limit_tests {
     #[test]
     fn only_an_exhausted_window_with_a_reset_holds_the_queue() {
         let usage = |windows| PlanUsage {
+            reset_credits: None,
             plan: None,
             windows,
         };

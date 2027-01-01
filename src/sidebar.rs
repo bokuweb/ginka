@@ -128,6 +128,11 @@ pub enum SidebarEvent {
     ResolveConflicts {
         workspace: WorkspaceId,
     },
+    /// Put a workspace aside until a time, or wake it.
+    Snooze {
+        workspace: WorkspaceId,
+        until: Option<i64>,
+    },
     /// Move a workspace to the archived section, or bring it back.
     Archive {
         workspace: WorkspaceId,
@@ -239,6 +244,10 @@ pub struct SessionSidebar {
     /// See [`SessionSidebar::set_rows`].
     unlisted: u8,
     archived_open: bool,
+    /// Whether the rows put aside are shown.
+    snoozed_open: bool,
+    /// Whether the open row menu is offering snooze times.
+    snoozing: bool,
     collapsed_folders: ginka_core::settings::CollapsedWorkspaceFolders,
     /// Projects closed to their heading, by name.
     collapsed_projects: std::collections::BTreeSet<String>,
@@ -314,6 +323,8 @@ impl SessionSidebar {
             selected_project: None,
             unlisted: 0,
             archived_open: false,
+            snoozed_open: false,
+            snoozing: false,
             collapsed_folders: Default::default(),
             collapsed_projects: Default::default(),
             session_list: ListState::new(0, ListAlignment::Top, px(600.)),
@@ -395,6 +406,7 @@ impl SessionSidebar {
             query: &self.search_query,
             status: self.status,
             archived_open: self.archived_open,
+            snoozed_open: self.snoozed_open,
             folders: &self.collapsed_folders,
             closed: &self.collapsed_projects,
         }
@@ -1234,7 +1246,7 @@ impl SessionSidebar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let menu_open = self.menu_for.as_ref() == Some(&row.workspace);
-        let actions = menu_open.then(|| self.row_actions(row, cx).into_any_element());
+        let actions = menu_open.then(|| self.row_actions(row, cx));
         let folder_controls = self.folder_controls(row, cx);
         let tokens = Tokens::global(cx);
         let selected = self.selected.as_ref() == Some(&row.workspace);
@@ -1417,6 +1429,7 @@ impl SessionSidebar {
                                 .hover(|this| this.bg(tokens.colors().row_active()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
+                                    this.snoozing = false;
                                     this.menu_for = (this.menu_for.as_ref()
                                         != Some(&menu_workspace))
                                     .then(|| menu_workspace.clone());
@@ -1488,6 +1501,18 @@ impl SessionSidebar {
                     )
                 })
                 .children(folder_controls)
+                .children(row.snoozed_until.map(|until| {
+                    div()
+                        .text_xs()
+                        .text_color(tokens.colors().text_muted)
+                        .child(
+                            rust_i18n::t!(
+                                "sidebar.snoozed_until",
+                                until = ginka_ui::snooze::until_label(until, chrono::Local::now())
+                            )
+                            .to_string(),
+                        )
+                }))
                 .map(|this| match note_field {
                     Some(field) => this.child(ginka_ui::field::input(&field)),
                     None => this.children(row.status_note.clone().map(|note| {
@@ -1630,6 +1655,14 @@ impl SessionSidebar {
             RowAction::TogglePin => cx.emit(SidebarEvent::Pin {
                 workspace: row.workspace.clone(),
                 pinned: !row.pinned,
+            }),
+            RowAction::Snooze(choice) => cx.emit(SidebarEvent::Snooze {
+                workspace: row.workspace.clone(),
+                until: Some(choice.until(chrono::Local::now())),
+            }),
+            RowAction::Wake => cx.emit(SidebarEvent::Snooze {
+                workspace: row.workspace.clone(),
+                until: None,
             }),
             RowAction::Archive => cx.emit(SidebarEvent::Archive {
                 workspace: row.workspace.clone(),
@@ -1990,9 +2023,68 @@ impl SessionSidebar {
     }
 
     /// The row's actions, under it while its menu is open.
-    fn row_actions(&self, row: &SessionRow, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn row_actions(&self, row: &SessionRow, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let key = row.workspace.0.clone();
+        // `None` while the menu is its usual self; the times to choose from
+        // once Snooze was pressed.
+        if self.snoozing {
+            let choices = ginka_ui::snooze::SnoozeFor::CHOICES.map(|choice| {
+                let workspace = row.workspace.clone();
+                menu_item(
+                    &tokens,
+                    format!("snooze:{choice:?}:{key}"),
+                    Icon::new(IconName::Moon),
+                    choice.label(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_row_menu();
+                    cx.emit(SidebarEvent::Snooze {
+                        workspace: workspace.clone(),
+                        until: Some(choice.until(chrono::Local::now())),
+                    });
+                    cx.notify();
+                }))
+            });
+            return floating_menu(
+                &tokens,
+                choices,
+                cx.listener(|this, _, _, cx| {
+                    this.close_row_menu();
+                    cx.notify();
+                }),
+            )
+            .into_any_element();
+        }
+        let snooze = {
+            let workspace = row.workspace.clone();
+            let snoozed = row.snoozed_until.is_some();
+            menu_item(
+                &tokens,
+                format!("snooze:{key}"),
+                Icon::new(IconName::Moon),
+                rust_i18n::t!(if snoozed {
+                    "sidebar.action.wake"
+                } else {
+                    "sidebar.action.snooze"
+                })
+                .to_string(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if snoozed {
+                    this.close_row_menu();
+                    cx.emit(SidebarEvent::Snooze {
+                        workspace: workspace.clone(),
+                        until: None,
+                    });
+                } else {
+                    this.snoozing = true;
+                }
+                cx.notify();
+            }))
+        };
         let (pin_ws, archive_ws) = (row.workspace.clone(), row.workspace.clone());
         let pinned = row.pinned;
         let rename = row.session.clone().map(|session| {
@@ -2156,14 +2248,21 @@ impl SessionSidebar {
                 .chain(rename)
                 .chain([note, folder])
                 .chain(copy_id)
-                .chain([pin, archive])
+                .chain([pin, snooze, archive])
                 .chain(forget),
             cx.listener(|this, _, _, cx| {
-                this.menu_for = None;
-                this.removing = None;
+                this.close_row_menu();
                 cx.notify();
             }),
         )
+        .into_any_element()
+    }
+
+    /// Close the open row menu and forget what it was in the middle of.
+    fn close_row_menu(&mut self) {
+        self.menu_for = None;
+        self.removing = None;
+        self.snoozing = false;
     }
 
     /// One item in its place: a group's rows share an inset, and the selected
@@ -2322,9 +2421,41 @@ impl SessionSidebar {
                 }
                 None => item.into_any_element(),
             },
+            Entry::SnoozedHeading(count) => item
+                .pt_2()
+                .child(
+                    self.section_header(
+                        ("snoozed-header", index).into(),
+                        rust_i18n::t!("sidebar.snoozed", count = count).to_string(),
+                        self.snoozed_open,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.snoozed_open = !this.snoozed_open;
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+            Entry::Snoozed(row) => match self.rows.get(row).cloned() {
+                Some(session) => item
+                    .child(self.session_row(row, &session, cx))
+                    .into_any_element(),
+                None => item.into_any_element(),
+            },
             Entry::ArchivedHeading => item
                 .pt_2()
-                .child(self.archived_header(cx))
+                .child(
+                    self.section_header(
+                        "archived-header".into(),
+                        rust_i18n::t!("sidebar.archived").to_string(),
+                        self.archived_open,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.archived_open = !this.archived_open;
+                        cx.notify();
+                    })),
+                )
                 .into_any_element(),
             Entry::Archived(row) => match self.rows.get(row).cloned() {
                 Some(session) => item
@@ -2332,25 +2463,14 @@ impl SessionSidebar {
                     .into_any_element(),
                 None => item.into_any_element(),
             },
-            Entry::ArchivedFoot => {
-                let tokens = Tokens::global(cx);
-                item.child(
-                    div()
-                        .px_2p5()
-                        .py_1p5()
-                        .text_xs()
-                        .text_color(tokens.colors().text_muted)
-                        .child(rust_i18n::t!("sidebar.show_more", count = 25).to_string()),
-                )
-                .into_any_element()
-            }
         }
     }
 
-    fn archived_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A section's heading, with the chevron that says whether it is open.
+    fn section_header(&self, id: ElementId, label: String, open: bool, cx: &App) -> Stateful<Div> {
         let tokens = Tokens::global(cx);
         h_flex()
-            .id("archived-header")
+            .id(id)
             .w_full()
             .px_2p5()
             .py_1p5()
@@ -2360,10 +2480,10 @@ impl SessionSidebar {
                 div()
                     .text_xs()
                     .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("sidebar.archived").to_string()),
+                    .child(label),
             )
             .child(
-                Icon::new(if self.archived_open {
+                Icon::new(if open {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
@@ -2371,10 +2491,6 @@ impl SessionSidebar {
                 .size_3()
                 .text_color(tokens.colors().text_muted),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.archived_open = !this.archived_open;
-                cx.notify();
-            }))
     }
 
     /// Share folder destination controls across active and archived rows.
@@ -2496,13 +2612,25 @@ impl SessionSidebar {
                             .text_color(tokens.colors().text_muted),
                     )
                     .child(
-                        div()
+                        v_flex()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(NAME_SIZE))
-                            .text_color(tokens.colors().text_secondary)
-                            .truncate()
-                            .child(row.title.clone()),
+                            .child(
+                                div()
+                                    .text_size(px(NAME_SIZE))
+                                    .text_color(tokens.colors().text_secondary)
+                                    .truncate()
+                                    .child(row.title.clone()),
+                            )
+                            .when(row.cleaned, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .truncate()
+                                        .child(rust_i18n::t!("sidebar.folder_removed").to_string()),
+                                )
+                            }),
                     )
                     .child(
                         div()

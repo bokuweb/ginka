@@ -217,6 +217,7 @@ fn a_percentage_outside_the_range_is_clamped() {
 #[test]
 fn the_tightest_window_is_the_one_to_show() {
     let usage = PlanUsage {
+        reset_credits: None,
         plan: Some("Pro".into()),
         windows: vec![
             PlanWindow {
@@ -306,4 +307,38 @@ fn a_fresh_cache_is_used_and_a_stale_one_refetched_or_kept() {
     let again = usage::pricing::refresh(&path, DAY_TWO + 60, fetch_ok).unwrap();
     assert_eq!(fetched.get(), 2);
     assert_eq!(again.fetched_at, DAY_TWO + 60);
+}
+
+#[test]
+fn a_price_of_the_users_own_wins_and_stays_with_its_model() {
+    use std::collections::BTreeMap;
+    let price = ginka_protocol::model::ModelPrice {
+        input: 2.0,
+        output: 4.0,
+        cache_read: None,
+        cache_write: None,
+    };
+    let table = rates().with_own(
+        &BTreeMap::from([("claude-haiku".to_string(), price), ("orbit".into(), price)]),
+        &BTreeMap::from([("orbit-preview".to_string(), "orbit".to_string())]),
+    );
+    let million = TokenTotals {
+        input: 1_000_000,
+        cache_read: 1_000_000,
+        ..TokenTotals::default()
+    };
+    assert_eq!(
+        table.cost_of("claude-haiku", &million),
+        Some(4.0),
+        "reading the cache costs what input does when nothing was said"
+    );
+    assert_eq!(table.cost_of("claude-haiku-20270101", &million), Some(4.0));
+    assert_eq!(
+        table.cost_of("claude-haiku-5", &million),
+        Some(1.1),
+        "another model keeps the public price"
+    );
+    assert_eq!(table.cost_of("orbit-mini", &million), None);
+    assert_eq!(table.counted_as("orbit-preview"), "orbit");
+    assert_eq!(table.cost_of("orbit-preview", &million), Some(4.0));
 }

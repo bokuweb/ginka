@@ -71,6 +71,14 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "ginka_workspaces_cleanup",
+            description: "Say what the cleanup rule (setting cleanup_archived_days) would do with each archived workspace's folder, and why one stays. Reads git in each; removes nothing.",
+            schema: json!({
+                "type": "object",
+                "properties": { "project": {"type": "string"} },
+            }),
+        },
+        Tool {
             name: "ginka_workspace_folders",
             description: "List a project's assigned sidebar folders in name order, with active and archived workspace counts. Includes archived-only folders; never polls git.",
             schema: json!({
@@ -143,6 +151,19 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "ginka_workspace_snooze",
+            description: "Put a workspace aside for some hours, or until it is woken when `hours` is omitted. Its agent goes on working; a question, a failure or a message brings it back early. `wake` brings it back now.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "hours": {"type": "number", "exclusiveMinimum": 0},
+                    "wake": {"type": "boolean"},
+                },
+                "required": ["workspace"],
+            }),
+        },
+        Tool {
             name: "ginka_workspace_status",
             description: "Say in one line what the work in your workspace is doing or waiting on (\"tests green, writing docs\", \"blocked: need API key\"); the person watching sees it under the workspace in Ginka's sidebar. Omit `workspace` to mean the one you are running in; omit `note` to clear it.",
             schema: json!({
@@ -155,7 +176,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "ginka_agents",
-            description: "Which coding agents this machine has, and whether they are signed in.",
+            description: "Which coding agents this machine has, whether they are signed in, and the models and reasoning efforts each offers.",
             schema: json!({"type": "object", "properties": {}}),
         },
         Tool {
@@ -169,7 +190,7 @@ pub fn tools() -> Vec<Tool> {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "provider": {"type": "string", "enum": ["claude", "codex", "gemini", "opencode"]},
+                    "provider": {"type": "string", "enum": ["claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"]},
                     "enabled": {"type": "boolean"},
                     "program": {"type": "string"},
                     "clear_program": {"type": "boolean"}
@@ -189,6 +210,86 @@ pub fn tools() -> Vec<Tool> {
                 "type": "object",
                 "properties": {"account": {"type": "string"}},
                 "required": ["account"],
+            }),
+        },
+        Tool {
+            name: "ginka_account_share",
+            description: "Let an isolated login share its provider's conversations, moving the ones it has over to them. Any conversation can then be carried on from either login.",
+            schema: json!({
+                "type": "object",
+                "properties": {"account": {"type": "string"}},
+                "required": ["account"],
+            }),
+        },
+        Tool {
+            name: "ginka_cli_directories",
+            description: "Every directory on this machine the agents' own CLIs (claude, codex) have been run in, with how many conversations are there to import.",
+            schema: json!({"type": "object", "properties": {}}),
+        },
+        Tool {
+            name: "ginka_cli_sessions",
+            description: "Conversations the agents' own CLIs started in a workspace's directory that Ginka does not hold.",
+            schema: json!({
+                "type": "object",
+                "properties": {"workspace": workspace},
+                "required": ["workspace"],
+            }),
+        },
+        Tool {
+            name: "ginka_cli_adopt",
+            description: "Bring one conversation from ginka_cli_sessions in as a session; its next turn resumes the same thread.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "agent": {"type": "string", "description": "The driver id it was listed with"},
+                    "vendor_session_id": {"type": "string", "description": "The vendor_session_id it was listed with"},
+                },
+                "required": ["workspace", "agent", "vendor_session_id"],
+            }),
+        },
+        Tool {
+            name: "ginka_cli_import",
+            description: "Bring in every conversation the agents' own CLIs keep for a project's workspaces, at most a hundred, leaving out the ones already held.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "days": {"type": "integer", "description": "Only the last this many days; 30 otherwise, and everything for 0"},
+                },
+                "required": ["project"],
+            }),
+        },
+        Tool {
+            name: "ginka_session_sync",
+            description: "Read what the agent's own CLI has added to a session's thread since Ginka last wrote to it. Sending a message does this first by itself.",
+            schema: json!({
+                "type": "object",
+                "properties": {"session": {"type": "string"}},
+                "required": ["session"],
+            }),
+        },
+        Tool {
+            name: "ginka_session_resume_command",
+            description: "The command that carries a session on in the agent's own CLI, in any terminal on this machine.",
+            schema: json!({
+                "type": "object",
+                "properties": {"session": {"type": "string"}},
+                "required": ["session"],
+            }),
+        },
+        Tool {
+            name: "ginka_session_switch",
+            description: "Carry an idle session on, in place, on another login or agent. Logins that share conversations continue the same thread; otherwise the next turn is handed a digest of the transcript. Only when the user asked for it.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "account": {"type": "string", "description": "An account id from ginka_accounts"},
+                    "agent": {"type": "string", "description": "A driver id: claude, codex"},
+                    "model": {"type": "string"},
+                },
+                "required": ["session"],
             }),
         },
         Tool {
@@ -1016,6 +1117,9 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
             branch: text("branch")?,
             base: maybe("base"),
         },
+        "ginka_workspaces_cleanup" => Request::PreviewCleanup {
+            project: maybe("project").map(ProjectName),
+        },
         "ginka_workspace_folders" => Request::ListWorkspaceFolders {
             project: ProjectName(text("project")?),
         },
@@ -1089,6 +1193,20 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
             workspace: WorkspaceId(text("workspace")?),
             archived: !flag("restore"),
         },
+        "ginka_workspace_snooze" => Request::SnoozeWorkspace {
+            workspace: WorkspaceId(text("workspace")?),
+            until: match arguments.get("hours") {
+                _ if flag("wake") => None,
+                None => Some(ginka_protocol::model::SNOOZED_INDEFINITELY),
+                Some(hours) => {
+                    let hours = hours
+                        .as_f64()
+                        .filter(|hours| *hours > 0.0)
+                        .ok_or_else(|| anyhow!("hours must be a number above zero"))?;
+                    Some(chrono::Utc::now().timestamp() + (hours * 3_600.0).ceil() as i64)
+                }
+            },
+        },
         "ginka_workspace_status" => {
             let workspace = maybe("workspace").map(WorkspaceId);
             Request::SetWorkspaceStatus {
@@ -1114,6 +1232,34 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
         "ginka_accounts" => Request::Accounts,
         "ginka_account_select" => Request::SelectAccount {
             id: ginka_protocol::AccountId(text("account")?),
+        },
+        "ginka_account_share" => Request::ShareAccount {
+            id: ginka_protocol::AccountId(text("account")?),
+        },
+        "ginka_cli_directories" => Request::CliDirectories,
+        "ginka_cli_sessions" => Request::CliSessions {
+            workspace: WorkspaceId(text("workspace")?),
+        },
+        "ginka_cli_adopt" => Request::AdoptCliSession {
+            workspace: WorkspaceId(text("workspace")?),
+            agent: text("agent")?,
+            vendor_session_id: text("vendor_session_id")?,
+        },
+        "ginka_cli_import" => Request::ImportCliSessions {
+            project: ProjectName(text("project")?),
+            days: number("days").map(|days| u32::try_from(days).unwrap_or(u32::MAX)),
+        },
+        "ginka_session_sync" => Request::SyncCliSession {
+            session: SessionId(text("session")?),
+        },
+        "ginka_session_resume_command" => Request::ResumeCommand {
+            session: SessionId(text("session")?),
+        },
+        "ginka_session_switch" => Request::SwitchSession {
+            session: SessionId(text("session")?),
+            account: maybe("account").map(ginka_protocol::AccountId),
+            agent: maybe("agent"),
+            model: maybe("model"),
         },
         "ginka_sessions" => Request::ListSessions {
             workspace: maybe("workspace").map(WorkspaceId),
@@ -1247,7 +1393,15 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
         "ginka_session_respond" => Request::RespondToAgent {
             session: SessionId(text("session")?),
             request_id: text("request_id")?,
-            response: text("response")?,
+            response: {
+                let response = text("response")?;
+                // An agent holds this tool; what is allowed for good is for
+                // the user to say.
+                if response.trim() == crate::approval::ALWAYS {
+                    return Err(anyhow!("only the user can allow something for good"));
+                }
+                response
+            },
         },
         "ginka_session_options" => Request::UpdateSessionOptions {
             session: SessionId(text("session")?),
@@ -1773,6 +1927,7 @@ mod tests {
                 "enabled": false,
                 "label": "Work",
                 "schedule": "@daily",
+                "vendor_session_id": "0199",
                 "via": "terminal",
                 "ticket": "t-1",
                 "title": "Remove dead code",

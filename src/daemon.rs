@@ -357,9 +357,20 @@ impl DaemonLink {
         }
     }
 
-    /// What the work cost over `days`, and where each login stands.
-    pub async fn usage(&self, days: u32) -> Option<ginka_ui::reports::UsageReport> {
-        match self.ask(Request::Usage { days: Some(days) }).await {
+    /// What the work cost over `days`, counting only `asked` models unless it
+    /// is empty, and where each login stands.
+    pub async fn usage(
+        &self,
+        days: u32,
+        asked: Vec<String>,
+    ) -> Option<ginka_ui::reports::UsageReport> {
+        match self
+            .ask(Request::Usage {
+                days: Some(days),
+                models: asked.clone(),
+            })
+            .await
+        {
             Some(Response::Usage {
                 by_day,
                 by_agent,
@@ -368,6 +379,7 @@ impl DaemonLink {
                 rates_fetched_at,
                 by_model,
                 by_project,
+                models: _,
             }) => Some(ginka_ui::reports::UsageReport {
                 by_day,
                 by_agent,
@@ -376,6 +388,7 @@ impl DaemonLink {
                 rates_fetched_at,
                 by_model,
                 by_project,
+                asked,
             }),
             _ => None,
         }
@@ -440,12 +453,16 @@ impl DaemonLink {
         id: AccountId,
         provider: ginka_protocol::ProviderKind,
         label: String,
+        home: Option<std::path::PathBuf>,
+        isolated: bool,
     ) -> Result<Account, String> {
         match self
             .ask_result(Request::AddAccount {
                 id,
                 provider,
                 label,
+                home,
+                isolated,
             })
             .await?
         {
@@ -471,13 +488,40 @@ impl DaemonLink {
         .await
     }
 
+    /// Carry an idle conversation on, in place, on another login of its
+    /// provider.
+    pub async fn switch_account(
+        &self,
+        session: &SessionId,
+        account: &AccountId,
+    ) -> Result<Session, String> {
+        match self
+            .ask_result(Request::SwitchSession {
+                session: session.clone(),
+                account: Some(account.clone()),
+                agent: None,
+                model: None,
+            })
+            .await?
+        {
+            Response::Session { session } => Ok(session),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
     /// The latest reading of every account's rate-limit windows.
     ///
     /// Comes with the usage report, of which the readings are the part the
     /// composer wants; the totals are asked for a day so the rest stays
     /// small.
     pub async fn plans(&self) -> Vec<PlanSnapshot> {
-        match self.ask(Request::Usage { days: Some(1) }).await {
+        match self
+            .ask(Request::Usage {
+                days: Some(1),
+                models: Vec::new(),
+            })
+            .await
+        {
             Some(Response::Usage { plans, .. }) => plans,
             _ => Vec::new(),
         }
@@ -494,6 +538,41 @@ impl DaemonLink {
         {
             Some(Response::PlanUsage { snapshot }) => snapshot,
             _ => None,
+        }
+    }
+
+    /// Make an isolated login share the provider's conversations.
+    pub async fn share_account(&self, account: &AccountId) -> Result<(), String> {
+        self.ask_result(Request::ShareAccount {
+            id: account.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Forget a login. Its directory, and the sign-in in it, stay.
+    pub async fn remove_account(&self, account: &AccountId) -> Result<(), String> {
+        self.ask_result(Request::RemoveAccount {
+            id: account.clone(),
+            delete_home: false,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Spend one of the resets a login has earned.
+    pub async fn spend_reset(
+        &self,
+        account: &AccountId,
+    ) -> Result<ginka_protocol::model::ResetOutcome, String> {
+        match self
+            .ask_result(Request::SpendResetCredit {
+                account: account.clone(),
+            })
+            .await?
+        {
+            Response::ResetCredit { outcome, .. } => Ok(outcome),
+            other => Err(format!("unexpected answer {other:?}")),
         }
     }
 
@@ -1448,6 +1527,75 @@ impl DaemonLink {
         }
     }
 
+    /// Every directory on the daemon's host the agents' CLIs have been run
+    /// in, newest first.
+    pub async fn cli_directories(
+        &self,
+    ) -> Result<Vec<ginka_protocol::model::CliDirectory>, String> {
+        match self.ask_result(Request::CliDirectories).await? {
+            Response::CliDirectories { directories } => Ok(directories),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Bring in every conversation the CLIs keep for a project. Answers how
+    /// many that was.
+    pub async fn import_cli_sessions(&self, project: &ProjectName) -> Result<usize, String> {
+        match self
+            .ask_result(Request::ImportCliSessions {
+                project: project.clone(),
+                days: Some(0),
+            })
+            .await?
+        {
+            Response::CliImported { sessions, .. } => Ok(sessions.len()),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Have the daemon read what the vendor's own CLI added to a session's
+    /// thread. What it finds is pushed like anything else said.
+    pub async fn sync_cli_session(&self, session: &SessionId) {
+        let _ = self
+            .ask_result(Request::SyncCliSession {
+                session: session.clone(),
+            })
+            .await;
+    }
+
+    /// The line that carries a session on in the vendor's own CLI.
+    pub async fn resume_command(&self, session: &SessionId) -> Result<String, String> {
+        match self
+            .ask_result(Request::ResumeCommand {
+                session: session.clone(),
+            })
+            .await?
+        {
+            Response::ResumeCommand { command } => Ok(command.shell_line()),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Carry a session on in the vendor's own CLI, in the workspace's dock.
+    pub async fn open_in_cli(
+        &self,
+        session: &SessionId,
+        rows: u16,
+        cols: u16,
+    ) -> Result<TerminalId, String> {
+        match self
+            .ask_result(Request::OpenSessionInCli {
+                session: session.clone(),
+                rows,
+                cols,
+            })
+            .await?
+        {
+            Response::Terminal { terminal } => Ok(terminal),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
     /// Bring one of those conversations in as a session of the workspace.
     pub async fn adopt_cli_session(
         &self,
@@ -1678,6 +1826,84 @@ impl DaemonLink {
         self.ask_result(Request::PinWorkspace {
             workspace: workspace.clone(),
             pinned,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Put a workspace aside until a time, or wake it.
+    pub async fn snooze_workspace(
+        &self,
+        workspace: &WorkspaceId,
+        until: Option<i64>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SnoozeWorkspace {
+            workspace: workspace.clone(),
+            until,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Put a prompt aside, to be taken back in any conversation.
+    pub async fn stash_prompt(&self, text: String) -> Result<(), String> {
+        self.ask_result(Request::StashPrompt { text })
+            .await
+            .map(|_| ())
+    }
+
+    /// Take back the prompt put aside last; empty when there is none.
+    pub async fn take_stashed_prompt(&self) -> Result<String, String> {
+        match self.ask_result(Request::TakeStashedPrompt).await? {
+            Response::Draft { text } => Ok(text),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// What agents may always do without asking, in every project.
+    pub async fn approvals(&self) -> Result<Vec<ginka_protocol::model::StandingApproval>, String> {
+        match self
+            .ask_result(Request::ListApprovals { project: None })
+            .await?
+        {
+            Response::Approvals { approvals } => Ok(approvals),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Take one of them back.
+    pub async fn forget_approval(&self, id: i64) -> Result<(), String> {
+        self.ask_result(Request::ForgetApproval { id })
+            .await
+            .map(|_| ())
+    }
+
+    /// Add a model an agent does not list, or forget one added.
+    pub async fn set_added_model(
+        &self,
+        agent: String,
+        model: String,
+        added: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetAddedModel {
+            agent,
+            model,
+            added,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Say what a model costs; no price forgets what was said.
+    pub async fn set_model_price(
+        &self,
+        model: String,
+        price: Option<ginka_protocol::model::ModelPrice>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetModelPrice {
+            model,
+            price,
+            same_as: None,
         })
         .await
         .map(|_| ())

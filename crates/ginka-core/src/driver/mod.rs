@@ -32,7 +32,7 @@ pub use process::AgentProcess;
 pub use spec::SessionSpec as ProcessSessionSpec;
 
 use anyhow::Result;
-use ginka_protocol::model::PlanUsage;
+use ginka_protocol::model::{PlanUsage, ResetOutcome};
 pub use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::provider::{AccessMode, OptionOutcome, SessionOptions};
 use std::path::PathBuf;
@@ -67,6 +67,38 @@ pub struct ModelCatalogueProbe {
     pub command: CommandSpec,
     /// JSONL requests written to the endpoint in order.
     pub input: Vec<String>,
+}
+
+/// The models an agent offered when it opened a conversation, for an agent
+/// that says it nowhere else ([`AgentDriver::learns_models`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeenModels {
+    /// What it offered, in its own order. One is marked the default only when
+    /// the agent had been told nothing, so what it had chosen was its own.
+    pub models: Vec<ProviderModel>,
+    /// The model in use, whose reasoning levels are the ones known for sure:
+    /// an agent may only say them for that one.
+    pub current: Option<String>,
+}
+
+impl SeenModels {
+    /// This list, with what `known` still says that it leaves out: the
+    /// default, and the reasoning levels of models not in use.
+    pub fn onto(mut self, known: &[ProviderModel]) -> Vec<ProviderModel> {
+        let has_default = self.models.iter().any(|model| model.is_default);
+        for model in &mut self.models {
+            let Some(before) = known.iter().find(|before| before.id == model.id) else {
+                continue;
+            };
+            if !has_default {
+                model.is_default = before.is_default;
+            }
+            if model.reasoning_efforts.is_empty() && self.current.as_ref() != Some(&model.id) {
+                model.reasoning_efforts = before.reasoning_efforts.clone();
+            }
+        }
+        self.models
+    }
 }
 
 /// One provider-owned manual compaction process.
@@ -138,6 +170,9 @@ pub struct SessionSpec {
     pub preamble: Option<String>,
     /// Model id to run; `None` lets the CLI pick its default.
     pub model: Option<String>,
+    /// The user added that model themselves: it runs although the agent does
+    /// not list it, and whether it exists is the agent's to say.
+    pub model_added: bool,
     /// Provider reasoning level passed on every turn.
     pub reasoning_effort: Option<String>,
     /// Provider service tier passed on every turn.
@@ -164,6 +199,7 @@ impl SessionSpec {
             prompt: prompt.into(),
             preamble: None,
             model: None,
+            model_added: false,
             reasoning_effort: None,
             service_tier: None,
             access_mode: AccessMode::default(),
@@ -171,6 +207,13 @@ impl SessionSpec {
             mcp_servers: Vec::new(),
             fork_thread: false,
         }
+    }
+
+    /// Say whether the model is one the user added
+    /// ([`SessionSpec::model_added`]).
+    pub fn with_model_added(mut self, added: bool) -> Self {
+        self.model_added = added;
+        self
     }
 
     /// Resume as a branch of the vendor's thread ([`SessionSpec::fork_thread`]).
@@ -261,6 +304,8 @@ pub struct ParseState {
     /// conversation — ACP answers `session/new` before it can be prompted —
     /// replies without the parser doing any I/O.
     pub outbox: Vec<String>,
+    /// The models the agent just said it offers, taken by whoever keeps them.
+    pub seen_models: Option<SeenModels>,
     /// The ACP driver's half of the exchange.
     pub acp: acp::AcpState,
     /// The Codex app server's half of the exchange.
@@ -277,6 +322,9 @@ impl ParseState {
         self.recognized == 0 && self.unrecognized > 0
     }
 }
+
+/// The choice that lets what a card asks go ahead once.
+pub const ALLOW: &str = "Allow";
 
 /// One vendor's CLI, normalized.
 pub trait AgentDriver: Send + Sync + 'static {
@@ -296,6 +344,30 @@ pub trait AgentDriver: Send + Sync + 'static {
 
     /// Read a complete catalogue from one line printed by the probe.
     fn parse_model_catalogue(&self, _line: &str) -> Option<Vec<ProviderModel>> {
+        None
+    }
+
+    /// Whether the agent runs a model it does not list. Most of those on ACP
+    /// refuse one, and list whatever their own configuration adds.
+    fn takes_unlisted_models(&self) -> bool {
+        false
+    }
+
+    /// Whether the agent only says what models it has once a conversation is
+    /// open, so the daemon keeps what each turn showed
+    /// ([`ParseState::seen_models`]).
+    fn learns_models(&self) -> bool {
+        false
+    }
+
+    /// Open a conversation in `cwd` only to see what models there are, for a
+    /// driver that [learns them](AgentDriver::learns_models). Used when
+    /// nothing is known yet: some agents keep the empty conversation.
+    fn browse_models(
+        &self,
+        _cwd: &std::path::Path,
+        _state: &mut ParseState,
+    ) -> Option<ModelCatalogueProbe> {
         None
     }
 
@@ -414,6 +486,14 @@ pub trait AgentDriver: Send + Sync + 'static {
         false
     }
 
+    /// What a request asks to do, when it is something the user can allow for
+    /// good: an exact command, or one of Ginka's own tools. `None` keeps the
+    /// card to its own choices. Answering such a request with [`ALLOW`] lets
+    /// it go ahead once.
+    fn standing_request(&self, _request_id: &str) -> Option<crate::approval::Subject> {
+        None
+    }
+
     /// Encode one answer for the transport's live input stream.
     fn encode_response(&self, _request_id: &str, _response: &str) -> Option<String> {
         None
@@ -426,6 +506,19 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// cannot have a second account. Nothing above the driver spells the
     /// variable's name.
     fn home_variable(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Which parts of that directory two logins can have in common, so one
+    /// can continue the other's conversations (`docs/accounts.md` §4.1).
+    /// `None` means each login keeps its own.
+    fn shared_state(&self) -> Option<crate::account::share::SharedState> {
+        None
+    }
+
+    /// The vendor's own interactive CLI, picking up a thread: what a person
+    /// would type to carry a session on in a terminal.
+    fn interactive_resume(&self, _vendor_session_id: &str) -> Option<CommandSpec> {
         None
     }
 
@@ -447,6 +540,19 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// Read the windows out of one line the probe printed, if this is the
     /// line that carries them.
     fn parse_plan_usage(&self, _line: &str) -> Option<PlanUsage> {
+        None
+    }
+
+    /// How to spend one of the resets an account has earned. `attempt` names
+    /// this one request, so that the provider never counts it twice. `None`
+    /// for a provider that has no such thing.
+    fn reset_credit_probe(&self, _attempt: &str) -> Option<PlanUsageProbe> {
+        None
+    }
+
+    /// Read what became of it out of one line the probe printed: the outcome,
+    /// or the provider's own refusal.
+    fn parse_reset_credit(&self, _line: &str) -> Option<Result<ResetOutcome, String>> {
         None
     }
 }
@@ -513,7 +619,7 @@ impl Registry {
         }
 
         // Every agent reached over ACP, in the same shape.
-        for base in [acp::AcpDriver::gemini(), acp::AcpDriver::opencode()] {
+        for base in acp::AcpDriver::all() {
             let Some(provider) = ProviderKind::parse(base.id()) else {
                 continue;
             };
@@ -591,14 +697,19 @@ mod tests {
         settings.set_enabled(ProviderKind::Codex, false);
         settings.set_enabled(ProviderKind::Gemini, false);
         let registry = Registry::from_settings(&settings);
-        assert_eq!(registry.ids(), vec!["claude", "opencode"]);
+        assert_eq!(
+            registry.ids(),
+            vec!["claude", "opencode", "copilot", "grok", "kimi", "qwen"]
+        );
         assert!(registry.get("codex").is_none());
         assert!(registry.get("gemini").is_none());
 
         settings.set_enabled(ProviderKind::Codex, true);
         assert_eq!(
             Registry::from_settings(&settings).ids(),
-            vec!["claude", "codex", "opencode"]
+            vec![
+                "claude", "codex", "opencode", "copilot", "grok", "kimi", "qwen"
+            ]
         );
     }
 
@@ -670,7 +781,9 @@ mod tests {
         let registry = Registry::from_settings(&settings);
         assert_eq!(
             registry.ids(),
-            vec!["claude", "codex", "gemini", "opencode"]
+            vec![
+                "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+            ]
         );
     }
 

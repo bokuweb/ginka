@@ -77,9 +77,6 @@ sidebar.empty.add:
 sidebar.empty.hint:
   en: ginka project add .
   ja: ginka project add .
-sidebar.show_more:
-  en: "Show %{count} more"
-  ja: "他 %{count} 件を表示"
 sidebar.footer.device:
   en: Local
   ja: ローカル
@@ -196,6 +193,15 @@ composer.model.search:
 composer.model.empty:
   en: No models match this search.
   ja: 一致するモデルはありません。
+composer.model.add:
+  en: "Add “%{model}”"
+  ja: "「%{model}」を追加"
+composer.model.add.note:
+  en: not listed
+  ja: 一覧にないモデル
+composer.model.added:
+  en: added
+  ja: 追加
 composer.model.signed_out:
   en: "%{agent} is not signed in. Sign in with the %{program} CLI in a terminal; these models run once it is."
   ja: "%{agent} はサインインしていません。ターミナルで %{program} CLI からサインインすると、これらのモデルが使えます。"
@@ -614,8 +620,8 @@ composer.conversation.pick:
   en: Conversations
   ja: 会話を切り替え
 composer.command.goal.description:
-  en: Keep an objective across turns; /goal done clears it
-  ja: 目標を会話中に維持します。/goal done で解除
+  en: Work until an objective is met; /goal pause, resume or done
+  ja: 目標を達成するまで作業を続けます。/goal pause・resume・done
 composer.command.side.description:
   en: Start a connected side conversation
   ja: 現在の会話につながる別の会話を開始
@@ -625,6 +631,9 @@ composer.command.btw.description:
 composer.command.plan.description:
   en: Run this turn read-only and ask for a plan; the next turn runs as before
   ja: このターンだけ読み取り専用で計画を立てさせ、次のターンは元のモードに戻します
+composer.command.clear.description:
+  en: Start the agent afresh here; what was said stays readable
+  ja: 会話の記録は残したまま、エージェントを新しい文脈で始め直します
 composer.project.new:
   en: New project…
   ja: 新しいプロジェクト…
@@ -696,6 +705,99 @@ resume.failed:
 resume.home:
   en: Resume a conversation started in claude or codex
   ja: claude / codex で始めた会話を再開
+import.title:
+  en: Import conversations from the CLIs
+  ja: CLI の会話を取り込む
+import.subtitle:
+  en: Where claude and codex have been run on this machine, whichever login they ran on. Pick a folder to bring its conversations in.
+  ja: このマシンで claude / codex を実行したフォルダです (ログインは問いません)。選ぶとその会話を取り込みます。
+import.placeholder:
+  en: Filter folders
+  ja: フォルダを絞り込む
+import.loading:
+  en: Looking for conversations…
+  ja: 会話を探しています…
+import.empty:
+  en: No conversation left to import
+  ja: 取り込める会話はありません
+import.refused:
+  en: This folder could not be added as a project
+  ja: このフォルダをプロジェクトとして追加できませんでした
+import.detail:
+  en: "%{agents} · %{sessions} conversations · %{age}"
+  ja: "%{agents} · 会話 %{sessions} 件 · %{age}"
+import.done:
+  en: "%{count} conversations imported"
+  ja: "%{count} 件の会話を取り込みました"
+resume.import_all:
+  en: Import all
+  ja: すべて取り込む
+session.cli.copied:
+  en: Copied the command that carries this on in the CLI
+  ja: CLI で続けるコマンドをコピーしました
+palette.import:
+  en: Import conversations from the CLIs
+  ja: CLI の会話を取り込む
+palette.session.open-cli:
+  en: Continue this conversation in the agent's own CLI
+  ja: この会話をエージェントの CLI で続ける
+palette.session.copy-cli:
+  en: Copy the command that continues this in the CLI
+  ja: CLI で続けるコマンドをコピー
+composer.account.apart:
+  en: conversations kept apart
+  ja: 会話は共有していません
+account.reset.done:
+  en: One reset spent; the limits are open again
+  ja: リセットを1回使い、上限が解除されました
+account.reset.nothing:
+  en: No limit is far enough along to reset; nothing was spent
+  ja: リセットできる上限がないため、何も使っていません
+account.reset.none:
+  en: This login has no resets to spend
+  ja: このログインには使えるリセットがありません
+account.reset.held:
+  en: "resets to spend: %{count}"
+  ja: "使えるリセット %{count} 回"
+settings.logins:
+  en: Logins
+  ja: ログイン
+settings.logins.sign_in:
+  en: Sign in
+  ja: サインイン
+settings.logins.no_workspace:
+  en: "Open a workspace first: the sign-in runs in its terminal"
+  ja: サインインはワークスペースのターミナルで行います。先にワークスペースを開いてください
+settings.logins.share:
+  en: Share conversations
+  ja: 会話を共有
+settings.logins.shared:
+  en: "%{login} now shares its conversations"
+  ja: "%{login} の会話を共有しました"
+settings.logins.reset:
+  en: Spend a reset
+  ja: リセットを使う
+settings.logins.reset_confirm:
+  en: Spend one? It cannot be undone
+  ja: 1回使いますか？元に戻せません
+settings.logins.remove:
+  en: Remove
+  ja: 削除
+settings.logins.remove_confirm:
+  en: Remove? Its folder is kept
+  ja: 削除しますか？フォルダーは残ります
+composer.account.switched:
+  en: "This conversation now runs on %{account}"
+  ja: "この会話は %{account} で続きます"
+composer.account.add.home:
+  en: "Existing folder, like ~/.claude_personal (optional)"
+  ja: "既存のフォルダ (任意)。例: ~/.claude_personal"
+composer.account.add.share:
+  en: Share conversations with the other logins
+  ja: 他のログインと会話を共有する
+composer.account.add.share.hint:
+  en: Any conversation, including one started in the CLI, can then be carried on from this login. The sign-in stays separate.
+  ja: CLI で始めたものも含め、どの会話もこのログインで続けられます。サインインは別々のままです。
 palette.resume:
   en: Resume a conversation from a CLI
   ja: CLI の会話を再開
@@ -799,6 +901,9 @@ transcript.running:
 transcript.turn:
   en: "turn %{turn}"
   ja: "ターン %{turn}"
+transcript.allowed:
+  en: always allowed
+  ja: 許可済み
 transcript.tool:
   en: tool
   ja: ツール
@@ -1266,6 +1371,18 @@ surface.reports.by_project:
 surface.reports.by_model:
   en: By model
   ja: モデル別
+surface.reports.only_this:
+  en: Count only this model
+  ja: このモデルだけを集計
+surface.reports.only_models:
+  en: "Only %{models}"
+  ja: "%{models} だけを集計中"
+surface.reports.all_models:
+  en: All models
+  ja: すべてのモデル
+surface.reports.unnamed_model:
+  en: no model named
+  ja: モデル名なし
 surface.reports.rates:
   en: "≈ is priced from the public rate table, fetched %{age} ago; the vendor's own figure has no mark. Unpriced sessions are left out of the total."
   ja: "≈ は公開レート表（%{age}前に取得）からの見積もりです。印のないものはベンダー自身の金額です。価格不明のセッションは合計に含めていません。"
@@ -1329,6 +1446,9 @@ cli.skills.truncated:
 cli.commands.empty:
   en: "this workspace defines no commands; they live in .claude/commands"
   ja: "このワークスペースにコマンドはありません（.claude/commands に置きます）"
+cli.usage.no_such_model:
+  en: "no such model was used in that time; these were:"
+  ja: "その期間に該当するモデルは使われていません。使われたのは次のモデルです:"
 cli.usage.empty:
   en: no agent has run yet
   ja: まだエージェントは実行されていません
@@ -1338,6 +1458,18 @@ cli.plan.age:
 cli.plan.unanswered:
   en: "the provider did not answer; nothing is claimed"
   ja: "プロバイダから応答がありませんでした。残量は不明です"
+cli.session.synced:
+  en: "%{count} transcript entries read from the CLI"
+  ja: "CLI から %{count} 件の発言を取り込みました"
+cli.import.empty:
+  en: No conversations to import.
+  ja: 取り込める会話はありません。
+cli.import.done:
+  en: "%{count} conversations imported"
+  ja: "%{count} 件の会話を取り込みました"
+cli.import.failed:
+  en: "%{count} could not be read"
+  ja: "%{count} 件は読み取れませんでした"
 cli.account.login.done:
   en: signed in
   ja: ログインしました
@@ -2361,6 +2493,15 @@ cli.agents.up_to_date:
 cli.agents.unknown_latest:
   en: "could not read the latest release"
   ja: "最新版を確認できませんでした"
+cli.agents.no_models:
+  en: "no models known yet; signing in and sending a first message lists them"
+  ja: "モデルはまだ分かりません。サインインして最初のメッセージを送ると一覧に出ます"
+cli.agents.added_model:
+  en: added
+  ja: 追加
+cli.agents.default_model:
+  en: default
+  ja: 既定
 settings.updates.check:
   en: Check for updates
   ja: 更新を確認
@@ -2424,6 +2565,27 @@ settings.daemon.resume_after_limit:
 settings.daemon.resume_after_limit.help:
   en: Holds the queue when a turn hits a limit with a known reset time, and lets it go then.
   ja: リセット時刻が分かる上限に当たったらキューを止め、リセット時に再開します。
+settings.daemon.archive_idle_days:
+  en: Archive idle workspaces
+  ja: 使っていないワークスペースをアーカイブする
+settings.daemon.archive_idle_days.help:
+  en: After this many days without activity. Files and conversations are kept, and a message brings it back. Pinned, snoozed and scheduled ones stay.
+  ja: この日数のあいだ動きがなければアーカイブします。ファイルと会話は残り、メッセージを送ると戻ります。ピン留め・スヌーズ中・予約ジョブのあるものは対象外です。
+settings.daemon.archive_closed_pull_requests:
+  en: Archive when the pull request is merged or closed
+  ja: PR がマージ・クローズされたらアーカイブする
+settings.daemon.archive_closed_pull_requests.help:
+  en: Once the workspace has been quiet for an hour.
+  ja: ワークスペースに1時間動きがなければアーカイブします。
+settings.daemon.cleanup_archived_days:
+  en: Remove the folders of archived workspaces
+  ja: アーカイブしたワークスペースのフォルダを削除する
+settings.daemon.cleanup_archived_days.help:
+  en: After this many days in the archive, and only when nothing would be lost. Uncommitted changes, ignored files that are nowhere else, and commits neither pushed nor merged keep a folder. The branch and conversations stay, and restoring makes the folder again.
+  ja: アーカイブしてこの日数がたち、失うものがない場合だけ削除します。未コミットの変更、ほかにない無視ファイル、プッシュもマージもされていないコミットがあれば残します。ブランチと会話は残り、復元するとフォルダを作り直します。
+settings.daemon.days:
+  en: "%{days} days"
+  ja: "%{days} 日"
 settings.daemon.fetch_rates:
   en: Fetch the public rate table
   ja: 公開料金表を取得する
@@ -2554,6 +2716,27 @@ transcript.fork.same:
   en: "Fork here on %{agent}"
   ja: "ここから %{agent} のまま分岐"
 
+cli.cleanup.off:
+  en: "The rule is off; `ginka settings set cleanup_archived_days 30` turns it on."
+  ja: "自動整理はオフです。`ginka settings set cleanup_archived_days 30` で有効になります。"
+cli.cleanup.on:
+  en: "The folder of a workspace goes %{days} days after it was archived, if nothing would be lost."
+  ja: "アーカイブから %{days} 日たつと、失うものがなければフォルダを削除します。"
+cli.cleanup.kept:
+  en: "stays: %{reason}"
+  ja: "残す: %{reason}"
+cli.cleanup.could_go:
+  en: nothing would be lost
+  ja: 削除しても失うものはありません
+cli.cleanup.due:
+  en: goes at the next cleanup
+  ja: 次の整理で削除します
+cli.cleanup.goes_in:
+  en: "goes in %{days} d"
+  ja: "あと %{days} 日で削除します"
+sidebar.folder_removed:
+  en: No folder
+  ja: フォルダなし
 cli.folders.empty:
   en: No workspace folders in this project
   ja: このプロジェクトにフォルダーはありません
@@ -2636,3 +2819,82 @@ surface.git.select_file:
 surface.git.needs_selection:
   en: Select at least one changed file, or clear the selection.
   ja: 変更されたファイルを1件以上選択するか、選択を解除してください。
+
+snooze.hours:
+  en: "For %{hours} h"
+  ja: "%{hours} 時間"
+snooze.tomorrow:
+  en: Until tomorrow, 9:00
+  ja: 明日の 9:00 まで
+snooze.next_week:
+  en: Until next Monday, 9:00
+  ja: 来週月曜の 9:00 まで
+snooze.until_woken:
+  en: Until I wake it
+  ja: 自分で戻すまで
+sidebar.snoozed:
+  en: "Snoozed (%{count})"
+  ja: "スヌーズ中（%{count}）"
+sidebar.snoozed_until:
+  en: "Snoozed · %{until}"
+  ja: "スヌーズ中・%{until}"
+sidebar.action.snooze:
+  en: Snooze…
+  ja: スヌーズ…
+sidebar.action.wake:
+  en: Wake
+  ja: スヌーズを解除
+palette.row.snooze:
+  en: "Snooze this workspace: %{how_long}"
+  ja: "このワークスペースをスヌーズ: %{how_long}"
+palette.row.wake:
+  en: Wake this workspace
+  ja: このワークスペースのスヌーズを解除
+cli.workspace.snoozed:
+  en: snoozed until it is woken
+  ja: スヌーズ中（解除するまで）
+cli.workspace.snoozed_until:
+  en: "snoozed until %{until}"
+  ja: "スヌーズ中（%{until} まで）"
+composer.stash.kept:
+  en: "Prompt put aside — the same keys in an empty box bring it back"
+  ja: プロンプトを取り置きました（入力欄が空のとき同じキーで戻せます）
+composer.stash.empty:
+  en: No prompt is put aside
+  ja: 取り置いたプロンプトはありません
+palette.stash:
+  en: Put this prompt aside, or bring one back
+  ja: プロンプトを取り置く・取り置きを戻す
+settings.approvals:
+  en: Always allowed
+  ja: 常に許可
+settings.approvals.note:
+  en: "What you chose “Always allow in this project” for. Each holds for exactly that command, one project and one agent."
+  ja: 「Always allow in this project」を選んだもの。まったく同じコマンド、そのプロジェクト、そのエージェントにだけ効きます。
+settings.approvals.forget:
+  en: Ask again
+  ja: 次から確認
+settings.added_models:
+  en: Added models
+  ja: 追加したモデル
+settings.added_models.note:
+  en: Models you added because the agent does not list them. Type a name in the composer's model search to add another.
+  ja: エージェントの一覧になく、自分で追加したモデルです。入力欄のモデル検索に名前を入れると追加できます。
+settings.prices:
+  en: Model prices
+  ja: モデルの料金
+settings.prices.note:
+  en: "US dollars per million tokens, for the models the public table does not know or prices differently. What a vendor reports itself is kept."
+  ja: 100 万トークンあたりの米ドル。公開料金表にない、または実際と違うモデルに使います。ベンダー自身が報告した金額はそのまま使います。
+settings.prices.model:
+  en: Model
+  ja: モデル
+settings.prices.input:
+  en: Input $
+  ja: 入力 $
+settings.prices.output:
+  en: Output $
+  ja: 出力 $
+settings.prices.invalid:
+  en: Name a model and give both prices as numbers
+  ja: モデル名と、入力・出力の料金を数字で入れてください

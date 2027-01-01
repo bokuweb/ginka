@@ -21,7 +21,7 @@ pub fn discover(worktree: &Path, home: Option<&Path>) -> Vec<SlashCommand> {
     let mut found: Vec<SlashCommand> = [
         (
             "goal",
-            "Keep an objective across turns; /goal done clears it",
+            "Work until an objective is met; /goal pause, resume or done",
             "<objective|done>",
         ),
         ("side", "Start a connected side conversation", "[question]"),
@@ -38,6 +38,11 @@ pub fn discover(worktree: &Path, home: Option<&Path>) -> Vec<SlashCommand> {
         (
             "fork",
             "Carry this conversation on in a new one, leaving this one as it is",
+            "[first message]",
+        ),
+        (
+            "clear",
+            "Start the agent afresh here; what was said stays readable",
             "[first message]",
         ),
     ]
@@ -255,7 +260,9 @@ mod tests {
         let names: Vec<&str> = found.iter().map(|command| command.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["btw", "fork", "goal", "mine", "plan", "project", "side"]
+            vec![
+                "btw", "clear", "fork", "goal", "mine", "plan", "project", "side"
+            ]
         );
         assert_eq!(
             found.iter().find(|c| c.name == "mine").unwrap().scope,
@@ -291,7 +298,7 @@ mod tests {
             .into_iter()
             .map(|command| command.name)
             .collect();
-        assert_eq!(names, ["btw", "fork", "goal", "plan", "side"]);
+        assert_eq!(names, ["btw", "clear", "fork", "goal", "plan", "side"]);
     }
 
     #[test]

@@ -199,6 +199,7 @@ fn an_agent_catalogue_keeps_the_options_each_model_accepts() {
         .with_service_tiers([ProviderOption::new("priority", "Fast")]);
     let response = Response::Agents {
         agents: vec![AgentStatus {
+            takes_unlisted_models: false,
             id: "codex".into(),
             display_name: "Codex".into(),
             program: "codex".into(),
@@ -282,6 +283,7 @@ fn a_workspace_pull_request_is_pushed_with_its_state_and_its_absence() {
             number: 12,
             url: "https://github.com/o/r/pull/12".into(),
             state: PullRequestState::Merged,
+            closed_at: None,
         }),
     };
     assert_eq!(

@@ -236,6 +236,14 @@ pub enum Agent {
     Gemini,
     /// The OpenCode CLI.
     OpenCode,
+    /// GitHub's Copilot CLI.
+    Copilot,
+    /// xAI's Grok Build.
+    Grok,
+    /// Moonshot's Kimi Code.
+    Kimi,
+    /// Alibaba's Qwen Code.
+    Qwen,
 }
 
 impl Agent {
@@ -249,6 +257,10 @@ impl Agent {
             "codex" => Self::Codex,
             "gemini" => Self::Gemini,
             "opencode" => Self::OpenCode,
+            "copilot" => Self::Copilot,
+            "grok" => Self::Grok,
+            "kimi" => Self::Kimi,
+            "qwen" => Self::Qwen,
             _ => Self::Claude,
         }
     }
@@ -263,6 +275,10 @@ impl Agent {
             Self::Codex => "codex",
             Self::Gemini => "gemini",
             Self::OpenCode => "opencode",
+            Self::Copilot => "copilot",
+            Self::Grok => "grok",
+            Self::Kimi => "kimi",
+            Self::Qwen => "qwen",
         }
     }
 
@@ -273,6 +289,10 @@ impl Agent {
             Self::Codex => icon::AGENT_ORBIT,
             Self::Gemini => icon::AGENT_CUBE,
             Self::OpenCode => icon::AGENT_PROMPT,
+            Self::Copilot => icon::AGENT_COPILOT,
+            Self::Grok => icon::AGENT_GROK,
+            Self::Kimi => icon::AGENT_KIMI,
+            Self::Qwen => icon::AGENT_QWEN,
         })
     }
 
@@ -285,6 +305,10 @@ impl Agent {
             Self::Codex => icon::LOGO_CODEX,
             Self::Gemini => icon::LOGO_GEMINI,
             Self::OpenCode => icon::LOGO_OPENCODE,
+            Self::Copilot => icon::AGENT_COPILOT,
+            Self::Grok => icon::AGENT_GROK,
+            Self::Kimi => icon::AGENT_KIMI,
+            Self::Qwen => icon::AGENT_QWEN,
         })
     }
 
@@ -297,7 +321,8 @@ impl Agent {
             Self::Claude => Some(gpui::rgb(0xd97757).into()),
             Self::Codex => Some(gpui::rgb(0x6f7df7).into()),
             Self::Gemini => Some(gpui::rgb(0x4796e3).into()),
-            Self::OpenCode => None,
+            Self::OpenCode | Self::Copilot | Self::Grok | Self::Kimi => None,
+            Self::Qwen => Some(gpui::rgb(0x615ced).into()),
         }
     }
 
@@ -308,6 +333,10 @@ impl Agent {
             Self::Codex => "Codex",
             Self::Gemini => "Gemini",
             Self::OpenCode => "OpenCode",
+            Self::Copilot => "GitHub Copilot",
+            Self::Grok => "Grok",
+            Self::Kimi => "Kimi Code",
+            Self::Qwen => "Qwen Code",
         }
     }
 }
@@ -384,10 +413,15 @@ pub struct SessionRow {
     pub age: SharedString,
     /// Whether the worktree is archived; archived rows are left out of the list and of next/previous stepping.
     pub archived: bool,
+    /// Whether a cleanup removed its folder; restoring the row makes it again.
+    pub cleaned: bool,
     /// Project-local grouping that persists independently of the git branch.
     pub folder: Option<String>,
     /// Kept at the top of its project's list, in a section of its own.
     pub pinned: bool,
+    /// Until when the row is put aside, in Unix seconds; see
+    /// [`ginka_protocol::model::Worktree::snoozed_until`].
+    pub snoozed_until: Option<i64>,
     /// Follow-ups waiting in the session's queue, shown beside the status.
     pub queued: u32,
     /// Whether semantic search is ready for agents started in this worktree.
@@ -482,8 +516,10 @@ impl SessionRow {
                 .unwrap_or_default()
                 .into(),
             archived: summary.worktree.archived,
+            cleaned: summary.worktree.cleaned_at.is_some(),
             folder: summary.worktree.folder.clone(),
             pinned: summary.worktree.pinned,
+            snoozed_until: summary.worktree.snoozed_until,
             queued: summary.queued,
             indexed: summary.indexed,
             pull_request: summary.pull_request.clone(),
@@ -581,6 +617,8 @@ impl SessionRow {
             archived,
             folder: None,
             pinned: false,
+            snoozed_until: None,
+            cleaned: false,
             queued: 0,
             indexed: false,
             pull_request: None,
@@ -842,6 +880,7 @@ mod tests {
             number: 12,
             url: "https://github.com/o/r/pull/12".into(),
             state: PullRequestState::Merged,
+            closed_at: None,
         });
         let row = SessionRow::from_summary(&summary, 1_000_000);
         assert_eq!(row.pull_request_icon(), Some(icon::GIT_MERGE));
@@ -1028,6 +1067,8 @@ mod tests {
                 pinned: false,
                 archived: false,
                 folder: None,
+                snoozed_until: None,
+                cleaned_at: None,
             },
             status: BranchStatus::default(),
             session,
@@ -1138,6 +1179,7 @@ mod tests {
 
     fn status(id: &str, installed: bool, authenticated: Option<bool>) -> AgentStatus {
         AgentStatus {
+            takes_unlisted_models: false,
             id: id.into(),
             display_name: id.into(),
             program: id.into(),
@@ -1338,7 +1380,16 @@ mod tests {
     fn a_glyph_names_the_driver_it_came_from() {
         // The row is what the user starts an agent from, so the mapping has to
         // survive the round trip.
-        for agent in [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::OpenCode] {
+        for agent in [
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Gemini,
+            Agent::OpenCode,
+            Agent::Copilot,
+            Agent::Grok,
+            Agent::Kimi,
+            Agent::Qwen,
+        ] {
             assert_eq!(Agent::from_id(agent.driver_id()), agent);
         }
     }

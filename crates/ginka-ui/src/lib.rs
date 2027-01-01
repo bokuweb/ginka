@@ -56,6 +56,7 @@ pub mod search;
 pub mod seen;
 pub mod session_list;
 pub mod skills;
+pub mod snooze;
 pub mod split_diff;
 pub mod surface;
 pub mod tabs;

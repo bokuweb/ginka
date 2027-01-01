@@ -25,7 +25,7 @@ use ginka_protocol::model::{
 use ginka_protocol::provider::ProviderKind;
 use ginka_protocol::rpc::{Attempt, Request, Response};
 use ginka_protocol::{AccountId, CheckpointId, ProjectName, SessionId, TerminalId, WorkspaceId};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The command line as parsed: global flags and the one request to make.
 #[derive(Parser)]
@@ -58,12 +58,19 @@ enum Command {
     /// Manage workspaces, which are git worktrees.
     #[command(subcommand)]
     Workspace(WorkspaceCommand),
+    /// What agents may always do in a project without asking.
+    #[command(subcommand)]
+    Approval(ApprovalCommand),
     /// Report which agent CLIs this machine has, and whether they are usable.
     Agents {
         /// Also ask npm whether a newer release of each is out, and print
         /// the command that updates it. Nothing is installed.
         #[arg(long)]
         check_updates: bool,
+        /// Print the models of each, as `--model` and `--reasoning-effort` take
+        /// them.
+        #[arg(long, conflicts_with = "check_updates")]
+        models: bool,
     },
     /// Manage logins: several per provider, each in a directory of its own.
     ///
@@ -74,6 +81,21 @@ enum Command {
     /// Start and steer agent sessions.
     #[command(subcommand)]
     Session(SessionCommand),
+    /// Bring in the conversations the agents' own CLIs keep on this machine.
+    ///
+    /// Without a directory, lists every one they have been run in. With one,
+    /// imports what is there — registering it as a project first when it is
+    /// not one — so each conversation can be carried on from Ginka.
+    Import {
+        /// The directory the CLIs were run in.
+        path: Option<PathBuf>,
+        /// Import every directory listed.
+        #[arg(long, conflicts_with = "path")]
+        all: bool,
+        /// Only conversations of the last this many days; 0 is all of them.
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+    },
     /// Store a file the daemon keeps, and print the reference a message
     /// refers to it by.
     ///
@@ -171,6 +193,9 @@ enum Command {
         /// How many days back to look.
         #[arg(long, default_value_t = 30)]
         days: u32,
+        /// Count only this model; repeat it for several.
+        #[arg(long = "model", value_name = "MODEL")]
+        models: Vec<String>,
     },
     /// Show what has changed in a workspace.
     Changes {
@@ -472,6 +497,12 @@ enum WorkspaceCommand {
         /// The project's name, as shown by `project list`.
         project: String,
     },
+    /// Say what the cleanup rule would do with each archived workspace's
+    /// folder, and why one stays. Removes nothing.
+    Cleanup {
+        /// Limit to one project.
+        project: Option<String>,
+    },
     /// List workspaces, reconciling against git first.
     List {
         /// Limit to one project.
@@ -556,6 +587,19 @@ enum WorkspaceCommand {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Put a workspace aside for a while. It leaves the active list, its
+    /// agent goes on working, and a question, a failure or a message brings
+    /// it back early.
+    Snooze {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// For how long: `30m`, `3h`, `2d`. Without it, until it is woken.
+        #[arg(long = "for", value_name = "TIME", conflicts_with = "off")]
+        for_: Option<String>,
+        /// Wake it now.
+        #[arg(long)]
+        off: bool,
+    },
     /// Pin a workspace so it sorts first.
     Pin {
         /// The workspace id, as shown by `workspace list`.
@@ -613,7 +657,9 @@ enum AccountCommand {
     /// Add a login for a provider.
     ///
     /// Makes a private directory for the provider's CLI to sign into; nothing
-    /// is signed in until `account login`.
+    /// is signed in until `account login`. The login shares conversations
+    /// with the provider's default one, so any of them can be carried on
+    /// from either.
     Add {
         /// A slug, unique across providers: `claude-work`, `codex-personal`.
         id: String,
@@ -623,6 +669,19 @@ enum AccountCommand {
         /// What the account is called in the window. The id otherwise.
         #[arg(long)]
         label: Option<String>,
+        /// A directory that already holds a login, such as the one an alias
+        /// points the CLI at: `~/.claude_personal`.
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Keep this login's conversations to itself.
+        #[arg(long)]
+        isolated: bool,
+    },
+    /// Let an isolated login share the provider's conversations, moving the
+    /// ones it has over to them.
+    Share {
+        /// The login's id, as shown by `account list`.
+        id: String,
     },
     /// Forget a login. Its directory — the vendor's sign-in — is kept unless
     /// asked otherwise.
@@ -645,6 +704,12 @@ enum AccountCommand {
     },
     /// Ask the provider how much of a login's rate-limit windows is left.
     Refresh {
+        /// The login's id, as shown by `account list`.
+        id: String,
+    },
+    /// Spend one of the resets a login has earned, opening its rate-limit
+    /// windows early (Codex). It cannot be taken back.
+    Reset {
         /// The login's id, as shown by `account list`.
         id: String,
     },
@@ -710,6 +775,21 @@ enum QuickCommand {
     },
 }
 
+/// `ginka approval …`.
+#[derive(Subcommand)]
+enum ApprovalCommand {
+    /// List what agents may always do without asking.
+    List {
+        /// Only this project's.
+        project: Option<String>,
+    },
+    /// Take one back; the agent asks again next time.
+    Forget {
+        /// The id `approval list` shows.
+        id: i64,
+    },
+}
+
 /// `ginka settings …`.
 #[derive(Subcommand)]
 enum SettingsCommand {
@@ -733,6 +813,41 @@ enum SettingsCommand {
         /// Forget the executable override and use the driver's default.
         #[arg(long)]
         clear_program: bool,
+    },
+    /// Say what a model costs, in US dollars per million tokens, for the
+    /// turns its vendor does not price. `settings show` lists what was said.
+    Price {
+        /// The model, as `ginka usage` names it.
+        model: String,
+        /// Fresh input tokens.
+        #[arg(long, requires = "output")]
+        input: Option<f64>,
+        /// Output tokens.
+        #[arg(long, requires = "input")]
+        output: Option<f64>,
+        /// Tokens read from the cache; the input price when left out.
+        #[arg(long, requires = "input")]
+        cache_read: Option<f64>,
+        /// Tokens written to the cache; the input price when left out.
+        #[arg(long, requires = "input")]
+        cache_write: Option<f64>,
+        /// Count and price it as this model instead.
+        #[arg(long = "as", value_name = "MODEL", conflicts_with = "input")]
+        same_as: Option<String>,
+        /// Forget what was said about the model.
+        #[arg(long, conflicts_with_all = ["input", "same_as"], required_unless_present_any = ["input", "same_as"])]
+        clear: bool,
+    },
+    /// Add a model Claude, Codex or Gemini takes but does not list, to choose
+    /// it like any other. `agents --models` marks the ones added.
+    Model {
+        /// The agent, as `ginka agents` names it.
+        agent: String,
+        /// The model, as the agent's own CLI takes it.
+        model: String,
+        /// Forget one that was added.
+        #[arg(long)]
+        remove: bool,
     },
     /// Change one top-level setting. The value is JSON — `false`, `7`,
     /// `["codex"]` — and anything that is not is taken as a string.
@@ -1209,6 +1324,40 @@ enum SessionCommand {
         #[arg(long)]
         account: Option<String>,
     },
+    /// Carry a conversation on, in place, on another login or agent.
+    ///
+    /// Between logins that share conversations the agent keeps its own
+    /// thread. Otherwise it is handed a digest of the transcript with its
+    /// next prompt.
+    Switch {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// The login to go on with, by id.
+        #[arg(long)]
+        account: Option<String>,
+        /// The agent to go on with: claude, codex.
+        #[arg(long)]
+        agent: Option<String>,
+        /// The model for later turns.
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Carry a session on in the agent's own CLI.
+    ///
+    /// Prints the command; `--run` runs it here. What is said there comes
+    /// back to Ginka with the session's next message, or with `session sync`.
+    Resume {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// Run the command in this terminal instead of printing it.
+        #[arg(long)]
+        run: bool,
+    },
+    /// Read what the agent's own CLI has added to a session's thread.
+    Sync {
+        /// The session id, as shown by `session list`.
+        session: String,
+    },
     /// List conversations an agent's own CLI started in a workspace's
     /// directory, which Ginka can adopt.
     Cli {
@@ -1348,6 +1497,19 @@ fn main() -> Result<()> {
         Command::Mcp => mcp(&paths),
         Command::Daemon(command) => daemon(&paths, command, cli.json),
         Command::Account(AccountCommand::Login { id }) => account_login(&paths, &id),
+        Command::Session(SessionCommand::Resume { session, run: true }) => {
+            resume_here(&paths, &session)
+        }
+        Command::Import {
+            path: None,
+            all: true,
+            days,
+        } => import_all(&paths, days, cli.json),
+        Command::Import {
+            path: Some(path),
+            days,
+            ..
+        } => import(&paths, &path, days, cli.json),
         Command::Commit {
             workspace,
             generate: true,
@@ -1366,7 +1528,9 @@ fn main() -> Result<()> {
         } => commit_or_hand_over(&paths, &workspace, message, staged, amend, cli.json),
         Command::Agents {
             check_updates: true,
+            ..
         } => agent_updates(&paths, cli.json),
+        Command::Agents { models: true, .. } if !cli.json => agent_models(&paths),
         Command::Pr {
             workspace,
             draft,
@@ -1655,6 +1819,9 @@ fn request_for(command: Command) -> Result<Request> {
                 project: ProjectName(project),
             }
         }
+        Command::Workspace(WorkspaceCommand::Cleanup { project }) => Request::PreviewCleanup {
+            project: project.map(ProjectName),
+        },
         Command::Workspace(WorkspaceCommand::List { project }) => Request::ListWorkspaces {
             project: project.map(ProjectName),
         },
@@ -1692,6 +1859,18 @@ fn request_for(command: Command) -> Result<Request> {
             project: ProjectName(project),
             workspaces: workspaces.into_iter().map(WorkspaceId).collect(),
             folder: name,
+        },
+        Command::Workspace(WorkspaceCommand::Snooze {
+            workspace,
+            for_,
+            off,
+        }) => Request::SnoozeWorkspace {
+            workspace: WorkspaceId(workspace),
+            until: match for_ {
+                _ if off => None,
+                None => Some(ginka_protocol::model::SNOOZED_INDEFINITELY),
+                Some(time) => Some(now() + seconds_in(&time)?),
+            },
         },
         Command::Workspace(WorkspaceCommand::Pin { workspace, off }) => Request::PinWorkspace {
             workspace: WorkspaceId(workspace),
@@ -1746,6 +1925,8 @@ fn request_for(command: Command) -> Result<Request> {
             id,
             provider,
             label,
+            home,
+            isolated,
         }) => Request::AddAccount {
             provider: ProviderKind::parse(&provider).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1759,6 +1940,35 @@ fn request_for(command: Command) -> Result<Request> {
             })?,
             label: label.unwrap_or_else(|| id.clone()),
             id: AccountId(id),
+            // The daemon has no idea what this shell's directory is.
+            home: home
+                .map(|home| {
+                    std::path::absolute(&home)
+                        .with_context(|| format!("reading {}", home.display()))
+                })
+                .transpose()?,
+            isolated,
+        },
+        Command::Account(AccountCommand::Share { id }) => {
+            Request::ShareAccount { id: AccountId(id) }
+        }
+        Command::Import { .. } => Request::CliDirectories,
+        Command::Session(SessionCommand::Switch {
+            session,
+            account,
+            agent,
+            model,
+        }) => Request::SwitchSession {
+            session: SessionId(session),
+            account: account.map(AccountId),
+            agent,
+            model,
+        },
+        Command::Session(SessionCommand::Resume { session, .. }) => Request::ResumeCommand {
+            session: SessionId(session),
+        },
+        Command::Session(SessionCommand::Sync { session }) => Request::SyncCliSession {
+            session: SessionId(session),
         },
         Command::Account(AccountCommand::Remove { id, delete_home }) => Request::RemoveAccount {
             id: AccountId(id),
@@ -1770,10 +1980,16 @@ fn request_for(command: Command) -> Result<Request> {
         Command::Account(AccountCommand::Refresh { id }) => Request::RefreshPlanUsage {
             account: AccountId(id),
         },
+        Command::Account(AccountCommand::Reset { id }) => Request::SpendResetCredit {
+            account: AccountId(id),
+        },
         Command::Account(AccountCommand::Login { .. }) => {
             unreachable!("a login is run here, not asked of the daemon")
         }
-        Command::Usage { days } => Request::Usage { days: Some(days) },
+        Command::Usage { days, models } => Request::Usage {
+            days: Some(days),
+            models,
+        },
         Command::Workspace(WorkspaceCommand::Branches { workspace }) => Request::ListBranches {
             workspace: WorkspaceId(workspace),
         },
@@ -2193,6 +2409,35 @@ fn request_for(command: Command) -> Result<Request> {
             program,
             clear_program,
         },
+        Command::Settings(SettingsCommand::Price {
+            model,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            same_as,
+            clear: _,
+        }) => Request::SetModelPrice {
+            model,
+            price: input
+                .zip(output)
+                .map(|(input, output)| ginka_protocol::model::ModelPrice {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                }),
+            same_as,
+        },
+        Command::Settings(SettingsCommand::Model {
+            agent,
+            model,
+            remove,
+        }) => Request::SetAddedModel {
+            agent,
+            model,
+            added: !remove,
+        },
         Command::Settings(SettingsCommand::Set { key, value }) => Request::UpdateDaemonSettings {
             key,
             value: if serde_json::from_str::<serde_json::Value>(&value).is_ok() {
@@ -2496,6 +2741,10 @@ fn request_for(command: Command) -> Result<Request> {
             limit: None,
         },
 
+        Command::Approval(ApprovalCommand::List { project }) => Request::ListApprovals {
+            project: project.map(ProjectName),
+        },
+        Command::Approval(ApprovalCommand::Forget { id }) => Request::ForgetApproval { id },
         Command::Checkpoint(CheckpointCommand::List { workspace }) => Request::ListCheckpoints {
             workspace: WorkspaceId(workspace),
         },
@@ -2586,6 +2835,47 @@ fn commit_or_hand_over(
 
 /// `ginka agents --check-updates`: ask, wait for the pushed answer, and
 /// print each agent's installed and latest version and how to update.
+/// Print the models each installed agent offers, one per line.
+fn agent_models(paths: &Paths) -> Result<()> {
+    let response = smol::block_on(async {
+        let client = connect(paths).await?;
+        client
+            .request(Request::ListAgents)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    })?;
+    let Response::Agents { agents } = response else {
+        anyhow::bail!("the daemon did not list the agents");
+    };
+    for agent in agents.iter().filter(|agent| agent.installed) {
+        if agent.models.is_empty() {
+            println!("{}\t{}", agent.id, rust_i18n::t!("cli.agents.no_models"));
+        }
+        for model in &agent.models {
+            let efforts: Vec<&str> = model
+                .reasoning_efforts
+                .iter()
+                .map(|effort| effort.id.as_str())
+                .collect();
+            let note = if model.is_default {
+                rust_i18n::t!("cli.agents.default_model").to_string()
+            } else if model.added {
+                rust_i18n::t!("cli.agents.added_model").to_string()
+            } else {
+                String::new()
+            };
+            println!(
+                "{}\t{}\t{}\t{}\t{note}",
+                agent.id,
+                model.id,
+                model.label,
+                efforts.join(",")
+            );
+        }
+    }
+    Ok(())
+}
+
 fn agent_updates(paths: &Paths, json: bool) -> Result<()> {
     let updates = smol::block_on(async {
         let client = connect(paths).await?;
@@ -2864,6 +3154,28 @@ fn describe_daemon(paths: &Paths) -> String {
 }
 
 /// Print a response as a person reads it.
+/// What the cleanup rule is set to, and what it makes of each workspace.
+fn print_cleanup(days: u32, workspaces: &[ginka_protocol::model::CleanupCandidate]) {
+    if days == 0 {
+        println!("{}", rust_i18n::t!("cli.cleanup.off"));
+    } else {
+        println!("{}", rust_i18n::t!("cli.cleanup.on", days = days));
+    }
+    let now = chrono::Utc::now().timestamp();
+    for found in workspaces {
+        let verdict = match (&found.kept, found.due_at) {
+            (Some(reason), _) => rust_i18n::t!("cli.cleanup.kept", reason = reason),
+            (None, None) => rust_i18n::t!("cli.cleanup.could_go"),
+            (None, Some(due)) if due <= now => rust_i18n::t!("cli.cleanup.due"),
+            (None, Some(due)) => {
+                let days = (due - now + 24 * 60 * 60 - 1) / (24 * 60 * 60);
+                rust_i18n::t!("cli.cleanup.goes_in", days = days)
+            }
+        };
+        println!("{:<32} {verdict}", found.workspace.0);
+    }
+}
+
 fn print(response: Response, patch: bool) {
     match response {
         Response::Ack => println!("{}", rust_i18n::t!("cli.done")),
@@ -2886,6 +3198,7 @@ fn print(response: Response, patch: bool) {
                 );
             }
         }
+        Response::Cleanup { days, workspaces } => print_cleanup(days, &workspaces),
         Response::Workspace { workspace } => print_workspaces(std::slice::from_ref(&workspace)),
         Response::Agents { agents } => print_agents(&agents),
         Response::Accounts { accounts } => print_accounts(&accounts, &[]),
@@ -2998,9 +3311,25 @@ fn print(response: Response, patch: bool) {
             Some(snapshot) => print_plans(std::slice::from_ref(&snapshot)),
             None => println!("{}", rust_i18n::t!("cli.plan.unanswered")),
         },
+        Response::ResetCredit { outcome, snapshot } => {
+            use ginka_protocol::model::ResetOutcome;
+            let said = match outcome {
+                ResetOutcome::Reset => rust_i18n::t!("account.reset.done"),
+                ResetOutcome::NothingToReset => rust_i18n::t!("account.reset.nothing"),
+                ResetOutcome::NoCredit => rust_i18n::t!("account.reset.none"),
+            };
+            println!("{said}");
+            print_plans(snapshot.as_slice());
+        }
         Response::Sessions { sessions } => print_sessions(&sessions),
         Response::SessionMatches { matches } => print_matches(&matches),
         Response::CliSessions { sessions } => print_cli_sessions(&sessions),
+        Response::CliDirectories { directories } => print_cli_directories(&directories),
+        Response::CliImported { sessions, failed } => print_imported(sessions.len(), failed),
+        Response::CliSynced { added } => {
+            println!("{}", rust_i18n::t!("cli.session.synced", count = added))
+        }
+        Response::ResumeCommand { command } => println!("{}", command.shell_line()),
         Response::Session { session } => print_sessions(std::slice::from_ref(&session)),
         Response::SessionOptionsApplied { session, outcome } => {
             print_sessions(std::slice::from_ref(&session));
@@ -3087,6 +3416,14 @@ fn print(response: Response, patch: bool) {
             }
         }
         Response::Draft { text } => println!("{text}"),
+        Response::Approvals { approvals } => {
+            for one in approvals {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    one.id, one.project, one.agent, one.subject
+                );
+            }
+        }
         // The reference and nothing else, so it can be interpolated straight
         // into the next command.
         Response::Attachment { attachment } => println!("{}", attachment.reference),
@@ -3133,11 +3470,20 @@ fn print(response: Response, patch: bool) {
             by_account,
             plans,
             rates_fetched_at: _,
-            by_model,
+            mut by_model,
             by_project,
+            models,
         } => {
-            print_usage(&by_day, &by_agent, &by_account, &plans);
-            print_usage_rows(&by_project);
+            if by_day.is_empty() && !by_model.is_empty() {
+                // Only the models asked for can leave the days empty then.
+                println!("{}", rust_i18n::t!("cli.usage.no_such_model"));
+            } else {
+                print_usage(&by_day, &by_agent, &by_account, &plans);
+                print_usage_rows(&by_project);
+            }
+            if !models.is_empty() {
+                by_model.retain(|row| models.contains(&row.label));
+            }
             print_usage_rows(&by_model);
         }
         Response::ReviewComments { comments } => {
@@ -3316,6 +3662,22 @@ fn print_workspaces(workspaces: &[WorkspaceSummary]) {
                 .map(|folder| format!("  [{folder}]"))
                 .unwrap_or_default()
         );
+        if let Some(until) = summary.worktree.snoozed_until {
+            use chrono::TimeZone as _;
+            let until = (until != ginka_protocol::model::SNOOZED_INDEFINITELY)
+                .then(|| chrono::Local.timestamp_opt(until, 0).single())
+                .flatten();
+            match until {
+                Some(at) => println!(
+                    "  {}",
+                    rust_i18n::t!(
+                        "cli.workspace.snoozed_until",
+                        until = at.format("%Y-%m-%d %H:%M").to_string()
+                    )
+                ),
+                None => println!("  {}", rust_i18n::t!("cli.workspace.snoozed")),
+            }
+        }
     }
 }
 
@@ -3441,6 +3803,171 @@ fn print_cli_sessions(sessions: &[ginka_protocol::model::CliSession]) {
             session.agent, session.vendor_session_id, session.prompts, session.title
         );
     }
+}
+
+/// Where the CLIs have been run, one per line: what `import` takes.
+fn print_cli_directories(directories: &[ginka_protocol::model::CliDirectory]) {
+    if directories.is_empty() {
+        println!("{}", rust_i18n::t!("cli.import.empty"));
+        return;
+    }
+    for directory in directories {
+        println!(
+            "{:>4}  {:<5} {:<14} {:<16} {}",
+            directory.sessions,
+            age_label(now() - directory.updated_at),
+            directory.agents.join(","),
+            directory
+                .project
+                .as_ref()
+                .map_or("-", |project| project.0.as_str()),
+            directory.path.display()
+        );
+    }
+}
+
+/// What an import brought in, in one line.
+fn print_imported(count: usize, failed: u32) {
+    println!("{}", rust_i18n::t!("cli.import.done", count = count));
+    if failed > 0 {
+        println!("{}", rust_i18n::t!("cli.import.failed", count = failed));
+    }
+}
+
+/// Import what the CLIs keep for one directory, registering it first when it
+/// is not part of a project.
+fn import(paths: &Paths, path: &Path, days: u32, json: bool) -> Result<()> {
+    let path = std::fs::canonicalize(path)
+        .with_context(|| format!("no directory at {}", path.display()))?;
+    smol::block_on(async {
+        let client = connect(paths).await?;
+        let (count, failed) = import_directory(&client, &path, days).await?;
+        report_import(count, failed, json);
+        Ok(())
+    })
+}
+
+/// Import every directory the CLIs have been run in.
+fn import_all(paths: &Paths, days: u32, json: bool) -> Result<()> {
+    smol::block_on(async {
+        let client = connect(paths).await?;
+        let directories = match client.request(Request::CliDirectories).await {
+            Ok(Response::CliDirectories { directories }) => directories,
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        };
+        let since = match days {
+            0 => i64::MIN,
+            days => now() - i64::from(days) * 24 * 60 * 60,
+        };
+        let (mut count, mut failed) = (0, 0);
+        for directory in directories
+            .iter()
+            .filter(|directory| directory.updated_at >= since)
+        {
+            // One directory that cannot be a project does not stop the rest.
+            match import_directory(&client, &directory.path, days).await {
+                Ok((more, unread)) => {
+                    count += more;
+                    failed += unread;
+                }
+                Err(error) => eprintln!("{}: {error:#}", directory.path.display()),
+            }
+        }
+        report_import(count, failed, json);
+        Ok(())
+    })
+}
+
+fn report_import(count: usize, failed: u32, json: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"imported": count, "failed": failed})
+        );
+    } else {
+        print_imported(count, failed);
+    }
+}
+
+async fn import_directory(client: &Client, path: &Path, days: u32) -> Result<(usize, u32)> {
+    let ask = async |request| {
+        client
+            .request(request)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    };
+    let workspaces = match ask(Request::ListWorkspaces { project: None }).await? {
+        Response::Workspaces { workspaces } => workspaces,
+        other => anyhow::bail!("unexpected answer {other:?}"),
+    };
+    let project_at = |path: &Path| {
+        workspaces
+            .iter()
+            .find(|workspace| workspace.worktree.path == path)
+            .map(|workspace| workspace.worktree.project.clone())
+    };
+    // A directory of a repository is brought in with the repository.
+    let root = ginka_core::cli_sessions::repository_of(path);
+    let (held, path) = match (project_at(path), root) {
+        (None, Some(root)) => (project_at(&root), root),
+        (held, _) => (held, path.to_path_buf()),
+    };
+    let project = match held {
+        Some(project) => project,
+        None => match ask(Request::AddProject { path, label: None }).await? {
+            Response::Project { project } => project.name,
+            other => anyhow::bail!("unexpected answer {other:?}"),
+        },
+    };
+    match ask(Request::ImportCliSessions {
+        project,
+        days: Some(days),
+    })
+    .await?
+    {
+        Response::CliImported { sessions, failed } => Ok((sessions.len(), failed)),
+        other => anyhow::bail!("unexpected answer {other:?}"),
+    }
+}
+
+/// Run the vendor's own CLI on a session's thread, in this terminal, and read
+/// back what was said once it exits.
+fn resume_here(paths: &Paths, session: &str) -> Result<()> {
+    let id = SessionId(session.to_string());
+    let command = smol::block_on(async {
+        let client = connect(paths).await?;
+        match client
+            .request(Request::ResumeCommand {
+                session: id.clone(),
+            })
+            .await
+        {
+            Ok(Response::ResumeCommand { command }) => Ok(command),
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    })?;
+    let status = std::process::Command::new(&command.program)
+        .args(&command.args)
+        .current_dir(&command.cwd)
+        .envs(command.env.iter().map(|(name, value)| (name, value)))
+        .status()
+        .with_context(|| format!("running {}", command.program))?;
+    let added = smol::block_on(async {
+        let client = connect(paths).await?;
+        match client
+            .request(Request::SyncCliSession { session: id })
+            .await
+        {
+            Ok(Response::CliSynced { added }) => Ok(added),
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    })?;
+    println!("{}", rust_i18n::t!("cli.session.synced", count = added));
+    anyhow::ensure!(status.success(), "{} exited with {status}", command.program);
+    Ok(())
 }
 
 /// What the work cost, by day and by agent.
@@ -3608,6 +4135,9 @@ fn plan_line(snapshot: &PlanSnapshot, now: i64) -> String {
             format!("{} {:.0}% {reset}", window.label, window.used_percent)
         });
     }
+    if let Some(count) = snapshot.usage.reset_credits.filter(|count| *count > 0) {
+        parts.push(rust_i18n::t!("account.reset.held", count = count).to_string());
+    }
     parts.push(
         rust_i18n::t!("cli.plan.age", age = age_label(now - snapshot.observed_at)).to_string(),
     );
@@ -3626,6 +4156,26 @@ fn age_label(seconds: i64) -> String {
     } else {
         format!("{}d", seconds / 86_400)
     }
+}
+
+/// `90s`, `30m`, `3h`, `2d` or `1w` in seconds.
+fn seconds_in(time: &str) -> Result<i64> {
+    let time = time.trim();
+    let number = time.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match &time[number.len()..] {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => anyhow::bail!("expected a time such as 30m, 3h or 2d, not {time:?}"),
+    };
+    number
+        .parse::<i64>()
+        .ok()
+        .filter(|count| *count > 0)
+        .and_then(|count| count.checked_mul(unit))
+        .with_context(|| format!("expected a time such as 30m, 3h or 2d, not {time:?}"))
 }
 
 /// Unix seconds, for the ages the account list shows.
@@ -3878,6 +4428,9 @@ mod ginka_cli_format {
             },
             // Said out loud rather than dropped: a shape this build does not
             // know is how a vendor's format change first shows up.
+            AgentEvent::PreApproved { request } => {
+                format!("-- always allowed here: {} --", request.replace('\n', " "))
+            }
             AgentEvent::Unsupported { shape } => format!("-- not understood: {shape} --"),
             // Nothing a transcript reader needs to see.
             AgentEvent::Commands { .. }

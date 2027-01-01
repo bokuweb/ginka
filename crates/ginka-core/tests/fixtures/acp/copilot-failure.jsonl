@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"auth":{"logout":{}},"loadSession":true,"mcpCapabilities":{"http":true,"sse":true},"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"sessionCapabilities":{"close":{},"list":{}}},"agentInfo":{"name":"Copilot","title":"Copilot","version":"1.0.129"}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"960e0f50-0787-4306-885c-f11fdb510d95"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"960e0f50-0787-4306-885c-f11fdb510d95","update":{"sessionUpdate":"session_info_update","title":"please explode","updatedAt":"2027-01-01T10:17:39.903Z"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"960e0f50-0787-4306-885c-f11fdb510d95","update":{"sessionUpdate":"usage_update","used":12988,"size":128000}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"960e0f50-0787-4306-885c-f11fdb510d95","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Error: 400 the stub exploded"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}

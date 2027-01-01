@@ -1,7 +1,8 @@
 # Using Ginka
 
-Ginka runs coding agents — Claude Code, Codex, Gemini CLI, OpenCode — each in
-a git worktree of its own, and keeps what they do in one place: the
+Ginka runs coding agents — Claude Code, Codex, Gemini CLI, OpenCode, GitHub
+Copilot, Grok, Kimi Code, Qwen Code — each in a git worktree of its own, and
+keeps what they do in one place: the
 conversation, the diff, the terminals, and what it cost. A background daemon
 owns all of it, so agents keep working when the window closes; the window,
 the `ginka` command and agents themselves (over MCP) are all clients of it.
@@ -58,6 +59,39 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Usage limits.** A turn a usage limit refused holds the queue and resumes
   by itself once the window resets; the queue says when. Near a limit, the
   account chip names a login with more room.
+- **Put a prompt aside** with ⌘S (Ctrl+S on Linux); the same keys in an empty
+  composer bring the last one back, in any conversation. ↑ and ↓ in an empty
+  composer go through the prompts you sent in this one.
+- **Set a goal** with `/goal <what you want>`: the agent goes on, turn after
+  turn, until it says the goal is met or asks for you, for at most twenty turns.
+  Stop or `/goal pause` holds it, `/goal resume` goes on, `/goal done` forgets it.
+- **Allow a command for good** with *Always allow in this project* on its card.
+  Only the very same command goes ahead unasked, in that project, for that
+  agent, and never in a read-only turn. Take it back in Settings → Always
+  allowed.
+- **Use a model that is not listed**, such as a preview, with Claude, Codex or
+  Gemini: type its full name in the model picker's search and choose *Add*.
+  Whether your login may run it is for the agent to say. Forget it in
+  Settings → Added models. The other agents run only what they list; a model
+  added in their own configuration appears by itself after the next turn.
+- **Archive by rule** in Settings → Daemon, or with `ginka settings set
+  archive_idle_days 7` and `archive_closed_pull_requests true`. Only the list
+  changes: files and conversations stay, and a message brings a workspace back.
+  Pinned, snoozed and scheduled ones, those with an agent at work, and a
+  project's own checkout are left alone.
+- **Remove the folders of archived workspaces** in Settings → Daemon, or with
+  `ginka settings set cleanup_archived_days 30`. It is off until you turn it
+  on, and takes only worktrees Ginka made. A folder stays while it holds
+  uncommitted changes, an ignored file that is nowhere else (a `.env` unlike
+  the project's own, say; `node_modules`, `target` and the like do not count),
+  or commits that are neither pushed nor merged. So does one that is pinned,
+  snoozed, scheduled, locked, or has an agent or a terminal in it. The branch
+  and the conversations stay; restoring the workspace, or sending it a
+  message, makes the folder again. `ginka workspace cleanup` shows what would
+  go and why the rest stays.
+- **Snooze** a workspace from its row menu to clear it from the list for a
+  while. Its agent goes on working, and it comes back early if the agent asks
+  something or fails, or when you send it a message.
 
 ## Reviewing the work
 
@@ -81,7 +115,8 @@ Every finished turn is a checkpoint: **Rewind** puts the worktree back to
 how it was, and a turn's footer offers **Fork** — on the same agent, as
 Claude Code's fork does, or onto another — and **Second opinion** from one.
 `/fork` in the composer forks the whole conversation, and `/fork <message>`
-sends the message to the new branch; the original hears none of it.
+sends the message to the new branch; the original hears none of it. `/clear`
+keeps the conversation but starts the agent afresh, with no memory of it.
 
 ## Several attempts at once
 
@@ -119,13 +154,39 @@ existing conversation instead of a new one. *History* on a job (or
 **Reports** shows tokens and cost by day, agent, login, model and project —
 including agents you ran in a terminal outside Ginka, read from their own
 session logs. A cost marked ≈ is estimated from the public rate table
-rather than reported by the vendor.
+rather than reported by the vendor. Tick models under *By model* to count only
+those, or use `ginka usage --model <model>`.
 
 ## Several logins
 
-A provider can have more than one login (`ginka account add`); each keeps
-its own directory, and the composer's account chip picks which one a new
-conversation uses. The usage chip shows the tightest rate-limit window.
+A provider can have more than one login (*Add a login…* in the agent picker,
+or `ginka account add`). The composer's account chip picks which one is used,
+by new conversations and by the one on screen: an idle conversation carries on
+where it was on the login you choose. Ginka never switches by itself. The
+usage chip shows the tightest rate-limit window.
+
+Logins of one provider share their conversations, including the ones you
+started in a terminal, while each keeps its own sign-in. Clear the checkbox
+when adding one (or pass `--isolated`) to keep its conversations apart. If you
+already have a second login in a directory of its own, such as
+`~/.claude_personal`, name it and it is used as it is.
+
+**Settings → Logins** lists them all, to add, sign in, share or remove one.
+Removing a login keeps its folder. Where Codex has given you resets to spend,
+the count is there, and *Spend a reset* opens the limits early; it asks first,
+because it cannot be undone.
+
+## With `claude` and `codex` in a terminal
+
+- *Import conversations from the CLIs* in the palette, or `ginka import`,
+  lists every folder they have been run in and brings the conversations in.
+  One started in a subdirectory of a repository comes in with the repository,
+  and the agent goes on working in that subdirectory.
+- *Continue this conversation in the agent's own CLI* opens it in a terminal
+  tab; *Copy the command…* gives you the command for a terminal of your own.
+  What you say there is in Ginka's transcript when you come back.
+- While the conversation is open in Ginka's terminal tab, send from there:
+  the composer's messages are refused until it closes.
 
 ## Letting agents drive Ginka
 

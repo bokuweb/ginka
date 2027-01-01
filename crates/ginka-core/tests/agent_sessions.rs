@@ -189,6 +189,14 @@ impl AgentDriver for RestartDriver {
     }
 }
 
+/// The vendors' default homes, kept out of the real one.
+fn cli_roots(home: &std::path::Path) -> ginka_core::cli_sessions::Roots {
+    ginka_core::cli_sessions::Roots {
+        claude: Some(home.join(".claude")),
+        codex: Some(home.join(".codex")),
+    }
+}
+
 struct Fixture {
     service: Service,
     /// What a restart needs to build the same daemon again: its state
@@ -220,6 +228,7 @@ impl Fixture {
         let db_path = home.path().join("fixture.db");
         let mut service =
             Service::new(paths.clone(), db::open(&db_path).unwrap(), recorder.clone())
+                .with_cli_roots(cli_roots(home.path()))
                 .with_drivers(drivers);
 
         let root = work.path().join("comet");
@@ -257,13 +266,19 @@ impl Fixture {
     /// Stop this daemon and start another over the same state, the way a
     /// restart does: nothing held in memory survives, only what was stored.
     fn restart(&mut self) {
+        self.restart_with(|service| service);
+    }
+
+    /// The same, with the service set up further by `finish`.
+    fn restart_with(&mut self, finish: impl FnOnce(Service) -> Service) {
         let service = Service::new(
             self.paths.clone(),
             db::open(&self.db_path).unwrap(),
             self.recorder.clone(),
         )
+        .with_cli_roots(cli_roots(self._home.path()))
         .with_drivers(Self::drivers(&self.script));
-        self.service = service;
+        self.service = finish(service);
     }
 
     /// Run `codex` over the fake app server instead of scripted `exec`.
@@ -275,6 +290,7 @@ impl Fixture {
             db::open(&self.db_path).unwrap(),
             self.recorder.clone(),
         )
+        .with_cli_roots(cli_roots(self._home.path()))
         .with_drivers(drivers);
     }
 
@@ -535,11 +551,76 @@ fn spoken(transcript: &[TranscriptPayload]) -> String {
 }
 
 #[test]
+fn a_goal_starts_its_own_turns_until_it_is_met_or_stopped() {
+    let mut fixture = Fixture::new();
+    let script = |said: &str| {
+        [
+            r#"{"type":"thread.started","thread_id":"goal-thread"}"#.to_string(),
+            "#sleep 150".to_string(),
+            format!(
+                r#"{{"type":"item.completed","item":{{"id":"i1","item_type":"agent_message","text":"{said}"}}}}"#
+            ),
+            r#"{"id":"1","msg":{"type":"task_complete","last_agent_message":"done"}}"#.to_string(),
+        ]
+        .join("\n")
+    };
+    let prompts = |fixture: &mut Fixture, session: &SessionId| {
+        fixture
+            .transcript(session)
+            .iter()
+            .filter(|entry| matches!(entry, TranscriptPayload::User { .. }))
+            .count()
+    };
+    let wait_for_prompts = |fixture: &mut Fixture, session: &SessionId, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while prompts(fixture, session) < count {
+            assert!(Instant::now() < deadline, "the goal went on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let session = fixture.start_with("codex", &script("Some of it is done"), "/goal Ship it");
+    wait_for_prompts(&mut fixture, &session, 3);
+    assert!(
+        format!("{:?}", fixture.transcript(&session))
+            .contains("Continue toward the goal (2 of 20)")
+    );
+
+    // Stopped by the reader, it waits to be resumed.
+    fixture.ask(Request::CancelSession {
+        session: session.clone(),
+    });
+    fixture.wait_for_state(&session, SessionState::Cancelled);
+    let stopped = prompts(&mut fixture, &session);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(prompts(&mut fixture, &session), stopped);
+
+    std::fs::write(&fixture.script, script("All of it.\\n\\nGOAL MET")).unwrap();
+    let say = |text: &str| Request::SendMessage {
+        session: session.clone(),
+        text: text.into(),
+    };
+    fixture.ask(say("/goal resume"));
+    fixture.wait_for_said(&session, "GOAL MET");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        prompts(&mut fixture, &session),
+        stopped + 1,
+        "met, so it ended"
+    );
+    assert!(
+        fixture.service.handle(say("/goal resume")).is_err(),
+        "a goal that is met is forgotten"
+    );
+}
+
+#[test]
 fn a_goal_survives_turns_and_a_daemon_restart_until_cleared() {
     let mut fixture = Fixture::new();
     let script = [
         r#"{"type":"thread.started","thread_id":"goal-thread"}"#,
         r#"{"type":"item.completed","item":{"id":"i0","item_type":"agent_message","text":{args_json}}}"#,
+        // Waits for the reader, so each turn here is one the test sent.
+        r#"{"type":"item.completed","item":{"id":"i1","item_type":"agent_message","text":"GOAL BLOCKED"}}"#,
         r#"{"id":"1","msg":{"type":"task_complete","last_agent_message":"done"}}"#,
     ]
     .join("\n");
@@ -789,6 +870,201 @@ fn manual_compaction_refuses_a_provider_without_an_explicit_operation() {
         .expect_err("unsupported providers must not receive a guessed command");
     assert_eq!(error.code, "failed");
     assert!(error.message.contains("does not support"));
+}
+
+#[test]
+fn a_message_makes_a_cleaned_up_folder_again_and_goes_on_in_it() {
+    let mut fixture = Fixture::new();
+    let workspace = match fixture.ask(Request::CreateWorkspace {
+        project: fixture.workspace.parts().unwrap().0,
+        branch: "topic".into(),
+        base: None,
+    }) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    let (id, path) = (workspace.id(), workspace.worktree.path);
+    fixture.workspace = id.clone();
+    let reply = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"v-1"}"#;
+    let session = fixture.start(reply, "begin");
+    fixture.wait_for_state(&session, SessionState::Finished);
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: id.clone(),
+        archived: true,
+    });
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "cleanup_archived_days".into(),
+        value: "30".into(),
+    });
+
+    // The cleanup takes the service the way the daemon shares it.
+    let spare = tempfile::tempdir().unwrap();
+    let stand_in = Service::new(
+        Paths::with_root(spare.path().to_path_buf()),
+        db::open_in_memory().unwrap(),
+        Arc::new(ginka_core::service::NullSink),
+    );
+    let shared = std::sync::Mutex::new(std::mem::replace(&mut fixture.service, stand_in));
+    let later = chrono::Utc::now().timestamp() + 31 * 24 * 60 * 60;
+    assert_eq!(
+        ginka_core::service::clean_up_shared(&shared, later),
+        std::slice::from_ref(&id)
+    );
+    fixture.service = shared.into_inner().unwrap();
+    assert!(!path.exists());
+    assert!(
+        !fixture.transcript(&session).is_empty(),
+        "still there to be read"
+    );
+
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "one more thing".into(),
+    });
+    fixture.wait_for_state(&session, SessionState::Finished);
+    assert!(path.join("README.md").exists());
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let row = workspaces.iter().find(|row| row.id() == id).unwrap();
+    assert!(!row.worktree.archived && row.worktree.cleaned_at.is_none());
+}
+
+#[test]
+fn a_message_brings_back_what_a_rule_archived_but_not_what_the_user_did() {
+    let mut fixture = Fixture::new();
+    // The fixture works in the project's own checkout, which no rule touches.
+    let workspace = match fixture.ask(Request::CreateWorkspace {
+        project: fixture.workspace.parts().unwrap().0,
+        branch: "topic".into(),
+        base: None,
+    }) {
+        Response::Workspace { workspace } => workspace.id(),
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    fixture.workspace = workspace.clone();
+    let reply = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"v-1"}"#;
+    let asking = [
+        r#"{"type":"system","subtype":"init","session_id":"v-1"}"#,
+        "GINKA_ASK Which?",
+        "#read",
+        reply,
+    ]
+    .join("\n");
+    let session = fixture.start_with("response-agent", &asking, "begin");
+    fixture.wait_for_state(&session, SessionState::AwaitingInput);
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "archive_idle_days".into(),
+        value: "7".into(),
+    });
+    let archived = |fixture: &mut Fixture| {
+        let Response::Workspaces { workspaces } =
+            fixture.ask(Request::ListWorkspaces { project: None })
+        else {
+            panic!("expected workspaces")
+        };
+        let row = workspaces.iter().find(|row| row.id() == workspace).unwrap();
+        row.worktree.archived
+    };
+    let later = chrono::Utc::now().timestamp() + 8 * 24 * 60 * 60;
+    fixture.service.archive_due(later);
+    assert!(
+        !archived(&mut fixture),
+        "its agent is waiting for an answer"
+    );
+
+    fixture.ask(Request::RespondToAgent {
+        session: session.clone(),
+        request_id: "ask-1".into(),
+        response: "yes".into(),
+    });
+    fixture.wait_for_state(&session, SessionState::Finished);
+    fixture.service.archive_due(later);
+    assert!(archived(&mut fixture));
+
+    std::fs::write(&fixture.script, reply).unwrap();
+    let message = Request::SendMessage {
+        session: session.clone(),
+        text: "one more thing".into(),
+    };
+    fixture.ask(message.clone());
+    assert!(!archived(&mut fixture));
+
+    fixture.wait_for_state(&session, SessionState::Finished);
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: workspace.clone(),
+        archived: true,
+    });
+    fixture.ask(message);
+    assert!(archived(&mut fixture), "the user's own choice stands");
+}
+
+#[test]
+fn a_question_or_a_message_wakes_a_workspace_put_aside() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with(
+        "response-agent",
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"curious-1"}"#,
+            "GINKA_ASK First?",
+            "#read",
+            "GINKA_ASK Second?",
+            "#read",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"curious-1"}"#,
+        ]
+        .join("\n"),
+        "ask me things",
+    );
+    fixture.wait_for_state(&session, SessionState::AwaitingInput);
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let workspace = workspaces
+        .iter()
+        .find(|row| {
+            row.session
+                .as_ref()
+                .is_some_and(|found| found.id == session)
+        })
+        .unwrap()
+        .id();
+    let snooze = Request::SnoozeWorkspace {
+        workspace: workspace.clone(),
+        until: Some(ginka_protocol::model::SNOOZED_INDEFINITELY),
+    };
+    let snoozed = |fixture: &mut Fixture| {
+        let Response::Workspaces { workspaces } =
+            fixture.ask(Request::ListWorkspaces { project: None })
+        else {
+            panic!("expected workspaces")
+        };
+        let row = workspaces.iter().find(|row| row.id() == workspace).unwrap();
+        row.worktree.snoozed_until.is_some()
+    };
+    fixture.ask(snooze.clone());
+    assert!(snoozed(&mut fixture));
+    fixture.ask(Request::RespondToAgent {
+        session: session.clone(),
+        request_id: "ask-1".into(),
+        response: "yes".into(),
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while snoozed(&mut fixture) {
+        assert!(std::time::Instant::now() < deadline, "the question woke it");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    fixture.ask(snooze);
+    assert!(snoozed(&mut fixture));
+    fixture.ask(Request::QueueMessage {
+        session,
+        text: "and then this".into(),
+    });
+    assert!(!snoozed(&mut fixture), "a message woke it");
 }
 
 #[test]
@@ -2345,7 +2621,10 @@ fn what_a_turn_cost_is_kept_rather_than_watched_and_forgotten() {
     );
     assert_eq!(fixture.settle(&session), SessionState::Finished);
 
-    match fixture.ask(Request::Usage { days: Some(30) }) {
+    match fixture.ask(Request::Usage {
+        days: Some(30),
+        models: Vec::new(),
+    }) {
         Response::Usage {
             by_day,
             by_agent,
@@ -3046,6 +3325,8 @@ fn a_session_on_a_named_account_runs_with_that_accounts_directory() {
         id: ginka_protocol::AccountId("claude-work".into()),
         provider: ginka_protocol::ProviderKind::Claude,
         label: "Work".into(),
+        home: None,
+        isolated: false,
     });
     let Response::Account { account } = added else {
         panic!("expected the account, got {added:?}");
@@ -3154,7 +3435,10 @@ fn a_session_on_a_named_account_runs_with_that_accounts_directory() {
     assert_eq!(default.account.0, "claude", "the provider's own id");
 
     // The cost is filed against the login that paid it.
-    match fixture.ask(Request::Usage { days: Some(30) }) {
+    match fixture.ask(Request::Usage {
+        days: Some(30),
+        models: Vec::new(),
+    }) {
         Response::Usage { by_account, .. } => {
             let work = by_account
                 .iter()
@@ -3173,6 +3457,8 @@ fn a_login_of_one_provider_cannot_run_another_providers_agent() {
         id: ginka_protocol::AccountId("codex-work".into()),
         provider: ginka_protocol::ProviderKind::Codex,
         label: "Work".into(),
+        home: None,
+        isolated: false,
     });
     let refused = fixture.service.handle(Request::StartSession {
         workspace: fixture.workspace.clone(),
@@ -3221,18 +3507,32 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
     };
     assert_eq!(
         ids(&accounts_of(&mut fixture)),
-        vec!["claude", "codex", "gemini", "opencode"]
+        vec![
+            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+        ]
     );
 
     fixture.ask(Request::AddAccount {
         id: ginka_protocol::AccountId("codex-work".into()),
         provider: ginka_protocol::ProviderKind::Codex,
         label: "Work".into(),
+        home: None,
+        isolated: false,
     });
     let accounts = accounts_of(&mut fixture);
     assert_eq!(
         ids(&accounts),
-        vec!["claude", "codex", "codex-work", "gemini", "opencode"]
+        vec![
+            "claude",
+            "codex",
+            "codex-work",
+            "gemini",
+            "opencode",
+            "copilot",
+            "grok",
+            "kimi",
+            "qwen"
+        ]
     );
     let work = &accounts[2];
     assert_eq!(work.label, "Work");
@@ -3258,6 +3558,8 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
                 id: ginka_protocol::AccountId("claude".into()),
                 provider: ginka_protocol::ProviderKind::Claude,
                 label: "Again".into(),
+                home: None,
+                isolated: false,
             })
             .is_err()
     );
@@ -3278,7 +3580,9 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
     });
     assert_eq!(
         ids(&accounts_of(&mut fixture)),
-        vec!["claude", "codex", "gemini", "opencode"]
+        vec![
+            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+        ]
     );
     assert!(
         accounts_of(&mut fixture)
@@ -3328,7 +3632,10 @@ fn the_windows_a_turn_reports_are_kept_per_account_and_pushed() {
         Some("5h")
     );
 
-    match fixture.ask(Request::Usage { days: Some(30) }) {
+    match fixture.ask(Request::Usage {
+        days: Some(30),
+        models: Vec::new(),
+    }) {
         Response::Usage { plans, .. } => {
             assert_eq!(plans, vec![pushed]);
         }
@@ -3637,6 +3944,143 @@ fn an_acp_agent_is_prompted_once_it_has_opened_a_session_and_reloaded_after() {
 }
 
 #[test]
+fn an_acp_agent_runs_on_the_model_chosen_and_its_models_are_learned() {
+    let mut fixture = Fixture::new();
+    let listed = |fixture: &mut Fixture| match fixture.ask(Request::ListAgents) {
+        Response::Agents { agents } => agents
+            .into_iter()
+            .find(|agent| agent.id == "gemini")
+            .unwrap()
+            .models
+            .into_iter()
+            .map(|model| {
+                let efforts = model.reasoning_efforts.len();
+                (model.id, model.is_default, efforts)
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("expected the agents, got {other:?}"),
+    };
+    let model = |id: &str, default, efforts| (id.to_string(), default, efforts);
+    assert_eq!(listed(&mut fixture), vec![], "nothing asks a test's agent");
+
+    let session = fixture.start_with("gemini", "", "which model?");
+    fixture.wait_for_said(&session, "[on:fast:low]");
+    fixture.settle(&session);
+    assert_eq!(
+        listed(&mut fixture),
+        vec![model("fast", true, 0), model("careful", false, 0)]
+    );
+    assert!(fixture.recorder.all().contains(&DaemonEvent::AgentsChanged));
+
+    let choose = |model: Option<&str>, effort: Option<&str>| Request::UpdateSessionOptions {
+        session: session.clone(),
+        model: model.map(str::to_string),
+        reasoning_effort: effort.map(str::to_string),
+        service_tier: None,
+    };
+    let Response::SessionOptionsApplied { outcome, .. } =
+        fixture.ask(choose(Some("careful"), Some("high")))
+    else {
+        panic!("the options were not applied");
+    };
+    assert!(outcome.absorbed(), "the conversation goes on");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "and now which model?".into(),
+    });
+    fixture.wait_for_said(&session, "[on:careful:high]");
+    fixture.settle(&session);
+    // The default is still the agent's own choice, and the levels are in.
+    let known = vec![model("fast", true, 0), model("careful", false, 2)];
+    assert_eq!(listed(&mut fixture), known);
+
+    // A model it does not have fails the turn rather than running another.
+    fixture.ask(choose(Some("gone"), None));
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "a third time, which model?".into(),
+    });
+    fixture.wait_for_state(&session, SessionState::Failed);
+    assert_eq!(
+        fixture.stored(&session).summary.as_deref(),
+        Some("Gemini does not offer the model gone")
+    );
+
+    // Added by hand, it is offered beside the agent's own and tried.
+    let set = |id: &str, added| Request::SetAddedModel {
+        agent: "gemini".into(),
+        model: id.into(),
+        added,
+    };
+    fixture.ask(set(" gone ", true));
+    let mut with_added = known.clone();
+    with_added.push(model("gone", false, 0));
+    assert_eq!(listed(&mut fixture), with_added);
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "once more, which model?".into(),
+    });
+    fixture.wait_for_said(&session, "[on:gone:");
+    fixture.settle(&session);
+    for refused in ["fast", "two words", "-p", ""] {
+        assert!(fixture.service.handle(set(refused, true)).is_err());
+    }
+    let refused = fixture
+        .service
+        .handle(Request::SetAddedModel {
+            agent: "opencode".into(),
+            model: "gone".into(),
+            added: true,
+        })
+        .unwrap_err();
+    assert!(
+        refused.message.contains("only the models it lists"),
+        "{}",
+        refused.message
+    );
+    fixture.restart();
+    assert_eq!(listed(&mut fixture), with_added, "it outlives the daemon");
+    fixture.ask(set("gone", false));
+    assert_eq!(listed(&mut fixture), known);
+    assert!(fixture.service.handle(set("gone", false)).is_err());
+
+    // Back to the agent's own choice, which the old conversation is past.
+    let Response::SessionOptionsApplied { outcome, .. } = fixture.ask(choose(None, None)) else {
+        panic!("the options were not applied");
+    };
+    assert!(!outcome.absorbed());
+
+    fixture.restart();
+    assert_eq!(listed(&mut fixture), known, "the list outlives the daemon");
+}
+
+#[test]
+fn an_agent_whose_models_are_unknown_is_asked_once_in_the_background() {
+    let mut fixture = Fixture::new();
+    fixture.restart_with(|service| service.with_model_discovery());
+    let gemini = |fixture: &mut Fixture| match fixture.ask(Request::ListAgents) {
+        Response::Agents { agents } => {
+            agents
+                .into_iter()
+                .find(|agent| agent.id == "gemini")
+                .unwrap()
+                .models
+        }
+        other => panic!("expected the agents, got {other:?}"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while gemini(&mut fixture).is_empty() {
+        assert!(Instant::now() < deadline, "the models were never learned");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(gemini(&mut fixture).len(), 2);
+    assert!(
+        fixture.recorder.all().contains(&DaemonEvent::AgentsChanged),
+        "the windows hear of it"
+    );
+}
+
+#[test]
 fn an_acp_permission_request_waits_for_the_reader_and_carries_the_choice_back() {
     let mut fixture = Fixture::new();
     let session = fixture.start_with("gemini", "", "needs permission");
@@ -3696,7 +4140,10 @@ fn claude_asks_before_a_command_and_the_readers_choice_goes_back_on_its_input() 
         })
         .expect("the ask is recorded as a card");
     assert!(question.contains("cargo test"), "{question}");
-    assert_eq!(options, vec!["Allow", "Deny"]);
+    assert_eq!(
+        options,
+        vec!["Allow", "Always allow in this project", "Deny"]
+    );
 
     fixture.ask(Request::RespondToAgent {
         session: session.clone(),
@@ -3707,6 +4154,91 @@ fn claude_asks_before_a_command_and_the_readers_choice_goes_back_on_its_input() 
     let said = spoken(&transcript);
     assert!(said.contains(r#""request_id":"req-1""#), "{said}");
     assert!(said.contains(r#""command":"cargo test""#), "{said}");
+}
+
+/// The id and choices of the last card an agent raised, if it raised one.
+fn last_card(transcript: &[TranscriptPayload]) -> Option<(String, Vec<String>)> {
+    transcript.iter().rev().find_map(|entry| match entry {
+        TranscriptPayload::Agent {
+            event: AgentEvent::AskUser { id, options, .. },
+        } => Some((id.clone(), options.clone())),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_command_allowed_for_good_is_not_asked_about_again_until_it_is_taken_back() {
+    let mut fixture = Fixture::new();
+    let script = |command: &str| {
+        [
+            r#"{"type":"system","subtype":"init","session_id":"vendor-ask"}"#.to_string(),
+            format!(
+                r#"{{"type":"control_request","request_id":"req-1","request":{{"subtype":"can_use_tool","tool_name":"Bash","input":{{"command":"{command}"}}}}}}"#
+            ),
+            "#read".to_string(),
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{stdin_json}}]}}"#
+                .to_string(),
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"vendor-ask"}"#
+                .to_string(),
+        ]
+        .join("\n")
+    };
+    let allow = r#""behavior":"allow""#;
+    let first = fixture.start_with("claude", &script("cargo test"), "run the tests");
+    fixture.wait_for_state(&first, SessionState::AwaitingInput);
+    let (id, _) = last_card(&fixture.transcript(&first)).unwrap();
+    fixture.ask(Request::RespondToAgent {
+        session: first.clone(),
+        request_id: id,
+        response: "Always allow in this project".into(),
+    });
+    fixture.wait_for_said(&first, allow);
+
+    // Another conversation in the project goes ahead, and says why.
+    let second = fixture.start_with("claude", &script("cargo test"), "and again");
+    let transcript = fixture.wait_for_said(&second, allow);
+    assert_eq!(last_card(&transcript), None);
+    assert!(transcript.iter().any(|entry| matches!(
+        entry,
+        TranscriptPayload::Agent { event: AgentEvent::PreApproved { request } }
+            if request.contains("cargo test")
+    )));
+
+    // A command that only starts the same way is asked about.
+    let longer = fixture.start_with("claude", &script("cargo test && ls"), "more");
+    fixture.wait_for_state(&longer, SessionState::AwaitingInput);
+    fixture.ask(Request::CancelSession { session: longer });
+
+    // A turn that may only read does not use it, nor offer it.
+    std::fs::write(&fixture.script, script("cargo test")).unwrap();
+    fixture.ask(Request::SendMessage {
+        session: second.clone(),
+        text: "/plan the next step".into(),
+    });
+    fixture.wait_for_state(&second, SessionState::AwaitingInput);
+    let (id, options) = last_card(&fixture.transcript(&second)).unwrap();
+    assert_eq!(options, vec!["Allow", "Deny"]);
+    let refused = fixture.service.handle(Request::RespondToAgent {
+        session: second.clone(),
+        request_id: id,
+        response: "Always allow in this project".into(),
+    });
+    assert!(refused.is_err(), "{refused:?}");
+    fixture.ask(Request::CancelSession { session: second });
+
+    // Taken back, it is asked about again.
+    let approvals = match fixture.ask(Request::ListApprovals { project: None }) {
+        Response::Approvals { approvals } => approvals,
+        other => panic!("expected approvals, got {other:?}"),
+    };
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].subject, "cargo test");
+    fixture.ask(Request::ForgetApproval {
+        id: approvals[0].id,
+    });
+    let last = fixture.start_with("claude", &script("cargo test"), "once more");
+    fixture.wait_for_state(&last, SessionState::AwaitingInput);
+    fixture.ask(Request::CancelSession { session: last });
 }
 
 #[test]
@@ -3732,7 +4264,15 @@ fn codex_asks_before_a_command_over_its_app_server_and_carries_on_in_the_thread(
         })
         .expect("the approval is recorded as a card");
     assert!(question.contains("cargo test"), "{question}");
-    assert_eq!(options, vec!["Allow", "Allow for this session", "Deny"]);
+    assert_eq!(
+        options,
+        vec![
+            "Allow",
+            "Allow for this session",
+            "Always allow in this project",
+            "Deny"
+        ]
+    );
 
     fixture.ask(Request::RespondToAgent {
         session: session.clone(),
@@ -4782,4 +5322,369 @@ fn stopping_the_daemon_stops_every_agent_and_what_it_started() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// What the fake Claude says: its arguments and the login it was given, on a
+/// thread of the given id.
+fn says_what_it_was_given(thread: &str) -> String {
+    [
+        format!(r#"{{"type":"system","subtype":"init","session_id":"{thread}"}}"#),
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"home={env:CLAUDE_CONFIG_DIR}"}]}}"#.into(),
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":{args_json}}]}}"#.into(),
+        format!(r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{thread}"}}"#),
+    ]
+    .join("\n")
+}
+
+fn add_account(
+    fixture: &mut Fixture,
+    id: &str,
+    provider: ginka_protocol::ProviderKind,
+    isolated: bool,
+) -> std::path::PathBuf {
+    match fixture.ask(Request::AddAccount {
+        id: ginka_protocol::AccountId(id.into()),
+        provider,
+        label: id.into(),
+        home: None,
+        isolated,
+    }) {
+        Response::Account { account } => {
+            assert_eq!(account.shared, !isolated);
+            account.home.unwrap()
+        }
+        other => panic!("expected an account, got {other:?}"),
+    }
+}
+
+fn switch(
+    fixture: &mut Fixture,
+    session: &SessionId,
+    account: Option<&str>,
+    agent: Option<&str>,
+) -> ginka_protocol::model::Session {
+    match fixture.ask(Request::SwitchSession {
+        session: session.clone(),
+        account: account.map(|id| ginka_protocol::AccountId(id.into())),
+        agent: agent.map(str::to_string),
+        model: None,
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected the session, got {other:?}"),
+    }
+}
+
+/// Where the fixture's workspace is on disk.
+fn workspace_path(fixture: &mut Fixture) -> std::path::PathBuf {
+    match fixture.ask(Request::ListWorkspaces { project: None }) {
+        Response::Workspaces { workspaces } => workspaces
+            .into_iter()
+            .find(|summary| summary.id() == fixture.workspace)
+            .map(|summary| summary.worktree.path)
+            .unwrap(),
+        other => panic!("expected workspaces, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_conversation_goes_on_in_its_own_thread_on_a_login_that_shares() {
+    let mut fixture = Fixture::new();
+    let home = add_account(
+        &mut fixture,
+        "claude-work",
+        ginka_protocol::ProviderKind::Claude,
+        false,
+    );
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "the first half");
+    fixture.settle(&session);
+
+    let switched = switch(&mut fixture, &session, Some("claude-work"), None);
+    assert_eq!(switched.id, session, "the same conversation, in place");
+    assert_eq!(switched.account.0, "claude-work");
+    assert_eq!(switched.vendor_session_id.as_deref(), Some("vendor-1"));
+    assert!(fixture.recorder.all().iter().any(|event| matches!(
+        event,
+        DaemonEvent::SessionOptionsChanged { session } if session.account.0 == "claude-work"
+    )));
+
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "the second half".into(),
+    });
+    let said = spoken(&fixture.wait_for_said(&session, "--resume vendor-1"));
+    assert!(said.contains(&format!("home={}", home.display())), "{said}");
+
+    // A fork onto it keeps the thread too.
+    let forked = match fixture.ask(Request::ForkSession {
+        session: session.clone(),
+        after: None,
+        agent: None,
+        model: None,
+        account: Some(ginka_protocol::AccountId("claude".into())),
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a session, got {other:?}"),
+    };
+    assert_eq!(forked.vendor_session_id.as_deref(), Some("vendor-1"));
+}
+
+#[test]
+fn a_conversation_open_in_the_vendors_cli_takes_no_messages_until_it_closes() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "the first half");
+    fixture.settle(&session);
+
+    // `cat` stands for the CLI: it runs until its terminal is closed.
+    let cli = fixture._work.path().join("claude");
+    std::fs::write(&cli, "#!/bin/sh\nexec cat > /dev/null\n").unwrap();
+    std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut drivers = Fixture::drivers(&fixture.script);
+    drivers.insert(Arc::new(ClaudeDriver::with_program(cli.to_string_lossy())));
+    fixture.service = Service::new(
+        fixture.paths.clone(),
+        db::open(&fixture.db_path).unwrap(),
+        fixture.recorder.clone(),
+    )
+    .with_cli_roots(cli_roots(fixture._home.path()))
+    .with_drivers(drivers);
+
+    let open = Request::OpenSessionInCli {
+        session: session.clone(),
+        rows: 24,
+        cols: 80,
+    };
+    let terminal = match fixture.ask(open.clone()) {
+        Response::Terminal { terminal } => terminal,
+        other => panic!("expected a terminal, got {other:?}"),
+    };
+    let message = Request::SendMessage {
+        session: session.clone(),
+        text: "the second half".into(),
+    };
+    for request in [message.clone(), open] {
+        let refused = fixture.service.handle(request).unwrap_err();
+        assert!(refused.to_string().contains("own CLI"), "{refused}");
+    }
+
+    fixture.ask(Request::CloseTerminal { terminal });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !fixture.recorder.all().iter().any(|event| {
+        matches!(event, DaemonEvent::CliSessionClosed { session: closed } if *closed == session)
+    }) {
+        assert!(std::time::Instant::now() < deadline, "the CLI never closed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(fixture.ask(message), Response::Ack);
+}
+
+#[test]
+fn clearing_a_conversation_keeps_its_record_and_starts_the_agent_afresh() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "the first half");
+    fixture.settle(&session);
+
+    assert_eq!(
+        fixture.ask(Request::SendMessage {
+            session: session.clone(),
+            text: "/clear".into(),
+        }),
+        Response::Ack
+    );
+    assert_eq!(fixture.stored(&session).vendor_session_id, None);
+
+    std::fs::write(&fixture.script, says_what_it_was_given("vendor-2")).unwrap();
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "something else".into(),
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while fixture.stored(&session).vendor_session_id.as_deref() != Some("vendor-2") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    fixture.settle(&session);
+    let entries = fixture.transcript(&session);
+    assert!(!spoken(&entries).contains("--resume"), "{entries:?}");
+    assert!(
+        format!("{entries:?}").contains("the first half"),
+        "the record stays"
+    );
+}
+
+#[test]
+fn a_conversation_moved_to_an_isolated_login_or_another_agent_is_handed_the_record() {
+    let mut fixture = Fixture::new();
+    add_account(
+        &mut fixture,
+        "claude-alone",
+        ginka_protocol::ProviderKind::Claude,
+        true,
+    );
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "rename the tokenizer");
+    fixture.settle(&session);
+
+    let switched = switch(&mut fixture, &session, Some("claude-alone"), None);
+    assert_eq!(switched.vendor_session_id, None);
+    std::fs::write(&fixture.script, says_what_it_was_given("vendor-2")).unwrap();
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "go on".into(),
+    });
+    fixture.wait_for_said(&session, "claude-alone");
+    fixture.settle(&session);
+    assert_eq!(
+        fixture.stored(&session).vendor_session_id.as_deref(),
+        Some("vendor-2")
+    );
+
+    // To another agent, on that provider's login, with no model carried over.
+    let switched = switch(&mut fixture, &session, None, Some("codex"));
+    assert_eq!(switched.agent, "codex");
+    assert_eq!(switched.account.0, "codex");
+    assert_eq!(switched.model, None);
+    assert_eq!(switched.vendor_session_id, None);
+    std::fs::write(
+        &fixture.script,
+        [
+            r#"{"type":"thread.started","thread_id":"th-9"}"#,
+            r#"{"type":"item.completed","item":{"id":"i","type":"agent_message","text":{args_json}}}"#,
+            r#"{"type":"turn.completed"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "and now".into(),
+    });
+    let said = spoken(&fixture.wait_for_said(&session, "and now"));
+    assert!(said.contains("rename the tokenizer"), "{said}");
+}
+
+#[test]
+fn a_working_session_is_not_switched_and_a_wrong_login_is_refused() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "hello");
+    fixture.settle(&session);
+    let refused = fixture.service.handle(Request::SwitchSession {
+        session: session.clone(),
+        account: Some(ginka_protocol::AccountId("codex".into())),
+        agent: Some("claude".into()),
+        model: None,
+    });
+    assert!(refused.is_err());
+    assert_eq!(fixture.stored(&session).account.0, "claude");
+}
+
+#[test]
+fn what_was_said_in_the_vendors_own_cli_comes_back_before_the_next_message() {
+    let mut fixture = Fixture::new();
+    let cwd = workspace_path(&mut fixture);
+    let session = fixture.start(&says_what_it_was_given("vendor-1"), "begun in ginka");
+    fixture.settle(&session);
+
+    let command = match fixture.ask(Request::ResumeCommand {
+        session: session.clone(),
+    }) {
+        Response::ResumeCommand { command } => command,
+        other => panic!("expected a command, got {other:?}"),
+    };
+    assert_eq!(command.args, vec!["--resume", "vendor-1"]);
+    assert_eq!(command.cwd, cwd);
+    assert!(command.env.is_empty(), "the default login needs nothing");
+
+    // The CLI goes on with the same thread in a terminal, a little later.
+    let at = |seconds: i64| {
+        chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() + seconds, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let line = |kind: &str, text: &str, when: String| {
+        serde_json::json!({"type": kind, "sessionId": "vendor-1", "cwd": cwd,
+            "timestamp": when, "message": {"id": text, "role": kind,
+                "content": [{"type": "text", "text": text}]}})
+        .to_string()
+    };
+    let file = cli_roots(fixture._home.path())
+        .claude
+        .unwrap()
+        .join("projects")
+        .join(ginka_core::cli_sessions::claude_project_dir(&cwd))
+        .join("vendor-1.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        [
+            line("user", "begun in ginka", at(-60)),
+            line("assistant", "answered in ginka", at(-59)),
+            line("user", "said in the terminal", at(5)),
+            line("assistant", "answered in the terminal", at(6)),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    std::fs::File::options()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(6))
+        .unwrap();
+
+    let before = fixture.transcript(&session).len();
+    match fixture.ask(Request::SyncCliSession {
+        session: session.clone(),
+    }) {
+        Response::CliSynced { added } => assert_eq!(added, 3, "prompt, reply, turn end"),
+        other => panic!("expected a sync, got {other:?}"),
+    }
+    let after = fixture.transcript(&session);
+    assert_eq!(after.len(), before + 3);
+    assert_eq!(
+        after[before],
+        TranscriptPayload::User {
+            text: "said in the terminal".into()
+        }
+    );
+    // Read once: nothing is new the second time.
+    match fixture.ask(Request::SyncCliSession { session }) {
+        Response::CliSynced { added } => assert_eq!(added, 0),
+        other => panic!("expected a sync, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_codex_fork_branches_the_thread_over_the_app_server() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "the original");
+    fixture.wait_for_said(&session, "the original");
+    fixture.settle(&session);
+    let forked = match fixture.ask(Request::ForkSession {
+        session: session.clone(),
+        after: None,
+        agent: None,
+        model: None,
+        account: None,
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a session, got {other:?}"),
+    };
+    assert_eq!(forked.vendor_session_id.as_deref(), Some("th-fake"));
+    fixture.ask(Request::SendMessage {
+        session: forked.id.clone(),
+        text: "another way".into(),
+    });
+    fixture.wait_for_said(&forked.id, "another way");
+    fixture.settle(&forked.id);
+    assert_eq!(
+        fixture.stored(&forked.id).vendor_session_id.as_deref(),
+        Some("th-branch")
+    );
+    assert_eq!(
+        fixture.stored(&session).vendor_session_id.as_deref(),
+        Some("th-fake")
+    );
 }

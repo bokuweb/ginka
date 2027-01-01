@@ -46,6 +46,7 @@ Manage workspaces, which are git worktrees
 - `ginka workspace checkout` — Check a branch out in a workspace. The workspace keeps its id (`ginka workspace checkout <WORKSPACE> <BRANCH>`)
 - `ginka workspace merge` — Merge a workspace's branch into another — by default the branch the project is on. A conflict is aborted and named (`ginka workspace merge <WORKSPACE>`)
 - `ginka workspace index` — Build zvec-grep's index for a workspace, here in this terminal, so agents started in it get semantic search. Needs `zg` on PATH (`ginka workspace index <WORKSPACE>`)
+- `ginka workspace snooze` — Put a workspace aside (`ginka workspace snooze <WORKSPACE> [--for 3h]`). Without `--for` it stays aside until woken; `--off` wakes it. Its agent goes on working, and a question, a failure or a message wakes it early
 - `ginka workspace pin` — Pin a workspace so it sorts first (`ginka workspace pin <WORKSPACE>`)
 - `ginka workspace pin-many` — Pin 1–256 project-local workspaces atomically (`ginka workspace pin-many <PROJECT> <WORKSPACE>... [--off]`). Use `--off` to unpin every target; archived rows are accepted and invalid targets reject the whole batch.
 - `ginka workspace folders` — List a project's assigned folders, sorted by exact label, with active and archived membership counts (`ginka workspace folders <PROJECT>`). Includes archived-only folders; empty folders disappear when their last member is cleared.
@@ -53,22 +54,27 @@ Manage workspaces, which are git worktrees
 - `ginka workspace folder-many` — Assign or clear one folder for 1–256 workspaces in a project atomically (`ginka workspace folder-many <PROJECT> <WORKSPACE>... [--name <NAME>]`). Omit `--name` to clear the labels; an invalid target rejects the whole batch.
 - `ginka workspace archive` — Archive a workspace without removing its worktree or conversation (`ginka workspace archive <WORKSPACE>`)
 - `ginka workspace archive-many` — Archive 1–256 project-local workspaces atomically (`ginka workspace archive-many <PROJECT> <WORKSPACE>... [--restore]`). Use `--restore` to restore every target; mixed active and archived rows are accepted and invalid targets reject the whole batch. Worktree files, running agents, conversations, pins and folders are preserved.
+- `ginka workspace cleanup` — Say what the cleanup rule would do with each archived workspace's folder, and why one stays (`ginka workspace cleanup [PROJECT]`). It removes nothing; `ginka settings set cleanup_archived_days <DAYS>` turns the rule on, and 0 turns it off.
 - `ginka workspace status` — Write the line of status the sidebar shows under a workspace, or clear it by giving none (`ginka workspace status <WORKSPACE> [NOTE]`)
 
 ## `ginka agents`
 
 Report which agent CLIs this machine has, and whether they are usable
 
-`ginka agents [--check-updates]`
+`ginka agents [--check-updates] [--models]`
 
 `--check-updates` asks npm for each installed agent CLI's latest release and prints the command that updates it; nothing is installed.
+
+`--models` prints the models of each installed agent as `--model` takes them, with the reasoning efforts `--reasoning-effort` takes for each. Agents reached over ACP list theirs when a conversation opens: Ginka opens an empty one the first time, and keeps the list from every turn after that.
 
 ## `ginka account`
 
 Manage logins: several per provider, each in a directory of its own
 
 - `ginka account list` — List every login, with whether it is signed in and the latest reading of its rate-limit windows
-- `ginka account add` — Add a login for a provider (`ginka account add --provider <PROVIDER> <ID>`)
+- `ginka account add` — Add a login for a provider (`ginka account add --provider <PROVIDER> <ID>`). It shares conversations with the provider's default login, so any of them can be carried on from either; `--isolated` keeps them apart. `--home ~/.claude_personal` uses a directory that already holds a login
+- `ginka account reset` — Spend one of the resets a login has earned, opening its rate-limit windows early (Codex) (`ginka account reset <ID>`)
+- `ginka account share` — Let an isolated login share the provider's conversations, moving the ones it has over to them (`ginka account share <ID>`)
 - `ginka account remove` — Forget a login. Its directory — the vendor's sign-in — is kept unless asked otherwise (`ginka account remove <ID>`)
 - `ginka account select` — Select the login future sessions of its provider use (`ginka account select <ID>`)
 - `ginka account login` — Run the vendor's own sign-in for a login, here in this terminal (`ginka account login <ID>`)
@@ -98,10 +104,25 @@ Start and steer agent sessions
 - `ginka session rename` — Rename a conversation (`ginka session rename <SESSION> <TITLE>`)
 - `ginka session remove` — Forget a session, its transcript and its checkpoints (`ginka session remove <SESSION>`)
 - `ginka session fork` — Take a copy of a conversation as it was, and carry on from there (`ginka session fork <SESSION>`). On the same agent from the end, the fork keeps the agent's memory and branches its thread on its first turn; from `--after` an earlier point, or onto `--agent` another, it starts fresh with the record. `ginka session send <SESSION> '/fork <message>'` does the same and sends the message to the branch
+- `ginka session switch` — Carry a conversation on, in place, on another login or agent (`ginka session switch <SESSION> --account <ID>`, `--agent`, `--model`). Between logins that share conversations the agent keeps its thread; otherwise it is handed a digest with its next prompt
+- `ginka session resume` — Print the command that carries a session on in the agent's own CLI, or run it here with `--run` (`ginka session resume <SESSION>`)
+- `ginka session sync` — Read what the agent's own CLI has added to a session's thread (`ginka session sync <SESSION>`). Sending a message, or opening the session in the window, does this too
 - `ginka session cli` — List conversations an agent's own CLI started in a workspace's directory, which Ginka can adopt (`ginka session cli <WORKSPACE>`)
 - `ginka session adopt` — Bring a conversation started in an agent's CLI into Ginka and carry on from it: the next turn resumes the same thread (`ginka session adopt <WORKSPACE> <AGENT> <ID>`)
 - `ginka session search` — Find what was said, across conversations (`ginka session search <QUERY>`)
 - `ginka session log` — Print a session's transcript (`ginka session log <SESSION>`)
+
+## `ginka import`
+
+Bring in the conversations the agents' own CLIs keep on this machine
+
+`ginka import [PATH] [--all] [--days <DAYS>]`
+
+Without a directory it lists every one `claude` or `codex` has been run in,
+on any login. With one it imports what is there, registering the directory as
+a project first when it is not one; `--all` does that for every directory
+listed. `--days` is how far back to look (30; 0 is everything). A conversation
+already in Ginka is skipped.
 
 ## `ginka attach`
 
@@ -184,7 +205,9 @@ The Slack connector: a bound channel starts an agent here, and the answer goes b
 
 Report what the work has cost
 
-`ginka usage`
+`ginka usage [--days 30] [--model <MODEL>]...`
+
+`--model` counts only that model, as the last table names it; repeat it for several.
 
 ## `ginka changes`
 
@@ -329,6 +352,10 @@ The daemon's settings: show them, or change one
 - `ginka settings show` — Print the daemon's settings as JSON, environment values hidden
 - `ginka settings providers` — List shipped providers, their enabled state and executable overrides
 - `ginka settings provider` — Configure a provider for future turns (`ginka settings provider <PROVIDER> [--enable | --disable] [--program <PATH> | --clear-program]`)
+- `ginka approval list` — What agents may always do without asking, by project (`ginka approval list [PROJECT]`)
+- `ginka approval forget` — Take one back; the agent asks again next time (`ginka approval forget <ID>`)
+- `ginka settings price` — Say what a model costs, in US dollars per million tokens, for the turns its vendor does not price (`ginka settings price <MODEL> --input 3 --output 15 [--cache-read 0.3] [--cache-write 3.75]`). `--as <MODEL>` counts it as another model instead; `--clear` forgets what was said
+- `ginka settings model` — Add a model Claude, Codex or Gemini takes but does not list, to choose it like any other (`ginka settings model <AGENT> <MODEL>`). The other agents refuse what they do not list. `--remove` forgets it; `ginka agents --models` marks the ones added
 - `ginka settings set` — Change one top-level setting. The value is JSON — `false`, `7`, `["codex"]` — and anything that is not is taken as a string (`ginka settings set <KEY> <VALUE>`)
 
 ## `ginka terminal`

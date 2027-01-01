@@ -131,6 +131,12 @@ pub enum AgentEvent {
         /// A human-readable description of the operation awaiting approval.
         request: String,
     },
+    /// The agent asked to do something the user had already said it may
+    /// always do in this project, and was told to go ahead.
+    PreApproved {
+        /// What it asked, as the card would have said it.
+        request: String,
+    },
     /// A steered message reached the running turn.
     SteerAccepted,
     /// It did not, and the caller has to fall back to the queue.
@@ -342,6 +348,13 @@ pub enum DaemonEvent {
         /// The new session's full record.
         session: Box<Session>,
     },
+    /// The vendor's own CLI, opened on a session with
+    /// `Request::OpenSessionInCli`, was closed. What was said in it is read
+    /// with `Request::SyncCliSession`.
+    CliSessionClosed {
+        /// The session it was carrying on.
+        session: SessionId,
+    },
     /// A conversation's provider options changed for its later turns.
     SessionOptionsChanged {
         /// The session's record with its new options.
@@ -399,6 +412,9 @@ pub enum DaemonEvent {
     },
     /// An account was added, removed, or signed in. Clients re-read the list.
     AccountsChanged,
+    /// What an agent offers changed: it listed other models. Clients re-read
+    /// the agents.
+    AgentsChanged,
     /// A chat connector connected, dropped, or failed. The whole state
     /// travels so a window shows the dot going red without asking.
     ConnectorStateChanged {

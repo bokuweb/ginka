@@ -158,6 +158,7 @@ mod tests {
             label: id.into(),
             home: None,
             is_default,
+            shared: true,
             active: is_default,
             env_keys: Vec::new(),
             signed_in: None,
@@ -178,6 +179,7 @@ mod tests {
         PlanSnapshot {
             account: AccountId(id.into()),
             usage: PlanUsage {
+                reset_credits: None,
                 plan: Some("pro".into()),
                 windows: vec![
                     PlanWindow {

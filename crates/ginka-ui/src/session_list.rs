@@ -28,12 +28,15 @@ pub enum Entry {
     Row(usize),
     /// The selected project has no live session to list.
     Empty,
+    /// The heading of a project's rows put aside, with how many there are,
+    /// which opens and closes them.
+    SnoozedHeading(usize),
+    /// A row put aside, while the section is open.
+    Snoozed(usize),
     /// The archived section's heading, which opens and closes it.
     ArchivedHeading,
     /// An archived row, while the section is open.
     Archived(usize),
-    /// The note under an open archived section.
-    ArchivedFoot,
 }
 
 /// Everything that decides what the session list shows.
@@ -51,6 +54,8 @@ pub struct Listing<'a> {
     pub status: StatusFilter,
     /// Whether the archived section is open.
     pub archived_open: bool,
+    /// Whether the rows put aside are shown.
+    pub snoozed_open: bool,
     /// Folders the reader has closed.
     pub folders: &'a CollapsedWorkspaceFolders,
     /// Projects the reader has closed, by name.
@@ -74,7 +79,8 @@ impl Listing<'_> {
     /// Searching or filtering opens whatever is closed and drops the projects
     /// with nothing to show, without touching either saved preference. The
     /// archive belongs to the selected project and sits at its foot; with no
-    /// project selected everything archived follows the last one.
+    /// project selected everything archived follows the last one. Rows put
+    /// aside sit above it, and a search finds them in every project.
     pub fn entries(&self) -> Vec<Entry> {
         let searching = !self.query.trim().is_empty();
         let narrowed = self.is_narrowed();
@@ -86,19 +92,31 @@ impl Listing<'_> {
         let mut unscoped = Vec::new();
         for group in &groups {
             let selected = scoped == Some(&group.name);
-            let total = group.rows.iter().filter(|(_, row)| !row.archived).count();
+            let total = group
+                .rows
+                .iter()
+                .filter(|(_, row)| !row.archived && row.snoozed_until.is_none())
+                .count();
             let (archived, mut live): (Vec<_>, Vec<_>) = group
                 .rows
                 .iter()
                 .filter(|(_, row)| session_matches(row, self.query))
                 .partition(|(_, row)| row.archived);
-            live.retain(|(_, row)| self.status.admits(row.state));
+            let snoozed: Vec<usize> = live
+                .iter()
+                .filter(|(_, row)| row.snoozed_until.is_some())
+                .filter(|_| selected || searching || scoped.is_none())
+                .map(|(index, _)| *index)
+                .collect();
+            live.retain(|(_, row)| row.snoozed_until.is_none() && self.status.admits(row.state));
             live.sort_by(|(_, left), (_, right)| left.compare_list(right));
             let archived = archived.iter().map(|(index, _)| *index);
             if scoped.is_none() {
                 unscoped.extend(archived.clone());
             }
-            if narrowed && live.is_empty() && !(selected && archived.len() > 0) {
+            let keeps_others = (selected && archived.len() > 0)
+                || ((selected || searching) && !snoozed.is_empty());
+            if narrowed && live.is_empty() && !keeps_others {
                 continue;
             }
             entries.push(Entry::Project(group.name.clone(), total));
@@ -126,6 +144,13 @@ impl Listing<'_> {
                     entries.push(Entry::Row(*index));
                 }
             }
+            if !snoozed.is_empty() {
+                entries.push(Entry::SnoozedHeading(snoozed.len()));
+                // A search that finds these should show them.
+                if self.snoozed_open || searching {
+                    entries.extend(snoozed.into_iter().map(Entry::Snoozed));
+                }
+            }
             if selected {
                 self.archive(archived.collect(), &mut entries);
             }
@@ -141,7 +166,6 @@ impl Listing<'_> {
         entries.push(Entry::ArchivedHeading);
         if self.archived_open {
             entries.extend(archived.into_iter().map(Entry::Archived));
-            entries.push(Entry::ArchivedFoot);
         }
     }
 
@@ -172,7 +196,7 @@ pub fn row_indices(entries: &[Entry]) -> Vec<usize> {
     entries
         .iter()
         .filter_map(|entry| match entry {
-            Entry::Row(index) | Entry::Archived(index) => Some(*index),
+            Entry::Row(index) | Entry::Snoozed(index) | Entry::Archived(index) => Some(*index),
             _ => None,
         })
         .collect()
@@ -226,6 +250,7 @@ mod tests {
         row.pinned = false;
         row.archived = false;
         row.folder = None;
+        row.snoozed_until = None;
         row
     }
 
@@ -245,6 +270,7 @@ mod tests {
         query: &'static str,
         status: StatusFilter,
         archived_open: bool,
+        snoozed_open: bool,
         folders: CollapsedWorkspaceFolders,
         closed: BTreeSet<String>,
     }
@@ -258,6 +284,7 @@ mod tests {
                 query: "",
                 status: StatusFilter::All,
                 archived_open: false,
+                snoozed_open: false,
                 folders: Default::default(),
                 closed: BTreeSet::new(),
             }
@@ -271,6 +298,7 @@ mod tests {
                 query: self.query,
                 status: self.status,
                 archived_open: self.archived_open,
+                snoozed_open: self.snoozed_open,
                 folders: &self.folders,
                 closed: &self.closed,
             }
@@ -396,15 +424,65 @@ mod tests {
         );
         list.archived_open = true;
         assert_eq!(
-            list.entries()[2..5],
-            [
-                Entry::ArchivedHeading,
-                Entry::Archived(1),
-                Entry::ArchivedFoot
-            ]
+            list.entries()[2..4],
+            [Entry::ArchivedHeading, Entry::Archived(1)]
         );
         list.selected = None;
         assert_eq!(row_indices(&list.entries()), [0, 2, 1, 3], "then all of it");
+    }
+
+    #[test]
+    fn rows_put_aside_sit_above_the_archive_and_out_of_the_way() {
+        let mut list = Fixture::new(
+            &["comet", "aurora"],
+            vec![
+                row("comet", 0),
+                row("comet", 1),
+                row("comet", 2),
+                row("aurora", 3),
+            ],
+        );
+        list.rows[1].snoozed_until = Some(1);
+        list.rows[2].archived = true;
+        list.rows[3].snoozed_until = Some(1);
+        list.selected = Some(ProjectName("comet".into()));
+        assert_eq!(
+            list.entries(),
+            [
+                heading("comet", 1),
+                Entry::Row(0),
+                Entry::SnoozedHeading(1),
+                Entry::ArchivedHeading,
+                heading("aurora", 0),
+            ]
+        );
+        list.snoozed_open = true;
+        assert_eq!(row_indices(&list.entries()), [0, 1]);
+        assert_eq!(list.listing().live(), [list.id(0)], "not stepped through");
+
+        // A search opens them, in whichever project they are.
+        list.snoozed_open = false;
+        list.query = "task 3";
+        assert_eq!(
+            list.entries(),
+            [
+                heading("aurora", 0),
+                Entry::SnoozedHeading(1),
+                Entry::Snoozed(3)
+            ]
+        );
+        // With no project selected, each has its own.
+        list.query = "";
+        list.selected = None;
+        let headings = |entries: &[Entry]| {
+            let snoozed = |entry: &&Entry| matches!(entry, Entry::SnoozedHeading(_));
+            entries.iter().filter(snoozed).count()
+        };
+        assert_eq!(headings(&list.entries()), 2);
+        // A status filter is about live rows.
+        list.status = StatusFilter::Working;
+        assert!(list.listing().live().is_empty());
+        assert_eq!(headings(&list.entries()), 0);
     }
 
     #[test]
@@ -497,7 +575,7 @@ mod tests {
         // A hidden archived anchor must not extend the next range.
         selection.range(&ids[0], &visible);
         assert_eq!(selection.targets(&visible), ids[..1]);
-        assert!(row_indices(&[Entry::ArchivedHeading, Entry::ArchivedFoot]).is_empty());
+        assert!(row_indices(&[Entry::SnoozedHeading(1), Entry::ArchivedHeading]).is_empty());
     }
 
     #[test]

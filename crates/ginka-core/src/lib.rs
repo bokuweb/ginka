@@ -8,7 +8,9 @@
 
 pub mod account;
 pub mod agent;
+pub mod agent_models;
 pub mod agent_updates;
+pub mod approval;
 pub mod attachment;
 pub mod attribution;
 pub mod blob;
@@ -17,6 +19,7 @@ pub mod browser_history;
 pub mod checkpoint;
 pub mod checks;
 pub mod chrome_cookies;
+pub mod cleanup;
 pub mod cli_sessions;
 pub mod commands;
 pub mod comments;

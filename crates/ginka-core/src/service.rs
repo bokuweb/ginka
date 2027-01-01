@@ -31,6 +31,9 @@ use ginka_protocol::{CheckpointId, ProjectName, RpcError, SessionId, WorkspaceId
 use rusqlite::Connection;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod cleanup;
+pub use cleanup::clean_up_shared;
+
 /// Where the service announces things that happened.
 ///
 /// Every mutation is pushed as well as answered, because a second window and
@@ -207,6 +210,9 @@ pub struct Service {
     /// The shells running in this daemon. Owned here rather than by a window,
     /// so a build started in one keeps running when the window closes.
     terminals: crate::terminal::Terminals,
+    /// Sessions being carried on in the vendor's own CLI, in one of those
+    /// terminals. That process has the thread until it exits.
+    in_cli: Arc<Mutex<std::collections::HashSet<SessionId>>>,
     /// What each workspace's git status was the last time it was polled.
     ///
     /// Kept so the poller can push only what changed: a client redrawing its
@@ -229,6 +235,10 @@ pub struct Service {
     /// Probing runs two subprocesses per agent, and the sidebar asks on every
     /// tick; an installed CLI does not come and go between them.
     agents: Option<(std::time::Instant, Vec<AgentStatus>)>,
+    /// Agents asked for their models since the daemon started, whatever came
+    /// of it, so one that is signed out is not started again and again.
+    /// `None` keeps the service from asking any.
+    asked_for_models: Option<std::collections::HashSet<String>>,
     /// The daemon's settings as loaded at start and changed by requests
     /// since. The accounts live here (`docs/accounts.md` §3), so a change is
     /// written back to the file.
@@ -294,7 +304,7 @@ impl Service {
         let rates = crate::usage::RateTable::load(&paths.rates_cache())
             .ok()
             .flatten();
-        Self {
+        let service = Self {
             cli,
             sessions: Supervisor::new(
                 conn.clone(),
@@ -306,6 +316,7 @@ impl Service {
             .with_resume_after_limit(settings.resume_after_limit),
             paths,
             terminals: crate::terminal::Terminals::new(events.clone()),
+            in_cli: Arc::default(),
             conn,
             events,
             drivers: Arc::new(Registry::with_defaults()),
@@ -314,6 +325,7 @@ impl Service {
             turn_lines: Default::default(),
             busy: Default::default(),
             agents: None,
+            asked_for_models: None,
             settings,
             accounts: None,
             rates,
@@ -324,7 +336,9 @@ impl Service {
             connectors: Vec::new(),
             cli_roots: None,
             cli_index: crate::cli_sessions::Index::default(),
-        }
+        };
+        service.resume_cleanups();
+        service
     }
 
     /// Let a hosted connector be asked about and tested through the
@@ -354,6 +368,13 @@ impl Service {
     pub fn with_settings_drivers(mut self) -> Self {
         self.drivers = Arc::new(Registry::from_settings(&self.settings));
         self.drivers_follow_settings = true;
+        self
+    }
+
+    /// Ask agents whose models are not known yet, in the background, when
+    /// the list of agents is read ([`crate::agent_models`]).
+    pub fn with_model_discovery(mut self) -> Self {
+        self.asked_for_models = Some(Default::default());
         self
     }
 
@@ -404,8 +425,11 @@ impl Service {
             roots.push((codex.join("sessions"), Format::Codex));
         }
         for (id, account) in &self.settings.accounts {
-            let home =
-                crate::account::home_dir(&self.paths, &ginka_protocol::AccountId(id.clone()));
+            let home = crate::account::home(
+                &self.settings,
+                &self.paths,
+                &ginka_protocol::AccountId(id.clone()),
+            );
             match account.provider {
                 ginka_protocol::ProviderKind::Claude => {
                     roots.push((home.join("projects"), Format::Claude))
@@ -416,6 +440,13 @@ impl Service {
                 _ => {}
             }
         }
+        // Logins that share their conversations have one store between them,
+        // and reading it twice would count every turn twice.
+        let mut seen = std::collections::HashSet::new();
+        roots.retain(|(root, _)| match std::fs::canonicalize(root) {
+            Ok(root) => seen.insert(root),
+            Err(_) => true,
+        });
         roots
     }
 
@@ -596,7 +627,49 @@ impl Service {
     /// hand back the waiting to be done with the service unlocked
     /// ([`handle_shared`]) and what to do with its outcome afterwards.
     fn begin(&mut self, request: Request) -> Step {
+        // What a cleanup removed is checked out again before anything that
+        // brings the workspace back.
+        let cleaned = match &request {
+            Request::ArchiveWorkspace {
+                workspace,
+                archived: false,
+            } => match self.to_restore(std::slice::from_ref(workspace)) {
+                Ok(cleaned) => cleaned,
+                Err(error) => return Step::Done(Err(error)),
+            },
+            // A batch with a stranger in it is refused whole, below.
+            Request::ArchiveWorkspaces {
+                project,
+                workspaces,
+                archived: false,
+            } if workspaces
+                .iter()
+                .all(|id| id.parts().is_some_and(|(name, _)| name == *project)) =>
+            {
+                match self.to_restore(workspaces) {
+                    Ok(cleaned) => cleaned,
+                    Err(error) => return Step::Done(Err(error)),
+                }
+            }
+            Request::SendMessage { session, .. } | Request::QueueMessage { session, .. } => {
+                self.cleaned_behind(session)
+            }
+            _ => Vec::new(),
+        };
+        if !cleaned.is_empty() {
+            return self.restore_then(
+                cleaned.clone(),
+                Box::new(move |service: &mut Service| {
+                    for worktree in &cleaned {
+                        project::set_archived(&service.conn(), &worktree.workspace_id(), false)
+                            .map_err(failed)?;
+                    }
+                    service.handle(request)
+                }),
+            );
+        }
         match request {
+            Request::PreviewCleanup { project } => self.preview_cleanup(project.as_ref()),
             Request::Push {
                 workspace,
                 force_with_lease,
@@ -778,7 +851,7 @@ impl Service {
                     let read: Vec<(Worktree, GitState)> = worktrees
                         .into_iter()
                         .map(|worktree| {
-                            let state = GitState::read(&worktree.path);
+                            let state = GitState::read(&worktree);
                             (worktree, state)
                         })
                         .collect();
@@ -832,6 +905,23 @@ impl Service {
                     .worktrees()
                     .join(&project.name.0)
                     .join(slugify(&branch));
+                match self.reclaim(&project, &path, &branch) {
+                    Ok(None) => {}
+                    Ok(Some(worktree)) => {
+                        let id = worktree.workspace_id();
+                        return self.restore_then(
+                            vec![worktree],
+                            Box::new(move |service: &mut Service| {
+                                project::set_archived(&service.conn(), &id, false)
+                                    .map_err(failed)?;
+                                Ok(Response::Workspace {
+                                    workspace: service.summarize(service.worktree(&id)?),
+                                })
+                            }),
+                        );
+                    }
+                    Err(error) => return Step::Done(Err(error)),
+                }
                 Step::Away(Box::new(move || {
                     let checked_out = check_out(&project.path, &path, &branch, &base);
                     Box::new(move |service: &mut Service| {
@@ -877,6 +967,19 @@ impl Service {
             // workspace is closed to every other request meanwhile, so no
             // agent is started in a directory halfway through its deletion.
             Request::RemoveWorkspace { workspace, force } => {
+                // Its folder is gone already; what is left is to forget it.
+                if let Some(worktree) = self.cleaned(std::slice::from_ref(&workspace)).pop() {
+                    return Step::Done(
+                        project::forget_worktree(&self.conn(), &workspace)
+                            .map_err(failed)
+                            .map(|()| {
+                                self.events.emit(DaemonEvent::WorkspacesChanged {
+                                    project: worktree.project,
+                                });
+                                Response::Ack
+                            }),
+                    );
+                }
                 let planned = self.worktree(&workspace).and_then(|worktree| {
                     self.refuse_while_running(|running| *running == workspace)?;
                     let project = self.project(&worktree.project)?;
@@ -945,6 +1048,7 @@ impl Service {
                             number,
                             url: url.clone(),
                             state,
+                            closed_at: None,
                         };
                         service.note_pull_request(worktree.workspace_id(), Some(pull_request));
                     }
@@ -1026,7 +1130,8 @@ impl Service {
             | Request::WorkspaceHistory { .. }
             | Request::WorkspaceFiles { .. }
             | Request::SearchContent { .. }
-            | Request::SearchProject { .. } => self.handle(request),
+            | Request::SearchProject { .. }
+            | Request::PreviewCleanup { .. } => self.handle(request),
 
             Request::ListProjects => Ok(Response::Projects {
                 projects: self.projects()?,
@@ -1141,6 +1246,135 @@ impl Service {
                 self.events.emit(DaemonEvent::WorkspacesChanged { project });
                 Ok(Response::Ack)
             }
+            Request::SnoozeWorkspace { workspace, until } => {
+                if until.is_some_and(|until| until <= now()) {
+                    return Err(RpcError::failed(
+                        "a workspace is put aside until a time to come",
+                    ));
+                }
+                if !project::set_snooze(&self.conn(), &workspace, until).map_err(failed)? {
+                    return Err(RpcError::not_found(format!(
+                        "no workspace named {workspace}"
+                    )));
+                }
+                if let Some((project, _)) = workspace.parts() {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+                Ok(Response::Ack)
+            }
+            Request::StashPrompt { text } => {
+                if text.trim().is_empty() {
+                    return Err(RpcError::failed("there is no prompt to put aside"));
+                }
+                session::stash(&self.conn(), &text, now()).map_err(failed)?;
+                Ok(Response::Ack)
+            }
+            Request::ListApprovals { project } => Ok(Response::Approvals {
+                approvals: crate::approval::list(&self.conn(), project.as_ref()).map_err(failed)?,
+            }),
+            Request::ForgetApproval { id } => {
+                if !crate::approval::forget(&self.conn(), id).map_err(failed)? {
+                    return Err(RpcError::not_found(format!("no approval with id {id}")));
+                }
+                Ok(Response::Ack)
+            }
+            Request::TakeStashedPrompt => Ok(Response::Draft {
+                text: session::take_stashed(&self.conn())
+                    .map_err(failed)?
+                    .unwrap_or_default(),
+            }),
+            Request::SetModelPrice {
+                model,
+                price,
+                same_as,
+            } => {
+                let model = model.trim().to_string();
+                let same_as = same_as.map(|other| other.trim().to_string());
+                if model.is_empty() {
+                    return Err(RpcError::failed("name a model"));
+                }
+                if price.is_some() && same_as.is_some() {
+                    return Err(RpcError::failed(
+                        "a model counted as another takes its price from it",
+                    ));
+                }
+                if let Some(price) = &price {
+                    let given = [
+                        Some(price.input),
+                        Some(price.output),
+                        price.cache_read,
+                        price.cache_write,
+                    ];
+                    if given
+                        .into_iter()
+                        .flatten()
+                        .any(|cost| !cost.is_finite() || cost < 0.0)
+                    {
+                        return Err(RpcError::failed("a price is zero or more dollars"));
+                    }
+                }
+                if same_as
+                    .as_ref()
+                    .is_some_and(|other| other.is_empty() || *other == model)
+                {
+                    return Err(RpcError::failed("name another model to count it as"));
+                }
+                let mut settings = self.settings.clone();
+                settings.model_prices.remove(&model);
+                settings.model_aliases.remove(&model);
+                if let Some(price) = price {
+                    settings.model_prices.insert(model, price);
+                } else if let Some(other) = same_as {
+                    settings.model_aliases.insert(model, other);
+                }
+                crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+                self.take_settings(settings);
+                Ok(Response::Ack)
+            }
+            Request::SetAddedModel {
+                agent,
+                model,
+                added,
+            } => {
+                let model = model.trim().to_string();
+                let mut settings = self.settings.clone();
+                let of_agent = settings.added_models.entry(agent.clone()).or_default();
+                if !added {
+                    if !of_agent.remove(&model) {
+                        return Err(RpcError::not_found(format!(
+                            "no model {model} was added for {agent}"
+                        )));
+                    }
+                } else {
+                    let driver = self.driver(&agent)?;
+                    if !driver.takes_unlisted_models() {
+                        return Err(RpcError::failed(format!(
+                            "{} runs only the models it lists; add {model} in its own \
+                             configuration",
+                            driver.display_name()
+                        )));
+                    }
+                    if !ginka_protocol::provider::is_model_id(&model) {
+                        return Err(RpcError::failed(
+                            "a model id has no blanks and does not begin with a dash",
+                        ));
+                    }
+                    let listed = self.agents().into_iter().any(|status| {
+                        status.id == agent
+                            && status.models.iter().any(|m| m.id == model && !m.added)
+                    });
+                    if listed {
+                        return Err(RpcError::failed(format!("{agent} lists {model} already")));
+                    }
+                    of_agent.insert(model);
+                }
+                settings.added_models.retain(|_, models| !models.is_empty());
+                crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+                // Not `take_settings`: nothing an agent was probed for changed.
+                self.settings = settings;
+                self.events.emit(DaemonEvent::AgentsChanged);
+                Ok(Response::Ack)
+            }
             Request::PinWorkspace { workspace, pinned } => {
                 if !project::set_pinned(&self.conn(), &workspace, pinned).map_err(failed)? {
                     return Err(RpcError::not_found(format!(
@@ -1220,19 +1454,36 @@ impl Service {
                 id,
                 provider,
                 label,
+                home,
+                isolated,
             } => {
                 let driver = self.drivers.get(provider.as_str()).ok_or_else(|| {
                     account_error(crate::account::AccountError::NoDriver(provider))
                 })?;
+                let mut settings = self.settings.clone();
                 crate::account::add(
-                    &mut self.settings,
+                    &mut settings,
                     &self.paths,
                     id.clone(),
                     provider,
                     label,
                     driver.home_variable(),
+                    home,
                 )
                 .map_err(account_error)?;
+                let shares = !isolated && driver.shared_state().is_some();
+                if shares && let Some(default_home) = self.default_home(driver.as_ref()) {
+                    settings.accounts.get_mut(&id.0).expect("just added").shared = true;
+                    crate::account::prepare(
+                        &settings,
+                        &self.paths,
+                        &id,
+                        driver.as_ref(),
+                        Some(&default_home),
+                    )
+                    .map_err(account_error)?;
+                }
+                self.settings = settings;
                 self.save_settings()?;
                 self.accounts = None;
                 self.events.emit(DaemonEvent::AccountsChanged);
@@ -1253,6 +1504,42 @@ impl Service {
                 self.events.emit(DaemonEvent::AccountsChanged);
                 Ok(Response::Ack)
             }
+            Request::ShareAccount { id } => {
+                let provider =
+                    crate::account::provider_of(&self.settings, &id).map_err(account_error)?;
+                let driver = self.driver(&provider)?;
+                // A turn in progress is writing to the files about to move.
+                let busy = session::list(&self.conn(), None)
+                    .map_err(failed)?
+                    .into_iter()
+                    .any(|session| session.account == id && self.sessions.is_running(&session.id));
+                if busy {
+                    return Err(RpcError::failed(format!(
+                        "an agent is working on {id}; share it once the turn ends"
+                    )));
+                }
+                let default_home = self.default_home(driver.as_ref()).ok_or_else(|| {
+                    RpcError::failed("this user has no home directory to share from")
+                })?;
+                crate::account::share(
+                    &mut self.settings,
+                    &self.paths,
+                    &id,
+                    driver.as_ref(),
+                    &default_home,
+                )
+                .map_err(account_error)?;
+                self.save_settings()?;
+                self.accounts = None;
+                self.events.emit(DaemonEvent::AccountsChanged);
+                Ok(Response::Ack)
+            }
+            Request::SwitchSession {
+                session,
+                account,
+                agent,
+                model,
+            } => self.switch_session(&session, account, agent.as_deref(), model),
             Request::SelectAccount { id } => {
                 crate::account::select(&mut self.settings, &id).map_err(account_error)?;
                 self.save_settings()?;
@@ -1267,6 +1554,7 @@ impl Service {
                 cols,
             } => self.login_account(&id, &workspace, rows, cols),
             Request::RefreshPlanUsage { account } => self.refresh_plan_usage(&account),
+            Request::SpendResetCredit { account } => self.spend_reset_credit(&account),
             Request::ListSessions { workspace, origin } => Ok(Response::Sessions {
                 sessions: match origin {
                     Some(origin) => session::find_by_origin(&self.conn(), &origin)
@@ -1317,7 +1605,12 @@ impl Service {
                 }
                 Ok(Response::Ack)
             }
-            Request::SendMessage { session, text } => self.send_message(&session, text),
+            Request::SendMessage { session, text } => {
+                let workspace = self.session(&session)?.workspace;
+                let sent = self.send_message(&session, text)?;
+                self.wake_workspace(&workspace);
+                Ok(sent)
+            }
             Request::QueuedMessages { session } => {
                 self.session(&session)?;
                 Ok(Response::QueuedMessages {
@@ -1328,7 +1621,8 @@ impl Service {
                 })
             }
             Request::QueueMessage { session, text } => {
-                self.session(&session)?;
+                let workspace = self.session(&session)?.workspace;
+                self.wake_workspace(&workspace);
                 if self.sessions.would_wait(&session) {
                     let text = self.expand_attachments(&text);
                     self.sessions.enqueue(&session, text).map_err(failed)?;
@@ -1433,21 +1727,32 @@ impl Service {
             } => self.fork_session(&session, after, agent.as_deref(), model, account, false),
             Request::EditPrompt { session, seq, text } => self.edit_prompt(&session, seq, text),
             Request::CliSessions { workspace } => {
-                let worktree = self.worktree(&workspace)?;
-                let known = session::vendor_ids(&self.conn()).map_err(failed)?;
-                let roots = self.cli_roots();
+                let found = self.cli_sessions(&workspace, crate::cli_sessions::LIST_LIMIT)?;
                 Ok(Response::CliSessions {
-                    sessions: crate::cli_sessions::list(
-                        &mut self.cli_index,
-                        &roots,
-                        &worktree.path,
-                        &known,
-                    )
-                    .into_iter()
-                    .map(|found| found.session)
-                    .collect(),
+                    sessions: found.into_iter().map(|found| found.session).collect(),
                 })
             }
+            Request::CliDirectories => self.cli_directories(),
+            Request::ImportCliSessions { project, days } => {
+                self.import_cli_sessions(&project, days)
+            }
+            Request::SyncCliSession { session } => {
+                let stored = self.session(&session)?;
+                if self.sessions.is_running(&session) {
+                    return Ok(Response::CliSynced { added: 0 });
+                }
+                Ok(Response::CliSynced {
+                    added: self.catch_up(&stored)?,
+                })
+            }
+            Request::ResumeCommand { session } => Ok(Response::ResumeCommand {
+                command: self.resume_command(&session)?,
+            }),
+            Request::OpenSessionInCli {
+                session,
+                rows,
+                cols,
+            } => self.open_in_cli(&session, rows, cols),
             Request::AdoptCliSession {
                 workspace,
                 agent,
@@ -1998,12 +2303,13 @@ impl Service {
                 session::set_draft(&self.conn(), &workspace, &text, now()).map_err(failed)?;
                 Ok(Response::Ack)
             }
-            Request::Usage { days } => {
+            Request::Usage { days, models } => {
                 let days = days.unwrap_or(30);
                 // Read before the connection is held: it asks the database too.
                 let folders = self.project_folders();
+                let rates = self.rates_with_own();
                 let conn = self.conn();
-                let report = crate::usage::report(&conn, days, self.rates.as_ref(), &folders)
+                let report = crate::usage::report(&conn, days, rates.as_ref(), &folders, &models)
                     .map_err(failed)?;
                 Ok(Response::Usage {
                     by_day: report.by_day,
@@ -2012,6 +2318,7 @@ impl Service {
                     plans: crate::usage::plans(&conn).map_err(failed)?,
                     rates_fetched_at: self.rates.as_ref().map(|rates| rates.fetched_at),
                     by_model: report.by_model,
+                    models: report.models,
                     by_project: report.by_project,
                 })
             }
@@ -2354,10 +2661,77 @@ impl Service {
             let probed = crate::driver::probe::probe_all(&self.drivers);
             self.agents = Some((std::time::Instant::now(), probed));
         }
-        self.agents
+        let mut agents = self
+            .agents
             .as_ref()
             .map(|(_, agents)| agents.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut unknown = Vec::new();
+        for status in &mut agents {
+            let Some(driver) = self.drivers.get(&status.id).filter(|d| d.learns_models()) else {
+                continue;
+            };
+            match crate::agent_models::known(&self.conn(), &status.id) {
+                Ok(Some(models)) => status.models = models,
+                Ok(None) if status.installed => unknown.push(driver),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "could not read an agent's models"),
+            }
+        }
+        if let Some(asked) = &mut self.asked_for_models {
+            unknown.retain(|driver| asked.insert(driver.id().to_string()));
+            self.ask_for_models(unknown);
+        }
+        for status in &mut agents {
+            if let Some(added) = self.settings.added_models.get(&status.id) {
+                // An agent that tells its models' levels as it goes will tell
+                // these too; of the others, what the default takes is likely.
+                let learns = self
+                    .drivers
+                    .get(&status.id)
+                    .is_some_and(|driver| driver.learns_models());
+                crate::agent_models::add(&mut status.models, added, !learns);
+            }
+        }
+        agents
+    }
+
+    /// Whether the user added `model` to what `agent` offers.
+    fn is_added_model(&self, agent: &str, model: Option<&str>) -> bool {
+        let added = self.settings.added_models.get(agent);
+        added
+            .zip(model)
+            .is_some_and(|(added, model)| added.contains(model))
+    }
+
+    /// Ask each of these agents for its models, one after another, away from
+    /// the requests being served. Clients hear of what is learned.
+    fn ask_for_models(&self, drivers: Vec<Arc<dyn crate::driver::AgentDriver>>) {
+        if drivers.is_empty() {
+            return;
+        }
+        // A folder of Ginka's own: an agent may read the one it is opened in.
+        let cwd = self.paths.root().join("agent-models");
+        let (conn, events) = (self.conn.clone(), self.events.clone());
+        std::thread::spawn(move || {
+            if let Err(error) = std::fs::create_dir_all(&cwd) {
+                tracing::warn!(%error, "could not make a folder to ask agents in");
+                return;
+            }
+            for driver in drivers {
+                let Some(seen) = crate::agent_models::ask(driver.as_ref(), &cwd) else {
+                    continue;
+                };
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let learned = crate::agent_models::learn(&conn, driver.id(), seen);
+                drop(conn);
+                match learned {
+                    Ok(true) => events.emit(DaemonEvent::AgentsChanged),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, "could not keep an agent's models"),
+                }
+            }
+        });
     }
 
     /// Every account, with what the vendor last said about each being signed
@@ -2377,12 +2751,18 @@ impl Service {
                 let Some(driver) = self.drivers.get(account.provider.as_str()) else {
                     continue;
                 };
-                let env = crate::account::env_layer(
-                    &self.settings,
-                    &self.paths,
-                    &account.id,
-                    driver.home_variable(),
-                );
+                // An account whose links cannot be made is still listed; what
+                // is wrong is said when something is started on it.
+                let env = self
+                    .account_layer(driver.as_ref(), &account.id)
+                    .unwrap_or_else(|_| {
+                        crate::account::env_layer(
+                            &self.settings,
+                            &self.paths,
+                            &account.id,
+                            driver.home_variable(),
+                        )
+                    });
                 if let Some((signed_in, identity)) =
                     crate::driver::probe::probe_login(driver.as_ref(), &env)
                 {
@@ -2404,9 +2784,121 @@ impl Service {
         let provider =
             crate::account::provider_of(&self.settings, account).map_err(account_error)?;
         let driver = self.driver(&provider)?;
-        let env =
-            crate::account::env_layer(&self.settings, &self.paths, account, driver.home_variable());
+        let env = self.account_layer(driver.as_ref(), account)?;
         Ok((driver, env))
+    }
+
+    /// The environment of a process started on an account, with the links of
+    /// a shared one brought up to date first ([`crate::account::prepare`]).
+    fn account_layer(
+        &self,
+        driver: &dyn crate::driver::AgentDriver,
+        account: &ginka_protocol::AccountId,
+    ) -> Result<Vec<(String, String)>, RpcError> {
+        crate::account::prepare(
+            &self.settings,
+            &self.paths,
+            account,
+            driver,
+            self.default_home(driver).as_deref(),
+        )
+        .map_err(account_error)
+    }
+
+    /// The directory a provider's default login is in, for a provider whose
+    /// logins can share: the one its settings name, else the vendor's own.
+    fn default_home(&self, driver: &dyn crate::driver::AgentDriver) -> Option<std::path::PathBuf> {
+        let shape = driver.shared_state()?;
+        let configured = driver.home_variable().and_then(|variable| {
+            self.settings
+                .agents
+                .get(driver.id())
+                .and_then(|agent| agent.env.get(variable))
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+        configured
+            .or_else(|| self.cli_roots().of(driver.id()).cloned())
+            .or_else(|| dirs::home_dir().map(|home| home.join(shape.default_dir)))
+    }
+
+    /// The directory an account's conversations are kept under.
+    fn account_home(
+        &self,
+        driver: &dyn crate::driver::AgentDriver,
+        account: &ginka_protocol::AccountId,
+    ) -> Option<std::path::PathBuf> {
+        if account.is_default() {
+            self.default_home(driver)
+        } else {
+            Some(crate::account::home(&self.settings, &self.paths, account))
+        }
+    }
+
+    /// Whether a thread begun on one login can be resumed on the other: they
+    /// are the same login, or keep their conversations in the same place.
+    fn shares_threads(
+        &self,
+        driver: &dyn crate::driver::AgentDriver,
+        one: &ginka_protocol::AccountId,
+        other: &ginka_protocol::AccountId,
+    ) -> bool {
+        if one == other {
+            return true;
+        }
+        let Some(shape) = driver.shared_state() else {
+            return false;
+        };
+        let store = |account| {
+            // Resolved after the links are made, so an account added to the
+            // settings by hand counts from the first time it is asked about.
+            self.account_layer(driver, account).ok()?;
+            crate::account::share::thread_store(&shape, &self.account_home(driver, account)?)
+        };
+        let one = store(one);
+        one.is_some() && one == store(other)
+    }
+
+    /// Every place the vendors' CLIs keep conversations, each once, with the
+    /// login one found there should be resumed on: the provider's active
+    /// login where it sees the same conversations, else the first that does.
+    fn cli_stores(&self) -> Vec<crate::cli_sessions::Store> {
+        let mut stores = Vec::new();
+        for id in self.drivers.ids() {
+            let Some(driver) = self.drivers.get(id) else {
+                continue;
+            };
+            let Some(shape) = driver.shared_state() else {
+                continue;
+            };
+            let default = ginka_protocol::AccountId(id.to_string());
+            let active =
+                crate::account::resolve(&self.settings, id, None).unwrap_or(default.clone());
+            let named = self
+                .settings
+                .accounts
+                .iter()
+                .filter(|(_, account)| account.provider.as_str() == id)
+                .map(|(name, _)| ginka_protocol::AccountId(name.clone()));
+            let mut seen = std::collections::HashSet::new();
+            for account in [active, default].into_iter().chain(named) {
+                let Some(home) = self.account_home(driver.as_ref(), &account) else {
+                    continue;
+                };
+                // Nothing has been written where there is no directory yet.
+                let Some(store) = crate::account::share::thread_store(&shape, &home) else {
+                    continue;
+                };
+                if seen.insert(store) {
+                    stores.push(crate::cli_sessions::Store {
+                        agent: id.to_string(),
+                        account,
+                        home,
+                    });
+                }
+            }
+        }
+        stores
     }
 
     /// Run the vendor's own sign-in for an account, in a terminal in the
@@ -2423,27 +2915,16 @@ impl Service {
         cols: u16,
     ) -> Result<Response, RpcError> {
         let worktree = self.worktree(workspace)?;
-        let (driver, _) = self.account_env(id)?;
+        let (driver, env) = self.account_env(id)?;
         let command = driver.login_command().ok_or_else(|| {
             RpcError::failed(format!(
                 "{} has no sign-in command; sign in with the CLI itself",
                 driver.display_name()
             ))
         })?;
-        // The directory and nothing else: a login does not need the account's
-        // own variables, and one of those may be a key.
-        let env = driver
-            .home_variable()
-            .filter(|_| !id.is_default())
-            .map(|variable| {
-                vec![(
-                    variable.to_string(),
-                    crate::account::home_dir(&self.paths, id)
-                        .to_string_lossy()
-                        .into_owned(),
-                )]
-            })
-            .unwrap_or_default();
+        // The directories and nothing else: a login does not need the
+        // account's own variables, and one of those may be a key.
+        let env = crate::account::without_own_variables(&self.settings, id, env);
         let label = self
             .settings
             .accounts
@@ -2500,6 +2981,35 @@ impl Service {
         })
     }
 
+    /// Spend one of an account's earned resets, and read its windows again.
+    fn spend_reset_credit(
+        &mut self,
+        account: &ginka_protocol::AccountId,
+    ) -> Result<Response, RpcError> {
+        let (driver, env) = self.account_env(account)?;
+        let attempt = uuid::Uuid::new_v4().to_string();
+        if driver.reset_credit_probe(&attempt).is_none() {
+            return Err(RpcError::failed(format!(
+                "{} has no resets to spend",
+                driver.display_name()
+            )));
+        }
+        let outcome = crate::driver::probe::spend_reset_credit(driver.as_ref(), &env, &attempt)
+            .ok_or_else(|| {
+                RpcError::failed(
+                    "the provider did not answer, so a reset may or may not have been spent; \
+                     refresh the login to see",
+                )
+            })?
+            .map_err(RpcError::failed)?;
+        // The reset stands whether or not the reading after it arrives.
+        let snapshot = match self.refresh_plan_usage(account) {
+            Ok(Response::PlanUsage { snapshot }) => snapshot,
+            _ => None,
+        };
+        Ok(Response::ResetCredit { outcome, snapshot })
+    }
+
     /// Write the settings back, so a change made through a request survives
     /// the daemon.
     fn save_settings(&self) -> Result<(), RpcError> {
@@ -2521,6 +3031,7 @@ impl Service {
         origin: Option<SessionOrigin>,
     ) -> Result<Response, RpcError> {
         use crate::conversation_commands::Command;
+        self.wake_workspace(&workspace);
         // `/plan` on a new conversation: the conversation keeps the mode it
         // was asked for, and only this first turn runs read-only.
         let mut first_turn = None;
@@ -2543,15 +3054,20 @@ impl Service {
             Some(Command::Fork(_)) => {
                 return Err(RpcError::failed("/fork needs an existing conversation"));
             }
-            Some(Command::ClearGoal) => {
-                return Err(RpcError::failed("/goal done needs an existing goal"));
+            Some(Command::Clear(_)) => {
+                return Err(RpcError::failed("/clear needs an existing conversation"));
+            }
+            Some(Command::ClearGoal | Command::PauseGoal | Command::ResumeGoal) => {
+                return Err(RpcError::failed(
+                    "/goal done, pause and resume need an existing goal",
+                ));
             }
             Some(Command::Goal(_)) => return Err(RpcError::failed("/goal needs an objective")),
             None => None,
         };
         let prompt = goal.clone().unwrap_or(prompt);
         let preamble = match (&goal, first_turn) {
-            (Some(objective), _) => Some(goal_preamble(objective)),
+            (Some(objective), _) => Some(crate::conversation_commands::goal_preamble(objective)),
             (None, Some(_)) => Some(crate::conversation_commands::PLAN_INSTRUCTION.to_string()),
             (None, None) => None,
         };
@@ -2623,8 +3139,7 @@ impl Service {
         };
         session::insert(&self.conn(), &session).map_err(failed)?;
         if let Some(objective) = goal {
-            crate::conversation_commands::set_goal(&self.conn(), &session.id, Some(&objective))
-                .map_err(failed)?;
+            self.start_goal(&session.id, &objective)?;
         }
         self.events.emit(DaemonEvent::SessionStarted {
             session: Box::new(session.clone()),
@@ -2635,6 +3150,7 @@ impl Service {
         // the reference, so the window can still draw the attachment.
         let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&prompt))
             .with_preamble(preamble)
+            .with_model_added(self.is_added_model(agent, model.as_deref()))
             .with_model(model)
             .with_reasoning_effort(reasoning_effort)
             .with_service_tier(service_tier)
@@ -2645,12 +3161,7 @@ impl Service {
                     .unwrap_or(access_mode),
             )
             .with_mcp_servers(self.mcp_servers(&worktree.path, &session.id));
-        for (key, value) in crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &account,
-            driver.home_variable(),
-        ) {
+        for (key, value) in self.account_layer(driver.as_ref(), &account)? {
             spec = spec.with_env(key, value);
         }
         self.sessions
@@ -2770,6 +3281,7 @@ impl Service {
                     .map_err(failed)?;
             }
             session::copy_transcript(&tx, &original.id, &replacement.id, None).map_err(failed)?;
+            session::copy_subdirectory(&tx, &original.id, &replacement.id).map_err(failed)?;
             let carried = session::transcript(&tx, &replacement.id, None, None).map_err(failed)?;
             let digest =
                 crate::handoff::digest(&carried, &original.agent, crate::handoff::DEFAULT_BUDGET);
@@ -2789,10 +3301,11 @@ impl Service {
 
     /// Copy a conversation up to a point, to carry on from there.
     ///
-    /// On the same agent and login the copy inherits the vendor's thread and
-    /// continuing it continues the same conversation. Onto another agent or
-    /// another login it cannot — the thread lives in the other vendor's store,
-    /// in the other account's directory — so the copy is handed a digest of
+    /// On the same agent, and a login that sees the same conversations, the
+    /// copy inherits the vendor's thread and continuing it continues the same
+    /// conversation. Onto another agent or an isolated login it cannot — the
+    /// thread lives in the other vendor's store, or in the other account's
+    /// directory — so the copy is handed a digest of
     /// the record instead, on its first turn (`crate::handoff`). The record
     /// is the daemon's own, in one shape whatever wrote it, which is what
     /// makes the move possible at all.
@@ -2821,7 +3334,9 @@ impl Service {
         };
         // A fresh thread is a move in all but name: the vendor's thread holds
         // what is being replaced, so the digest stands in for it.
-        let moved = !same_agent || account != original.account || fresh_thread;
+        let moved = !same_agent
+            || !self.shares_threads(driver.as_ref(), &account, &original.account)
+            || fresh_thread;
         // The vendor's thread remembers everything said in it, so a fork from
         // an earlier point cannot keep it; nor can one on an agent that
         // cannot branch a thread, or the two would write into one. Those
@@ -2885,6 +3400,7 @@ impl Service {
             let conn = self.conn();
             session::insert(&conn, &fork).map_err(failed)?;
             session::copy_transcript(&conn, id, &fork.id, after).map_err(failed)?;
+            session::copy_subdirectory(&conn, id, &fork.id).map_err(failed)?;
             if fork.vendor_session_id.is_some() {
                 // Shares the original's thread until its first turn branches it.
                 session::set_fork_thread(&conn, &fork.id, true).map_err(failed)?;
@@ -2920,6 +3436,48 @@ impl Service {
             .unwrap_or_else(crate::cli_sessions::Roots::from_env)
     }
 
+    /// The conversations the CLIs keep for a workspace's directory that no
+    /// session holds, newest first.
+    fn cli_sessions(
+        &mut self,
+        workspace: &WorkspaceId,
+        limit: usize,
+    ) -> Result<Vec<crate::cli_sessions::Found>, RpcError> {
+        let worktree = self.worktree(workspace)?;
+        let known = session::vendor_ids(&self.conn()).map_err(failed)?;
+        let stores = self.cli_stores();
+        Ok(crate::cli_sessions::list(
+            &mut self.cli_index,
+            &stores,
+            &worktree.path,
+            &known,
+            limit,
+        ))
+    }
+
+    /// Where on this host the CLIs have been run, and for which of it there
+    /// is a project already.
+    fn cli_directories(&mut self) -> Result<Response, RpcError> {
+        let known = session::vendor_ids(&self.conn()).map_err(failed)?;
+        let stores = self.cli_stores();
+        let mut owners = std::collections::HashMap::new();
+        for project in self.projects()? {
+            for worktree in project::list_worktrees(&self.conn(), &project.name).map_err(failed)? {
+                owners.insert(worktree.path, project.name.clone());
+            }
+        }
+        let mut directories = crate::cli_sessions::directories(
+            &mut self.cli_index,
+            &stores,
+            &known,
+            &owners.keys().cloned().collect(),
+        );
+        for directory in &mut directories {
+            directory.project = owners.get(&directory.path).cloned();
+        }
+        Ok(Response::CliDirectories { directories })
+    }
+
     /// Make a session of a conversation an agent's CLI started here.
     fn adopt_cli_session(
         &mut self,
@@ -2928,7 +3486,7 @@ impl Service {
         vendor_id: &str,
     ) -> Result<Response, RpcError> {
         let worktree = self.worktree(workspace)?;
-        let driver = self.driver(agent)?;
+        self.driver(agent)?;
         if session::vendor_ids(&self.conn())
             .map_err(failed)?
             .contains(vendor_id)
@@ -2937,10 +3495,10 @@ impl Service {
                 "a session already holds {agent} conversation {vendor_id}"
             )));
         }
-        let roots = self.cli_roots();
+        let stores = self.cli_stores();
         let found = crate::cli_sessions::find(
             &mut self.cli_index,
-            &roots,
+            &stores,
             &worktree.path,
             agent,
             vendor_id,
@@ -2951,37 +3509,7 @@ impl Service {
                 worktree.path.display()
             ))
         })?;
-        let imported = crate::cli_sessions::transcript(&found).map_err(failed)?;
-        let now = now();
-        let adopted = Session {
-            id: SessionId(uuid::Uuid::new_v4().simple().to_string()),
-            workspace: workspace.clone(),
-            agent: driver.id().to_string(),
-            // The CLI wrote it under the system login, and only that login
-            // can resume it.
-            account: ginka_protocol::AccountId(driver.id().to_string()),
-            model: None,
-            reasoning_effort: None,
-            service_tier: None,
-            access_mode: AccessMode::default(),
-            origin: None,
-            state: SessionState::Idle,
-            title: Some(found.session.title.clone()).filter(|title| !title.is_empty()),
-            summary: Some(format!("resumed from the {} CLI", driver.id())),
-            vendor_session_id: Some(found.session.vendor_session_id.clone()),
-            created_at: now,
-            updated_at: now,
-        };
-        {
-            let conn = self.conn();
-            session::insert(&conn, &adopted).map_err(failed)?;
-            for (at, payload) in &imported {
-                // An entry the vendor did not date is placed now.
-                let at = if *at > 0 { *at } else { now };
-                session::append(&conn, &adopted.id, payload, at).map_err(failed)?;
-            }
-            session::touch(&conn, &adopted.id, now).map_err(failed)?;
-        }
+        let adopted = self.hold(workspace, &found, now())?;
         self.events.emit(DaemonEvent::SessionStarted {
             session: Box::new(adopted.clone()),
         });
@@ -2989,6 +3517,398 @@ impl Service {
             self.events.emit(DaemonEvent::WorkspacesChanged { project });
         }
         Ok(Response::Session { session: adopted })
+    }
+
+    /// Bring in every conversation the CLIs keep for a project's workspaces.
+    ///
+    /// Each keeps the time it was last written to, so a hundred old threads
+    /// do not push what the user is working on off the top of the list.
+    fn import_cli_sessions(
+        &mut self,
+        name: &ProjectName,
+        days: Option<u32>,
+    ) -> Result<Response, RpcError> {
+        self.project(name)?;
+        let since = match days.unwrap_or(30) {
+            0 => 0,
+            days => now() - i64::from(days) * 24 * 60 * 60,
+        };
+        let mut worktrees = project::list_worktrees(&self.conn(), name).map_err(failed)?;
+        worktrees.retain(|worktree| worktree.cleaned_at.is_none());
+        let mut found = Vec::new();
+        for worktree in worktrees {
+            let workspace = worktree.workspace_id();
+            found.extend(
+                self.cli_sessions(&workspace, crate::cli_sessions::IMPORT_LIMIT)?
+                    .into_iter()
+                    .filter(|found| found.session.updated_at >= since)
+                    .filter(|found| self.drivers.get(&found.session.agent).is_some())
+                    .map(|found| (workspace.clone(), found)),
+            );
+        }
+        found.sort_by_key(|(_, found)| std::cmp::Reverse(found.session.updated_at));
+        found.truncate(crate::cli_sessions::IMPORT_LIMIT);
+        let mut sessions = Vec::new();
+        let mut unread = 0;
+        for (workspace, found) in found {
+            match self.hold(&workspace, &found, found.session.updated_at) {
+                Ok(session) => sessions.push(session),
+                Err(error) => {
+                    tracing::warn!(%error, id = %found.session.vendor_session_id,
+                        "could not import a conversation");
+                    unread += 1;
+                }
+            }
+        }
+        // One announcement: each of these is old news, not something started.
+        self.events.emit(DaemonEvent::WorkspacesChanged {
+            project: name.clone(),
+        });
+        Ok(Response::CliImported {
+            sessions,
+            failed: unread,
+        })
+    }
+
+    /// Store a session that holds a conversation found on disk.
+    fn hold(
+        &self,
+        workspace: &WorkspaceId,
+        found: &crate::cli_sessions::Found,
+        at: i64,
+    ) -> Result<Session, RpcError> {
+        let imported = crate::cli_sessions::transcript(found).map_err(failed)?;
+        let held = Session {
+            id: SessionId(uuid::Uuid::new_v4().simple().to_string()),
+            workspace: workspace.clone(),
+            agent: found.session.agent.clone(),
+            account: found.session.account.clone(),
+            // Carried on with the model it was having the conversation with.
+            model: found.session.model.clone(),
+            reasoning_effort: None,
+            service_tier: None,
+            access_mode: AccessMode::default(),
+            origin: None,
+            state: SessionState::Idle,
+            title: Some(found.session.title.clone()).filter(|title| !title.is_empty()),
+            summary: Some(format!("resumed from the {} CLI", found.session.agent)),
+            vendor_session_id: Some(found.session.vendor_session_id.clone()),
+            created_at: at,
+            updated_at: at,
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(failed)?;
+        session::insert(&tx, &held).map_err(failed)?;
+        if let Some(below) = &found.session.subdirectory {
+            session::set_subdirectory(&tx, &held.id, below).map_err(failed)?;
+        }
+        for (said, payload) in &imported {
+            // An entry the vendor did not date is placed with the session.
+            let said = if *said > 0 { *said } else { at };
+            session::append(&tx, &held.id, payload, said).map_err(failed)?;
+        }
+        session::touch(&tx, &held.id, at).map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        Ok(held)
+    }
+
+    /// Put in the transcript what the vendor's own CLI has added to a
+    /// session's thread since the transcript was last written to. Answers how
+    /// many entries that was.
+    ///
+    /// The caller has made sure the agent is not working: its own turn is in
+    /// the same file.
+    fn catch_up(&self, stored: &Session) -> Result<u32, RpcError> {
+        let Some(vendor_id) = &stored.vendor_session_id else {
+            return Ok(0);
+        };
+        let (last, turns) = {
+            let conn = self.conn();
+            // A fork that has not taken its first turn still names the
+            // original's thread, where someone else is being talked to.
+            if session::fork_thread(&conn, &stored.id).map_err(failed)? {
+                return Ok(0);
+            }
+            let Some(last) = session::last_entry_at(&conn, &stored.id).map_err(failed)? else {
+                return Ok(0);
+            };
+            let turns = session::turns_completed(&conn, &stored.id).map_err(failed)?;
+            (last, turns)
+        };
+        let driver = self.driver(&stored.agent)?;
+        if driver.shared_state().is_none() {
+            return Ok(0);
+        }
+        let Some(path) = self
+            .account_home(driver.as_ref(), &stored.account)
+            .and_then(|home| crate::cli_sessions::locate(&stored.agent, &home, vendor_id))
+        else {
+            return Ok(0);
+        };
+        let said =
+            crate::cli_sessions::since(&stored.agent, &path, last, turns + 1).map_err(failed)?;
+        for (at, payload) in &said {
+            let seq = session::append(&self.conn(), &stored.id, payload, *at).map_err(failed)?;
+            self.events.emit(DaemonEvent::SessionEvent {
+                session: stored.id.clone(),
+                entry: ginka_protocol::model::TranscriptEntry {
+                    seq,
+                    at: *at,
+                    payload: payload.clone(),
+                },
+            });
+        }
+        Ok(u32::try_from(said.len()).unwrap_or(u32::MAX))
+    }
+
+    /// Where a session's agent runs: the directory its conversation was begun
+    /// in, or the top of the worktree — also when that directory is not in
+    /// what is checked out, since either CLI finds the thread by its id.
+    fn session_dir(
+        &self,
+        id: &SessionId,
+        worktree: &std::path::Path,
+    ) -> Result<std::path::PathBuf, RpcError> {
+        Ok(session::subdirectory(&self.conn(), id)
+            .map_err(failed)?
+            .map(|below| worktree.join(below))
+            .filter(|place| place.is_dir())
+            .unwrap_or_else(|| worktree.to_path_buf()))
+    }
+
+    /// What a person would type to carry a session on in the vendor's CLI.
+    fn resume_command(
+        &self,
+        id: &SessionId,
+    ) -> Result<ginka_protocol::model::ResumeCommand, RpcError> {
+        let stored = self.session(id)?;
+        let worktree = self.worktree(&stored.workspace)?;
+        let driver = self.driver(&stored.agent)?;
+        let unstarted = session::fork_thread(&self.conn(), id).map_err(failed)?;
+        let vendor_id = stored
+            .vendor_session_id
+            .as_deref()
+            .filter(|_| !unstarted)
+            .ok_or_else(|| {
+                RpcError::failed(
+                    "the conversation has no thread of its own yet; send a message first",
+                )
+            })?;
+        let command = driver.interactive_resume(vendor_id).ok_or_else(|| {
+            RpcError::failed(format!(
+                "{} cannot pick up a conversation in its own CLI",
+                driver.display_name()
+            ))
+        })?;
+        let layer = self.account_layer(driver.as_ref(), &stored.account)?;
+        let mut env = crate::account::without_own_variables(&self.settings, &stored.account, layer);
+        // The default login's directory is only worth saying when Ginka was
+        // told to use another than the vendor's.
+        if stored.account.is_default()
+            && let Some(variable) = driver.home_variable()
+            && let Some(home) = self
+                .settings
+                .agents
+                .get(driver.id())
+                .and_then(|agent| agent.env.get(variable))
+        {
+            env.push((variable.to_string(), home.clone()));
+        }
+        Ok(ginka_protocol::model::ResumeCommand {
+            program: command.program,
+            args: command.args,
+            cwd: self.session_dir(id, &worktree.path)?,
+            env,
+        })
+    }
+
+    /// Refuse while the vendor's own CLI has the session's thread open in one
+    /// of our terminals: two processes writing one thread is two conversations.
+    fn refuse_while_in_cli(&self, id: &SessionId) -> Result<(), RpcError> {
+        let open = self
+            .in_cli
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(id);
+        if open {
+            return Err(RpcError::failed(
+                "the session is open in the agent's own CLI, in a terminal; close that to go on here",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Carry a session on in the vendor's own CLI, in the workspace's dock.
+    fn open_in_cli(&mut self, id: &SessionId, rows: u16, cols: u16) -> Result<Response, RpcError> {
+        let stored = self.session(id)?;
+        if self.sessions.is_running(id) {
+            return Err(RpcError::failed(
+                "the session is still working; two agents cannot write to one thread",
+            ));
+        }
+        self.refuse_while_in_cli(id)?;
+        let command = self.resume_command(id)?;
+        // Here the process is Ginka's to start, so it gets everything a turn
+        // would: the provider's variables and the account's own.
+        let driver = self.driver(&stored.agent)?;
+        let mut env: Vec<(String, String)> = self
+            .settings
+            .agents
+            .get(driver.id())
+            .map(|agent| {
+                agent
+                    .env
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        env.extend(self.account_layer(driver.as_ref(), &stored.account)?);
+        let events = self.events.clone();
+        let left = id.clone();
+        let title = stored
+            .title
+            .clone()
+            .unwrap_or_else(|| driver.display_name().to_string());
+        let in_cli = self.in_cli.clone();
+        let lock = |set: &Mutex<std::collections::HashSet<SessionId>>, open: bool| {
+            let mut set = set
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if open {
+                set.insert(id.clone());
+            } else {
+                set.remove(id);
+            }
+        };
+        // Before it starts, because it may be gone before the next line runs.
+        lock(&self.in_cli, true);
+        let terminal = self
+            .terminals
+            .open_command(
+                &stored.workspace,
+                &command.cwd,
+                crate::terminal::TerminalCommand {
+                    program: command.program,
+                    args: command.args,
+                    env,
+                    title: format!("{}: {title}", driver.id()),
+                    on_exit: Some(Box::new(move || {
+                        in_cli
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&left);
+                        events.emit(DaemonEvent::CliSessionClosed { session: left });
+                    })),
+                },
+                rows,
+                cols,
+            )
+            .inspect_err(|_| lock(&self.in_cli, false))
+            .map_err(failed)?;
+        Ok(Response::Terminal { terminal })
+    }
+
+    /// Carry a conversation on, in place, on another login or agent.
+    ///
+    /// Only ever at someone's request (`docs/accounts.md` §7): a login that
+    /// has run out does not hand its work to the next one by itself.
+    fn switch_session(
+        &mut self,
+        id: &SessionId,
+        account: Option<ginka_protocol::AccountId>,
+        agent: Option<&str>,
+        model: Option<String>,
+    ) -> Result<Response, RpcError> {
+        let original = self.session(id)?;
+        if self.sessions.is_running(id) {
+            return Err(RpcError::failed(
+                "the session is still working; switch it once the turn ends",
+            ));
+        }
+        self.refuse_while_in_cli(id)?;
+        let agent = match (agent, &account) {
+            (Some(agent), _) => agent.to_string(),
+            (None, Some(account)) => {
+                crate::account::provider_of(&self.settings, account).map_err(account_error)?
+            }
+            (None, None) => original.agent.clone(),
+        };
+        let driver = self.driver(&agent)?;
+        let same_agent = driver.id() == original.agent;
+        let account = match account {
+            None if same_agent => original.account.clone(),
+            account => crate::account::resolve(&self.settings, driver.id(), account.as_ref())
+                .map_err(account_error)?,
+        };
+        let new_model = model.is_some() && model != original.model;
+        let mut switched = Session {
+            agent: driver.id().to_string(),
+            account,
+            model: match model {
+                Some(model) => Some(model),
+                // A model id is the vendor's; it does not carry across.
+                None if same_agent => original.model.clone(),
+                None => None,
+            },
+            updated_at: now(),
+            ..original.clone()
+        };
+        if !same_agent || new_model {
+            switched.reasoning_effort = None;
+            switched.service_tier = None;
+        }
+        let options = |session: &Session| SessionOptions {
+            model: session.model.clone(),
+            reasoning_effort: session.reasoning_effort.clone(),
+            service_tier: session.service_tier.clone(),
+            access_mode: session.access_mode,
+            account: None,
+        };
+        let (before, after) = (options(&original), options(&switched));
+        let keeps_thread = same_agent
+            && self.shares_threads(driver.as_ref(), &switched.account, &original.account)
+            && (before == after || driver.apply_options(&before, &after).absorbed());
+        // What was said to the old thread elsewhere belongs in the digest.
+        if !keeps_thread && let Err(error) = self.catch_up(&original) {
+            tracing::warn!(%error, session = %id, "could not read what the CLI added");
+        }
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction().map_err(failed)?;
+            if !session::switch(&tx, &switched).map_err(failed)? {
+                return Err(RpcError::not_found(format!("session {id}")));
+            }
+            // Without a thread there is nothing to lose, and the digest it
+            // may already be owed still stands.
+            if !keeps_thread && original.vendor_session_id.is_some() {
+                let entries = session::transcript(&tx, id, None, None).map_err(failed)?;
+                let digest = crate::handoff::digest(
+                    &entries,
+                    &original.agent,
+                    crate::handoff::DEFAULT_BUDGET,
+                );
+                session::drop_vendor_thread(&tx, id).map_err(failed)?;
+                if !digest.is_empty() {
+                    session::set_handoff(&tx, id, &digest).map_err(failed)?;
+                }
+                switched.vendor_session_id = None;
+            }
+            tx.commit().map_err(failed)?;
+        }
+        self.events.emit(DaemonEvent::SessionOptionsChanged {
+            session: Box::new(switched.clone()),
+        });
+        // The limit that was holding the queue was the other login's.
+        if switched.account != original.account
+            && self.sessions.queue_resume_at(id).is_some()
+            && self.sessions.set_queue_paused(id, false)
+        {
+            self.dispatch_front(id)?;
+        }
+        Ok(Response::Session {
+            session: self.session(id)?,
+        })
     }
 
     /// Edit a sent prompt and run the conversation again from it.
@@ -3063,11 +3983,52 @@ impl Service {
                 conversation::set_goal(&self.conn(), id, None).map_err(failed)?;
                 return Ok(Response::Ack);
             }
+            Some(Command::PauseGoal | Command::ResumeGoal) => {
+                if conversation::goal(&self.conn(), id)
+                    .map_err(failed)?
+                    .is_none()
+                {
+                    return Err(RpcError::failed("there is no goal; set one with /goal"));
+                }
+                let resume = command == Some(Command::ResumeGoal);
+                let turns = if resume { conversation::GOAL_TURNS } else { 0 };
+                conversation::set_goal_turns(&self.conn(), id, turns).map_err(failed)?;
+                // A turn that is running carries it on by itself when it ends.
+                if resume && !self.sessions.is_running(id) {
+                    let text = "Continue toward the goal.".to_string();
+                    return self.send_plain_message(id, text, stored);
+                }
+                return Ok(Response::Ack);
+            }
+            Some(Command::Clear(rest)) => {
+                if self.sessions.is_running(id) {
+                    return Err(RpcError::failed(
+                        "the session is still working; clear it once the turn ends",
+                    ));
+                }
+                self.refuse_while_in_cli(id)?;
+                // What was said to the old thread in the vendor's own CLI can
+                // only be read while it is still this session's.
+                if let Err(error) = self.catch_up(&stored) {
+                    tracing::warn!(%error, session = %id, "could not read what the CLI added");
+                }
+                session::clear_context(&self.conn(), id).map_err(failed)?;
+                if rest.is_empty() {
+                    return Ok(Response::Ack);
+                }
+                let fresh = self.session(id)?;
+                return self.send_plain_message(id, rest.to_owned(), fresh);
+            }
             Some(Command::Goal(objective)) => {
                 if objective.is_empty() {
-                    return Err(RpcError::failed("/goal needs an objective"));
+                    return Err(RpcError::failed(
+                        match conversation::goal(&self.conn(), id).map_err(failed)? {
+                            Some(goal) => format!("the goal is: {goal}"),
+                            None => "/goal needs an objective".to_string(),
+                        },
+                    ));
                 }
-                conversation::set_goal(&self.conn(), id, Some(objective)).map_err(failed)?;
+                self.start_goal(id, objective)?;
                 return self.send_plain_message(id, objective.to_owned(), stored);
             }
             Some(Command::Plan(request)) => {
@@ -3138,6 +4099,7 @@ impl Service {
                     let conn = self.conn();
                     session::insert(&conn, &side).map_err(failed)?;
                     session::set_handoff(&conn, &side.id, &preamble).map_err(failed)?;
+                    session::copy_subdirectory(&conn, id, &side.id).map_err(failed)?;
                     conversation::link_side(&conn, &side.id, id, "side").map_err(failed)?;
                     self.events.emit(DaemonEvent::SessionStarted {
                         session: Box::new(side.clone()),
@@ -3200,8 +4162,17 @@ impl Service {
         instruction: Option<&str>,
     ) -> Result<Response, RpcError> {
         use crate::conversation_commands as conversation;
+        self.refuse_while_in_cli(id)?;
         let worktree = self.worktree(&stored.workspace)?;
         let driver = self.driver(&stored.agent)?;
+        // The thread may have gone on in the vendor's own CLI. What was said
+        // there is put in the transcript before what is said now; the agent
+        // remembers it either way, so not being able to read it stops nothing.
+        if !self.sessions.is_running(id)
+            && let Err(error) = self.catch_up(&stored)
+        {
+            tracing::warn!(%error, session = %id, "could not read what the CLI added");
+        }
         // What a conversation moved from another agent still owes it: the
         // digest rides in front of the first prompt, once, and only while
         // the agent has no thread of its own to have read it in.
@@ -3210,7 +4181,7 @@ impl Service {
             Some(_) => None,
         };
         if let Some(objective) = conversation::goal(&self.conn(), id).map_err(failed)? {
-            let instruction = goal_preamble(&objective);
+            let instruction = conversation::goal_preamble(&objective);
             preamble = Some(match preamble {
                 Some(prior) => format!("{prior}\n\n{instruction}"),
                 None => instruction,
@@ -3226,8 +4197,10 @@ impl Service {
             Some(narrower) if narrower.is_narrower_than(stored.access_mode) => narrower,
             _ => stored.access_mode,
         };
-        let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&text))
+        let place = self.session_dir(id, &worktree.path)?;
+        let mut spec = SessionSpec::new(place, self.expand_attachments(&text))
             .with_model(stored.model.clone())
+            .with_model_added(self.is_added_model(&stored.agent, stored.model.as_deref()))
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
             // The mode the conversation was started in, or a narrower one
@@ -3244,12 +4217,7 @@ impl Service {
             );
         // The same login the conversation started on: the vendor's thread
         // lives in its directory (`docs/accounts.md` §5).
-        for (key, value) in crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &stored.account,
-            driver.home_variable(),
-        ) {
+        for (key, value) in self.account_layer(driver.as_ref(), &stored.account)? {
             spec = spec.with_env(key, value);
         }
         if stored.vendor_session_id.is_none()
@@ -3403,6 +4371,14 @@ impl Service {
         self.send_message(to, framed_message(&sender, text))
     }
 
+    /// Set a goal that starts its own turns until it is met.
+    fn start_goal(&self, session: &SessionId, objective: &str) -> Result<(), RpcError> {
+        use crate::conversation_commands as conversation;
+        let conn = self.conn();
+        conversation::set_goal(&conn, session, Some(objective)).map_err(failed)?;
+        conversation::set_goal_turns(&conn, session, conversation::GOAL_TURNS).map_err(failed)
+    }
+
     /// Send the front of an idle session's queue, the way a follow-up is sent.
     fn dispatch_front(&mut self, session: &SessionId) -> Result<(), RpcError> {
         if let Some(message) = self.sessions.take_front(session) {
@@ -3431,18 +4407,14 @@ impl Service {
         let vendor_session_id = stored.vendor_session_id.as_deref().expect("checked above");
         let worktree = self.worktree(&stored.workspace)?;
         let driver = self.driver(&stored.agent)?;
-        let mut spec = SessionSpec::new(&worktree.path, "")
+        let mut spec = SessionSpec::new(self.session_dir(id, &worktree.path)?, "")
             .with_model(stored.model.clone())
+            .with_model_added(self.is_added_model(&stored.agent, stored.model.as_deref()))
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
             .with_access_mode(stored.access_mode)
             .with_mcp_servers(self.mcp_servers(&worktree.path, id));
-        for (key, value) in crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &stored.account,
-            driver.home_variable(),
-        ) {
+        for (key, value) in self.account_layer(driver.as_ref(), &stored.account)? {
             spec = spec.with_env(key, value);
         }
         self.sessions
@@ -3477,7 +4449,9 @@ impl Service {
             // Drop the database guard before looking up each workspace again.
             let worktrees = project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
             for other in worktrees {
-                if checkpoint::undo::paths_overlap(&worktree.path, &other.path) {
+                if other.cleaned_at.is_none()
+                    && checkpoint::undo::paths_overlap(&worktree.path, &other.path)
+                {
                     let workspace = other.workspace_id();
                     self.worktree(&workspace)?;
                     if !affected.contains(&workspace) {
@@ -3596,12 +4570,7 @@ impl Service {
                 crate::account::resolve(&self.settings, driver.id(), None).map_err(account_error)?
             }
         };
-        let env = crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &account,
-            driver.home_variable(),
-        );
+        let env = self.account_layer(driver.as_ref(), &account)?;
         let events = self.events.clone();
         let project = worktree.project.clone();
         std::thread::spawn(move || {
@@ -3664,12 +4633,7 @@ impl Service {
                 crate::account::resolve(&self.settings, driver.id(), None).map_err(account_error)?
             }
         };
-        let env = crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &account,
-            driver.home_variable(),
-        );
+        let env = self.account_layer(driver.as_ref(), &account)?;
         let events = self.events.clone();
         std::thread::spawn(move || {
             let outcome = (if paths.is_empty() {
@@ -4055,6 +5019,76 @@ impl Service {
         due.then(|| self.paths.rates_cache())
     }
 
+    /// The public rate table with the user's own prices over it; `None` when
+    /// there is neither.
+    fn rates_with_own(&self) -> Option<crate::usage::RateTable> {
+        let (prices, aliases) = (&self.settings.model_prices, &self.settings.model_aliases);
+        if prices.is_empty() && aliases.is_empty() {
+            return self.rates.clone();
+        }
+        let table = self
+            .rates
+            .clone()
+            .unwrap_or_else(|| crate::usage::RateTable::empty(0));
+        Some(table.with_own(prices, aliases))
+    }
+
+    /// Bring back the workspaces whose snooze has run out.
+    pub fn wake_due(&self, now: i64) {
+        let woken = project::wake_due(&self.conn(), now);
+        match woken {
+            Ok(projects) => {
+                for project in projects {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not wake snoozed workspaces"),
+        }
+    }
+
+    /// Archive the workspaces the user's rules say are done with.
+    pub fn archive_due(&self, now: i64) {
+        use ginka_protocol::model::PullRequestState;
+        let days = i64::from(self.settings.archive_idle_days);
+        let idle_since = (days > 0).then(|| now - days * 24 * 60 * 60);
+        let closed = if self.settings.archive_closed_pull_requests {
+            self.pull_requests
+                .iter()
+                .filter(|(_, found)| {
+                    matches!(
+                        found.state,
+                        PullRequestState::Merged | PullRequestState::Closed
+                    )
+                })
+                .filter_map(|(workspace, found)| Some((workspace.clone(), found.closed_at?)))
+                .collect()
+        } else {
+            Default::default()
+        };
+        match project::archive_due(&self.conn(), now, idle_since, &closed) {
+            Ok(archived) => {
+                let projects: std::collections::BTreeSet<_> = archived
+                    .iter()
+                    .inspect(|workspace| tracing::info!(%workspace, "archived by rule"))
+                    .filter_map(|workspace| Some(workspace.parts()?.0))
+                    .collect();
+                for project in projects {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not archive by rule"),
+        }
+    }
+
+    /// A message into a workspace put aside, or archived by a rule, brings it
+    /// back.
+    fn wake_workspace(&self, workspace: &WorkspaceId) {
+        let woken = project::wake(&self.conn(), workspace);
+        if let (Ok(true), Some((project, _))) = (woken, workspace.parts()) {
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
+        }
+    }
+
     /// Use this rate table from now on.
     pub fn set_rates(&mut self, rates: Option<crate::usage::RateTable>) {
         if rates.is_some() {
@@ -4255,9 +5289,16 @@ impl Service {
         if let Some(doing) = self.busy.get(workspace) {
             return Err(RpcError::failed(format!("{workspace} is {doing}")));
         }
-        project::find_worktree(&self.conn(), workspace)
+        let worktree = project::find_worktree(&self.conn(), workspace)
             .map_err(failed)?
-            .ok_or_else(|| RpcError::not_found(format!("no workspace named {workspace}")))
+            .ok_or_else(|| RpcError::not_found(format!("no workspace named {workspace}")))?;
+        if worktree.cleaned_at.is_some() {
+            return Err(RpcError::failed(format!(
+                "the folder of {workspace} was cleaned up after it was archived; restore the \
+                 workspace to work in it"
+            )));
+        }
+        Ok(worktree)
     }
 
     /// The workspace whose worktree holds `path` — the innermost one, since
@@ -4294,7 +5335,7 @@ impl Service {
     /// has been deleted under us reports a default status rather than failing
     /// the whole listing.
     fn summarize(&self, worktree: Worktree) -> WorkspaceSummary {
-        let state = GitState::read(&worktree.path);
+        let state = GitState::read(&worktree);
         self.summarize_with(worktree, state)
     }
 
@@ -4456,7 +5497,15 @@ struct GitState {
 }
 
 impl GitState {
-    fn read(worktree: &std::path::Path) -> Self {
+    fn read(worktree: &Worktree) -> Self {
+        if worktree.cleaned_at.is_some() {
+            return Self {
+                status: Default::default(),
+                last_commit_at: None,
+                indexed: false,
+            };
+        }
+        let worktree = worktree.path.as_path();
         Self {
             status: git::branch_status(worktree).unwrap_or_default(),
             last_commit_at: git::last_commit_time(worktree),
@@ -4587,6 +5636,19 @@ impl Service {
                 (branch, path, attempt)
             })
             .collect();
+        for (branch, path, _) in &planned {
+            match self.reclaim(&project, path, branch) {
+                Ok(None) => {}
+                Ok(Some(worktree)) => {
+                    return Step::Done(Err(RpcError::failed(format!(
+                        "{branch} belongs to {}, whose folder was cleaned up; choose another \
+                         name",
+                        worktree.workspace_id()
+                    ))));
+                }
+                Err(error) => return Step::Done(Err(error)),
+            }
+        }
         Step::Away(Box::new(move || {
             // The checkouts, without the service held; the sessions after,
             // with it.
@@ -4700,6 +5762,7 @@ impl Service {
             .iter()
             .filter_map(|project| project::list_worktrees(&self.conn(), &project.name).ok())
             .flatten()
+            .filter(|worktree| worktree.cleaned_at.is_none())
             .map(|worktree| (worktree.workspace_id(), worktree.path))
             .collect()
     }
@@ -4731,8 +5794,8 @@ impl Service {
     /// The projects whose pull requests the poller should read: each one's
     /// root and the branch every workspace in it is on.
     ///
-    /// A plain folder, or a repository known to have no remote, has nothing
-    /// to ask GitHub about.
+    /// A plain folder has nothing to ask GitHub about. Whether a repository
+    /// has a remote is the poller's to look up, outside the service's lock.
     pub fn pull_request_plan(&self) -> Vec<PullRequestPlan> {
         let Ok(projects) = self.projects() else {
             return Vec::new();
@@ -4740,7 +5803,6 @@ impl Service {
         projects
             .into_iter()
             .filter(|project| project.kind == ginka_protocol::ProjectKind::Git)
-            .filter(|project| project.has_origin != Some(false))
             .filter_map(|project| {
                 let worktrees = project::list_worktrees(&self.conn(), &project.name).ok()?;
                 let branches = worktrees
@@ -4853,12 +5915,6 @@ fn account_error(error: crate::account::AccountError) -> RpcError {
         crate::account::AccountError::Unknown(_) => RpcError::not_found(error.to_string()),
         other => RpcError::failed(other.to_string()),
     }
-}
-
-fn goal_preamble(objective: &str) -> String {
-    format!(
-        "The conversation has a durable goal: {objective}\nWork toward this goal on this turn. Report concrete progress and remaining work. The goal stays active until the user sends /goal done."
-    )
 }
 
 fn failed(error: impl std::fmt::Display) -> RpcError {

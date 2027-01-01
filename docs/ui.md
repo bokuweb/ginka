@@ -226,8 +226,15 @@ the same glance.
   2. *On the selected row only:* git-branch icon + branch name (truncated from
      the left) and the divergence. A workspace is named after the branch it was
      cut on, so for every other row this line would say the title twice.
+- **Snoozed rows** — *Snooze…* in the row menu turns the menu into the times to
+  choose from (`ginka_ui::snooze`); each is a palette entry too. The rows leave
+  the list, the board and keyboard stepping for a closed section above
+  *Archived*, opened by a search that matches them. Each says when it comes
+  back, and its menu offers *Wake*.
 - **Workspace folders** — keyboard-focusable chevron headings inside their project. Collapsing hides unpinned active members and saves the exact project/label preference in `app.json`; pinned and archived rows remain visible in their own sections. Search temporarily opens matching folders without changing that preference; clearing search restores it. Collapse controls are disabled during search. Pinned rows lead the list, followed by ungrouped rows and folders in lexical name order. The row menu and palette offer *Move to folder…*: a searchable picker lists existing folders, including archived-only destinations, plus *Ungrouped* and *New folder…*. A new name opens a focused inline field that saves with Enter and cancels on blur or Escape. Picker actions remain distinct from real folders with the same translated label. Folder names participate in search; headings do not take a session number. Archive and restore retain the label. The header's *Select* button opens keyboard-focusable row toggles; Shift-click selects an inclusive range in displayed order. The selection count and Move to folder, Pin, Unpin, Archive and Restore buttons apply atomic metadata changes to up to 256 rows. Pin and Unpin set an explicit state for every target, including mixed selections; they preserve folder labels, archive state and git identity. Archive and Restore likewise set an explicit state without changing files, git identity, pins, folder labels or conversations. Expanded archived rows have the same keyboard selection controls and inline folder picker as active rows; collapsing the archive section drops its hidden selections. Selection is separate from the open conversation and drops hidden rows. The picker freezes its targets and cancels if any target disappears, is filtered out, or the project changes.
 - **Archived section** — collapsible header, one-line rows (glyph, title, age).
+  A row whose folder the cleanup rule removed says *No folder* under
+  its title; restoring it makes the folder again.
   Archive is durable workspace metadata: restoring a row returns it to its
   project without recreating the worktree or conversation. `Show N more` is a
   paging affordance once the archived list exceeds the first page.
@@ -267,6 +274,13 @@ the same glance.
   types, each row saying which CLI, how many prompts and how long ago), and
   choosing one makes a session that continues that same vendor thread with
   its recent turns in the transcript. The palette offers the same dialog.
+  *Import all* in it brings every conversation of the project in. The
+  palette's **Import conversations from the CLIs** is the same over the whole
+  machine: one row per folder the CLIs have been run in (which CLIs, how many
+  conversations, how recent, its project if it is one); choosing a row makes
+  it a project when it is not and imports it, and the dialog stays for the
+  next. With a conversation selected the palette also offers to continue it in
+  the agent's own CLI, in a terminal tab, or to copy the command that does.
 - **Transcript** — one centred column at the measure (720 px), with the composer
   under it at the same width: a conversation stranded against one edge of a wide
   window reads as a mistake rather than as a measure. Virtualized markdown:
@@ -348,8 +362,11 @@ the same glance.
   picker still says what the next turn will run. The percentage is
   printed and *at the wall* appears as a word beside it, never as colour alone
   (`docs/accounts.md` §11). Choosing an account persists it as that provider's
-  default for future chats in every client; a continuing session keeps and
-  displays its original account. Removing the active named account falls back
+  default for future chats in every client, and an idle conversation on screen
+  carries on there in place, with a notice naming the login; while it is
+  working the notice gives the refusal and it stays where it is. *Add a
+  login…* asks for an id, a label, optionally a folder that already holds the
+  login, and whether it shares conversations (on by default). Removing the active named account falls back
   to the provider's implicit default. Send takes the primary fill
   only when there is a draft or an attachment to send. While a session is working, the
   action is Stop when the draft is empty and Send as soon as a follow-up has been typed;
@@ -366,8 +383,11 @@ the same glance.
   chip. An attachment by itself is a sendable prompt; upload errors stay beside
   the chips. `@`
   file mentions and `/` slash commands have an inline filtered menu. Ginka's
-  `/goal` saves an objective carried into later turns, `/goal done` clears it,
+  `/goal` saves an objective and keeps starting turns until the agent says it is
+  met or needs the reader, at most twenty; `/goal pause`, `resume` and `done`
+  act on it, and Stop pauses it too,
   `/side` opens a related conversation, and `/btw` opens a read-only aside.
+  `/clear` keeps the conversation and starts the agent afresh.
   Both aside commands select their new conversation after sending. `↩`
   sends, `⇧↩` is a newline; sending while busy enqueues when steering is not
   available. Those pending prompts appear as one compact card immediately
@@ -384,6 +404,14 @@ the same glance.
   emptying it, and a restarted daemon brings it back held.
   Focus is carried by the card's border at the accent's 55%, never by a hard
   ring: an outline at full strength reads as an error state.
+- **Allowing for good** — a card for an exact command, or one of Ginka's own
+  tools, offers *Always allow in this project* before *Deny*. An ask answered
+  that way later shows as a tool row named *always allowed*, not a card.
+- **Prompts put aside and recalled** — `⌘S` (`stash_prompt` in the keymap) puts
+  the prompt aside, attachments named in it, and in an empty composer brings
+  the last one back; a notice says which happened. ↑ and ↓ step through the
+  conversation's sent prompts only from an empty composer or while an unedited
+  recalled one is shown; otherwise they move the caret.
 - **Tickets** — work an agent raised with `ginka_ticket_raise` for the shown
   workspace sits in one card above the queue: per ticket its title, its one-
   or two-sentence summary, a primary *Start* that runs the ticket's prompt in
@@ -463,7 +491,11 @@ Dragging across the terminal grid selects exact character cells in either direct
 - **Reports** — a cost priced from the public rate table rather than by the
   vendor reads `≈$1.25`; sessions nothing could price are counted as
   `N unpriced` and left out of the total; a footnote says when the table
-  was fetched.
+  was fetched. Each row of *By model* has a checkbox: ticking some counts only
+  those in every other list, and a bar above the lists names them, with *All
+  models* to undo it. That list itself always shows every model, and the
+  rate-limit windows are not about models. The choice lasts as long as the
+  window.
 - **Notifications** — each kind of news has its own sound (Settings turns
   them off), and the Dock badge counts the sessions waiting on the reader.
 - **Quick commands** — the terminal dock's ▶ lists saved commands for the
@@ -555,6 +587,21 @@ an immediate enable/disable control. Edit path opens a focused executable field;
 Save applies the trimmed path, Use automatic clears the override, and errors stay
 beside the field. The daemon owns these settings; the window, CLI and MCP use the
 same request to set or clear an executable override.
+The Daemon section offers the archiving rules with its switches: the idle days
+as *Off*, 7, 14 and 30, plus whatever the CLI set, and the days after which an
+archived workspace's folder goes, offered the same way.
+The Always allowed section lists what the user allowed for good, with its
+project and agent, and *Ask again* to take each back.
+The Added models section lists the models the user added to an agent's own, each
+with Delete; it is there only while there are some. They are added in the model
+picker, whose search ends in *Add “…”* for a name the agent does not list.
+The Model prices section lists what the user said models cost, each with
+Delete, and takes a model with its input and output price.
+The Logins section lists every Claude and Codex login: label and provider, who
+it is with its headroom, and its directory. Each row carries only what applies
+to it — Sign in, Share conversations, Spend a reset, Remove — and the last two
+change their label to a question and act on the second press. Sign in goes back
+to the workspace, where the vendor's command runs in the terminal dock.
 The Daemon section offers the daemon's own switches — keep the Mac awake while
 an agent works, resume after a usage limit resets, fetch the public rate table,
 count agents run outside Ginka — each an on/off control with a line saying what
@@ -656,7 +703,8 @@ SQS requests directly without AWS CLI.
 
 The model picker is a searchable popover with a provider rail. The rail shows
 each provider's own mark (Claude's starburst, Codex's prompt cloud, Gemini's
-sparkle, OpenCode's frame) in its colour, and the model chip and each sidebar row carry the same mark. It
+sparkle, OpenCode's frame; Copilot, Grok, Kimi and Qwen each have one glyph) in
+its colour, and the model chip and each sidebar row carry the same mark. It
 renders only installed CLI catalogues and their supported option metadata,
 never a view-owned model list. A CLI that reports itself signed out stays on
 the rail, dimmed, and its list opens with a note to sign in — hiding it made

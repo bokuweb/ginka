@@ -122,6 +122,42 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0028_turn_undo",
         include_str!("../../../db/migrations/0028_turn_undo.sql"),
     ),
+    (
+        "0029_session_subdirectory",
+        include_str!("../../../db/migrations/0029_session_subdirectory.sql"),
+    ),
+    (
+        "0030_reset_credits",
+        include_str!("../../../db/migrations/0030_reset_credits.sql"),
+    ),
+    (
+        "0031_workspace_snooze",
+        include_str!("../../../db/migrations/0031_workspace_snooze.sql"),
+    ),
+    (
+        "0032_prompt_stash",
+        include_str!("../../../db/migrations/0032_prompt_stash.sql"),
+    ),
+    (
+        "0033_goal_turns",
+        include_str!("../../../db/migrations/0033_goal_turns.sql"),
+    ),
+    (
+        "0034_standing_approvals",
+        include_str!("../../../db/migrations/0034_standing_approvals.sql"),
+    ),
+    (
+        "0035_automatic_archive",
+        include_str!("../../../db/migrations/0035_automatic_archive.sql"),
+    ),
+    (
+        "0036_agent_models",
+        include_str!("../../../db/migrations/0036_agent_models.sql"),
+    ),
+    (
+        "0037_cleanup",
+        include_str!("../../../db/migrations/0037_cleanup.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

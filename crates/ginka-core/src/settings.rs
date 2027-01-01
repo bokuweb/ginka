@@ -320,9 +320,28 @@ pub struct DaemonSettings {
     /// let it go once the window resets (MonoCode's auto-resume). The held
     /// queue shows when it will resume, and holding it by hand cancels that.
     pub resume_after_limit: bool,
+    /// Archive a workspace nothing has happened in for this many days; 0
+    /// leaves that to the user. A message brings it back.
+    pub archive_idle_days: u32,
+    /// Archive a workspace once its pull request is merged or closed and it
+    /// has been quiet for an hour. A message brings it back.
+    pub archive_closed_pull_requests: bool,
+    /// Remove the folder of a workspace that has been archived, and quiet, for
+    /// this many days; 0 keeps them all. Only one Ginka made, and only when
+    /// nothing in it would be lost ([`crate::cleanup`]). Its branch and
+    /// conversations stay, and restoring it makes the folder again.
+    pub cleanup_archived_days: u32,
     /// Fetch the public rate table, at most daily, to price the turns a
     /// vendor does not (§3.3 N13). Off, costs are only what vendors report.
     pub fetch_rates: bool,
+    /// What the user says models cost, by model id, for the turns no vendor
+    /// prices. Wins over the public table.
+    pub model_prices: BTreeMap<String, ginka_protocol::model::ModelPrice>,
+    /// Models counted and priced as another, by model id.
+    pub model_aliases: BTreeMap<String, String>,
+    /// Models the user added, by driver id: ones an agent takes but does not
+    /// list. Offered beside what it does.
+    pub added_models: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Read Claude Code's and Codex's own session logs for what agents run
     /// outside Ginka spent, so Reports covers the whole plan. Read only.
     pub scan_vendor_logs: bool,
@@ -413,8 +432,8 @@ pub struct AgentSettings {
 
 /// One login of one provider, beyond the provider's own.
 ///
-/// The directory it names is `~/.ginka/accounts/<id>/`, derived from the id
-/// rather than stored, so the record cannot point somewhere it does not own.
+/// Its directory is `~/.ginka/accounts/<id>/`, derived from the id, unless the
+/// user named one that already holds a login ([`Self::home`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccountSettings {
@@ -428,6 +447,15 @@ pub struct AccountSettings {
     /// attached to one login rather than to every session of a provider.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// A directory the user already keeps this login in, instead of Ginka's
+    /// own for the id. Never deleted with the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<std::path::PathBuf>,
+    /// Whether the login reads and writes the provider's default
+    /// conversations (`docs/accounts.md` §4.1). Absent means it does not,
+    /// which is what an account made before this existed is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 impl Default for DaemonSettings {
@@ -440,7 +468,13 @@ impl Default for DaemonSettings {
             checkpoint_limit: 200,
             keep_awake: true,
             resume_after_limit: true,
+            archive_idle_days: 0,
+            archive_closed_pull_requests: false,
+            cleanup_archived_days: 0,
             fetch_rates: true,
+            model_prices: BTreeMap::new(),
+            model_aliases: BTreeMap::new(),
+            added_models: BTreeMap::new(),
             scan_vendor_logs: true,
             disabled_providers: Vec::new(),
             agents: BTreeMap::new(),
@@ -729,13 +763,12 @@ mod tests {
             Some("https://gateway")
         );
         assert!(settings.accounts["codex-personal"].env.is_empty());
-        // A record cannot say where its directory is: that is derived.
-        assert!(
-            serde_json::from_str::<DaemonSettings>(
-                r#"{"accounts":{"x":{"provider":"claude","label":"X","home":"/elsewhere"}}}"#
-            )
-            .is_err()
-        );
+        // Absent is how accounts were before they could share, and a file
+        // that never said so is written back without saying it.
+        assert!(!work.shared);
+        assert_eq!(work.home, None);
+        let written = serde_json::to_string(work).unwrap();
+        assert!(!written.contains("shared") && !written.contains("home"));
     }
 
     #[test]

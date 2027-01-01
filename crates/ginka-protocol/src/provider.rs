@@ -26,17 +26,29 @@ pub enum ProviderKind {
     Cursor,
     /// Google's Gemini CLI.
     Gemini,
+    /// GitHub's Copilot CLI.
+    Copilot,
+    /// xAI's Grok Build CLI.
+    Grok,
+    /// Moonshot's Kimi Code CLI.
+    Kimi,
+    /// Alibaba's Qwen Code CLI.
+    Qwen,
 }
 
 impl ProviderKind {
     /// Every provider, in the order pickers and settings list them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::Claude,
         Self::Codex,
         Self::Amp,
         Self::OpenCode,
         Self::Cursor,
         Self::Gemini,
+        Self::Copilot,
+        Self::Grok,
+        Self::Kimi,
+        Self::Qwen,
     ];
 
     /// The stable lowercase id, as serialized and as a flag takes it.
@@ -48,6 +60,10 @@ impl ProviderKind {
             Self::OpenCode => "opencode",
             Self::Cursor => "cursor",
             Self::Gemini => "gemini",
+            Self::Copilot => "copilot",
+            Self::Grok => "grok",
+            Self::Kimi => "kimi",
+            Self::Qwen => "qwen",
         }
     }
 
@@ -151,6 +167,18 @@ pub struct ProviderModel {
     pub reasoning_efforts: Vec<ProviderOption>,
     /// Service tiers accepted by this model, in picker order.
     pub service_tiers: Vec<ProviderOption>,
+    /// Added by the user; the provider does not list it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added: bool,
+}
+
+/// Whether `id` can name a model: something, without blanks, that no command
+/// line takes for an option.
+pub fn is_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && !id.starts_with('-')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 impl ProviderModel {
@@ -162,6 +190,7 @@ impl ProviderModel {
             is_default: false,
             reasoning_efforts: Vec::new(),
             service_tiers: Vec::new(),
+            added: false,
         }
     }
 

@@ -12,6 +12,7 @@ use ginka_protocol::model::{
 use ginka_protocol::provider::AccessMode;
 use ginka_protocol::{SessionId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension as _};
+use std::path::{Path, PathBuf};
 
 /// Store a new session.
 pub fn insert(conn: &Connection, session: &Session) -> Result<()> {
@@ -62,6 +63,54 @@ pub fn update_provider_options(
         "UPDATE sessions SET model = ?2, reasoning_effort = ?3, service_tier = ?4, updated_at = ?5 WHERE id = ?1",
         rusqlite::params![id.0, model, reasoning_effort, service_tier, now],
     )? > 0)
+}
+
+/// Point a session at another login or agent, for its later turns.
+///
+/// Options a person chose for the old model are replaced with the ones given.
+/// The vendor's thread is the caller's to keep or drop
+/// ([`drop_vendor_thread`]).
+pub fn switch(conn: &Connection, session: &Session) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE sessions SET provider = ?2, account_id = ?3, model = ?4,
+             reasoning_effort = ?5, service_tier = ?6, updated_at = ?7
+         WHERE id = ?1",
+        rusqlite::params![
+            session.id.0,
+            session.agent,
+            session.account.0,
+            session.model,
+            session.reasoning_effort,
+            session.service_tier,
+            session.updated_at,
+        ],
+    )? > 0)
+}
+
+/// Let go of the vendor's thread, so the next turn starts one of its own.
+pub fn drop_vendor_thread(conn: &Connection, id: &SessionId) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET vendor_session_id = NULL, fork_thread = 0 WHERE id = ?1",
+        [&id.0],
+    )?;
+    Ok(())
+}
+
+/// Have the next turn start from nothing: no thread, and no digest of what an
+/// earlier agent was told.
+pub fn clear_context(conn: &Connection, id: &SessionId) -> Result<()> {
+    drop_vendor_thread(conn, id)?;
+    conn.execute("UPDATE sessions SET handoff = NULL WHERE id = ?1", [&id.0])?;
+    Ok(())
+}
+
+/// When the last entry of a transcript was written, if it has one.
+pub fn last_entry_at(conn: &Connection, id: &SessionId) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT max(at) FROM session_events WHERE session_id = ?1",
+        [&id.0],
+        |row| row.get(0),
+    )?)
 }
 
 /// The session still answering a thread, if any.
@@ -208,6 +257,41 @@ pub fn set_fork_thread(conn: &Connection, id: &SessionId, fork: bool) -> Result<
     conn.execute(
         "UPDATE sessions SET fork_thread = ?1 WHERE id = ?2",
         rusqlite::params![fork, id.0],
+    )?;
+    Ok(())
+}
+
+/// Note that a session runs in a directory below its workspace's root, where
+/// its conversation was started.
+pub fn set_subdirectory(conn: &Connection, id: &SessionId, below: &Path) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET subdirectory = ?1 WHERE id = ?2",
+        rusqlite::params![below.to_string_lossy(), id.0],
+    )?;
+    Ok(())
+}
+
+/// Where below its workspace's root a session runs, when it does
+/// ([`set_subdirectory`]).
+pub fn subdirectory(conn: &Connection, id: &SessionId) -> Result<Option<PathBuf>> {
+    Ok(conn
+        .query_row(
+            "SELECT subdirectory FROM sessions WHERE id = ?1",
+            [&id.0],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .map(PathBuf::from))
+}
+
+/// Run `to` where `from` runs: a conversation taken from another is about the
+/// same files.
+pub fn copy_subdirectory(conn: &Connection, from: &SessionId, to: &SessionId) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET subdirectory =
+             (SELECT subdirectory FROM sessions WHERE id = ?1) WHERE id = ?2",
+        [&from.0, &to.0],
     )?;
     Ok(())
 }
@@ -535,6 +619,26 @@ pub fn set_draft(conn: &Connection, workspace: &WorkspaceId, text: &str, now: i6
         rusqlite::params![workspace.0, text, now],
     )?;
     Ok(())
+}
+
+/// Put a prompt aside.
+pub fn stash(conn: &Connection, text: &str, now: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO prompt_stash (text, stashed_at) VALUES (?1, ?2)",
+        rusqlite::params![text, now],
+    )?;
+    Ok(())
+}
+
+/// Take back the prompt put aside last.
+pub fn take_stashed(conn: &Connection) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "DELETE FROM prompt_stash WHERE id = (SELECT max(id) FROM prompt_stash) RETURNING text",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 /// How many turns a session has already completed.

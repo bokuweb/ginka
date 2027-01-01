@@ -1,0 +1,138 @@
+# T3 Code capability map
+
+What [T3 Code](https://github.com/pingdotgg/t3code) can do, and where Ginka
+stands on each. Read from its user guide and source at commit
+[`91ad8c5`](https://github.com/pingdotgg/t3code/commit/91ad8c5cad601bd2c939a5fb12ef13acc22c1b24)
+(2027-01-01). Like [`monocode-parity.md`](monocode-parity.md) this is an
+inventory of behaviour, not an implementation source: what Ginka has is
+written here, on its own architecture.
+
+- **Done** — a usable path exists, even where the shape differs.
+- **Partial** — part of it exists; the gap is named.
+- **Missing** — nothing yet, and nothing in the roadmap says no.
+- **Out** — against a stated non-goal (`docs/roadmap.md` §3.2, §7). Having it
+  means changing that decision first.
+
+*New* marks what landed with this document.
+
+## Logins and the vendors' CLIs
+
+| T3 Code | Ginka |
+| --- | --- |
+| Several logins per provider, each with its own directory | **Done.** |
+| Point a login at an existing directory (`~/.claude_personal`) | **Done**, *new*: `account add --home`, and the dialog's folder field. |
+| Logins that share conversations; a thread switches login and resumes | **Done**, *new*, and the default. A second login needs no links made by hand (`docs/accounts.md` §4.1). |
+| A wholly separate login | **Done**, *new*: `--isolated`; `account share` undoes it. |
+| Environment variables per login, for gateways and routers | **Done** in `settings.json`; no editor in Settings. |
+| Switch provider mid-thread with a digest | **Done**, *new* in place (`session switch --agent`, MCP); the window offers it as a fork. |
+| Import Claude Code and Codex conversations, per project or all | **Done**, *new*: `ginka import` and a dialog, over every login. Pi is not a Ginka provider. |
+| — | *New*, beyond it: a session continued in the vendor's CLI, and what is said there read back. |
+| Sign in from the app, with a pasted code on a remote host | **Done** as the vendor's own sign-in in a terminal. |
+| Subscription windows per login, with percentages | **Done**; Claude's percentage is *new*. |
+| See and spend banked reset credits | **Done** for Codex, *new*: `account reset`, and Settings. |
+| CLIProxyAPI hub and HTTP quota sources | **Missing.** |
+| Manage logins in Settings | **Done**, *new*: add, sign in, share, remove. |
+| Resume at reset after a usage limit | **Done.** |
+
+A conversation started in a subdirectory comes in with its repository and is
+carried on in that subdirectory; rollouts Codex has compressed are read too.
+Known limit: a conversation whose directory no longer exists is not listed.
+
+## Providers
+
+| T3 Code | Ginka |
+| --- | --- |
+| Claude Code, Codex, OpenCode, Grok Build, GitHub Copilot | **Done.** Gemini CLI, Kimi Code and Qwen Code too. Each runs on the model and reasoning level chosen in Ginka. |
+| Cursor, Antigravity, Kiro, Pi, Muse Code, fx | **Missing.** Those that speak ACP need a tested entry in `driver::acp`. |
+| Any agent from the ACP registry | **Missing.** |
+| Custom models; provider enable/disable; command override | **Done.** Models are added, for Claude, Codex and Gemini, from the picker's search or with `settings model`, *new*. |
+| Newer-CLI checks | **Done.** |
+
+## Conversations
+
+| T3 Code | Ginka |
+| --- | --- |
+| Queue or steer, edit, remove, send now, resume after a restart | **Done.** |
+| `/compact`, `/fork`, `/goal`, side chats (`/side`, `/btw`) | **Done**; compaction is Codex only. `/goal` keeps working until it is met, with pause and resume, *new*. |
+| `/clear` | **Done**, *new*. |
+| Edit an earlier prompt | **Done.** |
+| Attach files; paste images; `@` paths | **Done.** |
+| `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: quoting a selection. |
+| Prompt stash; recall sent prompts with Up | **Done**, *new*. |
+| Suggested next prompt | **Missing.** |
+| Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |
+| An approval remembered for the project, and taken back | **Done** for Claude and Codex, *new*, and wider: an exact command as well as Ginka's own tools. |
+| Questions, approvals and plans as cards | **Done.** No files on an answer. |
+| Activity log with diffs, zen mode, LaTeX | **Partial**: activity and diffs. |
+| HTML visuals and MCP apps inline | **Missing.** |
+| Voice input, read aloud | **Missing.** |
+| Prompt links and thread links | **Missing.** |
+
+## Organizing work
+
+| T3 Code | Ginka |
+| --- | --- |
+| Projects, scratch threads, worktrees, one prompt to several models | **Done.** |
+| Search, pin, groups, archive | **Done** (folders are the groups). |
+| Snooze, woken early by a question, an error or a message | **Done**, *new*: for an hour, three, until tomorrow, next Monday or woken; the CLI takes any length. |
+| Settle, by hand and by rule | **Done** as archiving; the rules are *new*: idle for a number of days, or its pull request merged or closed. Off until turned on, where T3 Code's are on. No exception per thread other than a pin. |
+| Move a thread to another project | **Missing.** |
+| Side-by-side threads, pop-out windows | **Partial**: compare view; no pop-out. |
+| Subagents shown and steered | **Partial**: Claude's are shown. |
+| Agents starting and steering other threads over MCP | **Done.** |
+| Scheduled tasks, run now, history | **Done.** |
+| Webhook-triggered tasks | **Missing**; an inbound URL needs remote access. |
+| Durable TypeScript workflows | **Missing.** |
+
+## Code and Git
+
+| T3 Code | Ginka |
+| --- | --- |
+| Turn, uncommitted and branch diffs; line comments to the agent | **Done.** |
+| Commit, push, open a PR; written by an agent | **Done** through `gh`. |
+| Rewind with or without files | **Done.** |
+| Review, guide and merge PRs in the app | **Partial**: behind `--features github`. |
+| Watch a PR and wake the agent | **Partial**: checks are shown and handed over on request. |
+| Stacked PRs | **Missing.** |
+| GitLab, Forgejo, Bitbucket, Azure DevOps and others; several `gh` accounts | **Missing.** |
+| Linear and Jira | **Out** (§3.2). |
+| Several repositories in one project; submodules; sparse checkout; custom layout scripts | **Missing.** |
+| Setup scripts on a new worktree | **Done** per project; not read from a file in the repository. |
+| Worktree cleanup rules | **Done**, *new*: `cleanup_archived_days`, off by default; only what loses nothing, and restoring makes the folder again. |
+| Clone or publish a repository | **Missing.** |
+
+## Tools beside the conversation
+
+| T3 Code | Ginka |
+| --- | --- |
+| Terminals that outlive the window | **Done.** |
+| Browser with element picking | **Done** on macOS; no recording, profiles or cookie import, and agents do not drive it. |
+| Files, editing, previews | **Done.** |
+| MCP servers, per environment and project | **Partial**: lists and edits the vendors' own. |
+| Skills, enabled and disabled | **Done.** |
+| iOS and Android devices | **Missing.** |
+| Window captures (SnapShots) | **Missing.** |
+| 1Password references; secrets kept out of a prompt | **Missing.** |
+
+## Usage, settings and operations
+
+| T3 Code | Ginka |
+| --- | --- |
+| Tokens and cost by model, project and day, from the vendors' logs | **Done.** |
+| Custom prices, model mapping, model filters | **Done**, *new*: `settings price`, and Settings; mapping from the CLI; filters in Reports and `usage --model`. |
+| Rebindable shortcuts | **Done.** |
+| Custom and imported themes, CSS, background images | **Partial**: light and dark. |
+| Keep awake while agents work | **Done.** |
+| Diagnostics, traces, OpenTelemetry | **Partial**: `ginka doctor` and the log. |
+| Notifications | **Done** on macOS. |
+| Background service | **Done**: the daemon starts itself. Not started at boot. |
+| Managed policy | **Missing.** |
+| Windows | **Missing.** |
+| Phone and web clients, T3 Connect, pairing, SSH hosts, moving threads between machines, widgets, remote MCP | **Out** for v1 (Q1, §3.2). |
+| Telemetry | **Out** by default (Q7). |
+
+## Next, in order
+
+Nothing cheap is left that daily use would notice. Each of the large ones —
+remote clients, workflows, devices, several repositories per project — is a
+milestone and needs its own design.

@@ -1,8 +1,8 @@
 //! The Agent Client Protocol driver.
 //!
 //! ACP is JSON-RPC 2.0 over the agent's stdio, and one adapter covers every
-//! agent that speaks it (`docs/roadmap.md` §4.2): Gemini CLI and OpenCode are
-//! the ones this build names. Unlike the `claude` and `codex` streams it is a
+//! agent that speaks it (`docs/roadmap.md` §4.2); [`AcpDriver::all`] lists the
+//! ones this build names. Unlike the `claude` and `codex` streams it is a
 //! conversation rather than a report — the prompt can only be sent once the
 //! agent has answered `session/new` with an id — so the driver keeps its half
 //! of the exchange in [`AcpState`] and hands the supervisor what to write
@@ -12,12 +12,22 @@
 //! `session/new` (or `session/load` for a conversation the agent can reload),
 //! then one `session/prompt`, whose answer ends the turn. The agent's replay
 //! of a loaded conversation is not recorded again.
+//!
+//! The model and reasoning level are options of the open conversation: the
+//! agent's answer lists what it offers, and what the session asks for is set
+//! there before the prompt. It holds for that conversation and leaves the
+//! CLI's own configuration alone.
 
-use super::{ActivityItem, ActivityKind, AgentDriver, CommandSpec, ParseState, SessionSpec};
+use super::{
+    ActivityItem, ActivityKind, AgentDriver, CommandSpec, ModelCatalogueProbe, ParseState,
+    SeenModels, SessionSpec,
+};
 use ginka_protocol::AgentEvent;
 use ginka_protocol::event::{TaskItem, TaskStatus};
 use ginka_protocol::model::SessionState;
-use ginka_protocol::provider::{AccessMode, ProviderModel};
+use ginka_protocol::provider::{
+    AccessMode, OptionOutcome, ProviderModel, ProviderOption, SessionOptions,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -27,6 +37,9 @@ const PROTOCOL_VERSION: u64 = 1;
 /// JSON-RPC's "method not found", for requests this client does not serve.
 const METHOD_NOT_FOUND: i64 = -32601;
 
+/// ACP's "authentication required".
+const AUTH_REQUIRED: i64 = -32000;
+
 /// One agent reached over ACP.
 #[derive(Debug, Clone)]
 pub struct AcpDriver {
@@ -35,26 +48,85 @@ pub struct AcpDriver {
     program: String,
     /// What puts the CLI into ACP mode.
     args: Vec<String>,
+    /// What the reader runs to sign in, said when the agent is signed out.
+    login: &'static str,
+    /// Whether it sets a model it does not list rather than refusing it.
+    takes_unlisted_models: bool,
     env: Vec<(String, String)>,
 }
 
 impl AcpDriver {
     /// Gemini CLI, which serves ACP behind a flag.
     pub fn gemini() -> Self {
-        Self::new("gemini", "Gemini", "gemini", &["--experimental-acp"])
+        Self {
+            takes_unlisted_models: true,
+            ..Self::new("gemini", "Gemini", &["--experimental-acp"], "gemini")
+        }
     }
 
     /// OpenCode, which serves ACP as a subcommand.
     pub fn opencode() -> Self {
-        Self::new("opencode", "OpenCode", "opencode", &["acp"])
+        Self::new("opencode", "OpenCode", &["acp"], "opencode auth login")
     }
 
-    fn new(id: &'static str, display_name: &'static str, program: &str, args: &[&str]) -> Self {
+    /// GitHub Copilot CLI.
+    pub fn copilot() -> Self {
+        Self::new("copilot", "GitHub Copilot", &["--acp"], "copilot login")
+    }
+
+    /// Grok Build. A shared leader process, which its settings can ask for,
+    /// would outlive the turn and keep another session's approvals.
+    pub fn grok() -> Self {
+        Self::new(
+            "grok",
+            "Grok",
+            &["agent", "--no-leader", "stdio"],
+            "grok login",
+        )
+    }
+
+    /// Kimi Code.
+    pub fn kimi() -> Self {
+        Self::new("kimi", "Kimi Code", &["acp"], "kimi login")
+    }
+
+    /// Qwen Code. Its own default has a model decide what runs unasked, so
+    /// the mode that asks is named.
+    pub fn qwen() -> Self {
+        Self::new(
+            "qwen",
+            "Qwen Code",
+            &["--acp", "--approval-mode", "default"],
+            "qwen",
+        )
+    }
+
+    /// Every agent this build reaches over ACP, in the order they are offered.
+    pub fn all() -> [Self; 6] {
+        [
+            Self::gemini(),
+            Self::opencode(),
+            Self::copilot(),
+            Self::grok(),
+            Self::kimi(),
+            Self::qwen(),
+        ]
+    }
+
+    /// An agent whose program is called what its id is.
+    fn new(
+        id: &'static str,
+        display_name: &'static str,
+        args: &[&str],
+        login: &'static str,
+    ) -> Self {
         Self {
             id,
             display_name,
-            program: program.to_string(),
+            program: id.to_string(),
             args: args.iter().map(|arg| arg.to_string()).collect(),
+            login,
+            takes_unlisted_models: false,
             env: Vec::new(),
         }
     }
@@ -75,6 +147,10 @@ impl AcpDriver {
 /// This driver's half of one turn's exchange.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpState {
+    /// What the agent is called, for what is said about it.
+    name: &'static str,
+    /// What the reader runs to sign in, for when the agent is signed out.
+    login: &'static str,
     /// What `session/prompt` sends, once there is a session to send it to.
     prompt: String,
     cwd: String,
@@ -85,6 +161,21 @@ pub struct AcpState {
     /// Answer permission requests without asking: the session was started in
     /// [`AccessMode::Auto`].
     auto_approve: bool,
+    /// The model to run on, until the agent has been told.
+    model: Option<String>,
+    /// The user added that model, so it need not be listed.
+    model_added: bool,
+    /// The reasoning level to run at, until the agent has been told.
+    effort: Option<String>,
+    /// What the open conversation offers.
+    offer: Offer,
+    /// The request that sets one of them, and the model it set where the
+    /// answer will not say.
+    choosing: Option<(u64, Option<String>)>,
+    /// Only look at what is offered: the conversation is never prompted.
+    browsing: bool,
+    /// Whether the agent deletes a conversation when told to.
+    can_delete: bool,
     next_id: u64,
     initialize: Option<u64>,
     open: Option<u64>,
@@ -97,6 +188,136 @@ pub struct AcpState {
     replaying: bool,
     /// Tool calls by id, so an update finds its kind and title.
     tools: BTreeMap<String, (ActivityKind, String)>,
+}
+
+/// The models an open conversation can run on, and how to choose among them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Offer {
+    models: Vec<ProviderModel>,
+    model: Option<String>,
+    /// The option that chooses the model. An agent that lists models without
+    /// one takes `session/set_model`.
+    model_option: Option<String>,
+    efforts: Vec<ProviderOption>,
+    effort: Option<String>,
+    effort_option: Option<String>,
+}
+
+impl Offer {
+    /// Read what an answer or an update offers; `None` where it says nothing
+    /// about models.
+    fn read(value: &Value) -> Option<Self> {
+        let listed = value
+            .pointer("/models/availableModels")
+            .and_then(Value::as_array);
+        let listed = listed.map(Vec::as_slice).unwrap_or_default();
+        let mut offer = Self::default();
+        if let Some(option) = select(value, "model") {
+            offer.model_option = text(option, "id");
+            offer.model = text(option, "currentValue");
+            offer.models = choices(option)
+                .map(|choice| ProviderModel::new(choice.id, choice.label))
+                .collect();
+        } else {
+            offer.model = value
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            offer.models = listed
+                .iter()
+                .filter_map(|model| {
+                    let id = text(model, "modelId")?;
+                    let label = text(model, "name").unwrap_or_else(|| id.clone());
+                    Some(ProviderModel::new(id, label))
+                })
+                .collect();
+        }
+        if offer.models.is_empty() {
+            return None;
+        }
+        // Grok says every model's levels here, and the current one's below.
+        for model in &mut offer.models {
+            model.reasoning_efforts = listed
+                .iter()
+                .find(|entry| text(entry, "modelId").as_ref() == Some(&model.id))
+                .and_then(|entry| entry.pointer("/_meta/reasoningEfforts")?.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|effort| {
+                    let id = text(effort, "value")?;
+                    let label = text(effort, "label").unwrap_or_else(|| id.clone());
+                    Some(ProviderOption::new(id, label))
+                })
+                .collect();
+        }
+        if let Some(option) = select(value, "thought_level") {
+            offer.effort_option = text(option, "id");
+            offer.effort = text(option, "currentValue");
+            offer.efforts = choices(option).collect();
+            if let Some(model) = offer
+                .models
+                .iter_mut()
+                .find(|model| Some(&model.id) == offer.model.as_ref())
+            {
+                model.reasoning_efforts = offer.efforts.clone();
+            }
+        }
+        Some(offer)
+    }
+
+    /// What is worth keeping of it. `untouched` says the agent chose the
+    /// current model itself, which makes it the default.
+    fn seen(&self, untouched: bool) -> SeenModels {
+        let mut models = self.models.clone();
+        for model in &mut models {
+            model.is_default = untouched && Some(&model.id) == self.model.as_ref();
+        }
+        SeenModels {
+            models,
+            current: self.model.clone(),
+        }
+    }
+}
+
+/// The choice between values that a conversation offers for `category`.
+fn select<'a>(value: &'a Value, category: &str) -> Option<&'a Value> {
+    value
+        .get("configOptions")?
+        .as_array()?
+        .iter()
+        .find(|option| {
+            option.get("category").and_then(Value::as_str) == Some(category)
+                && option.get("type").and_then(Value::as_str) == Some("select")
+        })
+}
+
+/// An option's values, out of the groups an agent may put them in.
+fn choices(option: &Value) -> impl Iterator<Item = ProviderOption> + '_ {
+    option
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(
+            |entry| match entry.get("options").and_then(Value::as_array) {
+                Some(group) => group.iter().collect::<Vec<_>>(),
+                None => vec![entry],
+            },
+        )
+        .filter_map(|choice| {
+            let id = text(choice, "value")?;
+            let label = text(choice, "name").unwrap_or_else(|| id.clone());
+            Some(ProviderOption::new(id, label))
+        })
+}
+
+/// A field that says something.
+fn text(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string)
 }
 
 impl AcpState {
@@ -136,6 +357,60 @@ impl AcpState {
         state.outbox.push(line);
     }
 
+    /// Set what the session asks for that the conversation is not already
+    /// at, one answer at a time, and send the prompt once it is. What the
+    /// agent does not offer fails the turn: running on something else
+    /// unasked would be worse, and not every agent refuses it itself.
+    fn proceed(&mut self, session: &str, state: &mut ParseState) -> Result<(), String> {
+        if let Some(model) = self.model.take()
+            && self.offer.model.as_ref() != Some(&model)
+        {
+            let listed = self.offer.models.iter().any(|offered| offered.id == model);
+            if !listed && !self.model_added {
+                return Err(format!("{} does not offer the model {model}", self.name));
+            }
+            let (id, line) = match self.offer.model_option.clone() {
+                Some(option) => self.set_option(session, &option, &model),
+                None => self.request(
+                    "session/set_model",
+                    json!({"sessionId": session, "modelId": model}),
+                ),
+            };
+            self.choosing = Some((id, Some(model)));
+            state.outbox.push(line);
+            return Ok(());
+        }
+        if let Some(effort) = self.effort.take()
+            && self.offer.effort.as_ref() != Some(&effort)
+        {
+            let option = self.offer.effort_option.clone().filter(|_| {
+                self.offer
+                    .efforts
+                    .iter()
+                    .any(|offered| offered.id == effort)
+            });
+            let Some(option) = option else {
+                return Err(format!(
+                    "{} does not offer the reasoning effort {effort} for this model",
+                    self.name
+                ));
+            };
+            let (id, line) = self.set_option(session, &option, &effort);
+            self.choosing = Some((id, None));
+            state.outbox.push(line);
+            return Ok(());
+        }
+        self.send_prompt(session, state);
+        Ok(())
+    }
+
+    fn set_option(&mut self, session: &str, option: &str, value: &str) -> (u64, String) {
+        self.request(
+            "session/set_config_option",
+            json!({"sessionId": session, "configId": option, "value": value}),
+        )
+    }
+
     fn send_prompt(&mut self, session: &str, state: &mut ParseState) {
         let (id, line) = self.request(
             "session/prompt",
@@ -155,9 +430,46 @@ impl AgentDriver for AcpDriver {
         self.display_name
     }
 
-    /// The agent chooses; ACP's model selection is not stable yet.
+    /// None until a conversation has been opened: the list is the account's.
     fn models(&self) -> Vec<ProviderModel> {
         Vec::new()
+    }
+
+    fn takes_unlisted_models(&self) -> bool {
+        self.takes_unlisted_models
+    }
+
+    fn learns_models(&self) -> bool {
+        true
+    }
+
+    fn browse_models(
+        &self,
+        cwd: &std::path::Path,
+        state: &mut ParseState,
+    ) -> Option<ModelCatalogueProbe> {
+        let spec = SessionSpec::new(cwd, "");
+        let input = self.begin(&spec, None, state);
+        state.acp.browsing = true;
+        Some(ModelCatalogueProbe {
+            command: self.start_command(&spec),
+            input,
+        })
+    }
+
+    /// A conversation is told its model and level every turn, and keeps them
+    /// until told otherwise. Going back to the agent's own choice is the one
+    /// thing that cannot be said to it.
+    fn apply_options(&self, before: &SessionOptions, after: &SessionOptions) -> OptionOutcome {
+        let model_dropped = before.model.is_some() && after.model.is_none();
+        let effort_dropped = before.model == after.model
+            && before.reasoning_effort.is_some()
+            && after.reasoning_effort.is_none();
+        if model_dropped || effort_dropped {
+            OptionOutcome::RestartRequired
+        } else {
+            OptionOutcome::Absorbed
+        }
     }
 
     fn program(&self) -> &str {
@@ -168,11 +480,12 @@ impl AgentDriver for AcpDriver {
         CommandSpec::new(&self.program).arg("--version")
     }
 
-    /// The first word that is a number: `0.9.1`, `v1.2.3`, `opencode 0.4.2`.
+    /// The first word that is a number: `0.9.1`, `v1.2.3`, `opencode 0.4.2`,
+    /// or the end of a sentence.
     fn parse_version(&self, output: &str) -> Option<String> {
         output
             .split_whitespace()
-            .map(|word| word.trim_start_matches('v'))
+            .map(|word| word.trim_start_matches('v').trim_end_matches('.'))
             .find(|word| word.chars().next().is_some_and(|c| c.is_ascii_digit()))
             .map(str::to_string)
     }
@@ -214,6 +527,11 @@ impl AgentDriver for AcpDriver {
             })
             .collect();
         let acp = &mut state.acp;
+        acp.name = self.display_name;
+        acp.login = self.login;
+        acp.model = spec.model.clone();
+        acp.model_added = spec.model_added;
+        acp.effort = spec.reasoning_effort.clone();
         acp.prompt = spec.agent_prompt();
         acp.cwd = spec.workspace_path.display().to_string();
         acp.mcp_servers = Value::Array(servers).to_string();
@@ -302,13 +620,9 @@ impl AgentDriver for AcpDriver {
 
 /// An answer to one of this driver's requests.
 fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
-    let error = value.get("error").map(|error| {
-        error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("the agent refused the request")
-            .to_string()
-    });
+    let error = value
+        .get("error")
+        .map(|error| error_text(error, state.acp.login));
     let result = value.get("result").cloned().unwrap_or(Value::Null);
     let asked = |mine: Option<u64>| id.is_some() && id == mine;
     if asked(state.acp.initialize) {
@@ -319,6 +633,9 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
             .pointer("/agentCapabilities/loadSession")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        state.acp.can_delete = result
+            .pointer("/agentCapabilities/sessionCapabilities/delete")
+            .is_some_and(|delete| !delete.is_null());
         let mut acp = std::mem::take(&mut state.acp);
         acp.open(can_load, state);
         state.acp = acp;
@@ -351,13 +668,46 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
             return failed("the agent opened no session".to_string());
         };
         state.vendor_session_id = Some(session.clone());
+        let untouched = !state.acp.loading;
+        offered(&result, untouched, state);
         let mut acp = std::mem::take(&mut state.acp);
-        acp.send_prompt(&session, state);
+        if acp.browsing {
+            if acp.can_delete {
+                let (_, line) = acp.request("session/delete", json!({"sessionId": session}));
+                state.outbox.push(line);
+            }
+            state.acp = acp;
+            // An agent that offers no choice has said so.
+            state.seen_models.get_or_insert_default();
+            return Vec::new();
+        }
+        let proceeded = acp.proceed(&session, state);
         state.acp = acp;
-        return vec![AgentEvent::Connected {
+        let mut events = vec![AgentEvent::Connected {
             session_id: Some(session),
             model: None,
         }];
+        if let Err(reason) = proceeded {
+            events.extend(failed(reason));
+        }
+        return events;
+    }
+    if let Some((_, chosen)) = state.acp.choosing.take_if(|(mine, _)| asked(Some(*mine))) {
+        if let Some(error) = error {
+            return failed(error);
+        }
+        if let Some(model) = chosen {
+            // What belonged to the model before is not this one's.
+            state.acp.offer.model = Some(model);
+            state.acp.offer.effort = None;
+            state.acp.offer.effort_option = None;
+        }
+        offered(&result, false, state);
+        let session = state.vendor_session_id.clone().unwrap_or_default();
+        let mut acp = std::mem::take(&mut state.acp);
+        let proceeded = acp.proceed(&session, state);
+        state.acp = acp;
+        return proceeded.err().map(failed).unwrap_or_default();
     }
     if asked(state.acp.prompt_id) {
         if let Some(error) = error {
@@ -385,6 +735,51 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
         ];
     }
     Vec::new()
+}
+
+/// Take in what the conversation offers, where `value` says.
+fn offered(value: &Value, untouched: bool, state: &mut ParseState) {
+    if let Some(offer) = Offer::read(value) {
+        state.seen_models = Some(offer.seen(untouched));
+        state.acp.offer = offer;
+    }
+}
+
+/// What a JSON-RPC error says. Agents that answer "Internal error" put the
+/// reason in `data`, each in its own place; one that is signed out is told
+/// apart by its code, and `login` is what signs it in.
+fn error_text(error: &Value, login: &str) -> String {
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("the agent refused the request");
+    if error.get("code").and_then(Value::as_i64) == Some(AUTH_REQUIRED) {
+        return format!("{message} (to sign in, run `{login}` in a terminal)");
+    }
+    let data = &error["data"];
+    [data, &data["message"], &data["details"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|reason| message == "Internal error" && !reason.is_empty())
+        .unwrap_or(message)
+        .to_string()
+}
+
+/// The command a call runs, where the agent says it apart from the title.
+fn command_of(call: &Value) -> Option<&str> {
+    call.pointer("/rawInput/command")
+        .and_then(Value::as_str)
+        .filter(|command| !command.trim().is_empty())
+}
+
+/// The text an agent attached to a call.
+fn texts(call: &Value) -> impl Iterator<Item = &str> {
+    call.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|content| content.pointer("/content/text").and_then(Value::as_str))
 }
 
 /// The turn cannot go on. Ending it is what closes the agent's input.
@@ -446,6 +841,20 @@ fn permission_request(id: &Value, params: &Value, state: &mut ParseState) -> Vec
         })
         .unwrap_or("The agent asks for permission")
         .to_string();
+    // A title can be no more than the tool's name, or cut short. What is
+    // being allowed has to be readable, so whatever it leaves out follows.
+    let call = &params["toolCall"];
+    let question = command_of(call)
+        .into_iter()
+        .chain(texts(call))
+        .map(str::trim)
+        .fold(question, |said, more| {
+            if said.contains(more) {
+                said
+            } else {
+                format!("{said}\n\n{more}")
+            }
+        });
     let request = json!({
         "rpc": id,
         "options": options
@@ -493,9 +902,8 @@ fn update(update: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
                 return Vec::new();
             };
             let kind = activity_kind(update.get("kind").and_then(Value::as_str));
-            let title = update
-                .get("title")
-                .and_then(Value::as_str)
+            let title = command_of(update)
+                .or_else(|| update.get("title").and_then(Value::as_str))
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or(kind.as_str())
                 .to_string();
@@ -513,12 +921,27 @@ fn update(update: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
             let Some(call) = update.get("toolCallId").and_then(Value::as_str) else {
                 return Vec::new();
             };
-            if let Some(title) = update.get("title").and_then(Value::as_str)
-                && let Some(entry) = state.acp.tools.get_mut(call)
-            {
-                entry.1 = title.to_string();
+            // Some agents announce a call before they know what it is, and
+            // say so here: the call is sent again, under the same id.
+            let mut events = Vec::new();
+            if let Some(entry) = state.acp.tools.get_mut(call) {
+                let before = entry.clone();
+                if let Some(kind) = update.get("kind").and_then(Value::as_str) {
+                    entry.0 = activity_kind(Some(kind));
+                }
+                if let Some(title) =
+                    command_of(update).or_else(|| update.get("title").and_then(Value::as_str))
+                {
+                    entry.1 = title.to_string();
+                }
+                if *entry != before {
+                    events.push(AgentEvent::ToolCall {
+                        activity: activity(call, entry.0, &entry.1, None, false, false),
+                    });
+                }
             }
-            settled(call, update, state)
+            events.extend(settled(call, update, state));
+            events
         }
         Some("plan") => {
             let tasks: Vec<TaskItem> = update
@@ -542,6 +965,10 @@ fn update(update: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
                     ..activity("plan", ActivityKind::Plan, "Plan", None, false, true)
                 },
             }]
+        }
+        Some("config_option_update") => {
+            offered(update, false, state);
+            Vec::new()
         }
         Some("available_commands_update") => vec![AgentEvent::Commands {
             commands: update
@@ -569,12 +996,9 @@ fn settled(call: &str, update: &Value, state: &ParseState) -> Vec<AgentEvent> {
         .get(call)
         .cloned()
         .unwrap_or((ActivityKind::Tool, "tool".to_string()));
-    let detail: Vec<&str> = update
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|content| content.pointer("/content/text").and_then(Value::as_str))
+    let detail: Vec<&str> = texts(update)
+        // A call that was turned down may say so only here.
+        .chain(update.pointer("/rawOutput/message").and_then(Value::as_str))
         .collect();
     let detail = (!detail.is_empty()).then(|| detail.join("\n"));
     vec![AgentEvent::ToolResult {

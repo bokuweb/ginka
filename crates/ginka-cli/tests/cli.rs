@@ -37,6 +37,10 @@ impl Home {
         Command::new(CLI)
             .args(args)
             .env("GINKA_HOME", self.root())
+            // The agents' CLIs keep their state under the home directory,
+            // and a login added here is linked to it.
+            .env("HOME", self.dir.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
             .output()
             .expect("the CLI runs")
     }
@@ -58,6 +62,10 @@ impl Home {
         let mut child = Command::new(CLI)
             .arg("mcp")
             .env("GINKA_HOME", self.root())
+            // The agents' CLIs keep their state under the home directory,
+            // and a login added here is linked to it.
+            .env("HOME", self.dir.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1322,5 +1330,54 @@ fn batch_folders_are_atomic_and_persist_for_active_and_archived_workspaces() {
             .run(&["workspace", "folder-many", "comet"])
             .status
             .success()
+    );
+}
+
+#[test]
+fn conversations_from_the_agents_own_cli_are_listed_imported_and_resumable() {
+    let home = Home::new();
+    let folder = home.work.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    let store = home
+        .dir
+        .path()
+        .join(".claude/projects")
+        .join(ginka_core::cli_sessions::claude_project_dir(&folder));
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join("c-1.jsonl"),
+        serde_json::json!({"type": "user", "sessionId": "c-1", "cwd": folder,
+            "timestamp": "2026-09-26T01:00:00Z",
+            "message": {"role": "user", "content": "Tidy the notes"}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let listed = home.ok(&["import"]);
+    assert!(listed.contains(&folder.display().to_string()), "{listed}");
+    assert!(listed.contains("claude"), "{listed}");
+
+    let imported = home.ok(&["--json", "import", "--all", "--days", "0"]);
+    assert!(imported.contains(r#""imported":1"#), "{imported}");
+    let sessions: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "session", "list"])).unwrap();
+    let session = &sessions["sessions"][0];
+    assert_eq!(session["title"], "Tidy the notes");
+    let id = session["id"].as_str().unwrap();
+
+    // A login added here sees the same conversation, and carries it on.
+    home.ok(&["account", "add", "claude-work", "--provider", "claude"]);
+    home.ok(&["session", "switch", id, "--account", "claude-work"]);
+    let line = home.ok(&["session", "resume", id]);
+    assert!(line.contains("claude --resume c-1"), "{line}");
+    assert!(line.contains("CLAUDE_CONFIG_DIR="), "{line}");
+    assert!(
+        home.root()
+            .join("accounts/claude-work/projects")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_some()
     );
 }
