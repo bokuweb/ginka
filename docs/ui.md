@@ -354,7 +354,9 @@ active conversation. With nothing selected, the rail stands alone.
   chip. An attachment by itself is a sendable prompt; upload errors stay beside
   the chips. `@`
   file mentions and `/` slash commands have an inline filtered menu. Ginka's
-  `/goal` saves an objective carried into later turns, `/goal done` clears it,
+  `/goal` saves an objective and keeps starting turns until the agent says it is
+  met or needs the reader, at most twenty; `/goal pause`, `resume` and `done`
+  act on it, and Stop pauses it too,
   `/side` opens a related conversation, and `/btw` opens a read-only aside.
   `/clear` keeps the conversation and starts the agent afresh.
   Both aside commands select their new conversation after sending. `↩`

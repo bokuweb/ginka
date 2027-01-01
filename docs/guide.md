@@ -61,6 +61,9 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Put a prompt aside** with ⌘S (Ctrl+S on Linux); the same keys in an empty
   composer bring the last one back, in any conversation. ↑ and ↓ in an empty
   composer go through the prompts you sent in this one.
+- **Set a goal** with `/goal <what you want>`: the agent goes on, turn after
+  turn, until it says the goal is met or asks for you, for at most twenty turns.
+  Stop or `/goal pause` holds it, `/goal resume` goes on, `/goal done` forgets it.
 - **Snooze** a workspace from its row menu to clear it from the list for a
   while. Its agent goes on working, and it comes back early if the agent asks
   something or fails, or when you send it a message.

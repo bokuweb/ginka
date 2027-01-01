@@ -546,11 +546,76 @@ fn spoken(transcript: &[TranscriptPayload]) -> String {
 }
 
 #[test]
+fn a_goal_starts_its_own_turns_until_it_is_met_or_stopped() {
+    let mut fixture = Fixture::new();
+    let script = |said: &str| {
+        [
+            r#"{"type":"thread.started","thread_id":"goal-thread"}"#.to_string(),
+            "#sleep 150".to_string(),
+            format!(
+                r#"{{"type":"item.completed","item":{{"id":"i1","item_type":"agent_message","text":"{said}"}}}}"#
+            ),
+            r#"{"id":"1","msg":{"type":"task_complete","last_agent_message":"done"}}"#.to_string(),
+        ]
+        .join("\n")
+    };
+    let prompts = |fixture: &mut Fixture, session: &SessionId| {
+        fixture
+            .transcript(session)
+            .iter()
+            .filter(|entry| matches!(entry, TranscriptPayload::User { .. }))
+            .count()
+    };
+    let wait_for_prompts = |fixture: &mut Fixture, session: &SessionId, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while prompts(fixture, session) < count {
+            assert!(Instant::now() < deadline, "the goal went on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let session = fixture.start_with("codex", &script("Some of it is done"), "/goal Ship it");
+    wait_for_prompts(&mut fixture, &session, 3);
+    assert!(
+        format!("{:?}", fixture.transcript(&session))
+            .contains("Continue toward the goal (2 of 20)")
+    );
+
+    // Stopped by the reader, it waits to be resumed.
+    fixture.ask(Request::CancelSession {
+        session: session.clone(),
+    });
+    fixture.wait_for_state(&session, SessionState::Cancelled);
+    let stopped = prompts(&mut fixture, &session);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(prompts(&mut fixture, &session), stopped);
+
+    std::fs::write(&fixture.script, script("All of it.\\n\\nGOAL MET")).unwrap();
+    let say = |text: &str| Request::SendMessage {
+        session: session.clone(),
+        text: text.into(),
+    };
+    fixture.ask(say("/goal resume"));
+    fixture.wait_for_said(&session, "GOAL MET");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        prompts(&mut fixture, &session),
+        stopped + 1,
+        "met, so it ended"
+    );
+    assert!(
+        fixture.service.handle(say("/goal resume")).is_err(),
+        "a goal that is met is forgotten"
+    );
+}
+
+#[test]
 fn a_goal_survives_turns_and_a_daemon_restart_until_cleared() {
     let mut fixture = Fixture::new();
     let script = [
         r#"{"type":"thread.started","thread_id":"goal-thread"}"#,
         r#"{"type":"item.completed","item":{"id":"i0","item_type":"agent_message","text":{args_json}}}"#,
+        // Waits for the reader, so each turn here is one the test sent.
+        r#"{"type":"item.completed","item":{"id":"i1","item_type":"agent_message","text":"GOAL BLOCKED"}}"#,
         r#"{"id":"1","msg":{"type":"task_complete","last_agent_message":"done"}}"#,
     ]
     .join("\n");

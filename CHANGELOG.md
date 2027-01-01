@@ -38,6 +38,10 @@ Notable changes, newest first.
   empty one, in any conversation. ↑ in an empty composer recalls sent prompts.
 - A model's price can be set in Settings or with `ginka settings price`,
   which can also count one model as another.
+- `/goal` now keeps an agent working, turn after turn, until it says the goal is
+  met or that it needs you, for at most twenty turns. `/goal pause`, or Stop,
+  holds it and `/goal resume` goes on. A goal set before this waits for
+  `/goal resume`.
 
 ## 0.2.0 — 2026-10-05
 

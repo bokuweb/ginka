@@ -53,7 +53,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | T3 Code | Ginka |
 | --- | --- |
 | Queue or steer, edit, remove, send now, resume after a restart | **Done.** |
-| `/compact`, `/fork`, `/goal`, side chats (`/side`, `/btw`) | **Done**; compaction is Codex only. `/goal` carries the objective along but does not keep turns running until it is met, and has no pause. |
+| `/compact`, `/fork`, `/goal`, side chats (`/side`, `/btw`) | **Done**; compaction is Codex only. `/goal` keeps working until it is met, with pause and resume, *new*. |
 | `/clear` | **Done**, *new*. |
 | Edit an earlier prompt | **Done.** |
 | Attach files; paste images; `@` paths | **Done.** |
@@ -134,10 +134,9 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 What is left that is cheap and changes daily use most:
 
-1. `/goal` that continues until it is met.
-2. Approvals remembered per project.
-3. More ACP agents, each with a recorded transport test.
-4. Archiving by rule: idle for a week, or its pull request merged.
+1. Approvals remembered per project.
+2. More ACP agents, each with a recorded transport test.
+3. Archiving by rule: idle for a week, or its pull request merged.
 
 Each of the large ones — remote clients, workflows, devices, several
 repositories per project — is a milestone and needs its own design.

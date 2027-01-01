@@ -21,7 +21,7 @@ pub fn discover(worktree: &Path, home: Option<&Path>) -> Vec<SlashCommand> {
     let mut found: Vec<SlashCommand> = [
         (
             "goal",
-            "Keep an objective across turns; /goal done clears it",
+            "Work until an objective is met; /goal pause, resume or done",
             "<objective|done>",
         ),
         ("side", "Start a connected side conversation", "[question]"),

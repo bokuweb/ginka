@@ -2845,15 +2845,17 @@ impl Service {
             Some(Command::Clear(_)) => {
                 return Err(RpcError::failed("/clear needs an existing conversation"));
             }
-            Some(Command::ClearGoal) => {
-                return Err(RpcError::failed("/goal done needs an existing goal"));
+            Some(Command::ClearGoal | Command::PauseGoal | Command::ResumeGoal) => {
+                return Err(RpcError::failed(
+                    "/goal done, pause and resume need an existing goal",
+                ));
             }
             Some(Command::Goal(_)) => return Err(RpcError::failed("/goal needs an objective")),
             None => None,
         };
         let prompt = goal.clone().unwrap_or(prompt);
         let preamble = match (&goal, first_turn) {
-            (Some(objective), _) => Some(goal_preamble(objective)),
+            (Some(objective), _) => Some(crate::conversation_commands::goal_preamble(objective)),
             (None, Some(_)) => Some(crate::conversation_commands::PLAN_INSTRUCTION.to_string()),
             (None, None) => None,
         };
@@ -2925,8 +2927,7 @@ impl Service {
         };
         session::insert(&self.conn(), &session).map_err(failed)?;
         if let Some(objective) = goal {
-            crate::conversation_commands::set_goal(&self.conn(), &session.id, Some(&objective))
-                .map_err(failed)?;
+            self.start_goal(&session.id, &objective)?;
         }
         self.events.emit(DaemonEvent::SessionStarted {
             session: Box::new(session.clone()),
@@ -3768,6 +3769,23 @@ impl Service {
                 conversation::set_goal(&self.conn(), id, None).map_err(failed)?;
                 return Ok(Response::Ack);
             }
+            Some(Command::PauseGoal | Command::ResumeGoal) => {
+                if conversation::goal(&self.conn(), id)
+                    .map_err(failed)?
+                    .is_none()
+                {
+                    return Err(RpcError::failed("there is no goal; set one with /goal"));
+                }
+                let resume = command == Some(Command::ResumeGoal);
+                let turns = if resume { conversation::GOAL_TURNS } else { 0 };
+                conversation::set_goal_turns(&self.conn(), id, turns).map_err(failed)?;
+                // A turn that is running carries it on by itself when it ends.
+                if resume && !self.sessions.is_running(id) {
+                    let text = "Continue toward the goal.".to_string();
+                    return self.send_plain_message(id, text, stored);
+                }
+                return Ok(Response::Ack);
+            }
             Some(Command::Clear(rest)) => {
                 if self.sessions.is_running(id) {
                     return Err(RpcError::failed(
@@ -3789,9 +3807,14 @@ impl Service {
             }
             Some(Command::Goal(objective)) => {
                 if objective.is_empty() {
-                    return Err(RpcError::failed("/goal needs an objective"));
+                    return Err(RpcError::failed(
+                        match conversation::goal(&self.conn(), id).map_err(failed)? {
+                            Some(goal) => format!("the goal is: {goal}"),
+                            None => "/goal needs an objective".to_string(),
+                        },
+                    ));
                 }
-                conversation::set_goal(&self.conn(), id, Some(objective)).map_err(failed)?;
+                self.start_goal(id, objective)?;
                 return self.send_plain_message(id, objective.to_owned(), stored);
             }
             Some(Command::Plan(request)) => {
@@ -3944,7 +3967,7 @@ impl Service {
             Some(_) => None,
         };
         if let Some(objective) = conversation::goal(&self.conn(), id).map_err(failed)? {
-            let instruction = goal_preamble(&objective);
+            let instruction = conversation::goal_preamble(&objective);
             preamble = Some(match preamble {
                 Some(prior) => format!("{prior}\n\n{instruction}"),
                 None => instruction,
@@ -4131,6 +4154,14 @@ impl Service {
             return Err(RpcError::failed("the message is empty"));
         }
         self.send_message(to, framed_message(&sender, text))
+    }
+
+    /// Set a goal that starts its own turns until it is met.
+    fn start_goal(&self, session: &SessionId, objective: &str) -> Result<(), RpcError> {
+        use crate::conversation_commands as conversation;
+        let conn = self.conn();
+        conversation::set_goal(&conn, session, Some(objective)).map_err(failed)?;
+        conversation::set_goal_turns(&conn, session, conversation::GOAL_TURNS).map_err(failed)
     }
 
     /// Send the front of an idle session's queue, the way a follow-up is sent.
@@ -5603,12 +5634,6 @@ fn account_error(error: crate::account::AccountError) -> RpcError {
         crate::account::AccountError::Unknown(_) => RpcError::not_found(error.to_string()),
         other => RpcError::failed(other.to_string()),
     }
-}
-
-fn goal_preamble(objective: &str) -> String {
-    format!(
-        "The conversation has a durable goal: {objective}\nWork toward this goal on this turn. Report concrete progress and remaining work. The goal stays active until the user sends /goal done."
-    )
 }
 
 fn failed(error: impl std::fmt::Display) -> RpcError {

@@ -569,8 +569,8 @@ composer.conversation.pick:
   en: Conversations
   ja: 会話を切り替え
 composer.command.goal.description:
-  en: Keep an objective across turns; /goal done clears it
-  ja: 目標を会話中に維持します。/goal done で解除
+  en: Work until an objective is met; /goal pause, resume or done
+  ja: 目標を達成するまで作業を続けます。/goal pause・resume・done
 composer.command.side.description:
   en: Start a connected side conversation
   ja: 現在の会話につながる別の会話を開始

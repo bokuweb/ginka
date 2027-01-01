@@ -12,7 +12,7 @@
 
 use crate::driver::{AgentDriver, CommandSpec, ParseState, SessionSpec};
 use crate::service::EventSink;
-use crate::{checkpoint, session};
+use crate::{checkpoint, conversation_commands, session};
 use anyhow::{Context, Result};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufReadExt, StreamExt};
@@ -89,6 +89,32 @@ impl Shared {
     }
 
     /// How many turns this session has already run.
+    /// What a goal sends next, now that a turn has ended well. A turn that ran
+    /// narrower than its conversation — `/plan` — is waiting to be read.
+    fn continue_goal(
+        &self,
+        session: &SessionId,
+        ran: ginka_protocol::AccessMode,
+    ) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = session::get(&conn, session).ok().flatten()?;
+        if ran.is_narrower_than(stored.access_mode) {
+            return None;
+        }
+        conversation_commands::continue_goal(&conn, session).unwrap_or_else(|error| {
+            tracing::warn!(%error, session = %session, "could not carry the goal on");
+            None
+        })
+    }
+
+    /// Keep a goal from starting turns until it is resumed.
+    fn pause_goal(&self, session: &SessionId) {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = conversation_commands::set_goal_turns(&conn, session, 0) {
+            tracing::warn!(%error, session = %session, "could not pause the goal");
+        }
+    }
+
     fn turns_completed(&self, session: &SessionId) -> u32 {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         session::turns_completed(&conn, session).unwrap_or(0)
@@ -962,6 +988,7 @@ impl Supervisor {
                 None => None,
             }
         };
+        self.context.pause_goal(session);
         // A queued follow-up must not start after a cancel: the queue is
         // held, not thrown away — the reader stopped this turn, not the
         // prompts they lined up after it.
@@ -1073,6 +1100,10 @@ impl Supervisor {
             Ok(child) => child,
             Err(error) => {
                 tracing::error!(%error, agent = driver.id(), "could not start the agent");
+                running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&session);
                 // `set_state` publishes the move, so there is nothing else to
                 // announce: the failure is the state.
                 context.set_state(
@@ -1125,6 +1156,9 @@ impl Supervisor {
         let requests = Arc::new(Mutex::new(HashSet::new()));
         let response_driver = driver.clone();
 
+        // Held until the turn is entered below, so that one that is over at
+        // once cannot leave before it was there.
+        let mut entries = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let task = smol::spawn({
             let session = session.clone();
             let cancelled = cancelled.clone();
@@ -1154,10 +1188,22 @@ impl Supervisor {
                     },
                 )
                 .await;
-                running
+                // The session counts as running until what comes next is
+                // decided, so a message sent meanwhile queues and a stop is
+                // seen; only the process is gone.
+                if let Some(entry) = running
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&session);
+                    .get_mut(&session)
+                {
+                    entry.pid = None;
+                }
+                let leave = || {
+                    running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&session);
+                };
 
                 // A turn that ended cleanly hands over to whatever the user
                 // sent while it was working.
@@ -1171,6 +1217,7 @@ impl Supervisor {
                         .entry(session.clone())
                         .or_default()
                         .hold_for_limit(resets_at);
+                    leave();
                     queue_changed_in(&context, &queued, &session);
                     return;
                 }
@@ -1182,36 +1229,53 @@ impl Supervisor {
                         .unwrap_or_else(|e| e.into_inner())
                         .get_mut(&session)
                         .is_some_and(PendingQueue::after_stop);
+                    if !hand_over {
+                        leave();
+                    }
                     queue_changed_in(&context, &queued, &session);
                     if !hand_over {
+                        // A goal does not start again what was stopped.
+                        context.pause_goal(&session);
                         return;
                     }
+                    // That stop is spent: it is not one for the next turn.
+                    cancelled.store(false, Ordering::SeqCst);
                 }
-                let next = {
+                let take_queued = || {
                     let mut queues = queued.lock().unwrap_or_else(|e| e.into_inner());
-                    match queues.get_mut(&session) {
-                        Some(queue) => {
-                            // A turn that finished before an interrupt reached
-                            // it leaves no interrupt pending: the prompt it
-                            // chose is at the front and goes next anyway.
-                            queue.interrupt_with = None;
-                            if queue.paused {
-                                None
-                            } else {
-                                queue.pop_front()
-                            }
-                        }
-                        None => None,
+                    let queue = queues.get_mut(&session)?;
+                    // A turn that finished before an interrupt reached it
+                    // leaves no interrupt pending: the prompt it chose is at
+                    // the front and goes next anyway.
+                    queue.interrupt_with = None;
+                    if queue.paused {
+                        return None;
                     }
+                    queue.pop_front().map(|message| message.text)
                 };
-                if let Some(message) = next {
+                let held = queued
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&session)
+                    .is_some_and(|queue| queue.paused);
+                // With nothing of the reader's waiting, a goal goes on.
+                let mut next = take_queued();
+                if next.is_none() && !held {
+                    next = context.continue_goal(&session, spec.access_mode);
+                }
+                if next.is_none() {
+                    // Asked once more as the session stops counting as
+                    // running: a message that came while this was being
+                    // decided was queued behind it.
+                    let mut entries = running.lock().unwrap_or_else(|e| e.into_inner());
+                    next = take_queued();
+                    if next.is_none() {
+                        entries.remove(&session);
+                    }
+                }
+                if let Some(text) = next {
                     if context
-                        .record(
-                            &session,
-                            TranscriptPayload::User {
-                                text: message.text.clone(),
-                            },
-                        )
+                        .record(&session, TranscriptPayload::User { text: text.clone() })
                         .is_err()
                     {
                         context.set_state(
@@ -1219,6 +1283,7 @@ impl Supervisor {
                             SessionState::Failed,
                             Some("could not record the queued follow-up"),
                         );
+                        leave();
                         return;
                     }
                     queue_changed_in(&context, &queued, &session);
@@ -1227,15 +1292,18 @@ impl Supervisor {
                         running,
                         queued,
                     };
-                    let stored = {
+                    let (stored, goal) = {
                         let conn = context.conn.lock().unwrap_or_else(|e| e.into_inner());
-                        session::get(&conn, &session).ok().flatten()
+                        (
+                            session::get(&conn, &session).ok().flatten(),
+                            conversation_commands::goal(&conn, &session).ok().flatten(),
+                        )
                     };
                     let mut next_spec = spec.clone();
-                    next_spec.prompt = message.text;
+                    next_spec.prompt = text;
                     // Whatever the first turn was told, this one was not
-                    // forked from anywhere.
-                    next_spec.preamble = None;
+                    // forked from anywhere; a goal is said on every turn.
+                    next_spec.preamble = goal.as_deref().map(conversation_commands::goal_preamble);
                     // An option change may have landed while this turn was
                     // running. The queued turn is built from the authoritative
                     // session row rather than the previous process's flags.
@@ -1251,20 +1319,27 @@ impl Supervisor {
             }
         });
 
-        self.running
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                session,
-                Running {
-                    pid,
-                    steer,
-                    requests,
-                    driver: response_driver,
-                    cancelled,
-                    _task: task,
-                },
-            );
+        let cancelled_now = cancelled.clone();
+        let previous = entries.insert(
+            session,
+            Running {
+                pid,
+                steer,
+                requests,
+                driver: response_driver,
+                cancelled,
+                _task: task,
+            },
+        );
+        drop(entries);
+        // Stopped between the turn before and this one, when there was no
+        // process to stop.
+        if previous.is_some_and(|entry| entry.cancelled.load(Ordering::SeqCst))
+            && let Some(pid) = pid
+        {
+            cancelled_now.store(true, Ordering::SeqCst);
+            stop_process_tree(pid);
+        }
     }
 }
 

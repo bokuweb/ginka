@@ -138,6 +138,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0032_prompt_stash",
         include_str!("../../../db/migrations/0032_prompt_stash.sql"),
     ),
+    (
+        "0033_goal_turns",
+        include_str!("../../../db/migrations/0033_goal_turns.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.
