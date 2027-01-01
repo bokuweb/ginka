@@ -186,6 +186,23 @@ Removing a login keeps its folder. Where Codex has given you resets to spend,
 the count is there, and *Spend a reset* opens the limits early; it asks first,
 because it cannot be undone.
 
+### An OpenAI API key
+
+Ginka works through an agent's own CLI, so an OpenAI API key needs Codex or
+OpenCode installed; with no agent at all, the home screen offers the commands
+that install one. Then press *Use API key* in **Settings → Logins**, or:
+
+```bash
+ginka account api-key codex
+```
+
+The CLI keeps the key with its own sign-ins, and uses it in a terminal too.
+Ginka passes it on and stores no copy. To have a ChatGPT sign-in and a key side
+by side, add a second Codex login and give that one the key: on a login that is
+signed in, the key takes the place of the sign-in, which is asked about first.
+OpenAI checks the key with the first message and bills its use to your API
+account.
+
 ## With `claude` and `codex` in a terminal
 
 - *Import conversations from the CLIs* in the palette, or `ginka import`,

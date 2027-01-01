@@ -557,6 +557,22 @@ impl DaemonLink {
         .map(|_| ())
     }
 
+    /// Have a login's own CLI keep an API key and run on it.
+    pub async fn set_account_key(
+        &self,
+        account: &AccountId,
+        key: ginka_protocol::model::ApiKey,
+        replace: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetAccountKey {
+            id: account.clone(),
+            key,
+            replace,
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// Forget a login. Its directory, and the sign-in in it, stay.
     pub async fn remove_account(&self, account: &AccountId) -> Result<(), String> {
         self.ask_result(Request::RemoveAccount {

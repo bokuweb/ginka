@@ -42,6 +42,10 @@ Notable changes, newest first.
   added before this stay apart until then.
 - `ginka account add --home` uses a directory that already holds a login.
 - Claude's rate-limit windows show a percentage, asked of Claude Code itself.
+- Codex and OpenCode can run on an OpenAI API key, entered in Settings → Logins
+  or with `ginka account api-key`. Their own CLI keeps the key; Ginka does not.
+- With no agent installed, the home screen offers the commands that install
+  one.
 - Settings has a Logins section: add, sign in, share conversations, remove.
 - Codex's earned limit resets are counted, and one can be spent from Settings
   or with `ginka account reset`.

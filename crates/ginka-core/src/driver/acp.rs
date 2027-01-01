@@ -422,6 +422,27 @@ impl AcpState {
 }
 
 impl AgentDriver for AcpDriver {
+    /// OpenCode's sign-in asks at a terminal. Its local server takes the same
+    /// thing in one request, and puts it beside the other providers' keys.
+    fn key_handover(&self) -> Option<crate::account::key::KeyHandover> {
+        (self.id == "opencode").then(|| {
+            let mut command = CommandSpec::new(&self.program)
+                .arg("serve")
+                .arg("--hostname")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg("0");
+            command.env.extend(self.env.iter().cloned());
+            crate::account::key::KeyHandover::Server(crate::account::key::KeyServer {
+                command,
+                user: "opencode",
+                password_variable: "OPENCODE_SERVER_PASSWORD",
+                path: "/auth/openai",
+                body: |key| json!({"type": "api", "key": key}),
+            })
+        })
+    }
+
     fn id(&self) -> &'static str {
         self.id
     }

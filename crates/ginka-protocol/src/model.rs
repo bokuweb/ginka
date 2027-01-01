@@ -585,6 +585,37 @@ pub struct Account {
     /// `None` when it was not asked or does not say.
     #[serde(default)]
     pub identity: Option<AccountIdentity>,
+    /// Whether its CLI can be given an API key to keep
+    /// ([`crate::rpc::Request::SetAccountKey`]).
+    #[serde(default)]
+    pub takes_api_key: bool,
+}
+
+/// An API key on its way to the vendor's CLI.
+///
+/// It has no `Display`, and its `Debug` does not show it, so that a request
+/// carrying one can be logged without it.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    /// A key as it was typed.
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    /// The key itself, for handing it to the vendor's CLI and nothing else.
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKey(…)")
+    }
 }
 
 /// Who a login is: what tells two logins of one provider apart at a glance
@@ -1045,6 +1076,9 @@ pub struct AgentStatus {
     /// one ([`crate::rpc::Request::SetAddedModel`]).
     #[serde(default)]
     pub takes_unlisted_models: bool,
+    /// The command that installs it, for the user to run.
+    #[serde(default)]
+    pub install: Option<String>,
 }
 
 impl AgentStatus {

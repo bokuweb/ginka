@@ -558,6 +558,13 @@ pub trait AgentDriver: Send + Sync + 'static {
         None
     }
 
+    /// How the vendor's CLI takes an API key it is to keep as its sign-in.
+    /// `None` for one that has no way a program can use, or whose key goes in
+    /// the account's `env`.
+    fn key_handover(&self) -> Option<crate::account::key::KeyHandover> {
+        None
+    }
+
     /// How to ask the provider for an account's rate-limit windows without
     /// running a turn. `None` for a provider that cannot be asked.
     fn plan_usage_probe(&self) -> Option<PlanUsageProbe> {

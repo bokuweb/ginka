@@ -293,6 +293,19 @@ pub enum Request {
         /// Terminal width in character cells.
         cols: u16,
     },
+    /// Give an API key to the account's CLI, which keeps it where it keeps its
+    /// own sign-in. Ginka passes it on and stores it nowhere. Offered by
+    /// accounts with [`crate::model::Account::takes_api_key`].
+    SetAccountKey {
+        /// The account that is to run on the key.
+        id: AccountId,
+        /// The key.
+        key: crate::model::ApiKey,
+        /// Go ahead although the account is signed in, which the key takes
+        /// the place of.
+        #[serde(default)]
+        replace: bool,
+    },
     /// Ask the provider how much of an account's rate-limit windows is left,
     /// without running a turn. Answers with the reading, and pushes it.
     RefreshPlanUsage {

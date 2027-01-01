@@ -164,6 +164,7 @@ mod tests {
             signed_in: None,
             login: None,
             identity: None,
+            takes_api_key: false,
         }
     }
 

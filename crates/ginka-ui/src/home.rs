@@ -129,6 +129,10 @@ pub fn returning(rows: &[SessionRow]) -> Returning<'_> {
     returning
 }
 
+/// The agents a machine without any is offered the install commands of: three
+/// are a choice, all of them a table.
+const SUGGESTED: [&str; 3] = ["claude", "codex", "opencode"];
+
 /// What still stands between a first run and a first prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupStep {
@@ -136,6 +140,8 @@ pub enum SetupStep {
     InstallAgent {
         /// What the agents are called, in offering order.
         agents: Vec<String>,
+        /// What installs the first few of them: `(name, command)`.
+        commands: Vec<(String, String)>,
     },
     /// Agents are installed but none is signed in: these ones say so.
     SignIn {
@@ -163,6 +169,11 @@ pub fn setup_steps(agents: &[AgentStatus], projects: usize) -> Vec<SetupStep> {
                 agents: agents
                     .iter()
                     .map(|agent| agent.display_name.clone())
+                    .collect(),
+                commands: agents
+                    .iter()
+                    .filter(|agent| SUGGESTED.contains(&agent.id.as_str()))
+                    .filter_map(|agent| Some((agent.display_name.clone(), agent.install.clone()?)))
                     .collect(),
             }
         } else {
@@ -336,6 +347,7 @@ mod setup_tests {
     fn agent(id: &str, installed: bool, authenticated: Option<bool>) -> AgentStatus {
         AgentStatus {
             takes_unlisted_models: false,
+            install: (id != "qwen").then(|| format!("npm install -g {id}")),
             id: id.into(),
             display_name: id.to_uppercase(),
             program: id.into(),
@@ -355,12 +367,20 @@ mod setup_tests {
 
     #[test]
     fn with_nothing_installed_the_first_step_is_an_agent() {
-        let agents = [agent("claude", false, None), agent("codex", false, None)];
+        let agents = [
+            agent("claude", false, None),
+            agent("codex", false, None),
+            agent("qwen", false, None),
+        ];
         assert_eq!(
             setup_steps(&agents, 0),
             [
                 SetupStep::InstallAgent {
-                    agents: vec!["CLAUDE".into(), "CODEX".into()]
+                    agents: vec!["CLAUDE".into(), "CODEX".into(), "QWEN".into()],
+                    commands: vec![
+                        ("CLAUDE".into(), "npm install -g claude".into()),
+                        ("CODEX".into(), "npm install -g codex".into()),
+                    ],
                 },
                 SetupStep::AddProject
             ]

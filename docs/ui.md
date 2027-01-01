@@ -598,11 +598,15 @@ with Delete; it is there only while there are some. They are added in the model
 picker, whose search ends in *Add “…”* for a name the agent does not list.
 The Model prices section lists what the user said models cost, each with
 Delete, and takes a model with its input and output price.
-The Logins section lists every Claude and Codex login: label and provider, who
+The Logins section lists every Claude and Codex login, and OpenCode where it is
+installed: label and provider, who
 it is with its headroom, and its directory. Each row carries only what applies
-to it — Sign in, Share conversations, Spend a reset, Remove — and the last two
+to it — Sign in, Use API key, Share conversations, Spend a reset, Remove — and the last two
 change their label to a question and act on the second press. Sign in goes back
-to the workspace, where the vendor's command runs in the terminal dock.
+to the workspace, where the vendor's command runs in the terminal dock. Use API
+key opens a dialog with one masked field; on a login that is signed in it says
+that the key takes the place of the sign-in, and its button says *Replace the
+sign-in*. What the CLI said when it refused stays in the dialog.
 The Daemon section offers the daemon's own switches — keep the Mac awake while
 an agent works, resume after a usage limit resets, fetch the public rate table,
 count agents run outside Ginka — each an on/off control with a line saying what

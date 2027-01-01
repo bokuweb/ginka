@@ -260,7 +260,8 @@ impl AgentDriver for CodexDriver {
         if lowered.contains("not logged in") || lowered.contains("not authenticated") {
             return Some((false, None));
         }
-        if lowered.contains("logged in") {
+        // `API key configured - sk-proj-***abcde`: the CLI hides the key itself.
+        if lowered.contains("logged in") || lowered.contains("api key configured") {
             return Some((true, Some(said.lines().next()?.to_string())));
         }
         None
@@ -338,7 +339,7 @@ impl AgentDriver for CodexDriver {
                 // What the login may use is asked with the login, so the
                 // model cache goes with it.
                 private: |name| {
-                    matches!(name, "auth.json" | "auth.lock")
+                    matches!(name, "auth.json" | "auth.json.lock" | "auth.lock")
                         || (name.starts_with("models_cache") && name.ends_with(".json"))
                 },
                 local: |name| {
@@ -366,6 +367,14 @@ impl AgentDriver for CodexDriver {
 
     fn login_command(&self) -> Option<CommandSpec> {
         Some(CommandSpec::new(&self.program).arg("login"))
+    }
+
+    fn key_handover(&self) -> Option<crate::account::key::KeyHandover> {
+        Some(crate::account::key::KeyHandover::Stdin(
+            CommandSpec::new(&self.program)
+                .arg("login")
+                .arg("--with-api-key"),
+        ))
     }
 
     /// The app server answers `account/rateLimits/read` over stdio once it
@@ -1146,6 +1155,11 @@ mod tests {
         );
         assert_eq!(driver.parse_auth("Not logged in\n"), Some((false, None)));
         assert_eq!(driver.parse_auth("something else entirely"), None);
+        let keyed = "API key configured - sk-proj-***abcde";
+        assert_eq!(
+            driver.parse_auth(keyed),
+            Some((true, Some(keyed.to_string())))
+        );
     }
 
     #[test]

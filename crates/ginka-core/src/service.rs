@@ -769,6 +769,7 @@ impl Service {
                     })
                 }))
             }
+            Request::SetAccountKey { id, key, replace } => self.set_account_key(&id, &key, replace),
             // The window does it, and a user may be asked first.
             Request::UseBrowser { workspace, action } => {
                 if let Err(error) = self.worktree(&workspace) {
@@ -1138,6 +1139,7 @@ impl Service {
             // splits these.
             Request::Commit { .. }
             | Request::UseBrowser { .. }
+            | Request::SetAccountKey { .. }
             | Request::MergeWorkspace { .. }
             | Request::Push { .. }
             | Request::Pull { .. }
@@ -2991,6 +2993,54 @@ impl Service {
             }
         }
         stores
+    }
+
+    /// Pass an API key on to an account's CLI, which is started for it and
+    /// keeps it. Both the question whether it is signed in and the handing
+    /// over wait for the CLI, so they are done with the service unlocked.
+    fn set_account_key(
+        &mut self,
+        id: &ginka_protocol::AccountId,
+        key: &ginka_protocol::model::ApiKey,
+        replace: bool,
+    ) -> Step {
+        let prepared = (|| {
+            let key = crate::account::key::checked(key).map_err(RpcError::failed)?;
+            let (driver, env) = self.account_env(id)?;
+            let handover = driver.key_handover().ok_or_else(|| {
+                RpcError::failed(format!(
+                    "{} takes no API key from another program; sign in with the CLI itself",
+                    driver.display_name()
+                ))
+            })?;
+            // The directories alone, as for a sign-in.
+            let env = crate::account::without_own_variables(&self.settings, id, env);
+            Ok((key, driver, handover, env))
+        })();
+        let (key, driver, handover, env) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Step::Done(Err(error)),
+        };
+        let id = id.clone();
+        Step::Away(Box::new(move || {
+            let signed_in = !replace
+                && crate::driver::probe::probe_signed_in(driver.as_ref(), &env) == Some(true);
+            let taken = if signed_in {
+                Err(format!(
+                    "{id} is signed in already, and the key would take the place of that sign-in; say `replace` to go ahead"
+                ))
+            } else {
+                crate::account::key::hand_over(&handover, &env, &key)
+            };
+            Box::new(move |service: &mut Service| {
+                taken.map_err(RpcError::failed)?;
+                service.accounts = None;
+                service.agents = None;
+                service.events.emit(DaemonEvent::AccountsChanged);
+                service.events.emit(DaemonEvent::AgentsChanged);
+                Ok(Response::Ack)
+            })
+        }))
     }
 
     /// Run the vendor's own sign-in for an account, in a terminal in the

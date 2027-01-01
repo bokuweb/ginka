@@ -185,6 +185,7 @@ pub fn probe_driver_with_env(driver: &dyn AgentDriver, env: &[(String, String)])
             .or_else(|| (!installed).then(|| format!("{} is not on PATH", driver.program()))),
         models,
         takes_unlisted_models: driver.takes_unlisted_models(),
+        install: crate::agent_updates::install_command(driver.id()).map(str::to_string),
     }
 }
 

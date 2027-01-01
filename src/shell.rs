@@ -795,6 +795,8 @@ pub struct Shell {
     chosen_account: Option<ginka_protocol::AccountId>,
     /// The add-login dialog, while it is open.
     add_account: Option<AddAccount>,
+    /// The dialog that gives a login an API key, while it is open.
+    login_key: Option<LoginKey>,
     /// The add-project dialog, while it is open.
     add_project: Option<AddProject>,
     /// Set when the next prompt should open a new conversation rather than
@@ -2119,6 +2121,7 @@ impl Shell {
             chosen_access: None,
             chosen_account: None,
             add_account: None,
+            login_key: None,
             add_project: None,
             projects: Vec::new(),
             target_project: None,
@@ -9025,10 +9028,40 @@ impl Shell {
             .enumerate()
             .map(|(number, step)| {
                 let (text, action) = match step {
-                    home::SetupStep::InstallAgent { agents } => (
-                        rust_i18n::t!("home.setup.install", agents = agents.join(", ")).to_string(),
-                        None,
-                    ),
+                    home::SetupStep::InstallAgent { agents, commands } => {
+                        let mut text =
+                            rust_i18n::t!("home.setup.install", agents = agents.join(", "))
+                                .to_string();
+                        if let Some((_, command)) = commands.first() {
+                            text.push('\n');
+                            text.push_str(&rust_i18n::t!(
+                                "home.setup.install.with",
+                                command = command
+                            ));
+                        }
+                        let copies = commands.into_iter().map(|(agent, command)| {
+                            Button::new(SharedString::from(format!("setup-install:{agent}")))
+                                .compact()
+                                .small()
+                                .label(
+                                    rust_i18n::t!("home.setup.install.copy", agent = agent)
+                                        .to_string(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        command.clone(),
+                                    ));
+                                    this.show_notice(
+                                        rust_i18n::t!("home.setup.install.copied").to_string(),
+                                        cx,
+                                    );
+                                }))
+                        });
+                        (
+                            text,
+                            Some(v_flex().gap_1().children(copies).into_any_element()),
+                        )
+                    }
                     home::SetupStep::SignIn { agents } => (
                         agents
                             .into_iter()
@@ -9049,7 +9082,8 @@ impl Shell {
                                 .label(rust_i18n::t!("home.setup.project.add").to_string())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_add_project(window, cx)
-                                })),
+                                }))
+                                .into_any_element(),
                         ),
                     ),
                 };
@@ -9060,6 +9094,7 @@ impl Shell {
                     .child(
                         div()
                             .w(px(20.))
+                            .flex_shrink_0()
                             .text_sm()
                             .text_color(tokens.colors().text_muted)
                             .child(format!("{}.", number + 1)),
@@ -9067,11 +9102,12 @@ impl Shell {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .text_color(tokens.colors().text_secondary)
                             .child(text),
                     )
-                    .children(action)
+                    .children(action.map(|action| div().flex_shrink_0().child(action)))
                     .into_any_element()
             })
             .collect();
@@ -15569,6 +15605,201 @@ impl Shell {
         )
     }
 
+    /// Ask for the API key a login is to run on.
+    fn open_login_key(
+        &mut self,
+        account: ginka_protocol::AccountId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("sk-…"));
+        key.read(cx).focus_handle(cx).focus(window, cx);
+        self.login_key = Some(LoginKey {
+            replaces: self
+                .accounts
+                .iter()
+                .any(|known| known.id == account && known.signed_in == Some(true)),
+            account,
+            key,
+            error: None,
+            busy: false,
+        });
+        cx.notify();
+    }
+
+    fn submit_login_key(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.login_key.as_mut().filter(|dialog| !dialog.busy) else {
+            return;
+        };
+        dialog.busy = true;
+        dialog.error = None;
+        let key = ginka_protocol::model::ApiKey::new(dialog.key.read(cx).value().to_string());
+        let account = dialog.account.clone();
+        let replace = dialog.replaces;
+        cx.notify();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = account.clone();
+            let taken = cx
+                .background_spawn(async move { link.set_account_key(&asked, key, replace).await })
+                .await;
+            this.update(cx, |this, cx| {
+                // Closed in the meantime, or open for another login.
+                let open = this
+                    .login_key
+                    .as_mut()
+                    .filter(|dialog| dialog.account == account);
+                match taken {
+                    Ok(()) => {
+                        if open.is_some() {
+                            this.login_key = None;
+                        }
+                        let login = this.login_label(&account);
+                        this.show_notice(
+                            rust_i18n::t!("settings.logins.key.done", login = login).to_string(),
+                            cx,
+                        );
+                    }
+                    Err(message) => match open {
+                        Some(dialog) => {
+                            dialog.busy = false;
+                            dialog.error = Some(message);
+                        }
+                        None => this.show_notice(message, cx),
+                    },
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What a login is called, or its id when it is not known here.
+    fn login_label(&self, account: &ginka_protocol::AccountId) -> String {
+        self.accounts
+            .iter()
+            .find(|known| &known.id == account)
+            .map_or_else(|| account.0.clone(), |known| known.label.clone())
+    }
+
+    /// The API key dialog, drawn over the window like the palette.
+    fn login_key_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.login_key.as_ref()?;
+        let tokens = Tokens::global(cx).clone();
+        let agent = self
+            .accounts
+            .iter()
+            .find(|known| known.id == dialog.account)
+            .and_then(|known| {
+                let provider = known.provider.as_str();
+                self.agents.iter().find(|agent| agent.id == provider)
+            })
+            .map_or_else(
+                || dialog.account.0.clone(),
+                |agent| agent.display_name.clone(),
+            );
+        let note = |text: String, color| div().text_xs().text_color(color).child(text);
+        let login = self.login_label(&dialog.account);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_start()
+                .child(
+                    v_flex()
+                        .id("login-key")
+                        .mt(px(120.))
+                        .w(px(460.))
+                        .p_4()
+                        .gap_3()
+                        .rounded(px(tokens.radius.card))
+                        .bg(tokens.colors().popover())
+                        .border_1()
+                        .border_color(tokens.colors().border_strong)
+                        .shadow_lg()
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            match event.keystroke.key.as_str() {
+                                "escape" => {
+                                    this.login_key = None;
+                                    cx.notify();
+                                }
+                                "enter" => this.submit_login_key(cx),
+                                _ => {}
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(tokens.colors().text_primary)
+                                .child(
+                                    rust_i18n::t!("settings.logins.key.title", login = login)
+                                        .to_string(),
+                                ),
+                        )
+                        .child(ginka_ui::field::input(&dialog.key).disabled(dialog.busy))
+                        .child(note(
+                            rust_i18n::t!("settings.logins.key.hint", agent = agent).to_string(),
+                            tokens.colors().text_muted,
+                        ))
+                        .when(dialog.replaces, |this| {
+                            this.child(note(
+                                rust_i18n::t!("settings.logins.key.replaces").to_string(),
+                                tokens.colors().text_primary,
+                            ))
+                        })
+                        .children(
+                            dialog
+                                .error
+                                .clone()
+                                .map(|error| note(error, tokens.colors().status_error)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("login-key-cancel")
+                                        .ghost()
+                                        .compact()
+                                        .label(
+                                            rust_i18n::t!("composer.account.add.cancel")
+                                                .to_string(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.login_key = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("login-key-submit")
+                                        .primary()
+                                        .compact()
+                                        .disabled(dialog.busy)
+                                        .label(
+                                            if dialog.replaces {
+                                                rust_i18n::t!("settings.logins.key.submit_replace")
+                                            } else {
+                                                rust_i18n::t!("settings.logins.key.submit")
+                                            }
+                                            .to_string(),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.submit_login_key(cx)),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The add-login dialog, drawn over the window like the palette.
     fn add_account_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.add_account.as_ref()?;
@@ -17372,6 +17603,10 @@ impl Render for Shell {
                 self.add_account_view(cx)
                     .map(|view| overlay_fade("add-account", view)),
             )
+            .children(
+                self.login_key_view(cx)
+                    .map(|view| overlay_fade("login-key", view)),
+            )
     }
 }
 
@@ -17494,6 +17729,19 @@ struct AddAccount {
     /// What the daemon said when it refused, shown until the next attempt.
     error: Option<String>,
     /// Set while the daemon is being asked, so Return twice is one request.
+    busy: bool,
+}
+
+/// The dialog that gives a login an API key, while it is open. The key is in
+/// its field and nowhere else, and goes with it.
+struct LoginKey {
+    account: ginka_protocol::AccountId,
+    key: Entity<InputState>,
+    /// The login is signed in, which the key takes the place of.
+    replaces: bool,
+    /// What the daemon said when it refused, shown until the next attempt.
+    error: Option<String>,
+    /// Set while the daemon is being asked.
     busy: bool,
 }
 
@@ -18505,11 +18753,18 @@ impl Shell {
     fn logins_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let now = crate::daemon::now();
-        let mut accounts: Vec<&ginka_protocol::model::Account> = self
-            .accounts
-            .iter()
-            .filter(|account| PROVIDERS_WITH_LOGINS.contains(&account.provider.as_str()))
-            .collect();
+        let mut accounts: Vec<&ginka_protocol::model::Account> =
+            self.accounts
+                .iter()
+                .filter(|account| {
+                    // One that can only be given a key is a row once it is here.
+                    PROVIDERS_WITH_LOGINS.contains(&account.provider.as_str())
+                        || (account.takes_api_key
+                            && self.agents.iter().any(|agent| {
+                                agent.installed && agent.id == account.provider.as_str()
+                            }))
+                })
+                .collect();
         accounts.sort_by_key(|account| (account.provider.to_string(), !account.is_default));
         let rows: Vec<AnyElement> =
             accounts
@@ -18538,6 +18793,19 @@ impl Shell {
                                 .label(rust_i18n::t!("settings.logins.sign_in").to_string())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.sign_in_from_settings(id.clone(), window, cx);
+                                })),
+                        );
+                    }
+                    if account.takes_api_key {
+                        let id = account.id.clone();
+                        actions.push(
+                            Button::new(SharedString::from(format!("login-key:{}", id.0)))
+                                .ghost()
+                                .compact()
+                                .small()
+                                .label(rust_i18n::t!("settings.logins.key").to_string())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_login_key(id.clone(), window, cx);
                                 })),
                         );
                     }

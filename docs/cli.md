@@ -78,6 +78,7 @@ Manage logins: several per provider, each in a directory of its own
 - `ginka account remove` — Forget a login. Its directory — the vendor's sign-in — is kept unless asked otherwise (`ginka account remove <ID>`)
 - `ginka account select` — Select the login future sessions of its provider use (`ginka account select <ID>`)
 - `ginka account login` — Run the vendor's own sign-in for a login, here in this terminal (`ginka account login <ID>`)
+- `ginka account api-key` — Run a login on an OpenAI API key, which its own CLI keeps: Codex and OpenCode. The key is asked for, or read from a pipe (`ginka account api-key <ID> [--replace]`)
 - `ginka account refresh` — Ask the provider how much of a login's rate-limit windows is left (`ginka account refresh <ID>`)
 
 ## `ginka session`

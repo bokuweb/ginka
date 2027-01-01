@@ -819,6 +819,27 @@ settings.logins:
 settings.logins.sign_in:
   en: Sign in
   ja: サインイン
+settings.logins.key:
+  en: Use API key
+  ja: APIキーを使う
+settings.logins.key.title:
+  en: "OpenAI API key for %{login}"
+  ja: "%{login} で使う OpenAI API キー"
+settings.logins.key.hint:
+  en: "%{agent} keeps the key with its own sign-ins; Ginka passes it on and stores no copy. OpenAI bills its use to your API account."
+  ja: "キーは %{agent} が自分のサインイン情報と一緒に保管します。Ginka は渡すだけで保存しません。料金は OpenAI の API 利用分として請求されます。"
+settings.logins.key.replaces:
+  en: This login is signed in already. The key takes the place of that sign-in.
+  ja: このログインはサインイン済みです。APIキーを使うと、今のサインインは置き換わります。
+settings.logins.key.submit:
+  en: Use this key
+  ja: このキーを使う
+settings.logins.key.submit_replace:
+  en: Replace the sign-in
+  ja: サインインを置き換える
+settings.logins.key.done:
+  en: "%{login} can use the API key now"
+  ja: "%{login} で API キーを使えるようになりました"
 settings.logins.no_workspace:
   en: "Open a workspace first: the sign-in runs in its terminal"
   ja: サインインはワークスペースのターミナルで行います。先にワークスペースを開いてください
@@ -1449,6 +1470,15 @@ home.setup.title:
 home.setup.install:
   en: "Install a coding agent — none of %{agents} is on this machine's PATH. Ginka starts whichever one is there."
   ja: "コーディングエージェントをインストールしてください。%{agents} のどれも PATH にありません。入っているものを Ginka が起動します。"
+home.setup.install.with:
+  en: "For example: `%{command}` in a terminal. Codex and OpenCode also run on an OpenAI API key."
+  ja: "例: ターミナルで `%{command}` を実行します。Codex と OpenCode は OpenAI の API キーでも使えます。"
+home.setup.install.copy:
+  en: "Copy for %{agent}"
+  ja: "%{agent} 用をコピー"
+home.setup.install.copied:
+  en: "Copied. Run it in a terminal, then come back."
+  ja: "コピーしました。ターミナルで実行してから戻ってきてください。"
 home.setup.sign_in:
   en: "Sign in to %{agent}: run `ginka account login %{id}` in a terminal."
   ja: "%{agent} にサインインしてください: ターミナルで `ginka account login %{id}` を実行します。"
@@ -1533,6 +1563,12 @@ cli.account.login.still_out:
 cli.account.login.unknown:
   en: "the sign-in ended; the CLI cannot say whether it worked"
   ja: "サインインは終了しました。成否は CLI からは分かりません"
+cli.account.key.ask:
+  en: "OpenAI API key for %{login} (not shown): "
+  ja: "%{login} で使う OpenAI API キー（表示されません）: "
+cli.account.key.done:
+  en: "%{login} can use the API key now. OpenAI checks it with the first message, and bills by use."
+  ja: "%{login} で API キーを使えるようになりました。キーの確認は最初のメッセージのときに OpenAI が行い、料金は従量制です。"
 cli.checkpoints.empty:
   en: "no checkpoints yet; they are taken as an agent works"
   ja: "チェックポイントはまだありません。エージェントの作業中に取得されます"

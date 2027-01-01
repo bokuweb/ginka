@@ -4178,3 +4178,91 @@ fn a_window_does_what_is_asked_of_a_workspaces_browser() {
         Response::BrowserPage { page }
     );
 }
+
+/// A stand-in for the `codex` CLI: signed in once it has a key, which it
+/// keeps in the directory it is pointed at.
+#[cfg(unix)]
+fn a_codex_that_takes_keys(at: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = at.join("codex");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+         --version) echo codex-cli 0.180.0;;\n\
+         'login status') if [ -f \"$CODEX_HOME/key\" ]; \
+           then echo 'API key configured - sk-***'; else echo 'Not logged in'; fi;;\n\
+         'login --with-api-key') read key; echo \"$key\" > \"$CODEX_HOME/key\";;\n\
+         *) exit 1;;\n\
+         esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+#[cfg(unix)]
+#[test]
+fn a_login_is_given_an_api_key_and_its_sign_in_is_not_replaced_unasked() {
+    let home = tempfile::tempdir().unwrap();
+    let program = a_codex_that_takes_keys(home.path());
+    let paths = Paths::with_root(home.path().join("state"));
+    paths.ensure().unwrap();
+    let mut drivers = ginka_core::driver::Registry::empty();
+    drivers.insert(Arc::new(
+        ginka_core::driver::codex::CodexDriver::with_program(program.display().to_string()),
+    ));
+    drivers.insert(Arc::new(ginka_core::driver::claude::ClaudeDriver::default()));
+    let events = Arc::new(Recorder::default());
+    let mut service =
+        Service::new(paths, db::open_in_memory().unwrap(), events.clone()).with_drivers(drivers);
+    let id = ginka_protocol::AccountId("codex-api".into());
+    service
+        .handle(Request::AddAccount {
+            id: id.clone(),
+            provider: ginka_protocol::ProviderKind::Codex,
+            label: "API".into(),
+            home: None,
+            isolated: true,
+        })
+        .unwrap();
+    let account = |service: &mut Service| match service.handle(Request::Accounts).unwrap() {
+        Response::Accounts { accounts } => accounts
+            .into_iter()
+            .find(|account| account.id == id)
+            .unwrap(),
+        other => panic!("expected accounts, got {other:?}"),
+    };
+    let give = |service: &mut Service, id: &str, key: &str, replace: bool| {
+        service.handle(Request::SetAccountKey {
+            id: ginka_protocol::AccountId(id.into()),
+            key: ginka_protocol::model::ApiKey::new(key),
+            replace,
+        })
+    };
+    let before = account(&mut service);
+    assert!(before.takes_api_key);
+    assert_eq!(before.signed_in, Some(false));
+    let kept = before.home.unwrap().join("key");
+
+    assert!(give(&mut service, "codex-api", "two words", false).is_err());
+    assert!(!kept.exists());
+    assert_eq!(
+        give(&mut service, "codex-api", " sk-first\n", false).unwrap(),
+        Response::Ack
+    );
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "sk-first\n");
+    assert_eq!(account(&mut service).signed_in, Some(true));
+
+    let refused = give(&mut service, "codex-api", "sk-second", false).unwrap_err();
+    assert!(refused.message.contains("signed in already"), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "sk-first\n");
+    give(&mut service, "codex-api", "sk-second", true).unwrap();
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "sk-second\n");
+
+    // One whose CLI has no such way says so, and nothing Ginka keeps has a
+    // key in it.
+    assert!(give(&mut service, "claude", "sk-first", false).is_err());
+    let settings = std::fs::read_to_string(home.path().join("state/settings.json")).unwrap();
+    assert!(!settings.contains("sk-"), "{settings}");
+}

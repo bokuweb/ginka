@@ -19,8 +19,8 @@ use clap::{Parser, Subcommand};
 use ginka_client::{Client, Discovery};
 use ginka_core::{Paths, project, settings};
 use ginka_protocol::model::{
-    Account, AgentStatus, ChangeSource, Changes, Checkpoint, ConnectorState, PlanSnapshot, Project,
-    Session, SessionMatch, UsageRow, WorkspaceSummary,
+    Account, AgentStatus, ApiKey, ChangeSource, Changes, Checkpoint, ConnectorState, PlanSnapshot,
+    Project, Session, SessionMatch, UsageRow, WorkspaceSummary,
 };
 use ginka_protocol::provider::ProviderKind;
 use ginka_protocol::rpc::{Attempt, Request, Response};
@@ -705,6 +705,19 @@ enum AccountCommand {
     Login {
         /// The login's id, as shown by `account list`.
         id: String,
+    },
+    /// Run a login on an OpenAI API key, which its own CLI keeps.
+    ///
+    /// For Codex and OpenCode. The key is asked for here, or read from a
+    /// pipe; it is never an argument, which other programs could see. Ginka
+    /// passes it on and keeps no copy.
+    ApiKey {
+        /// The login's id, as shown by `account list`.
+        id: String,
+        /// Go ahead although the login is signed in: the key takes the place
+        /// of that sign-in.
+        #[arg(long)]
+        replace: bool,
     },
     /// Ask the provider how much of a login's rate-limit windows is left.
     Refresh {
@@ -1662,6 +1675,9 @@ fn main() -> Result<()> {
         Command::Mcp => mcp(&paths),
         Command::Daemon(command) => daemon(&paths, command, cli.json),
         Command::Account(AccountCommand::Login { id }) => account_login(&paths, &id),
+        Command::Account(AccountCommand::ApiKey { id, replace }) => {
+            account_api_key(&paths, id, replace)
+        }
         Command::Session(SessionCommand::Resume { session, run: true }) => {
             resume_here(&paths, &session)
         }
@@ -2150,6 +2166,9 @@ fn request_for(command: Command) -> Result<Request> {
         },
         Command::Account(AccountCommand::Login { .. }) => {
             unreachable!("a login is run here, not asked of the daemon")
+        }
+        Command::Account(AccountCommand::ApiKey { .. }) => {
+            unreachable!("the key is asked for first")
         }
         Command::Usage { days, models } => Request::Usage {
             days: Some(days),
@@ -4425,6 +4444,30 @@ fn account_login(paths: &Paths, id: &str) -> Result<()> {
             None => rust_i18n::t!("cli.account.login.unknown"),
         }
     );
+    Ok(())
+}
+
+/// Ask for an API key and have the daemon pass it to the login's CLI.
+fn account_api_key(paths: &Paths, id: String, replace: bool) -> Result<()> {
+    use std::io::IsTerminal as _;
+    let key = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(rust_i18n::t!("cli.account.key.ask", login = id))?
+    } else {
+        body_or_stdin(None)?
+    };
+    let request = Request::SetAccountKey {
+        id: AccountId(id.clone()),
+        key: ApiKey::new(key),
+        replace,
+    };
+    smol::block_on(async {
+        let client = connect(paths).await?;
+        client
+            .request(request)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    })?;
+    println!("{}", rust_i18n::t!("cli.account.key.done", login = id));
     Ok(())
 }
 

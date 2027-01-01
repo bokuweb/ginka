@@ -1833,7 +1833,7 @@ fn spawn(
 /// Both go through the `kill` binary for the same reason git does: it is the
 /// implementation the platform already agrees with, and it keeps this crate
 /// free of unsafe.
-fn stop_process_tree(pid: u32) {
+pub(crate) fn stop_process_tree(pid: u32) {
     // Never signal our own group. On a machine where this process is not a
     // group leader that is the whole session it was started from.
     if pid == 0 || pid == std::process::id() {

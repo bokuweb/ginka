@@ -193,7 +193,7 @@ No file in either directory is opened, and no credential is copied or linked.
 
 ### Signing in
 
-Ginka never performs a login. `ginka account login <id>` (and the same action in
+Ginka never performs a login; an API key it passes on (§4.2). `ginka account login <id>` (and the same action in
 the window) opens a terminal owned by the daemon, with the account's
 environment applied, running the provider's own login command. The browser
 round-trip, the device code, the token file: all the vendor's, written into the
@@ -202,6 +202,32 @@ shell exits the daemon re-probes the account and pushes the result.
 
 The daemon already owns PTYs and the window already has a terminal dock
 (roadmap M3), so this is one request and no new surface.
+
+### 4.2 An API key
+
+An API key is the one sign-in that is a string rather than a round-trip, and
+the vendors' CLIs can be given one to keep. `SetAccountKey { id, key, replace }`
+does that (`ginka account api-key <id>`, *Use API key* in Settings → Logins).
+How a CLI takes it is the driver's to say (`AgentDriver::key_handover`):
+
+- **Codex** reads it from the standard input of `codex login --with-api-key`
+  and keeps it in the account's `auth.json`.
+- **OpenCode** has a terminal prompt only, but its local server takes the same
+  thing. Ginka starts `opencode serve` on this machine for the one request,
+  with a password of its own, and stops it.
+- **Claude Code** keeps no key given by another program; one goes in the
+  account's `env` (§3).
+
+Ginka is a pipe here. The key is in the request and in memory until the CLI
+has it. It is never an argument or a variable, never written to a file, the
+database or a log (`ApiKey` does not show itself when printed), and it is cut
+out of what the CLI says when it refuses. It is not offered over MCP: an agent
+has no business with a key. Nor is it checked; the vendor does that with the
+first message.
+
+A key takes the place of what the account was signed in with, so an account
+that is signed in is refused unless `replace` is set, and the window says so
+before it sets it. A ChatGPT sign-in and a key side by side are two accounts.
 
 ## 5. Sessions run on an account
 
@@ -422,7 +448,7 @@ pub struct PlanSnapshot {
 Requests: `Accounts`, `AddAccount { id, provider, label, home, isolated }`,
 `ShareAccount { id }`, `SwitchSession { session, account, agent, model }`,
 `SpendResetCredit { account }`, `RemoveAccount { id, delete_home: bool }`, `LoginAccount { id }` (answers with
-the terminal it opened), `SelectAccount { id }`,
+the terminal it opened), `SetAccountKey { id, key, replace }`, `SelectAccount { id }`,
 `RefreshPlanUsage { account }`. `StartSession` gains
 `account: Option<AccountId>`; `None` means the provider's active account,
 which is its implicit default until a named login is selected. `Usage` gains a
@@ -441,6 +467,7 @@ ginka account add --provider claude me --home ~/.claude_personal
 ginka account share work                 # bring an isolated login's chats together
 ginka session switch <session> --account work
 ginka account login work                 # the vendor's login, in a daemon terminal
+ginka account api-key work               # run it on an OpenAI API key
 ginka account select work                # future Codex chats use this login
 ginka account remove work [--delete-home]
 ginka account reset codex                # spend an earned reset (Codex)
@@ -473,7 +500,8 @@ swept.
 Extends roadmap §6.3:
 
 - Ginka holds no vendor credential and reads none. An account is a directory
-  the vendor writes into; sign-in is the vendor's command in a terminal.
+  the vendor writes into; sign-in is the vendor's command in a terminal. An API
+  key passes through once, on its way to the vendor's CLI (§4.2).
 - `~/.ginka/accounts/<id>/` is created `0700`. `settings.json` is the user's
   file at the user's permissions, as today; `accounts.<id>.env` is documented
   as the place a key goes *if* the user wants one there, with the same warning
