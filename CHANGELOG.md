@@ -11,9 +11,9 @@ Notable changes, newest first.
   included, can be chosen like Claude's and Codex's: in the composer, with
   `--model`, or over MCP. The choice holds for that conversation and leaves
   the CLI's own settings alone. `ginka agents --models` prints what there is.
-- A model Claude, Codex or Gemini takes but does not list can be added: type its name in the
-  model picker's search, or `ginka settings model <agent> <model>`. Settings →
-  Added models forgets it.
+- A model Claude, Codex or Gemini takes but does not list can be added: type
+  its name in the model picker's search, or `ginka settings model <agent>
+  <model>`. Settings → Added models forgets it.
 - A permission question from an ACP agent always shows the command, also when
   the agent titles it only *Bash*.
 - An ACP agent that fails says why instead of *Internal error*, and one that
@@ -77,6 +77,10 @@ Notable changes, newest first.
 - Pull requests are found for a project whose `origin` was added after the
   project was.
 - The Archived section no longer ends in a *Show 25 more* that did nothing.
+
+### Packaging
+- Ginka has a logo and an app icon: six prompt chevrons set as a silver
+  flower. The macOS bundle and the Linux desktop entry both carry it.
 
 ## 0.2.0 — 2026-10-05
 
