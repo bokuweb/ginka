@@ -3436,7 +3436,9 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
     };
     assert_eq!(
         ids(&accounts_of(&mut fixture)),
-        vec!["claude", "codex", "gemini", "opencode"]
+        vec![
+            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+        ]
     );
 
     fixture.ask(Request::AddAccount {
@@ -3449,7 +3451,17 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
     let accounts = accounts_of(&mut fixture);
     assert_eq!(
         ids(&accounts),
-        vec!["claude", "codex", "codex-work", "gemini", "opencode"]
+        vec![
+            "claude",
+            "codex",
+            "codex-work",
+            "gemini",
+            "opencode",
+            "copilot",
+            "grok",
+            "kimi",
+            "qwen"
+        ]
     );
     let work = &accounts[2];
     assert_eq!(work.label, "Work");
@@ -3497,7 +3509,9 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
     });
     assert_eq!(
         ids(&accounts_of(&mut fixture)),
-        vec!["claude", "codex", "gemini", "opencode"]
+        vec![
+            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+        ]
     );
     assert!(
         accounts_of(&mut fixture)

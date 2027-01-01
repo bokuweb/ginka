@@ -26,17 +26,29 @@ pub enum ProviderKind {
     Cursor,
     /// Google's Gemini CLI.
     Gemini,
+    /// GitHub's Copilot CLI.
+    Copilot,
+    /// xAI's Grok Build CLI.
+    Grok,
+    /// Moonshot's Kimi Code CLI.
+    Kimi,
+    /// Alibaba's Qwen Code CLI.
+    Qwen,
 }
 
 impl ProviderKind {
     /// Every provider, in the order pickers and settings list them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::Claude,
         Self::Codex,
         Self::Amp,
         Self::OpenCode,
         Self::Cursor,
         Self::Gemini,
+        Self::Copilot,
+        Self::Grok,
+        Self::Kimi,
+        Self::Qwen,
     ];
 
     /// The stable lowercase id, as serialized and as a flag takes it.
@@ -48,6 +60,10 @@ impl ProviderKind {
             Self::OpenCode => "opencode",
             Self::Cursor => "cursor",
             Self::Gemini => "gemini",
+            Self::Copilot => "copilot",
+            Self::Grok => "grok",
+            Self::Kimi => "kimi",
+            Self::Qwen => "qwen",
         }
     }
 

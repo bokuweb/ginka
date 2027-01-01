@@ -666,7 +666,8 @@ SQS requests directly without AWS CLI.
 
 The model picker is a searchable popover with a provider rail. The rail shows
 each provider's own mark (Claude's starburst, Codex's prompt cloud, Gemini's
-sparkle, OpenCode's frame) in its colour, and the model chip carries the same mark; the sidebar keeps
+sparkle, OpenCode's frame; Copilot, Grok, Kimi and Qwen have one glyph for both
+places) in its colour, and the model chip carries the same mark; the sidebar keeps
 the neutral agent glyphs, because a row is scanned rather than chosen. It
 renders only installed CLI catalogues and their supported option metadata,
 never a view-owned model list. A CLI that reports itself signed out stays on

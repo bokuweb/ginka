@@ -4,6 +4,14 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Agents
+- GitHub Copilot, Grok, Kimi Code and Qwen Code can be used, over the Agent
+  Client Protocol. Each runs on the model its own CLI is set to.
+- A permission question from an ACP agent always shows the command, also when
+  the agent titles it only *Bash*.
+- An ACP agent that fails says why instead of *Internal error*, and one that
+  is signed out says which command signs it in.
+
 ### Logins
 - A second login shares conversations with the first, so a conversation can
   move between them without the agent losing its memory of it: pick another

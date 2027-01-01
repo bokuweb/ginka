@@ -235,6 +235,14 @@ pub enum Agent {
     Gemini,
     /// The OpenCode CLI.
     OpenCode,
+    /// GitHub's Copilot CLI.
+    Copilot,
+    /// xAI's Grok Build.
+    Grok,
+    /// Moonshot's Kimi Code.
+    Kimi,
+    /// Alibaba's Qwen Code.
+    Qwen,
 }
 
 impl Agent {
@@ -248,6 +256,10 @@ impl Agent {
             "codex" => Self::Codex,
             "gemini" => Self::Gemini,
             "opencode" => Self::OpenCode,
+            "copilot" => Self::Copilot,
+            "grok" => Self::Grok,
+            "kimi" => Self::Kimi,
+            "qwen" => Self::Qwen,
             _ => Self::Claude,
         }
     }
@@ -262,6 +274,10 @@ impl Agent {
             Self::Codex => "codex",
             Self::Gemini => "gemini",
             Self::OpenCode => "opencode",
+            Self::Copilot => "copilot",
+            Self::Grok => "grok",
+            Self::Kimi => "kimi",
+            Self::Qwen => "qwen",
         }
     }
 
@@ -272,6 +288,10 @@ impl Agent {
             Self::Codex => icon::AGENT_ORBIT,
             Self::Gemini => icon::AGENT_CUBE,
             Self::OpenCode => icon::AGENT_PROMPT,
+            Self::Copilot => icon::AGENT_COPILOT,
+            Self::Grok => icon::AGENT_GROK,
+            Self::Kimi => icon::AGENT_KIMI,
+            Self::Qwen => icon::AGENT_QWEN,
         })
     }
 
@@ -284,6 +304,10 @@ impl Agent {
             Self::Codex => icon::LOGO_CODEX,
             Self::Gemini => icon::LOGO_GEMINI,
             Self::OpenCode => icon::LOGO_OPENCODE,
+            Self::Copilot => icon::AGENT_COPILOT,
+            Self::Grok => icon::AGENT_GROK,
+            Self::Kimi => icon::AGENT_KIMI,
+            Self::Qwen => icon::AGENT_QWEN,
         })
     }
 
@@ -296,7 +320,8 @@ impl Agent {
             Self::Claude => Some(gpui::rgb(0xd97757).into()),
             Self::Codex => Some(gpui::rgb(0x6f7df7).into()),
             Self::Gemini => Some(gpui::rgb(0x4796e3).into()),
-            Self::OpenCode => None,
+            Self::OpenCode | Self::Copilot | Self::Grok | Self::Kimi => None,
+            Self::Qwen => Some(gpui::rgb(0x615ced).into()),
         }
     }
 
@@ -307,6 +332,10 @@ impl Agent {
             Self::Codex => "Codex",
             Self::Gemini => "Gemini",
             Self::OpenCode => "OpenCode",
+            Self::Copilot => "GitHub Copilot",
+            Self::Grok => "Grok",
+            Self::Kimi => "Kimi Code",
+            Self::Qwen => "Qwen Code",
         }
     }
 }
@@ -1473,7 +1502,16 @@ mod tests {
     fn a_glyph_names_the_driver_it_came_from() {
         // The row is what the user starts an agent from, so the mapping has to
         // survive the round trip.
-        for agent in [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::OpenCode] {
+        for agent in [
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Gemini,
+            Agent::OpenCode,
+            Agent::Copilot,
+            Agent::Grok,
+            Agent::Kimi,
+            Agent::Qwen,
+        ] {
             assert_eq!(Agent::from_id(agent.driver_id()), agent);
         }
     }

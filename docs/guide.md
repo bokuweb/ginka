@@ -1,7 +1,8 @@
 # Using Ginka
 
-Ginka runs coding agents — Claude Code, Codex, Gemini CLI, OpenCode — each in
-a git worktree of its own, and keeps what they do in one place: the
+Ginka runs coding agents — Claude Code, Codex, Gemini CLI, OpenCode, GitHub
+Copilot, Grok, Kimi Code, Qwen Code — each in a git worktree of its own, and
+keeps what they do in one place: the
 conversation, the diff, the terminals, and what it cost. A background daemon
 owns all of it, so agents keep working when the window closes; the window,
 the `ginka` command and agents themselves (over MCP) are all clients of it.

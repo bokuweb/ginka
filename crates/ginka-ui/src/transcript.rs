@@ -592,6 +592,24 @@ impl Transcript {
                 if let Some(tasks) = &activity.tasks {
                     return self.upsert_tasks(tasks.clone());
                 }
+                // The same call, now that the agent knows more about it. An
+                // id is an agent's to use again in a later turn.
+                let turn = self.prompt_indices.last().copied().unwrap_or(0);
+                let known = activity.id.as_deref().and_then(|id| {
+                    (turn..self.blocks.len()).rev().find(|index| {
+                        matches!(
+                            &self.blocks[*index],
+                            Block::Tool { id: open, output: None, .. } if open == id
+                        )
+                    })
+                });
+                if let Some(index) = known
+                    && let Block::Tool { name, input, .. } = &mut self.blocks[index]
+                {
+                    *name = activity.kind_str().to_string();
+                    *input = activity.title.clone();
+                    return Some(index);
+                }
                 self.blocks.push(Block::Tool {
                     id: activity.id.clone().unwrap_or_default(),
                     name: activity.kind_str().to_string(),
@@ -1216,6 +1234,7 @@ pub fn head_of(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ginka_protocol::event::ActivityKind;
 
     #[test]
     fn an_ask_allowed_for_good_is_a_finished_row_not_a_card() {
@@ -1263,6 +1282,66 @@ mod tests {
             "a transcript from the start has nothing before it"
         );
         assert_eq!(whole.first_seq(), 1);
+    }
+
+    #[test]
+    fn a_call_sent_again_while_it_is_open_is_the_same_row_and_a_reused_id_is_not() {
+        let call = |seq, kind, title: &str, over: bool| {
+            let activity = ActivityItem {
+                id: Some("call_1".into()),
+                kind,
+                title: title.into(),
+                tasks: None,
+                detail: over.then(|| "ok".into()),
+                failed: false,
+                complete: over,
+            };
+            agent(
+                seq,
+                if over {
+                    AgentEvent::ToolResult { activity }
+                } else {
+                    AgentEvent::ToolCall { activity }
+                },
+            )
+        };
+        let tools = |transcript: &Transcript| -> Vec<(String, String)> {
+            transcript
+                .blocks()
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Tool { name, input, .. } => Some((name.clone(), input.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut transcript = Transcript::new();
+        transcript.extend(&[
+            user(1, "go"),
+            call(2, ActivityKind::Tool, "run_terminal_command", false),
+            TranscriptEntry {
+                seq: 3,
+                at: 0,
+                payload: TranscriptPayload::Response {
+                    request_id: "may-it".into(),
+                    text: "Approve once".into(),
+                },
+            },
+            call(4, ActivityKind::Command, "cargo test", false),
+        ]);
+        assert_eq!(
+            tools(&transcript),
+            [("run".to_string(), "cargo test".to_string())]
+        );
+
+        transcript.extend(&[
+            call(5, ActivityKind::Command, "cargo test", true),
+            call(6, ActivityKind::Command, "cargo fmt", false),
+            user(7, "never mind"),
+            call(8, ActivityKind::Command, "ls", false),
+        ]);
+        let titles: Vec<_> = tools(&transcript).into_iter().map(|tool| tool.1).collect();
+        assert_eq!(titles, ["cargo test", "cargo fmt", "ls"]);
     }
 
     #[test]

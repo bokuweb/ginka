@@ -819,7 +819,11 @@ mod tests {
                 "codex",
                 "codex-work",
                 "gemini",
-                "opencode"
+                "opencode",
+                "copilot",
+                "grok",
+                "kimi",
+                "qwen"
             ]
         );
 

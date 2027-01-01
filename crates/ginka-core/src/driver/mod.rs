@@ -550,7 +550,7 @@ impl Registry {
         }
 
         // Every agent reached over ACP, in the same shape.
-        for base in [acp::AcpDriver::gemini(), acp::AcpDriver::opencode()] {
+        for base in acp::AcpDriver::all() {
             let Some(provider) = ProviderKind::parse(base.id()) else {
                 continue;
             };
@@ -628,14 +628,19 @@ mod tests {
         settings.set_enabled(ProviderKind::Codex, false);
         settings.set_enabled(ProviderKind::Gemini, false);
         let registry = Registry::from_settings(&settings);
-        assert_eq!(registry.ids(), vec!["claude", "opencode"]);
+        assert_eq!(
+            registry.ids(),
+            vec!["claude", "opencode", "copilot", "grok", "kimi", "qwen"]
+        );
         assert!(registry.get("codex").is_none());
         assert!(registry.get("gemini").is_none());
 
         settings.set_enabled(ProviderKind::Codex, true);
         assert_eq!(
             Registry::from_settings(&settings).ids(),
-            vec!["claude", "codex", "opencode"]
+            vec![
+                "claude", "codex", "opencode", "copilot", "grok", "kimi", "qwen"
+            ]
         );
     }
 
@@ -707,7 +712,9 @@ mod tests {
         let registry = Registry::from_settings(&settings);
         assert_eq!(
             registry.ids(),
-            vec!["claude", "codex", "gemini", "opencode"]
+            vec![
+                "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+            ]
         );
     }
 

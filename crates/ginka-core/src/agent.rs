@@ -1707,6 +1707,10 @@ pub(crate) fn is_inherited_session_state(name: &str) -> bool {
         "CLAUDE_PREVIEW_",
         "CODEX_",
         "GEMINI_",
+        "COPILOT_",
+        "GROK_",
+        "KIMI_",
+        "QWEN_",
     ];
     const NAMES: &[&str] = &[
         "CLAUDECODE",
@@ -1720,6 +1724,7 @@ pub(crate) fn is_inherited_session_state(name: &str) -> bool {
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
         "GOOGLE_API_KEY",
+        "XAI_API_KEY",
     ];
     PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name)
 }

@@ -43,6 +43,22 @@ const ICONS: &[(&str, &str)] = &[
         include_str!("../../../assets/icons/agent-prompt.svg"),
     ),
     (
+        "icons/agent-copilot.svg",
+        include_str!("../../../assets/icons/agent-copilot.svg"),
+    ),
+    (
+        "icons/agent-grok.svg",
+        include_str!("../../../assets/icons/agent-grok.svg"),
+    ),
+    (
+        "icons/agent-kimi.svg",
+        include_str!("../../../assets/icons/agent-kimi.svg"),
+    ),
+    (
+        "icons/agent-qwen.svg",
+        include_str!("../../../assets/icons/agent-qwen.svg"),
+    ),
+    (
         "icons/logo-claude.svg",
         include_str!("../../../assets/icons/logo-claude.svg"),
     ),
@@ -137,6 +153,14 @@ pub mod icon {
     pub const AGENT_SPARK: &str = "icons/agent-spark.svg";
     /// OpenCode's glyph in agent rows.
     pub const AGENT_PROMPT: &str = "icons/agent-prompt.svg";
+    /// GitHub Copilot's glyph, in agent rows and where providers are chosen.
+    pub const AGENT_COPILOT: &str = "icons/agent-copilot.svg";
+    /// Grok's glyph, in agent rows and where providers are chosen.
+    pub const AGENT_GROK: &str = "icons/agent-grok.svg";
+    /// Kimi Code's glyph, in agent rows and where providers are chosen.
+    pub const AGENT_KIMI: &str = "icons/agent-kimi.svg";
+    /// Qwen Code's glyph, in agent rows and where providers are chosen.
+    pub const AGENT_QWEN: &str = "icons/agent-qwen.svg";
     /// Each provider's own mark, where the reader is choosing between
     /// vendors rather than scanning rows: the model picker's provider rail and
     /// its chip. Drawn here, single-colour, and tinted by the caller.
@@ -228,6 +252,10 @@ mod tests {
             icon::AGENT_ORBIT,
             icon::AGENT_SPARK,
             icon::AGENT_PROMPT,
+            icon::AGENT_COPILOT,
+            icon::AGENT_GROK,
+            icon::AGENT_KIMI,
+            icon::AGENT_QWEN,
             icon::LOGO_CLAUDE,
             icon::LOGO_CODEX,
             icon::LOGO_GEMINI,

@@ -182,7 +182,7 @@ pub fn tools() -> Vec<Tool> {
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "provider": {"type": "string", "enum": ["claude", "codex", "gemini", "opencode"]},
+                    "provider": {"type": "string", "enum": ["claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"]},
                     "enabled": {"type": "boolean"},
                     "program": {"type": "string"},
                     "clear_program": {"type": "boolean"}

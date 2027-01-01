@@ -46,7 +46,13 @@ pub fn message_model(provider: ProviderKind, _session: &SessionOptions) -> Messa
         ProviderKind::Gemini => (Some("flash"), None),
         // No cheap tier we can name: take the CLI's default, at its lowest
         // effort where it has one.
-        ProviderKind::Amp | ProviderKind::OpenCode | ProviderKind::Cursor => (None, Some("low")),
+        ProviderKind::Amp
+        | ProviderKind::OpenCode
+        | ProviderKind::Cursor
+        | ProviderKind::Copilot
+        | ProviderKind::Grok
+        | ProviderKind::Kimi
+        | ProviderKind::Qwen => (None, Some("low")),
     };
     MessageModel {
         model: model.map(str::to_string),

@@ -1,8 +1,8 @@
 //! The Agent Client Protocol driver.
 //!
 //! ACP is JSON-RPC 2.0 over the agent's stdio, and one adapter covers every
-//! agent that speaks it (`docs/roadmap.md` §4.2): Gemini CLI and OpenCode are
-//! the ones this build names. Unlike the `claude` and `codex` streams it is a
+//! agent that speaks it (`docs/roadmap.md` §4.2); [`AcpDriver::all`] lists the
+//! ones this build names. Unlike the `claude` and `codex` streams it is a
 //! conversation rather than a report — the prompt can only be sent once the
 //! agent has answered `session/new` with an id — so the driver keeps its half
 //! of the exchange in [`AcpState`] and hands the supervisor what to write
@@ -27,6 +27,9 @@ const PROTOCOL_VERSION: u64 = 1;
 /// JSON-RPC's "method not found", for requests this client does not serve.
 const METHOD_NOT_FOUND: i64 = -32601;
 
+/// ACP's "authentication required".
+const AUTH_REQUIRED: i64 = -32000;
+
 /// One agent reached over ACP.
 #[derive(Debug, Clone)]
 pub struct AcpDriver {
@@ -35,26 +38,79 @@ pub struct AcpDriver {
     program: String,
     /// What puts the CLI into ACP mode.
     args: Vec<String>,
+    /// What the reader runs to sign in, said when the agent is signed out.
+    login: &'static str,
     env: Vec<(String, String)>,
 }
 
 impl AcpDriver {
     /// Gemini CLI, which serves ACP behind a flag.
     pub fn gemini() -> Self {
-        Self::new("gemini", "Gemini", "gemini", &["--experimental-acp"])
+        Self::new("gemini", "Gemini", &["--experimental-acp"], "gemini")
     }
 
     /// OpenCode, which serves ACP as a subcommand.
     pub fn opencode() -> Self {
-        Self::new("opencode", "OpenCode", "opencode", &["acp"])
+        Self::new("opencode", "OpenCode", &["acp"], "opencode auth login")
     }
 
-    fn new(id: &'static str, display_name: &'static str, program: &str, args: &[&str]) -> Self {
+    /// GitHub Copilot CLI.
+    pub fn copilot() -> Self {
+        Self::new("copilot", "GitHub Copilot", &["--acp"], "copilot login")
+    }
+
+    /// Grok Build. A shared leader process, which its settings can ask for,
+    /// would outlive the turn and keep another session's approvals.
+    pub fn grok() -> Self {
+        Self::new(
+            "grok",
+            "Grok",
+            &["agent", "--no-leader", "stdio"],
+            "grok login",
+        )
+    }
+
+    /// Kimi Code.
+    pub fn kimi() -> Self {
+        Self::new("kimi", "Kimi Code", &["acp"], "kimi login")
+    }
+
+    /// Qwen Code. Its own default has a model decide what runs unasked, so
+    /// the mode that asks is named.
+    pub fn qwen() -> Self {
+        Self::new(
+            "qwen",
+            "Qwen Code",
+            &["--acp", "--approval-mode", "default"],
+            "qwen",
+        )
+    }
+
+    /// Every agent this build reaches over ACP, in the order they are offered.
+    pub fn all() -> [Self; 6] {
+        [
+            Self::gemini(),
+            Self::opencode(),
+            Self::copilot(),
+            Self::grok(),
+            Self::kimi(),
+            Self::qwen(),
+        ]
+    }
+
+    /// An agent whose program is called what its id is.
+    fn new(
+        id: &'static str,
+        display_name: &'static str,
+        args: &[&str],
+        login: &'static str,
+    ) -> Self {
         Self {
             id,
             display_name,
-            program: program.to_string(),
+            program: id.to_string(),
             args: args.iter().map(|arg| arg.to_string()).collect(),
+            login,
             env: Vec::new(),
         }
     }
@@ -75,6 +131,8 @@ impl AcpDriver {
 /// This driver's half of one turn's exchange.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpState {
+    /// What the reader runs to sign in, for when the agent is signed out.
+    login: &'static str,
     /// What `session/prompt` sends, once there is a session to send it to.
     prompt: String,
     cwd: String,
@@ -168,11 +226,12 @@ impl AgentDriver for AcpDriver {
         CommandSpec::new(&self.program).arg("--version")
     }
 
-    /// The first word that is a number: `0.9.1`, `v1.2.3`, `opencode 0.4.2`.
+    /// The first word that is a number: `0.9.1`, `v1.2.3`, `opencode 0.4.2`,
+    /// or the end of a sentence.
     fn parse_version(&self, output: &str) -> Option<String> {
         output
             .split_whitespace()
-            .map(|word| word.trim_start_matches('v'))
+            .map(|word| word.trim_start_matches('v').trim_end_matches('.'))
             .find(|word| word.chars().next().is_some_and(|c| c.is_ascii_digit()))
             .map(str::to_string)
     }
@@ -214,6 +273,7 @@ impl AgentDriver for AcpDriver {
             })
             .collect();
         let acp = &mut state.acp;
+        acp.login = self.login;
         acp.prompt = spec.agent_prompt();
         acp.cwd = spec.workspace_path.display().to_string();
         acp.mcp_servers = Value::Array(servers).to_string();
@@ -302,13 +362,9 @@ impl AgentDriver for AcpDriver {
 
 /// An answer to one of this driver's requests.
 fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
-    let error = value.get("error").map(|error| {
-        error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("the agent refused the request")
-            .to_string()
-    });
+    let error = value
+        .get("error")
+        .map(|error| error_text(error, state.acp.login));
     let result = value.get("result").cloned().unwrap_or(Value::Null);
     let asked = |mine: Option<u64>| id.is_some() && id == mine;
     if asked(state.acp.initialize) {
@@ -387,6 +443,43 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
     Vec::new()
 }
 
+/// What a JSON-RPC error says. Agents that answer "Internal error" put the
+/// reason in `data`, each in its own place; one that is signed out is told
+/// apart by its code, and `login` is what signs it in.
+fn error_text(error: &Value, login: &str) -> String {
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("the agent refused the request");
+    if error.get("code").and_then(Value::as_i64) == Some(AUTH_REQUIRED) {
+        return format!("{message} (to sign in, run `{login}` in a terminal)");
+    }
+    let data = &error["data"];
+    [data, &data["message"], &data["details"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|reason| message == "Internal error" && !reason.is_empty())
+        .unwrap_or(message)
+        .to_string()
+}
+
+/// The command a call runs, where the agent says it apart from the title.
+fn command_of(call: &Value) -> Option<&str> {
+    call.pointer("/rawInput/command")
+        .and_then(Value::as_str)
+        .filter(|command| !command.trim().is_empty())
+}
+
+/// The text an agent attached to a call.
+fn texts(call: &Value) -> impl Iterator<Item = &str> {
+    call.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|content| content.pointer("/content/text").and_then(Value::as_str))
+}
+
 /// The turn cannot go on. Ending it is what closes the agent's input.
 fn failed(message: String) -> Vec<AgentEvent> {
     vec![AgentEvent::SessionResult {
@@ -446,6 +539,20 @@ fn permission_request(id: &Value, params: &Value, state: &mut ParseState) -> Vec
         })
         .unwrap_or("The agent asks for permission")
         .to_string();
+    // A title can be no more than the tool's name, or cut short. What is
+    // being allowed has to be readable, so whatever it leaves out follows.
+    let call = &params["toolCall"];
+    let question = command_of(call)
+        .into_iter()
+        .chain(texts(call))
+        .map(str::trim)
+        .fold(question, |said, more| {
+            if said.contains(more) {
+                said
+            } else {
+                format!("{said}\n\n{more}")
+            }
+        });
     let request = json!({
         "rpc": id,
         "options": options
@@ -493,9 +600,8 @@ fn update(update: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
                 return Vec::new();
             };
             let kind = activity_kind(update.get("kind").and_then(Value::as_str));
-            let title = update
-                .get("title")
-                .and_then(Value::as_str)
+            let title = command_of(update)
+                .or_else(|| update.get("title").and_then(Value::as_str))
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or(kind.as_str())
                 .to_string();
@@ -513,12 +619,27 @@ fn update(update: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
             let Some(call) = update.get("toolCallId").and_then(Value::as_str) else {
                 return Vec::new();
             };
-            if let Some(title) = update.get("title").and_then(Value::as_str)
-                && let Some(entry) = state.acp.tools.get_mut(call)
-            {
-                entry.1 = title.to_string();
+            // Some agents announce a call before they know what it is, and
+            // say so here: the call is sent again, under the same id.
+            let mut events = Vec::new();
+            if let Some(entry) = state.acp.tools.get_mut(call) {
+                let before = entry.clone();
+                if let Some(kind) = update.get("kind").and_then(Value::as_str) {
+                    entry.0 = activity_kind(Some(kind));
+                }
+                if let Some(title) =
+                    command_of(update).or_else(|| update.get("title").and_then(Value::as_str))
+                {
+                    entry.1 = title.to_string();
+                }
+                if *entry != before {
+                    events.push(AgentEvent::ToolCall {
+                        activity: activity(call, entry.0, &entry.1, None, false, false),
+                    });
+                }
             }
-            settled(call, update, state)
+            events.extend(settled(call, update, state));
+            events
         }
         Some("plan") => {
             let tasks: Vec<TaskItem> = update
@@ -569,12 +690,9 @@ fn settled(call: &str, update: &Value, state: &ParseState) -> Vec<AgentEvent> {
         .get(call)
         .cloned()
         .unwrap_or((ActivityKind::Tool, "tool".to_string()));
-    let detail: Vec<&str> = update
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|content| content.pointer("/content/text").and_then(Value::as_str))
+    let detail: Vec<&str> = texts(update)
+        // A call that was turned down may say so only here.
+        .chain(update.pointer("/rawOutput/message").and_then(Value::as_str))
         .collect();
     let detail = (!detail.is_empty()).then(|| detail.join("\n"));
     vec![AgentEvent::ToolResult {

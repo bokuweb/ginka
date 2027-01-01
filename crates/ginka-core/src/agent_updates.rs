@@ -31,6 +31,26 @@ pub const PACKAGES: &[(&str, &str, &str)] = &[
         "opencode-ai",
         "npm install -g opencode-ai@latest",
     ),
+    (
+        "copilot",
+        "@github/copilot",
+        "npm install -g @github/copilot@latest",
+    ),
+    (
+        "grok",
+        "@xai-official/grok",
+        "npm install -g @xai-official/grok@latest",
+    ),
+    (
+        "kimi",
+        "@moonshot-ai/kimi-code",
+        "npm install -g @moonshot-ai/kimi-code@latest",
+    ),
+    (
+        "qwen",
+        "@qwen-code/qwen-code",
+        "npm install -g @qwen-code/qwen-code@latest",
+    ),
 ];
 
 /// Where a package's latest published version is read.

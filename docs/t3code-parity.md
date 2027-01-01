@@ -42,8 +42,8 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 | T3 Code | Ginka |
 | --- | --- |
-| Claude Code, Codex, OpenCode | **Done.** Gemini CLI too. |
-| Grok Build, Antigravity, Kiro, Pi, Muse Code, fx, GitHub Copilot | **Missing.** Those that speak ACP need a tested entry in `driver::acp`. |
+| Claude Code, Codex, OpenCode, Grok Build, GitHub Copilot | **Done.** Gemini CLI, Kimi Code and Qwen Code too. The ACP agents run on the model their own CLI is set to. |
+| Cursor, Antigravity, Kiro, Pi, Muse Code, fx | **Missing.** Those that speak ACP need a tested entry in `driver::acp`. |
 | Any agent from the ACP registry | **Missing.** |
 | Custom models; provider enable/disable; command override | **Partial**: enable/disable and override; no added models. |
 | Newer-CLI checks | **Done.** |
@@ -135,7 +135,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 What is left that is cheap and changes daily use most:
 
-1. More ACP agents, each with a recorded transport test.
+1. Choosing the model of an ACP agent, which each CLI offers in its own way.
 2. Worktree cleanup rules, which delete files and so need their own care.
 
 Each of the large ones — remote clients, workflows, devices, several
