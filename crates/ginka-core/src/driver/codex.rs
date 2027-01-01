@@ -631,16 +631,33 @@ fn parse_item(item: &Value) -> Vec<AgentEvent> {
                 AgentEvent::ToolResult { activity: finished },
             ]
         }
-        "file_change" => vec![AgentEvent::ToolCall {
-            activity: ActivityItem::from_tool(
-                Some(id),
-                "edit",
-                &item.get("changes").cloned().unwrap_or(Value::Null),
-            ),
-        }],
+        "file_change" => {
+            // Reported once it is done, as a command is, so the call and its
+            // result go out together: a call alone reads as still running.
+            let call = ActivityItem::from_tool(Some(id), "edit", &changed_paths(item));
+            let mut finished = call.clone();
+            let failed = item.get("status").and_then(Value::as_str) == Some("failed");
+            finished.complete_with("", failed);
+            vec![
+                AgentEvent::ToolCall { activity: call },
+                AgentEvent::ToolResult { activity: finished },
+            ]
+        }
         "todo_list" => parse_live_item(item, true),
         _ => Vec::new(),
     }
+}
+
+/// Name a file change by the files it touched, as the other drivers' edits are.
+fn changed_paths(item: &Value) -> Value {
+    let paths = item
+        .get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|change| change.get("path").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    serde_json::json!({ "path": paths.join(", ") })
 }
 
 /// Normalize the one modern item whose updates matter before completion.
@@ -1265,6 +1282,18 @@ mod tests {
                 AgentEvent::ToolResult { activity: finished },
             ]
         );
+    }
+
+    #[test]
+    fn a_file_change_is_named_by_its_files() {
+        let (events, _) = parse(&[
+            r#"{"type":"item.completed","item":{"id":"i","item_type":"file_change","changes":[{"path":"src/a.rs","kind":"update"},{"path":"src/b.rs","kind":"add"}]}}"#,
+        ]);
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::ToolCall { activity }, AgentEvent::ToolResult { activity: done }]
+                if activity.title == "src/a.rs, src/b.rs" && done.complete && !done.failed
+        ));
     }
 
     #[test]

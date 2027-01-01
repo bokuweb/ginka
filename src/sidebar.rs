@@ -1249,7 +1249,10 @@ impl SessionSidebar {
         let actions = menu_open.then(|| self.row_actions(row, cx));
         let folder_controls = self.folder_controls(row, cx);
         let tokens = Tokens::global(cx);
-        let selected = self.selected.as_ref() == Some(&row.workspace);
+        // One thing is lit at a time: with a place on screen, the conversation
+        // is not what the reader is looking at.
+        let selected =
+            self.place == Place::Workspace && self.selected.as_ref() == Some(&row.workspace);
         // The branch is a second line on the row being read, and nowhere else:
         // on every row it is a list of slugs between the titles.
         let branch = selected && row.branch_worth_showing();
