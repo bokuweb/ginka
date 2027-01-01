@@ -285,7 +285,7 @@ the same glance.
   under it at the same width: a conversation stranded against one edge of a wide
   window reads as a mistake rather than as a measure. Virtualized markdown:
   paragraphs, inline code chips, fenced code with tree-sitter highlighting,
-  tool-call cards, reasoning blocks (dimmed), diff sidecars, plan-approval and
+  a work log of steps, diff sidecars, plan-approval and
   ask-user cards with inline buttons. Structured questions (Claude's
   `AskUserQuestion`, Codex's `requestUserInput`) are answered in a form
   pinned above the composer, showing one question at a time: choices are
@@ -334,7 +334,7 @@ the same glance.
   workspace with that one; the turn's transcript sequence, not its visual
   index, is the boundary. `/fork [message]` in the composer forks the whole
   conversation and sends the message there.
-  The same divider retains the provider, model, reasoning effort and service
+  The turn's own line retains the provider, model, reasoning effort and service
   tier captured when that process started. A provider-reported actual model
   refines a requested alias, while later option changes cannot rewrite an
   earlier turn's provenance.
@@ -342,7 +342,7 @@ the same glance.
   Enter/Shift+Enter or its buttons move through open-session matches in reading
   order, show the current excerpt and count, and reveal the folded block that
   owns the persisted sequence. The chosen block is visibly highlighted. A
-  compact *Prompts (N)* button over the conversation expands into a bounded, numbered outline of
+  compact *Prompts (N)* button over a conversation of two or more prompts expands into a bounded, numbered outline of
   top-level user prompts; choosing one reveals its folded block. Answers to an
   inline question or plan are not promoted into separate outline turns. The
   same toggle is available from the command palette. Workspace file locations
@@ -350,9 +350,28 @@ the same glance.
   the Files editor at the optional line and column. They use the terminal's
   worktree-bound detector; ordinary web links still open normally, and fenced
   code is not rewritten.
-- **Activity line** — under the transcript while an agent works: a breathing dot
-  and what it is doing (thinking, or the tool it is waiting on). Hidden while
-  text is arriving, when the words are the indicator.
+- **Work log** — what an agent did is drawn quieter than what it said
+  (`ginka_ui::work`). A tool call or a thought is one line: an icon, a verb
+  (*Ran*, *Edited*, *Searched*; *Running* while it is waited on), what it was
+  done to with the worktree's prefix removed, and *failed* in words as well as
+  colour. Pressing it opens the first 24 lines of its output under it. What
+  the agent says between steps is dimmed and carries no actions. A run of more
+  than seven steps shows its newest five under *N earlier steps*. When the
+  turn ends, all of that folds to one line over the answer — *Worked for 4m
+  48s · 9 steps · 1 failed* — and opens again from there, the pressed line
+  staying put. Prompts, questions, plans, failures, the turn's last message and
+  any message of 600 characters or more never fold. A search hit inside folded
+  work opens it, and a turn that ends while the reader is up in its steps stays
+  open. What was opened is forgotten with the conversation.
+- **End of a turn** — when its edits name files, a card counts them, lists up
+  to five that open in the Files editor, and offers *Review changes*, which
+  brings up the Git surface. Under it one left-aligned line holds the answer's
+  copy and quote actions, *Undo*, *Restore* and *Fork*, then the agent, model
+  and time it ended.
+- **Activity line** — under the transcript while an agent works: a breathing
+  dot, *Thinking* or *Working*, and how long the turn has been going; the step's
+  own line above it says on what. Hidden while text is arriving, when the words
+  are the indicator.
 - **Composer** — one card: a multi-line auto-growing input with the
   placeholder *Describe a task — / for commands, @ for files*, and beneath it the attachment button on the left,
   then the model, effort and tier controls, the mode and agent chips, the
@@ -555,9 +574,10 @@ a permission, a failed turn, a worktree stopped on conflicts), *Working* (a
 running turn, or a queue holding work), *To review* (a finished turn that
 left changes or unpushed commits) and *Idle*. Archived workspaces are left
 out. The header's scope chips narrow it to the project on screen. A card is
-the agent's mark and the conversation's title, `project · branch`, the
-agent's status line in italics, and its state in words — the border of a
-*Needs you* card is the attention colour, but the word is always there too.
+the project's mark and the conversation's title, the agent's status line in
+italics, and a last line with why it is there in words (*Asked you a
+question*, *Run failed*), the project's name as the reader has it, its age and
+the agent's logo. Only those words are coloured, as on the home screen.
 A card opens its conversation. The palette's *Open the agents board* (keymap action `open_board`) brings it up without the mouse, and every workspace on it is also a palette entry. The grouping is `ginka_ui::board`.
 
 ### 3.6 Notes
@@ -744,7 +764,7 @@ Four things are not in any library and are load-bearing for the product's identi
 
 ## 6. Interaction rules
 
-- **Keyboard-first.** Every action reachable from the command palette (`⌘K`); no action mouse-only. `⌘P` quick open, `⌘⇧F` search, `⌘1..9` switch among the first nine conversations the sidebar shows, across projects, `⌘[` / `⌘]` moves through project/session history (`Ctrl+Alt+↑/↓` elsewhere), `⌘⇧[` / `⌘⇧]` cycles terminal tabs while the terminal is focused (`Ctrl+PageUp/PageDown` elsewhere), and `⌘⌥←/→` cycles surfaces. Session numbers follow the same pinned/folder/attention stable order as the list; archived, collapsed or search-hidden rows do not take a number, and a number beyond the visible rows does nothing.
+- **Keyboard-first.** Every action reachable from the command palette (`⌘K`); no action mouse-only. When nothing holds the focus the shell itself does, so the shortcuts work wherever the last press was, and closing the palette hands the focus back. `⌘P` quick open, `⌘⇧F` search, `⌘1..9` switch among the first nine conversations the sidebar shows, across projects, `⌘[` / `⌘]` moves through project/session history (`Ctrl+Alt+↑/↓` elsewhere), `⌘⇧[` / `⌘⇧]` cycles terminal tabs while the terminal is focused (`Ctrl+PageUp/PageDown` elsewhere), and `⌘⌥←/→` cycles surfaces. Session numbers follow the same pinned/folder/attention stable order as the list; archived, collapsed or search-hidden rows do not take a number, and a number beyond the visible rows does nothing.
 - **Panels open and close independently**, on VS Code's chords: `⌘B` sidebar, `⌘⌥B` right panel, `⌘J` terminal dock (`ctrl` elsewhere). Each also has a title-bar control, and the control's icon reports the *state* rather than the action — an open panel shows the "close" variant — so it reads without hovering. A closed panel keeps its size. Sidebar visibility and width are global navigation preferences; right-panel visibility/width, terminal visibility/height and the active surface persist by immutable workspace id in `app.json`, so switching or restarting restores what that workspace last showed. The centre column is not a panel and cannot be closed.
 - **Focus is explicit.** A visible ring on the focused pane; `⌘K` never steals focus from a running terminal without returning it.
 - **No blocking modals** except destructive confirmations (delete worktree, force push).
@@ -765,7 +785,7 @@ The **silver flower** (銀花): six prompt chevrons (`❯`) pointing in at an op
 
 | File | Use |
 | --- | --- |
-| `ginka-mark.svg` | the mark alone on the 24-grid in `currentColor`, for anything one-coloured |
+| `ginka-mark.svg` | the mark alone on the 24-grid in `currentColor`, for anything one-coloured; the window draws it at 14 px in `text.secondary` beside its name, over the sidebar |
 | `ginka-icon.svg` | the app icon: an 824 px rounded tile (`#17171A`) centred on macOS's 1024 px grid, the mark at 60 % of the tile |
 
 The mark is always one colour, all six chevrons alike: the theme's `text.primary`, `#F2F2F4` on dark and `#141416` on light. It never takes the accent, because colour here is information (§1) and a logo has none to give, and it is never rotated.

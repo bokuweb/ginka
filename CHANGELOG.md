@@ -82,6 +82,20 @@ Notable changes, newest first.
 - The Archived section no longer ends in a *Show 25 more* that did nothing.
 
 ### Window
+- An agent's steps are single lines instead of a card each, and a finished
+  turn folds them into one (*Worked for 4m 48s · 9 steps*) above its answer.
+- The end of a turn lists the files it changed, with *Review changes*, and its
+  actions and details share one line.
+- While an agent works, the transcript says for how long.
+- Keyboard shortcuts work when nothing has the focus; before, none did until
+  something was clicked into. Closing the palette returns to where you were,
+  and it shows this platform's keys.
+- The Git and Reports surfaces load as they are opened rather than on the next
+  periodic refresh, up to fifteen seconds later.
+- The last paragraph or list of an answer is formatted; before, it stayed raw
+  Markdown after the turn had ended.
+- Agents board cards, settings and tabs show a project's own name and the
+  agent's logo, and only one sidebar row is lit at a time.
 - One sidebar holds every project and its conversations, replacing the project
   rail and the separate session list. The selected project is outlined,
   projects close to a count, and the filter and search span all of them.
@@ -102,7 +116,12 @@ Notable changes, newest first.
 - Muted text, and the light theme's status colours, now meet WCAG AA on
   every surface; a test holds them there.
 
+### Agents and sessions
+- A Codex file change is named by the files it touched and no longer reads as
+  still running after it is done.
+
 ### Packaging
+- The logo sits small and dim beside the name at the top of the sidebar.
 - Ginka has a logo and an app icon: six prompt chevrons set as a silver
   flower. The macOS bundle and the Linux desktop entry both carry it.
 

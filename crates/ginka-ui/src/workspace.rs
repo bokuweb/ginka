@@ -265,6 +265,18 @@ impl Agent {
         }
     }
 
+    /// What to call the agent a driver id names: its product name, or the id
+    /// itself for one this build does not know. Unlike a mark, a wrong name
+    /// says something untrue.
+    pub fn name_of(id: &str) -> &str {
+        let agent = Self::from_id(id);
+        if agent.driver_id() == id {
+            agent.label()
+        } else {
+            id
+        }
+    }
+
     /// The driver id this agent is started with.
     ///
     /// The inverse of [`Agent::from_id`]: the sidebar shows a glyph, and
@@ -913,6 +925,12 @@ mod tests {
             validate_project_draft("Comet", None),
             Err(ProjectDraftError::MissingSource)
         );
+    }
+
+    #[test]
+    fn an_agent_this_build_does_not_know_keeps_its_own_name() {
+        assert_eq!(Agent::name_of("claude"), "Claude Code");
+        assert_eq!(Agent::name_of("cursor"), "cursor");
     }
 
     #[test]

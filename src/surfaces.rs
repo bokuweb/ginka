@@ -260,6 +260,8 @@ pub enum CommitThen {
 pub enum SurfaceEvent {
     /// Read the usage report again, for other models.
     UsageModelsChanged,
+    /// A surface came on screen whose content the refresh had been skipping.
+    Refresh,
     /// Re-read the current diff with a different number of surrounding lines.
     DiffContextChanged {
         commit: Option<GitCommit>,
@@ -1527,6 +1529,11 @@ impl SurfacePanel {
         if surface == Surface::Files && self.files.is_empty() {
             cx.emit(SurfaceEvent::FindFiles(String::new()));
         }
+        // What these show is fetched only while they are on screen, and the
+        // next periodic refresh is too long to look at a loading line for.
+        if matches!(surface, Surface::Git | Surface::Reports) {
+            cx.emit(SurfaceEvent::Refresh);
+        }
         if surface == Surface::Skills {
             self.skills = None;
             self.skill_error = None;
@@ -1910,15 +1917,13 @@ impl SurfacePanel {
         h_flex()
             .id(surface.label())
             .w_full()
-            .px_3p5()
-            .py_3()
-            .gap_2p5()
+            .px_3()
+            .h(px(36.))
+            .gap_3()
             .items_center()
-            .rounded(px(tokens.radius.panel))
-            .bg(tokens.colors().bg_surface)
-            .border_1()
-            .border_color(tokens.colors().border_subtle)
-            .hover(|this| this.bg(tokens.colors().bg_raised))
+            .rounded(px(tokens.radius.row))
+            .cursor_pointer()
+            .hover(|this| this.bg(tokens.colors().row_hover()))
             .child(
                 surface
                     .icon()
@@ -1948,19 +1953,20 @@ impl SurfacePanel {
                     .gap_1p5()
                     .child(
                         div()
-                            .text_lg()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(tokens.colors().text_primary)
                             .child(rust_i18n::t!("surface.empty.title").to_string()),
                     )
                     .child(
                         div()
-                            .text_sm()
+                            .text_xs()
                             .text_color(tokens.colors().text_muted)
                             .child(rust_i18n::t!("surface.empty.hint").to_string()),
                     ),
             )
             .child(
-                v_flex().w_full().max_w(px(360.)).gap_2().children(
+                v_flex().w_full().max_w(px(240.)).gap_0p5().children(
                     Surface::ALL
                         .iter()
                         .map(|surface| self.chooser_button(*surface, cx).into_any_element()),

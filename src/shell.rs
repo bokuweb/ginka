@@ -23,6 +23,7 @@ use ginka_ui::navigation::NavigationHistory;
 use ginka_ui::transcript::{
     Activity, Applied, Block as TranscriptBlock, Reveal, Transcript, head_of,
 };
+use ginka_ui::work::{Heading, Role};
 use ginka_ui::workspace::{
     ProjectDraftError, ProjectRow, SessionRow, validate_project_draft, workspace_for_new_chat,
 };
@@ -41,6 +42,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState},
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
+    spinner::Spinner,
     v_flex,
 };
 use serde::Deserialize;
@@ -382,6 +384,43 @@ const PROSE_SIZE: f32 = 13.5;
 
 /// The line height conversation text is set on, 1.63 of its size.
 const PROSE_LINE: f32 = 22.;
+
+/// The widest a block that carries its own side inset may be — the composer
+/// and the home screen's parts — so its edges meet the conversation's.
+const COLUMN_MEASURE: f32 = TRANSCRIPT_MEASURE + 32.;
+
+/// The size a step of an agent's work is set in: under the conversation's,
+/// because it is the record of the work and not what came of it.
+const STEP_SIZE: f32 = 12.5;
+
+/// The line a step is set on. Said outright because a button sets its own,
+/// tight enough to cut the tail off a `g`.
+const STEP_LINE: f32 = 20.;
+
+/// The colour a conversation's reason for waiting is written in, the same on
+/// the home screen and the agents board.
+fn reason_color(reason: home::Reason, tokens: &Tokens) -> Hsla {
+    match reason {
+        home::Reason::Failed | home::Reason::Conflict => tokens.colors().status_error,
+        home::Reason::Asked => tokens.colors().status_attention,
+        home::Reason::Review => tokens.colors().status_done,
+        home::Reason::Done => tokens.colors().text_muted,
+    }
+}
+
+/// One line of an agent's work, as [`Shell::step`] draws it.
+struct Step<'a> {
+    /// The normalized kind, which chooses the icon and the verb.
+    kind: &'a str,
+    /// What it was done to.
+    title: String,
+    /// What came back, which the line opens to.
+    output: Option<&'a str>,
+    /// Whether the agent is waiting on it now.
+    running: bool,
+    /// Whether it reported an error.
+    failed: bool,
+}
 
 /// How narrow the centre column may get before the panels beside it give
 /// way.
@@ -811,6 +850,9 @@ pub struct Shell {
     comparing: Option<Compare>,
     /// Where keystrokes go when the terminal has the keyboard.
     terminal_focus: FocusHandle,
+    /// Where the focus rests when nothing else has it. The window's shortcuts
+    /// are bound inside the shell, so with no focus at all none would work.
+    resting_focus: FocusHandle,
     /// Present while the reader is finding text in the active terminal.
     terminal_search: Option<TerminalSearch>,
     /// The visible terminal cells selected by the latest mouse drag.
@@ -830,6 +872,18 @@ pub struct Shell {
     /// blocks near the screen are laid out, however long the conversation.
     /// One item per block, and the activity line as the last.
     transcript_list: ListState,
+    /// How each block is drawn: which steps are folded away, and which block
+    /// carries the line that stands for them (`ginka_ui::work`).
+    work: Vec<ginka_ui::work::Place>,
+    /// What the reader has opened in this conversation's work.
+    work_opened: ginka_ui::work::Opened,
+    /// Which transcript `work` was laid out for. Another session, or this one
+    /// read from an earlier start, counts its blocks differently.
+    work_of: Option<(SessionId, u64)>,
+    /// `work_opened` changed since the layout was last computed.
+    work_stale: bool,
+    /// A block to open whatever hides it, once the layout is current.
+    work_reveal: Option<usize>,
     /// Whether the transcript is still following the answer. Dropped by the
     /// reader scrolling away, restored by them coming back to the foot.
     transcript_follows: bool,
@@ -931,6 +985,12 @@ impl Shell {
         // the settings page can change it while the window is open.
         cx.observe_window_activation(window, |this, window, _| {
             this.window_active = window.is_window_active();
+        })
+        .detach();
+        let resting_focus = cx.focus_handle();
+        resting_focus.focus(window, cx);
+        cx.on_focus_lost(window, |this, window, cx| {
+            this.resting_focus.focus(window, cx);
         })
         .detach();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
@@ -1291,6 +1351,13 @@ impl Shell {
                 }
                 crate::surfaces::SurfaceEvent::WriteTerminalSelection(selection) => {
                     this.write_terminal_selection(selection.clone(), window, cx)
+                }
+                crate::surfaces::SurfaceEvent::Refresh => {
+                    let link = this.link.clone();
+                    cx.spawn(async move |this, cx| {
+                        pull_rows(&this, &link, cx).await.ok();
+                    })
+                    .detach();
                 }
                 crate::surfaces::SurfaceEvent::RefreshSkills => this.refresh_skills(cx),
                 crate::surfaces::SurfaceEvent::CreateSkill {
@@ -2045,6 +2112,7 @@ impl Shell {
             reveal: Reveal::new(),
             palette: None,
             terminal_focus: cx.focus_handle(),
+            resting_focus,
             terminal_search: None,
             terminal_selection: None,
             terminal_bounds: HashMap::new(),
@@ -2099,6 +2167,11 @@ impl Shell {
             forking: None,
             fan_out: None,
             comparing: None,
+            work: Vec::new(),
+            work_opened: Default::default(),
+            work_of: None,
+            work_stale: false,
+            work_reveal: None,
             transcript_list: {
                 let list = ListState::new(0, ListAlignment::Top, px(TRANSCRIPT_OVERDRAW));
                 list.set_follow_mode(FollowMode::Tail);
@@ -3237,10 +3310,6 @@ impl Shell {
                 };
                 let working =
                     row.is_some_and(|row| row.state == ginka_ui::workspace::AgentState::Working);
-                let glyph = match row {
-                    Some(row) => row.agent.glyph(),
-                    None => Icon::new(IconName::Plus),
-                };
                 ginka_ui::chrome::tab(("centre-tab", index), on, cx)
                     .min_w(px(90.))
                     .max_w(px(240.))
@@ -3249,12 +3318,24 @@ impl Shell {
                             this.show_tab(Some(tab), window, cx);
                         }
                     }))
-                    .child(if working {
-                        glyph
+                    .child(match row {
+                        Some(_) if working => Spinner::new()
+                            .xsmall()
+                            .color(tokens.colors().status_working)
+                            .into_any_element(),
+                        // The same mark the conversation's sidebar row has.
+                        Some(row) => row
+                            .agent
+                            .logo()
                             .size(px(13.))
-                            .text_color(tokens.colors().status_working)
-                    } else {
-                        ginka_ui::chrome::tab_icon(glyph, on, cx)
+                            .text_color(
+                                row.agent
+                                    .brand_color()
+                                    .unwrap_or(tokens.colors().text_secondary),
+                            )
+                            .into_any_element(),
+                        None => ginka_ui::chrome::tab_icon(Icon::new(IconName::Plus), on, cx)
+                            .into_any_element(),
                     })
                     .child(ginka_ui::chrome::tab_label(title).flex_1())
                     .child(
@@ -3434,6 +3515,7 @@ impl Shell {
     /// Bring block `index` to the top of the transcript, which stops
     /// following the answer.
     fn show_transcript_block(&mut self, index: usize) {
+        self.work_reveal = Some(index);
         self.transcript_follows = false;
         self.transcript_list.scroll_to(ListOffset {
             item_ix: index + self.earlier_item(),
@@ -3497,7 +3579,13 @@ impl Shell {
         let offset = self.earlier_item();
         let count = self.transcript.blocks().len() + 1 + offset;
         let old = self.transcript_list.item_count();
-        let changed = self.transcript.take_changed().map(|block| block + offset);
+        let changed = self.transcript.take_changed();
+        let rearranged = self.lay_out_work(changed.is_some());
+        let changed = [changed, rearranged]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|block| block + offset);
         if old == 0 || old > count {
             // Another conversation, or this one read again from the start.
             self.transcript_list.reset(count);
@@ -3509,6 +3597,51 @@ impl Shell {
         // The activity line, last, changes with every state the agent is in.
         let from = changed.unwrap_or(old - 1).min(old - 1);
         self.transcript_list.splice(from..old, count - from);
+    }
+
+    /// Bring the work layout up to date, and say which block it changed from.
+    fn lay_out_work(&mut self, changed: bool) -> Option<usize> {
+        let blocks = self.transcript.blocks();
+        let of = self
+            .transcript_of
+            .clone()
+            .map(|session| (session, self.transcript.first_seq()));
+        let another = self.work_of != of;
+        if another {
+            self.work_of = of;
+            self.work_opened = Default::default();
+        }
+        if let Some(index) = self.work_reveal.take() {
+            self.work_opened.reveal(blocks, index);
+            self.work_stale = true;
+        }
+        if !(another || changed || self.work_stale || self.work.len() != blocks.len()) {
+            return None;
+        }
+        self.work_stale = false;
+        let mut work = ginka_ui::work::layout(blocks, &self.work_opened);
+        // A turn that ends while the reader is up in its steps stays open:
+        // folding it would take the line they are reading away.
+        if !another && !self.transcript_follows && !self.work.is_empty() {
+            let ended = work
+                .iter()
+                .filter_map(|place| match place.heading {
+                    Some(ginka_ui::work::Heading::Work { turn, end, .. })
+                        if end >= self.work.len() =>
+                    {
+                        Some(turn)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if !ended.is_empty() {
+                self.work_opened.turns.extend(ended);
+                work = ginka_ui::work::layout(blocks, &self.work_opened);
+            }
+        }
+        let first = ginka_ui::work::first_change(&self.work, &work);
+        self.work = work;
+        first
     }
 
     /// Put the workspace back to a checkpoint, and read the transcript again.
@@ -6546,7 +6679,7 @@ impl Shell {
                     )
                     .into_any_element();
                 row(
-                    provider.as_str().to_string(),
+                    ginka_ui::workspace::Agent::name_of(provider.as_str()).to_string(),
                     setting
                         .program
                         .clone()
@@ -7013,7 +7146,8 @@ impl Shell {
                     )
                     .child(div().w(px(12.)))
                     .children(project.map(|project| {
-                        chip("quick-scope-project", project.0, project_only).on_click(cx.listener(
+                        let label = self.sidebar.read(cx).project_title(&project.0).to_string();
+                        chip("quick-scope-project", label, project_only).on_click(cx.listener(
                             |this, _, _, cx| {
                                 this.quick_form.project_only = true;
                                 cx.notify();
@@ -7489,11 +7623,10 @@ impl Shell {
                 project.is_none(),
                 false,
             ))
-            .children(
-                self.target_project
-                    .as_ref()
-                    .map(|target| scope("board-one", target.0.clone(), project.is_some(), true)),
-            );
+            .children(self.target_project.as_ref().map(|target| {
+                let label = self.sidebar.read(cx).project_title(&target.0).to_string();
+                scope("board-one", label, project.is_some(), true)
+            }));
 
         let lanes = grouped.into_iter().map(|(column, members)| {
             let count = members.len();
@@ -7572,8 +7705,10 @@ impl Shell {
         let tokens = Tokens::global(cx).clone();
         let workspace = row.workspace.clone();
         let attention = column == ginka_ui::board::Column::NeedsYou;
-        let state = if row.status.conflict {
-            Some(rust_i18n::t!("board.conflicted").to_string())
+        let project = self.sidebar.read(cx).project_title(&row.origin);
+        // The column says that it needs the reader; the card says why.
+        let state = if attention {
+            Some(home::Reason::of(row).label())
         } else {
             row.state.label().map(|label| label.to_string())
         };
@@ -7583,16 +7718,12 @@ impl Shell {
                 row.workspace.0
             )))
             .w_full()
-            .p_2p5()
-            .gap_1()
-            .rounded(px(tokens.radius.panel))
+            .p_3()
+            .gap_2()
+            .rounded(px(tokens.radius.card))
             .bg(tokens.colors().bg_surface)
             .border_1()
-            .border_color(if attention {
-                tokens.colors().status_attention.opacity(0.5)
-            } else {
-                tokens.colors().border_subtle
-            })
+            .border_color(tokens.colors().border_subtle)
             .cursor_pointer()
             .hover(|this| this.bg(tokens.colors().row_hover()))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -7605,17 +7736,13 @@ impl Shell {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(
-                        row.agent
-                            .glyph()
-                            .size_3p5()
-                            .text_color(tokens.colors().text_muted),
-                    )
+                    .child(ginka_ui::chrome::project_mark(&row.origin, &project, cx))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
+                            .text_size(px(13.))
+                            .font_medium()
                             .text_color(tokens.colors().text_primary)
                             .truncate()
                             .child(row.title.clone()),
@@ -7631,13 +7758,6 @@ impl Shell {
                         )
                     }),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(tokens.colors().text_muted)
-                    .truncate()
-                    .child(format!("{} · {}", row.origin, row.branch)),
-            )
             .children(row.status_note.clone().map(|note| {
                 div()
                     .text_xs()
@@ -7647,16 +7767,38 @@ impl Shell {
                     .child(note)
             }))
             .child(
-                div()
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
                     .text_xs()
-                    .text_color(if attention {
-                        tokens.colors().status_attention
-                    } else {
-                        tokens.colors().text_muted
-                    })
-                    // The word, not only the border colour: meaning is never
-                    // carried by colour alone (§6.4).
-                    .child(state.unwrap_or_else(|| row.age.to_string())),
+                    .children(state.map(|state| {
+                        div()
+                            .flex_shrink_0()
+                            .text_color(match column {
+                                ginka_ui::board::Column::NeedsYou => {
+                                    reason_color(home::Reason::of(row), &tokens)
+                                }
+                                ginka_ui::board::Column::Working => tokens.colors().status_working,
+                                _ => tokens.colors().text_muted,
+                            })
+                            .child(format!("{state} ·"))
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(tokens.colors().text_muted)
+                            .child(format!("{project} · {}", row.age)),
+                    )
+                    .child(
+                        row.agent.logo().size(px(13.)).text_color(
+                            row.agent
+                                .brand_color()
+                                .unwrap_or(tokens.colors().text_secondary),
+                        ),
+                    ),
             )
             .into_any_element()
     }
@@ -8082,6 +8224,14 @@ impl Shell {
         }
     }
 
+    /// Close the palette and hand the keyboard back to what had it.
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = self.palette.take().and_then(|palette| palette.returns_to) {
+            focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     /// Open the palette, or close it if it is already open.
     fn on_toggle_palette(
         &mut self,
@@ -8089,10 +8239,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette.take().is_some() {
-            cx.notify();
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
             return;
         }
+        let returns_to = window.focused(cx);
         let query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("palette.placeholder").to_string())
@@ -8118,6 +8269,7 @@ impl Shell {
             typed: String::new(),
             chosen: 0,
             selected_text: ginka_ui::transcript::selected_quote(&selected_text).map(str::to_owned),
+            returns_to,
         });
         cx.notify();
     }
@@ -8184,8 +8336,7 @@ impl Shell {
         };
         match event.keystroke.key.as_str() {
             "escape" => {
-                self.palette = None;
-                cx.notify();
+                self.close_palette(window, cx);
             }
             "down" => {
                 palette.chosen = (palette.chosen + 1).min(found.len().saturating_sub(1));
@@ -8202,7 +8353,7 @@ impl Shell {
                         .palette
                         .as_ref()
                         .and_then(|palette| palette.selected_text.clone());
-                    self.palette = None;
+                    self.close_palette(window, cx);
                     self.run_command(command, selected_text.as_deref(), window, cx);
                 }
             }
@@ -8221,15 +8372,7 @@ impl Shell {
         use ginka_ui::palette::Command;
         match command {
             Command::TogglePanel(panel) => self.toggle(panel, cx),
-            Command::ShowSurface(surface) => {
-                // A surface nobody can see is not shown: opening the panel is
-                // part of showing what is in it.
-                if !self.layout.is_open(Panel::RightPanel) {
-                    self.toggle(Panel::RightPanel, cx);
-                }
-                self.surfaces
-                    .update(cx, |surfaces, cx| surfaces.show(surface, cx));
-            }
+            Command::ShowSurface(surface) => self.show_surface(surface, cx),
             Command::RunQuick(command) => self.run_quick(command, window, cx),
             Command::ToggleAppearance => self.toggle_appearance(window, cx),
             Command::SearchEverywhere => self.on_search_everywhere(&SearchEverywhere, window, cx),
@@ -8406,15 +8549,30 @@ impl Shell {
                 cx,
             ))
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_w_0()
                     .pl_1()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(Tokens::global(cx).colors().text_primary)
-                    .truncate()
-                    .child("Ginka"),
+                    .gap_1p5()
+                    .items_center()
+                    // Dimmer than the word it sits by: it signs the window,
+                    // and is not a control.
+                    .child(
+                        Icon::empty()
+                            .path(ginka_ui::assets::icon::GINKA_MARK)
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(Tokens::global(cx).colors().text_secondary),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(Tokens::global(cx).colors().text_primary)
+                            .truncate()
+                            .child("Ginka"),
+                    ),
             )
             .child(
                 Button::new("navigation-back")
@@ -8636,7 +8794,7 @@ impl Shell {
     ) -> AnyElement {
         let frame = div()
             .w_full()
-            .px_8()
+            .px_4()
             .pt(if index == 0 { px(24.) } else { px(0.) });
         if index >= blocks {
             return frame
@@ -8650,6 +8808,16 @@ impl Shell {
                 )
                 .into_any_element();
         }
+        let place = self.work.get(index).copied().unwrap_or_default();
+        let heading = place.heading.map(|heading| self.work_heading(heading, cx));
+        if place.role == Role::Folded && heading.is_none() {
+            return frame.into_any_element();
+        }
+        // Steps are lines of one log, so they sit together; everything else
+        // is a thing said and has air under it.
+        let role = |at: usize| self.work.get(at).map(|place| place.role);
+        let in_log = matches!(place.role, Role::Step | Role::Folded)
+            && matches!(role(index + 1), Some(Role::Step | Role::Folded));
         let hit = self.transcript_search.as_ref().and_then(|search| {
             search
                 .chosen
@@ -8657,6 +8825,7 @@ impl Shell {
                 .and_then(|found| self.transcript.block_index_for_seq(found.seq))
         });
         let block = match &self.transcript.blocks()[index] {
+            _ if place.role == Role::Folded => div().into_any_element(),
             // Only the tail is still being written; every block before it is
             // finished text.
             TranscriptBlock::Assistant { text } if index + 1 == blocks => self.block(
@@ -8677,11 +8846,18 @@ impl Shell {
                     .w_full()
                     .max_w(px(TRANSCRIPT_MEASURE))
                     .mx_auto()
-                    .mb_5()
+                    .mb(if in_log {
+                        px(0.)
+                    } else if place.role == Role::Step {
+                        px(14.)
+                    } else {
+                        px(20.)
+                    })
                     .when(hit == Some(index), |this| {
                         this.rounded(px(tokens.radius.card))
                             .bg(tokens.colors().row_active())
                     })
+                    .children(heading)
                     .child(block),
             )
             .into_any_element()
@@ -8772,7 +8948,9 @@ impl Shell {
                 )
             })
             .collect::<Vec<_>>();
-        if prompts.is_empty() {
+        // One prompt is the top of the conversation; a list of it is a button
+        // that goes where the reader already is.
+        if prompts.len() < 2 {
             return None;
         }
 
@@ -9027,7 +9205,7 @@ impl Shell {
             // composer rather than sitting a hair wider.
             div()
                 .w_full()
-                .max_w(px(TRANSCRIPT_MEASURE))
+                .max_w(px(COLUMN_MEASURE))
                 .px_4()
                 .child(
                     v_flex()
@@ -9078,7 +9256,7 @@ impl Shell {
         let project = self.project_label(cx);
         let heading = v_flex()
             .w_full()
-            .max_w(px(TRANSCRIPT_MEASURE))
+            .max_w(px(COLUMN_MEASURE))
             .mx_auto()
             .px_4()
             .pb_2()
@@ -9209,7 +9387,7 @@ impl Shell {
         Some(
             h_flex()
                 .w_full()
-                .max_w(px(TRANSCRIPT_MEASURE))
+                .max_w(px(COLUMN_MEASURE))
                 .mx_auto()
                 .px_4()
                 .gap_3()
@@ -9235,12 +9413,7 @@ impl Shell {
         let project = self.sidebar.read(cx).project_title(&row.origin);
         let age = row.age.clone();
         let waiting = card == "needs-you";
-        let note = match reason {
-            home::Reason::Failed | home::Reason::Conflict => tokens.colors().status_error,
-            home::Reason::Asked => tokens.colors().status_attention,
-            home::Reason::Review => tokens.colors().status_done,
-            home::Reason::Done => tokens.colors().text_muted,
-        };
+        let note = reason_color(reason, tokens);
         let open = cx.listener(move |this, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
             this.sidebar
@@ -9362,7 +9535,7 @@ impl Shell {
         let rows: Vec<AnyElement> = rows.collect();
         v_flex()
             .w_full()
-            .max_w(px(TRANSCRIPT_MEASURE))
+            .max_w(px(COLUMN_MEASURE))
             .mx_auto()
             .px_4()
             .gap_1()
@@ -9418,20 +9591,25 @@ impl Shell {
         let tokens = Tokens::global(cx).clone();
         v_flex()
             .w_full()
-            .p_3()
-            .gap_2()
+            .p_4()
+            .gap_3()
             .rounded(px(tokens.radius.card))
             .bg(tokens.colors().bg_surface)
             .border_1()
             .border_color(if answered {
                 tokens.colors().border_subtle
             } else {
-                tokens.colors().status_attention.opacity(0.55)
+                tokens.colors().status_attention.opacity(0.4)
             })
             .child(
                 div()
                     .text_size(px(PROSE_SIZE))
-                    .text_color(tokens.colors().text_secondary)
+                    .line_height(px(PROSE_LINE))
+                    .text_color(if answered {
+                        tokens.colors().text_secondary
+                    } else {
+                        tokens.colors().text_primary
+                    })
                     .child(question.to_string()),
             )
             .child(
@@ -9443,8 +9621,8 @@ impl Shell {
                         let asked = id.to_string();
                         div()
                             .id(SharedString::from(format!("ask-{index}-{at}")))
-                            .px_2p5()
-                            .py_1()
+                            .px_3()
+                            .py_1p5()
                             .rounded(px(tokens.radius.row))
                             .text_sm()
                             .when(answered, |this| {
@@ -9456,7 +9634,9 @@ impl Shell {
                                 this.bg(tokens.colors().row_active())
                                     .text_color(tokens.colors().text_primary)
                                     .cursor_pointer()
-                                    .hover(|this| this.bg(tokens.colors().accent.opacity(0.35)))
+                                    .hover(|this| {
+                                        this.bg(tokens.colors().text_primary.opacity(0.18))
+                                    })
                             })
                             .when(!answered, |this| {
                                 this.on_click(cx.listener(move |this, _, _, cx| {
@@ -9483,8 +9663,8 @@ impl Shell {
         let reject = id.to_string();
         v_flex()
             .w_full()
-            .p_3()
-            .gap_2()
+            .p_4()
+            .gap_3()
             .rounded(px(tokens.radius.card))
             .bg(tokens.colors().bg_surface)
             .border_1()
@@ -9497,8 +9677,12 @@ impl Shell {
                 div()
                     .text_size(px(PROSE_SIZE))
                     .line_height(px(PROSE_LINE))
-                    .text_color(tokens.colors().text_secondary)
-                    .child(plan.to_string()),
+                    .text_color(tokens.colors().text_primary)
+                    .child(
+                        TextView::markdown(("plan", index), plan.to_string())
+                            .style(ginka_ui::chrome::answer_style(cx))
+                            .selectable(true),
+                    ),
             )
             .children((!answered).then(|| {
                 h_flex()
@@ -9506,8 +9690,8 @@ impl Shell {
                     .child(
                         div()
                             .id(SharedString::from(format!("plan-yes-{index}")))
-                            .px_2p5()
-                            .py_1()
+                            .px_3()
+                            .py_1p5()
                             .rounded(px(tokens.radius.row))
                             .bg(tokens.colors().primary_fill())
                             .text_sm()
@@ -9529,8 +9713,8 @@ impl Shell {
                     .child(
                         div()
                             .id(SharedString::from(format!("plan-no-{index}")))
-                            .px_2p5()
-                            .py_1()
+                            .px_3()
+                            .py_1p5()
                             .rounded(px(tokens.radius.row))
                             .text_sm()
                             .text_color(tokens.colors().text_muted)
@@ -10027,12 +10211,14 @@ impl Shell {
         let label = match self.transcript.activity() {
             Activity::Writing => return None,
             Activity::Thinking => rust_i18n::t!("transcript.thinking").to_string(),
-            Activity::Running { tool } if tool.is_empty() => {
-                rust_i18n::t!("transcript.working").to_string()
-            }
-            Activity::Running { tool } => {
-                rust_i18n::t!("transcript.running", tool = tool).to_string()
-            }
+            // The step's own line, just above, names it.
+            Activity::Running { .. } => rust_i18n::t!("transcript.working").to_string(),
+        };
+        // How long it has been at it: the difference between an agent that is
+        // busy and one that is stuck is mostly this number.
+        let label = match self.transcript.working_for(chrono::Utc::now().timestamp()) {
+            Some(seconds) => format!("{label} {}", ginka_ui::transcript::duration_label(seconds)),
+            None => label,
         };
 
         Some(
@@ -10074,15 +10260,6 @@ impl Shell {
     /// it did.
     fn block(&self, index: usize, block: &TranscriptBlock, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
-        let prose = |text: &str, color: Hsla| {
-            div()
-                .w_full()
-                .text_size(px(PROSE_SIZE))
-                .line_height(px(PROSE_LINE))
-                .text_color(color)
-                .child(text.to_string())
-        };
-
         match block {
             TranscriptBlock::User { text } => {
                 v_flex()
@@ -10118,8 +10295,16 @@ impl Shell {
                 // answer. Only the finished blocks are formatted: markdown of
                 // half a document re-flows the text under the reader on every
                 // frame, so the line still being written is drawn as the plain
-                // text it is until its block is done.
-                let (formatted, writing) = ginka_ui::transcript::settled(text);
+                // text it is until its block is done — which a message with
+                // something after it, or nobody writing it, already is.
+                let role = self.work.get(index).map_or(Role::Shown, |place| place.role);
+                let being_written =
+                    index + 1 == self.transcript.blocks().len() && self.is_working();
+                let (formatted, writing) = if being_written {
+                    ginka_ui::transcript::settled(text)
+                } else {
+                    (text.as_str(), "")
+                };
                 let linked = Arc::new(
                     self.session
                         .as_ref()
@@ -10138,6 +10323,9 @@ impl Shell {
                     .text_size(px(PROSE_SIZE))
                     .line_height(px(PROSE_LINE))
                     .text_color(tokens.colors().text_primary)
+                    // The markdown view sets its own colours, so an aside is
+                    // quietened as a whole.
+                    .when(role == Role::Aside, |this| this.opacity(0.72))
                     .children((!formatted.is_empty()).then(|| {
                         TextView::markdown(("assistant", index), linked.markdown.clone())
                             .style(ginka_ui::chrome::answer_style(cx))
@@ -10172,19 +10360,51 @@ impl Shell {
                             })
                     }))
                     .children((!writing.is_empty()).then(|| div().child(writing.to_string())))
-                    .child(self.message_actions(index, "assistant", text, cx))
+                    // An aside is not something to take away, and an
+                    // answer's actions are on its turn's own line.
+                    .children(
+                        (role == Role::Shown && !being_written)
+                            .then(|| self.message_actions(index, "assistant", text, cx)),
+                    )
                     .into_any_element()
             }
-            TranscriptBlock::Reasoning { text } => prose(text, tokens.colors().text_muted)
-                .italic()
-                .into_any_element(),
+            TranscriptBlock::Reasoning { text } => {
+                let line = text.trim().lines().next().unwrap_or_default().to_string();
+                self.step(
+                    index,
+                    Step {
+                        kind: "thinking",
+                        title: line,
+                        output: Some(text),
+                        running: false,
+                        failed: false,
+                    },
+                    cx,
+                )
+            }
             TranscriptBlock::Tool {
                 name,
                 input,
                 output,
                 is_error,
                 ..
-            } => self.tool_card(name, input, output.as_deref(), *is_error, cx),
+            } => self.step(
+                index,
+                Step {
+                    kind: name,
+                    title: self
+                        .session
+                        .as_ref()
+                        .map_or(input.as_str(), |row| {
+                            ginka_ui::work::relative(input, &row.path)
+                        })
+                        .to_string(),
+                    running: output.is_none() && self.is_working(),
+                    output: output.as_deref(),
+                    failed: *is_error,
+                },
+                cx,
+            ),
             TranscriptBlock::Tasks { items } => self.task_card(items, cx),
             TranscriptBlock::Subagent {
                 title,
@@ -10250,13 +10470,17 @@ impl Shell {
                 service_tier,
             } => {
                 let provenance = ginka_ui::transcript::turn_provenance(
-                    provider.as_deref(),
+                    provider.as_deref().map(ginka_ui::workspace::Agent::name_of),
                     model.as_deref(),
                     reasoning_effort.as_deref(),
                     service_tier.as_deref(),
                 );
                 // Who answered, how long they worked, and when it ended:
                 // MonoCode's "worked for 3s" beside the turn's own provenance.
+                // The line over the work already says how long it took.
+                let said = self.work.iter().any(|place| {
+                    matches!(place.heading, Some(Heading::Work { end, .. }) if end == index)
+                });
                 let timing = self.transcript.turn_timing(index).map(|timing| {
                     let when = chrono::DateTime::from_timestamp(timing.ended_at, 0)
                         .map(|time| {
@@ -10265,7 +10489,7 @@ impl Shell {
                                 .to_string()
                         })
                         .unwrap_or_default();
-                    match timing.seconds {
+                    match timing.seconds.filter(|_| !said) {
                         Some(seconds) => rust_i18n::t!(
                             "transcript.worked",
                             time = ginka_ui::transcript::duration_label(seconds),
@@ -10279,7 +10503,13 @@ impl Shell {
                     (Some(provenance), Some(timing)) => Some(format!("{provenance} · {timing}")),
                     (provenance, timing) => provenance.or(timing),
                 };
-                self.turn_rule(*turn, *seq, provenance, cx)
+                let answer = ginka_ui::work::answer_before(self.transcript.blocks(), index);
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .children(self.changed_files_card(index, cx))
+                    .child(self.turn_line(*turn, *seq, answer, provenance, cx))
+                    .into_any_element()
             }
             // A turn that worked says so by being answered. Only an outcome
             // the user has to do something about is worth a line of its own.
@@ -11013,14 +11243,21 @@ impl Shell {
     /// A transcript position maps both to a checkpointed working tree and to
     /// the inclusive event range a fork copies. Rewind is confirmed because it
     /// changes files; a fork is additive and can run immediately.
-    fn turn_rule(
+    fn turn_line(
         &self,
         turn: u32,
         seq: u64,
+        answer: Option<usize>,
         provenance: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
+        let actions = answer.and_then(|index| match self.transcript.blocks().get(index) {
+            Some(TranscriptBlock::Assistant { text }) => {
+                Some(self.message_actions(index, "assistant", text, cx))
+            }
+            _ => None,
+        });
         let point = self.session.as_ref().and_then(|row| {
             row.session.as_ref().and_then(|session| {
                 ginka_ui::transcript::checkpoint_for_turn(&self.checkpoints, session, turn)
@@ -11151,25 +11388,12 @@ impl Shell {
                 .child(target.label())
                 .into_any_element()
         });
-        let rule = || {
-            div()
-                .h(px(1.))
-                .flex_1()
-                .bg(tokens.colors().border_subtle.opacity(0.6))
-        };
-
         h_flex()
             .w_full()
             .items_center()
             .flex_wrap()
-            .gap_2()
-            .child(rule())
-            .children(checkpoint.is_none().then(|| {
-                div()
-                    .text_xs()
-                    .text_color(tokens.colors().text_muted.opacity(0.7))
-                    .child(rust_i18n::t!("transcript.turn", turn = turn).to_string())
-            }))
+            .gap_1()
+            .children(actions)
             .children(checkpoint.clone().map(|id| {
                 h_flex()
                     .gap_1p5()
@@ -11184,7 +11408,7 @@ impl Shell {
                             .text_color(if asking {
                                 tokens.colors().text_primary
                             } else {
-                                tokens.colors().text_muted.opacity(0.7)
+                                tokens.colors().text_muted
                             })
                             .cursor_pointer()
                             .hover(|this| this.bg(tokens.colors().row_hover()))
@@ -11199,7 +11423,7 @@ impl Shell {
                             .child(if asking {
                                 rust_i18n::t!("transcript.rewind.confirm").to_string()
                             } else {
-                                rust_i18n::t!("transcript.turn", turn = turn).to_string()
+                                rust_i18n::t!("transcript.rewind.label").to_string()
                             }),
                     )
                     .children(asking.then(|| {
@@ -11250,11 +11474,11 @@ impl Shell {
                     .text_xs()
                     .tooltip(rust_i18n::t!("transcript.undo.hint").to_string())
                     .on_click(cx.listener(move |this, _, _, cx| this.undo_turn(id.clone(), cx)))
-                    .child(if working {
+                    .child(div().text_xs().child(if working {
                         rust_i18n::t!("transcript.undo.working").to_string()
                     } else {
                         rust_i18n::t!("transcript.undo.label").to_string()
-                    })
+                    }))
             }))
             .children(undo_error.map(|error| {
                 div()
@@ -11262,12 +11486,6 @@ impl Shell {
                     .text_xs()
                     .text_color(tokens.colors().status_error)
                     .child(rust_i18n::t!("transcript.undo.failed", error = error).to_string())
-            }))
-            .children(provenance.map(|provenance| {
-                div()
-                    .text_xs()
-                    .text_color(tokens.colors().text_muted.opacity(0.7))
-                    .child(provenance)
             }))
             .children(has_targets.then(|| {
                 h_flex()
@@ -11286,7 +11504,7 @@ impl Shell {
                             .text_color(if fork_open {
                                 tokens.colors().text_primary
                             } else {
-                                tokens.colors().text_muted.opacity(0.7)
+                                tokens.colors().text_muted
                             })
                             .when(!fork_busy, |this| {
                                 this.cursor_pointer()
@@ -11309,11 +11527,11 @@ impl Shell {
                                         cx.notify();
                                     }))
                             })
-                            .child(if fork_busy {
+                            .child(div().text_xs().child(if fork_busy {
                                 rust_i18n::t!("transcript.fork.working").to_string()
                             } else {
                                 rust_i18n::t!("transcript.fork.label").to_string()
-                            }),
+                            })),
                     )
                     .children(fork_open.then(|| {
                         h_flex()
@@ -11332,80 +11550,394 @@ impl Shell {
                             .child(error)
                     }))
             }))
-            .child(rule())
+            .children(provenance.map(|provenance| {
+                div()
+                    .pl_1()
+                    .text_xs()
+                    .text_color(tokens.colors().text_muted)
+                    .child(provenance)
+            }))
             .into_any_element()
     }
 
-    /// A tool call and, once it has one, its result.
-    fn tool_card(
-        &self,
-        name: &str,
-        input: &str,
-        output: Option<&str>,
-        is_error: bool,
-        cx: &App,
-    ) -> AnyElement {
+    /// The line that stands for folded work: a finished turn's, or the older
+    /// steps of a long run.
+    fn work_heading(&self, heading: Heading, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
-        let font = cx.theme_mono_font();
-        v_flex()
-            .w_full()
+        let (id, label, note, open) = match heading {
+            Heading::Work {
+                turn,
+                end,
+                steps,
+                failed,
+                open,
+            } => {
+                let seconds = self
+                    .transcript
+                    .turn_timing(end)
+                    .and_then(|timing| timing.seconds);
+                let label = match seconds {
+                    Some(seconds) => rust_i18n::t!(
+                        "transcript.work.for",
+                        time = ginka_ui::transcript::duration_label(seconds)
+                    ),
+                    None => rust_i18n::t!("transcript.work"),
+                };
+                let mut note = Vec::new();
+                match steps {
+                    0 => {}
+                    1 => note.push(rust_i18n::t!("transcript.work.step").to_string()),
+                    _ => {
+                        note.push(rust_i18n::t!("transcript.work.steps", count = steps).to_string())
+                    }
+                }
+                if failed > 0 {
+                    note.push(rust_i18n::t!("transcript.work.failed", count = failed).to_string());
+                }
+                (
+                    format!("work-{turn}"),
+                    label.to_string(),
+                    note.join(" · "),
+                    open,
+                )
+            }
+            Heading::Earlier { run, hidden } => (
+                format!("earlier-{run}"),
+                rust_i18n::t!("transcript.work.earlier", count = hidden).to_string(),
+                String::new(),
+                false,
+            ),
+        };
+        let button = Button::new(SharedString::from(id))
+            .ghost()
+            .compact()
+            .h(px(26.))
+            .ml(px(-6.))
+            .px(px(6.))
             .rounded(px(tokens.radius.row))
-            .border_1()
-            .border_color(if is_error {
-                tokens.colors().status_error
-            } else {
-                tokens.colors().border_subtle
-            })
-            .bg(tokens.colors().bg_surface)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                match heading {
+                    Heading::Work { turn, .. } => {
+                        if !this.work_opened.turns.remove(&turn) {
+                            this.work_opened.turns.insert(turn);
+                        }
+                    }
+                    Heading::Earlier { run, .. } => {
+                        this.work_opened.runs.insert(run);
+                    }
+                }
+                this.work_stale = true;
+                // The line that was pressed stays where it is: following the
+                // foot would scroll it away as the steps open under it.
+                this.transcript_list.pause_following_tail();
+                cx.notify();
+            }))
             .child(
                 h_flex()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
+                    .text_size(px(STEP_SIZE))
+                    .line_height(px(STEP_LINE))
+                    .text_color(tokens.colors().text_secondary)
+                    .child(label)
+                    .when(!note.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_color(tokens.colors().text_muted)
+                                .child(format!("· {note}")),
+                        )
+                    })
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.colors().text_secondary)
-                            .child(if name.is_empty() {
-                                rust_i18n::t!("transcript.tool").to_string()
-                            } else if name == ginka_ui::transcript::ALLOWED {
-                                rust_i18n::t!("transcript.allowed").to_string()
-                            } else {
-                                name.to_string()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_family(font.clone())
-                            .text_xs()
-                            .text_color(tokens.colors().text_muted)
-                            .truncate()
-                            .child(input.to_string()),
+                        Icon::new(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size_3()
+                        .text_color(tokens.colors().text_muted),
                     ),
-            )
-            .children(output.filter(|output| !output.is_empty()).map(|output| {
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .border_t_1()
+            );
+        h_flex()
+            .w_full()
+            .when(matches!(heading, Heading::Work { .. }), |this| {
+                this.pb_2()
+                    .mb_3()
+                    .border_b_1()
                     .border_color(tokens.colors().border_subtle)
-                    .font_family(font)
+            })
+            .child(button)
+            .into_any_element()
+    }
+
+    /// One step: a line that says what was done to what, and its output under
+    /// it once the reader asks.
+    fn step(&self, index: usize, step: Step<'_>, cx: &mut Context<Self>) -> AnyElement {
+        let tokens = Tokens::global(cx).clone();
+        let font = cx.theme_mono_font();
+        let (icon, verb) = match step.kind {
+            "run" => (
+                Icon::new(IconName::SquareTerminal),
+                Some(if step.running {
+                    rust_i18n::t!("transcript.step.running")
+                } else {
+                    rust_i18n::t!("transcript.step.run")
+                }),
+            ),
+            "edit" => (
+                Icon::empty().path(ginka_ui::assets::icon::SQUARE_PEN),
+                Some(if step.running {
+                    rust_i18n::t!("transcript.step.editing")
+                } else {
+                    rust_i18n::t!("transcript.step.edit")
+                }),
+            ),
+            "search" => (
+                Icon::new(IconName::Search),
+                Some(if step.running {
+                    rust_i18n::t!("transcript.step.searching")
+                } else {
+                    rust_i18n::t!("transcript.step.search")
+                }),
+            ),
+            "thinking" => (
+                Icon::new(IconName::Asterisk),
+                Some(rust_i18n::t!("transcript.step.thought")),
+            ),
+            // A standing approval that answered in the reader's place.
+            ginka_ui::transcript::ALLOWED => (
+                Icon::new(IconName::Check),
+                Some(rust_i18n::t!("transcript.allowed")),
+            ),
+            // These titles say what was done themselves, or only name a file.
+            _ if ginka_ui::work::is_path(&step.title) => (Icon::new(IconName::File), None),
+            _ => (Icon::empty().path(ginka_ui::assets::icon::HAMMER), None),
+        };
+        let thought = step.kind == "thinking";
+        // A thought of one line is all on its own line already.
+        let output = step
+            .output
+            .map(str::trim)
+            .filter(|output| !output.is_empty() && !(thought && *output == step.title));
+        let open = self.work_opened.steps.contains(&index) && output.is_some();
+        let opens = output.is_some();
+        let line = h_flex()
+            .w_full()
+            .gap_2()
+            .items_center()
+            .text_size(px(STEP_SIZE))
+            .line_height(px(STEP_LINE))
+            .child(if step.running {
+                // In the icon's own box, so the words do not move when the
+                // step is done.
+                div()
+                    .size(px(14.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Spinner::new()
+                            .xsmall()
+                            .color(tokens.colors().status_working),
+                    )
+                    .into_any_element()
+            } else {
+                icon.size(px(14.))
+                    .flex_shrink_0()
+                    .text_color(tokens.colors().text_muted)
+                    .into_any_element()
+            })
+            .children(verb.map(|verb| {
+                div()
+                    .flex_shrink_0()
+                    .text_color(tokens.colors().text_secondary)
+                    .child(verb.to_string())
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(tokens.colors().text_muted)
+                    .child(step.title),
+            )
+            .when(step.failed, |this| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(tokens.colors().status_error)
+                        .child(rust_i18n::t!("transcript.step.failed").to_string()),
+                )
+            })
+            .when(opens, |this| {
+                this.child(
+                    Icon::new(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size_3()
+                    .flex_shrink_0()
+                    .text_color(tokens.colors().text_muted),
+                )
+            });
+        v_flex()
+            .w_full()
+            .child(
+                Button::new(SharedString::from(format!("step-{index}")))
+                    .ghost()
+                    .compact()
+                    .disabled(!opens)
+                    .w_full()
+                    .h(px(28.))
+                    .ml(px(-6.))
+                    .px(px(6.))
+                    .justify_start()
+                    .rounded(px(tokens.radius.row))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.work_opened.steps.remove(&index) {
+                            this.work_opened.steps.insert(index);
+                        }
+                        // The block's own height changed, so the list
+                        // measures again from here.
+                        this.transcript.touch(index);
+                        this.transcript_list.pause_following_tail();
+                        cx.notify();
+                    }))
+                    .child(line),
+            )
+            .children(output.filter(|_| open).map(|output| {
+                div()
+                    .ml(px(22.))
+                    .my_1()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(tokens.radius.row))
+                    .bg(tokens.colors().code_bg)
                     .text_xs()
                     .line_height(px(18.))
-                    .text_color(if is_error {
-                        tokens.colors().status_error
-                    } else {
-                        tokens.colors().text_secondary
-                    })
-                    // Bounded: a tool that printed a megabyte must not push the
-                    // conversation off the screen.
+                    .text_color(tokens.colors().text_secondary)
+                    .when(!thought, |this| this.font_family(font))
+                    // Bounded: a tool that printed a megabyte must not push
+                    // the conversation off the screen.
                     .child(head_of(output, 24))
             }))
             .into_any_element()
+    }
+
+    /// The files a finished turn changed, and the way to look at them.
+    fn changed_files_card(&self, end: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+        const SHOWN: usize = 5;
+        let row = self.session.as_ref()?;
+        let files = ginka_ui::work::changed_files(self.transcript.blocks(), end, &row.path);
+        if files.is_empty() {
+            return None;
+        }
+        let tokens = Tokens::global(cx).clone();
+        let font = cx.theme_mono_font();
+        let hidden = files.len().saturating_sub(SHOWN);
+        let title = match files.len() {
+            1 => rust_i18n::t!("transcript.files.one").to_string(),
+            count => rust_i18n::t!("transcript.files.many", count = count).to_string(),
+        };
+        Some(
+            v_flex()
+                .w_full()
+                .rounded(px(tokens.radius.card))
+                .border_1()
+                .border_color(tokens.colors().border_subtle)
+                .bg(tokens.colors().bg_surface)
+                .p_1p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .pl_2()
+                        .h(px(30.))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(STEP_SIZE))
+                                .font_medium()
+                                .text_color(tokens.colors().text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            Button::new(("review-turn", end))
+                                .ghost()
+                                .small()
+                                .child(
+                                    div().text_xs().line_height(px(STEP_LINE)).child(
+                                        rust_i18n::t!("transcript.files.review").to_string(),
+                                    ),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_surface(ginka_ui::surface::Surface::Git, cx)
+                                })),
+                        ),
+                )
+                .children(files.into_iter().take(SHOWN).enumerate().map(|(at, path)| {
+                    let (folder, name) = match path.rsplit_once('/') {
+                        Some((folder, name)) => (format!("{folder}/"), name.to_string()),
+                        None => (String::new(), path.clone()),
+                    };
+                    Button::new(SharedString::from(format!("turn-file-{end}-{at}")))
+                        .ghost()
+                        .compact()
+                        .w_full()
+                        .h(px(28.))
+                        .px(px(8.))
+                        .justify_start()
+                        .rounded(px(tokens.radius.row))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_file(path.clone(), false, window, cx)
+                        }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .font_family(font.clone())
+                                .text_xs()
+                                .line_height(px(STEP_LINE))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(tokens.colors().text_muted)
+                                        .child(folder),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(tokens.colors().text_primary)
+                                        .child(name),
+                                ),
+                        )
+                }))
+                .when(hidden > 0, |this| {
+                    this.child(
+                        div()
+                            .px(px(8.))
+                            .py_1()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(
+                                rust_i18n::t!("transcript.files.more", count = hidden).to_string(),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// Bring one surface on screen, opening the panel that holds it.
+    fn show_surface(&mut self, surface: ginka_ui::surface::Surface, cx: &mut Context<Self>) {
+        // A surface nobody can see is not shown: opening the panel is part of
+        // showing what is in it.
+        if !self.layout.is_open(Panel::RightPanel) {
+            self.toggle(Panel::RightPanel, cx);
+        }
+        self.surfaces
+            .update(cx, |surfaces, cx| surfaces.show(surface, cx));
     }
 
     /// The latest provider-neutral task snapshot for the current turn.
@@ -12066,7 +12598,7 @@ impl Shell {
 
         v_flex()
             .w_full()
-            .max_w(px(TRANSCRIPT_MEASURE))
+            .max_w(px(COLUMN_MEASURE))
             .mx_auto()
             .px_4()
             .pb_3()
@@ -16843,6 +17375,9 @@ impl Render for Shell {
 
         v_flex()
             .key_context(CONTEXT)
+            // An element of no size rather than the root itself: a root that
+            // held the focus would take it from the composer at every press.
+            .child(div().absolute().track_focus(&self.resting_focus))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_right_panel))
             .on_action(cx.listener(Self::on_toggle_terminal_dock))
@@ -17017,11 +17552,13 @@ impl Shell {
                         .child(
                             div()
                                 .w_full()
-                                .px_3()
-                                .py_2()
+                                .px_2()
+                                .py_1p5()
                                 .border_b_1()
                                 .border_color(tokens.colors().border_subtle)
-                                .child(ginka_ui::field::input(&palette.query)),
+                                // The palette is the field: a box inside it
+                                // would be a second frame around one thing.
+                                .child(Input::new(&palette.query).appearance(false)),
                         )
                         .child(
                             v_flex()
@@ -17029,14 +17566,15 @@ impl Shell {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .py_1()
+                                .p_1()
                                 .children(found.iter().enumerate().map(|(index, entry)| {
                                     let command = entry.command.clone();
                                     h_flex()
                                         .id(SharedString::from(format!("palette:{}", entry.id)))
                                         .w_full()
-                                        .px_3()
+                                        .px_2p5()
                                         .py_1p5()
+                                        .rounded(px(tokens.radius.row))
                                         .gap_2()
                                         .items_center()
                                         .when(index == chosen, |this| {
@@ -17049,7 +17587,7 @@ impl Shell {
                                                 .palette
                                                 .as_ref()
                                                 .and_then(|palette| palette.selected_text.clone());
-                                            this.palette = None;
+                                            this.close_palette(window, cx);
                                             this.run_command(
                                                 command.clone(),
                                                 selected_text.as_deref(),
@@ -17127,6 +17665,8 @@ struct Palette {
     chosen: usize,
     /// Text selected before the palette took focus, retained for quote actions.
     selected_text: Option<String>,
+    /// What had the focus before the palette took it.
+    returns_to: Option<FocusHandle>,
 }
 
 /// What the access chip and its rows call a mode.
