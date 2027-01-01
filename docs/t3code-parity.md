@@ -46,12 +46,14 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Cursor, Antigravity, Kiro, Pi, Muse Code, fx | **Missing.** Those that speak ACP need a tested entry in `driver::acp`. |
 | Any agent from the ACP registry | **Missing.** |
 | Custom models; provider enable/disable; command override | **Done.** Models are added, for Claude, Codex and Gemini, from the picker's search or with `settings model`, *new*. |
+| Favorite models, search across providers, the last choice kept | **Done**, *new*. |
 | Newer-CLI checks | **Done.** |
 
 ## Conversations
 
 | T3 Code | Ginka |
 | --- | --- |
+| `$` for a skill, anywhere in a prompt | **Done**, *new*, and for every agent: one that does not find the skill itself is sent its instructions. |
 | Queue or steer, edit, remove, send now, resume after a restart | **Done.** |
 | `/compact`, `/fork`, `/goal`, side chats (`/side`, `/btw`) | **Done**; compaction is Codex only. `/goal` keeps working until it is met, with pause and resume, *new*. |
 | `/clear` | **Done**, *new*. |
@@ -109,7 +111,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Browser with element picking | **Done** on macOS; no recording, profiles or cookie import, and agents do not drive it. |
 | Files, editing, previews | **Done.** |
 | MCP servers, per environment and project | **Partial**: lists and edits the vendors' own. |
-| Skills, enabled and disabled | **Done.** |
+| Skills, enabled and disabled | **Done.** Those inside Claude Code's plugins are not listed. |
 | iOS and Android devices | **Missing.** |
 | Window captures (SnapShots) | **Missing.** |
 | 1Password references; secrets kept out of a prompt | **Missing.** |

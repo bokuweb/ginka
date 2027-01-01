@@ -2476,8 +2476,17 @@ mod tests {
 /// counts at the end of what has been typed: `@src/main.rs and now what?` is a
 /// finished mention in a sentence, not a picker that should still be open.
 pub fn mention_being_typed(text: &str) -> Option<&str> {
+    word_being_typed(text, '@')
+}
+
+/// The skill being named, by `$`, under the same rules as a mention.
+pub fn skill_being_typed(text: &str) -> Option<&str> {
+    word_being_typed(text, '$')
+}
+
+fn word_being_typed(text: &str, mark: char) -> Option<&str> {
     let last_line = text.rsplit('\n').next()?;
-    let at = last_line.rfind('@')?;
+    let at = last_line.rfind(mark)?;
     // `foo@bar` is an address, not a mention: one has to start a word.
     let starts_a_word = at == 0
         || last_line[..at]
@@ -2507,6 +2516,14 @@ pub fn complete_command(text: &str, name: &str) -> String {
         return text.to_string();
     }
     format!("/{name} ")
+}
+
+/// Replace the skill being typed with `name`.
+pub fn complete_skill(text: &str, name: &str) -> String {
+    let Some(query) = skill_being_typed(text) else {
+        return text.to_string();
+    };
+    format!("{}{name} ", &text[..text.len() - query.len()])
 }
 
 /// Replace the mention being typed with `path`, and say what the text becomes.
@@ -2540,6 +2557,15 @@ mod mentions {
     #[test]
     fn an_address_is_not_a_mention() {
         assert_eq!(mention_being_typed("mail me at bob@example"), None);
+    }
+
+    #[test]
+    fn a_dollar_sign_names_a_skill_anywhere_in_a_prompt() {
+        assert_eq!(skill_being_typed("then $sh"), Some("sh"));
+        assert_eq!(skill_being_typed("$ship it"), None);
+        assert_eq!(skill_being_typed("US$5"), None);
+        assert_eq!(complete_skill("then $sh", "ship"), "then $ship ");
+        assert_eq!(complete_skill("nothing", "ship"), "nothing");
     }
 
     #[test]

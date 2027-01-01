@@ -246,6 +246,26 @@ impl AgentDriver for ClaudeDriver {
         })
     }
 
+    fn skill_roots(&self) -> &'static [&'static str] {
+        &[".claude/skills"]
+    }
+
+    /// Claude Code runs a skill as a command, and reads one only where a
+    /// message starts; the rest of the message is what the skill is given.
+    fn skill_call(&self, prompt: &str, name: &str, at_start: bool) -> Option<String> {
+        let rest = prompt
+            .trim_start()
+            .strip_prefix('$')?
+            .strip_prefix(name)
+            .filter(|_| at_start)?;
+        let space = if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        Some(format!("/{name}{space}{rest}"))
+    }
+
     fn interactive_resume(&self, vendor_session_id: &str) -> Option<CommandSpec> {
         Some(
             CommandSpec::new(&self.program)

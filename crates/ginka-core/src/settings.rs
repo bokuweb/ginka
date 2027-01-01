@@ -42,6 +42,9 @@ pub struct AppSettings {
     pub locale: Option<String>,
     /// Last explicitly selected model per provider, restored by the composer.
     pub recent_models: BTreeMap<String, String>,
+    /// The agent the last conversation was started with, which the next one
+    /// starts with too.
+    pub recent_agent: Option<String>,
     /// Last non-default effort and tier per provider/model pair.
     pub recent_model_options: BTreeMap<String, RecentModelOptions>,
     /// Tell the desktop when an agent finishes, fails or needs the reader
@@ -80,6 +83,7 @@ impl Default for AppSettings {
             last_workspace: None,
             locale: None,
             recent_models: BTreeMap::new(),
+            recent_agent: None,
             recent_model_options: BTreeMap::new(),
             notifications: true,
             notification_sounds: true,
@@ -342,6 +346,8 @@ pub struct DaemonSettings {
     /// Models the user added, by driver id: ones an agent takes but does not
     /// list. Offered beside what it does.
     pub added_models: BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Models the user marked, by driver id: offered before the others.
+    pub favorite_models: BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Read Claude Code's and Codex's own session logs for what agents run
     /// outside Ginka spent, so Reports covers the whole plan. Read only.
     pub scan_vendor_logs: bool,
@@ -475,6 +481,7 @@ impl Default for DaemonSettings {
             model_prices: BTreeMap::new(),
             model_aliases: BTreeMap::new(),
             added_models: BTreeMap::new(),
+            favorite_models: BTreeMap::new(),
             scan_vendor_logs: true,
             disabled_providers: Vec::new(),
             agents: BTreeMap::new(),

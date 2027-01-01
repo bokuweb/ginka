@@ -69,6 +69,12 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
   Only the very same command goes ahead unasked, in that project, for that
   agent, and never in a read-only turn. Take it back in Settings → Always
   allowed.
+- **Call a skill** with `$` and its name, anywhere in a prompt: `$ship to
+  staging`. The list that opens takes ↑, ↓ and Return. It works with every
+  agent, whichever one the skill was installed for.
+- **Keep the models you use at hand**: the star beside a model in the picker
+  puts it in the favorites, which hold every agent's. Searching there looks
+  through every agent's models too.
 - **Use a model that is not listed**, such as a preview, with Claude, Codex or
   Gemini: type its full name in the model picker's search and choose *Add*.
   Whether your login may run it is for the agent to say. Forget it in

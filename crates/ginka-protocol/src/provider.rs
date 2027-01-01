@@ -170,6 +170,9 @@ pub struct ProviderModel {
     /// Added by the user; the provider does not list it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub added: bool,
+    /// One the user marked, to find it before the rest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
 }
 
 /// Whether `id` can name a model: something, without blanks, that no command
@@ -191,6 +194,7 @@ impl ProviderModel {
             reasoning_efforts: Vec::new(),
             service_tiers: Vec::new(),
             added: false,
+            favorite: false,
         }
     }
 

@@ -3292,6 +3292,53 @@ fn a_steered_message_is_in_the_transcript_like_any_other() {
     assert_eq!(users, ["first", "and the changelog"]);
 }
 
+#[test]
+fn a_called_skill_reaches_the_agent_and_the_transcript_keeps_what_was_typed() {
+    let mut fixture = Fixture::new();
+    let home = fixture._home.path().join("person");
+    let skill = home.join(".claude/skills/ship");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: ship\n---\nTag the release.",
+    )
+    .unwrap();
+    fixture.restart_with(|service| service.with_skills_home(home));
+
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"vendor-3"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"[first:{prompt}]"}]}}"#,
+            "#read",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{stdin_json}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"vendor-3"}"#,
+        ]
+        .join("\n"),
+        "$ship to staging",
+    );
+    fixture
+        .service
+        .handle(Request::SendMessage {
+            session: session.clone(),
+            text: "now $ship for $5".into(),
+        })
+        .unwrap();
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+
+    let transcript = fixture.transcript(&session);
+    let spoken = format!("{transcript:?}");
+    assert!(spoken.contains("[first:/ship to staging]"), "{spoken}");
+    assert!(spoken.contains("Tag the release."), "{spoken}");
+    let typed: Vec<&str> = transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptPayload::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed, ["$ship to staging", "now $ship for $5"]);
+}
+
 // ---------------------------------------------------------------------------
 // Accounts: several logins per provider (`docs/accounts.md`).
 
@@ -3941,6 +3988,38 @@ fn an_acp_agent_is_prompted_once_it_has_opened_a_session_and_reloaded_after() {
         !spoken(&transcript).contains("[replayed]"),
         "a reloaded conversation is not recorded twice"
     );
+}
+
+#[test]
+fn a_favorite_is_marked_on_the_model_until_it_is_taken_back() {
+    let mut fixture = Fixture::new();
+    let set = |model: &str, favorite| Request::SetFavoriteModel {
+        agent: "claude".into(),
+        model: model.into(),
+        favorite,
+    };
+    let marked = |fixture: &mut Fixture| match fixture.service.handle(Request::ListAgents) {
+        Ok(Response::Agents { agents }) => agents
+            .into_iter()
+            .flat_map(|agent| agent.models)
+            .filter(|model| model.favorite)
+            .map(|model| model.id)
+            .collect::<Vec<_>>(),
+        other => panic!("expected agents, got {other:?}"),
+    };
+    let model = match fixture.service.handle(Request::ListAgents).unwrap() {
+        Response::Agents { agents } => {
+            let claude = agents.into_iter().find(|agent| agent.id == "claude");
+            claude.unwrap().models[1].id.clone()
+        }
+        other => panic!("expected agents, got {other:?}"),
+    };
+    assert!(fixture.service.handle(set("no-such-model", true)).is_err());
+    fixture.service.handle(set(&model, true)).unwrap();
+    assert_eq!(marked(&mut fixture), std::slice::from_ref(&model));
+    fixture.service.handle(set(&model, false)).unwrap();
+    assert!(marked(&mut fixture).is_empty());
+    assert!(fixture.service.handle(set(&model, false)).is_err());
 }
 
 #[test]

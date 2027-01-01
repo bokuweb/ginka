@@ -1375,6 +1375,37 @@ impl Service {
                 self.events.emit(DaemonEvent::AgentsChanged);
                 Ok(Response::Ack)
             }
+            Request::SetFavoriteModel {
+                agent,
+                model,
+                favorite,
+            } => {
+                let mut settings = self.settings.clone();
+                let of_agent = settings.favorite_models.entry(agent.clone()).or_default();
+                if favorite {
+                    let listed = self.agents().into_iter().any(|status| {
+                        status.id == agent && status.models.iter().any(|m| m.id == model)
+                    });
+                    if !listed {
+                        return Err(RpcError::not_found(format!(
+                            "{agent} does not offer a model {model}"
+                        )));
+                    }
+                    of_agent.insert(model);
+                } else if !of_agent.remove(&model) {
+                    return Err(RpcError::not_found(format!(
+                        "{model} is not a favorite of {agent}"
+                    )));
+                }
+                settings
+                    .favorite_models
+                    .retain(|_, models| !models.is_empty());
+                crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+                // Nothing an agent was probed for changed.
+                self.settings = settings;
+                self.events.emit(DaemonEvent::AgentsChanged);
+                Ok(Response::Ack)
+            }
             Request::PinWorkspace { workspace, pinned } => {
                 if !project::set_pinned(&self.conn(), &workspace, pinned).map_err(failed)? {
                     return Err(RpcError::not_found(format!(
@@ -2259,10 +2290,23 @@ impl Service {
                     branches: git::list_branches(&worktree.path).map_err(failed)?,
                 })
             }
-            Request::ListSkills { project } => {
-                let catalog = self.skills(project.as_ref())?;
+            Request::ListSkills {
+                project,
+                workspace,
+                query,
+            } => {
+                let catalog = match &workspace {
+                    Some(workspace) => {
+                        let worktree = self.worktree(workspace)?;
+                        crate::skills::discover(&self.skill_roots(&worktree)).map_err(failed)?
+                    }
+                    None => self.skills(project.as_ref())?,
+                };
                 Ok(Response::Skills {
-                    skills: catalog.skills,
+                    skills: match &query {
+                        Some(query) => crate::skill_calls::callable(&catalog.skills, query),
+                        None => catalog.skills,
+                    },
                     truncated: catalog.truncated,
                 })
             }
@@ -2691,6 +2735,11 @@ impl Service {
                     .get(&status.id)
                     .is_some_and(|driver| driver.learns_models());
                 crate::agent_models::add(&mut status.models, added, !learns);
+            }
+            if let Some(favorites) = self.settings.favorite_models.get(&status.id) {
+                for model in &mut status.models {
+                    model.favorite = favorites.contains(&model.id);
+                }
             }
         }
         agents
@@ -3150,6 +3199,7 @@ impl Service {
         // the reference, so the window can still draw the attachment.
         let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&prompt))
             .with_preamble(preamble)
+            .with_skills(self.skill_calls(&worktree, &account))
             .with_model_added(self.is_added_model(agent, model.as_deref()))
             .with_model(model)
             .with_reasoning_effort(reasoning_effort)
@@ -4208,6 +4258,7 @@ impl Service {
             // reserves for a new session.
             .with_access_mode(mode)
             .with_preamble(preamble)
+            .with_skills(self.skill_calls(&worktree, &stored.account))
             .with_mcp_servers(self.mcp_servers(&worktree.path, id))
             // A fork's first turn branches the thread it shares with the
             // original instead of continuing it.
@@ -4656,6 +4707,27 @@ impl Service {
             });
         });
         Ok(Response::Ack)
+    }
+
+    /// Where an agent in `worktree` finds skills.
+    fn skill_roots(&self, worktree: &Worktree) -> Vec<crate::skills::SkillRoot> {
+        crate::skills::default_roots(
+            self.home().as_deref(),
+            &[(worktree.project.0.clone(), worktree.path.clone())],
+        )
+    }
+
+    /// The skills a prompt to `driver` in `worktree` can call.
+    fn skill_calls(
+        &self,
+        worktree: &Worktree,
+        account: &ginka_protocol::AccountId,
+    ) -> crate::skill_calls::SkillCalls {
+        crate::skill_calls::SkillCalls {
+            roots: self.skill_roots(worktree),
+            login_home: (!account.is_default())
+                .then(|| crate::account::home(&self.settings, &self.paths, account)),
+        }
     }
 
     /// The skill library: the user's roots and every project's, or one

@@ -999,7 +999,10 @@ pub fn tools() -> Vec<Tool> {
             description: "The skills installed for the agents, grouped across every place each was installed, with whether each is enabled.",
             schema: json!({
                 "type": "object",
-                "properties": {"project": {"type": "string", "description": "Only this project's skills, plus the user's"}},
+                "properties": {
+                    "project": {"type": "string", "description": "Only this project's skills, plus the user's"},
+                    "workspace": {"type": "string", "description": "Only what an agent in this workspace finds"},
+                },
             }),
         },
         Tool {
@@ -1670,6 +1673,8 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
         },
         "ginka_skills" => Request::ListSkills {
             project: maybe("project").map(ProjectName),
+            workspace: maybe("workspace").map(WorkspaceId),
+            query: None,
         },
         "ginka_skill_enable" => Request::SetSkillEnabled {
             name: text("name")?,

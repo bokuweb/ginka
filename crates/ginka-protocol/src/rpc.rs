@@ -167,6 +167,15 @@ pub enum Request {
         /// Whether to add it rather than forget it.
         added: bool,
     },
+    /// Mark a model an agent offers as a favorite, or take the mark away.
+    SetFavoriteModel {
+        /// The agent, by driver id.
+        agent: String,
+        /// The model's id.
+        model: String,
+        /// Whether to mark it rather than unmark it.
+        favorite: bool,
+    },
     /// Pin or unpin a workspace.
     PinWorkspace {
         /// The workspace to pin or unpin.
@@ -1011,6 +1020,14 @@ pub enum Request {
         /// Scan only this project's roots, not every registered project's.
         #[serde(default)]
         project: Option<ProjectName>,
+        /// Scan what an agent in this workspace finds: its worktree's roots
+        /// and the user's. Wins over `project`.
+        #[serde(default)]
+        workspace: Option<WorkspaceId>,
+        /// Only the enabled ones a prompt can call with `$name` that match
+        /// this, best first.
+        #[serde(default)]
+        query: Option<String>,
     },
     /// Enable or disable every copy of a skill, by renaming its `SKILL.md`.
     /// Nothing is deleted; `project` narrows the search the same way.

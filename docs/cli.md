@@ -180,7 +180,7 @@ Save an existing UTF-8 workspace file without overwriting a newer edit
 
 The skills the agents can load, and whether each is on
 
-- `ginka skills list` — List every skill, grouped across the places it was installed
+- `ginka skills list` — List every skill, grouped across the places it was installed. `--workspace <id>` lists what an agent there finds
 - `ginka skills create` — Create a shared skill in the user root, or a registered project's root with `--project` (`ginka skills create <NAME> --description <TEXT> --body <MARKDOWN> [--project <PROJECT>]`)
 - `ginka skills enable` — Turn every copy of a skill on (`ginka skills enable <NAME>`)
 - `ginka skills disable` — Hide a skill from every agent by renaming its SKILL.md. Nothing is deleted (`ginka skills disable <NAME>`)
@@ -355,6 +355,7 @@ The daemon's settings: show them, or change one
 - `ginka approval list` — What agents may always do without asking, by project (`ginka approval list [PROJECT]`)
 - `ginka approval forget` — Take one back; the agent asks again next time (`ginka approval forget <ID>`)
 - `ginka settings price` — Say what a model costs, in US dollars per million tokens, for the turns its vendor does not price (`ginka settings price <MODEL> --input 3 --output 15 [--cache-read 0.3] [--cache-write 3.75]`). `--as <MODEL>` counts it as another model instead; `--clear` forgets what was said
+- `ginka settings favorite` — Mark a model as a favorite, which the window offers first whichever agent runs it (`ginka settings favorite <AGENT> <MODEL>`). `--remove` takes the mark away; `ginka agents --models` shows it
 - `ginka settings model` — Add a model Claude, Codex or Gemini takes but does not list, to choose it like any other (`ginka settings model <AGENT> <MODEL>`). The other agents refuse what they do not list. `--remove` forgets it; `ginka agents --models` marks the ones added
 - `ginka settings set` — Change one top-level setting. The value is JSON — `false`, `7`, `["codex"]` — and anything that is not is taken as a string (`ginka settings set <KEY> <VALUE>`)
 

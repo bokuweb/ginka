@@ -170,8 +170,8 @@ status.attention:
   ja: 要対応
 
 composer.placeholder:
-  en: Describe a task — / for commands, @ for files
-  ja: 作業内容を入力 — / でコマンド、@ でファイル
+  en: Describe a task — / for commands, $ for skills, @ for files
+  ja: 作業内容を入力 — / でコマンド、$ でスキル、@ でファイル
 composer.send:
   en: Send
   ja: 送信
@@ -190,6 +190,15 @@ composer.model.default:
 composer.model.search:
   en: Search models…
   ja: モデルを検索…
+composer.model.favorites:
+  en: Favorites
+  ja: お気に入り
+composer.model.favorite:
+  en: Add to favorites
+  ja: お気に入りに追加
+composer.model.unfavorite:
+  en: Remove from favorites
+  ja: お気に入りから外す
 composer.model.empty:
   en: No models match this search.
   ja: 一致するモデルはありません。
@@ -2499,6 +2508,9 @@ cli.agents.no_models:
 cli.agents.added_model:
   en: added
   ja: 追加
+cli.agents.favorite_model:
+  en: favorite
+  ja: お気に入り
 cli.agents.default_model:
   en: default
   ja: 既定

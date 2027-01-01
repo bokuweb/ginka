@@ -320,6 +320,8 @@ struct Running {
     approvals: Option<approval::Scope>,
     /// The live transport owns the response encoding contract.
     driver: Arc<dyn AgentDriver>,
+    /// The skills a message sent into the turn can call.
+    skills: crate::skill_calls::SkillCalls,
     /// Set when the user cancelled, so the exit is not reported as a failure.
     cancelled: Arc<AtomicBool>,
     /// Dropping this would detach the turn; it is kept so the supervisor owns
@@ -698,7 +700,7 @@ impl Supervisor {
     /// leave the item in place; stopping useful work is never an implicit
     /// consequence of pressing "send now".
     pub fn send_queued_message_now(&self, session: &SessionId, id: u64) -> Result<()> {
-        let (sender, driver) = {
+        let (sender, driver, skills) = {
             let running = self
                 .running
                 .lock()
@@ -712,7 +714,7 @@ impl Supervisor {
                 .unwrap_or_else(|error| error.into_inner())
                 .clone()
                 .context("the running transport cannot receive a message now")?;
-            (sender, entry.driver.clone())
+            (sender, entry.driver.clone(), entry.skills.clone())
         };
         let mut queues = self
             .queued
@@ -728,7 +730,7 @@ impl Supervisor {
             .cloned()
             .with_context(|| format!("queued message {id} does not exist"))?;
         let line = driver
-            .encode_user_message(&message.text)
+            .encode_user_message(&skills.resolve(driver.as_ref(), &message.text, false))
             .context("the running transport cannot receive a message now")?;
         sender
             .try_send(line)
@@ -917,7 +919,7 @@ impl Supervisor {
             // Into the running turn where the transport can take it; the queue
             // is what happens when it cannot (§3.3 N1).
             let steered = driver
-                .encode_user_message(&spec.prompt)
+                .encode_user_message(&spec.skills.resolve(driver.as_ref(), &spec.prompt, false))
                 .is_some_and(|line| {
                     entry
                         .steer
@@ -1131,9 +1133,14 @@ impl Supervisor {
         &self,
         session: SessionId,
         driver: Arc<dyn AgentDriver>,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         vendor_session_id: Option<String>,
     ) {
+        spec.resolved_prompt = Some(spec.skills.resolve(
+            driver.as_ref(),
+            &spec.prompt,
+            spec.preamble.is_none(),
+        ));
         let command = match &vendor_session_id {
             Some(vendor) => driver.resume_command(&spec, vendor),
             None => driver.start_command(&spec),
@@ -1232,6 +1239,7 @@ impl Supervisor {
         }
         let requests = Arc::new(Mutex::new(HashSet::new()));
         let response_driver = driver.clone();
+        let skills = spec.skills.clone();
         let approvals = context.approval_scope(&session, spec.access_mode);
 
         // Held until the turn is entered below, so that one that is over at
@@ -1432,6 +1440,7 @@ impl Supervisor {
                 approvals,
                 driver: response_driver,
                 cancelled,
+                skills,
                 _task: task,
             },
         );

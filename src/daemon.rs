@@ -396,7 +396,14 @@ impl DaemonLink {
 
     /// The agents' own reusable skills, narrowed to one project when asked.
     pub async fn skills(&self, project: Option<ProjectName>) -> Result<(Vec<Skill>, bool), String> {
-        match self.ask_result(Request::ListSkills { project }).await? {
+        match self
+            .ask_result(Request::ListSkills {
+                project,
+                workspace: None,
+                query: None,
+            })
+            .await?
+        {
             Response::Skills { skills, truncated } => Ok((skills, truncated)),
             other => Err(format!("unexpected answer {other:?}")),
         }
@@ -1078,6 +1085,27 @@ impl DaemonLink {
             .await
         {
             Some(Response::Commands { commands }) => commands,
+            _ => Vec::new(),
+        }
+    }
+
+    /// The skills matching `query` that a prompt can call: in a workspace
+    /// where there is one, else in a project.
+    pub async fn callable_skills(
+        &self,
+        workspace: Option<WorkspaceId>,
+        project: Option<ProjectName>,
+        query: &str,
+    ) -> Vec<Skill> {
+        match self
+            .ask(Request::ListSkills {
+                project,
+                workspace,
+                query: Some(query.to_string()),
+            })
+            .await
+        {
+            Some(Response::Skills { skills, .. }) => skills,
             _ => Vec::new(),
         }
     }
@@ -1889,6 +1917,22 @@ impl DaemonLink {
             agent,
             model,
             added,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Mark a model as a favorite, or take the mark away.
+    pub async fn set_favorite_model(
+        &self,
+        agent: String,
+        model: String,
+        favorite: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetFavoriteModel {
+            agent,
+            model,
+            favorite,
         })
         .await
         .map(|_| ())

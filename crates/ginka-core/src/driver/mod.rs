@@ -168,6 +168,11 @@ pub struct SessionSpec {
     /// the digest of a conversation moved here from another agent
     /// (`crate::handoff`). Sent once, on the turn that carries it.
     pub preamble: Option<String>,
+    /// The skills a prompt can call by `$name`.
+    pub skills: crate::skill_calls::SkillCalls,
+    /// The prompt with its calls resolved for the agent, set as a turn
+    /// starts. The transcript keeps [`SessionSpec::prompt`].
+    pub resolved_prompt: Option<String>,
     /// Model id to run; `None` lets the CLI pick its default.
     pub model: Option<String>,
     /// The user added that model themselves: it runs although the agent does
@@ -198,6 +203,8 @@ impl SessionSpec {
             workspace_path: workspace_path.into(),
             prompt: prompt.into(),
             preamble: None,
+            skills: Default::default(),
+            resolved_prompt: None,
             model: None,
             model_added: false,
             reasoning_effort: None,
@@ -234,13 +241,20 @@ impl SessionSpec {
         self
     }
 
+    /// Let the prompts call these skills.
+    pub fn with_skills(mut self, skills: crate::skill_calls::SkillCalls) -> Self {
+        self.skills = skills;
+        self
+    }
+
     /// The message the agent is actually sent: the preamble, when there is
     /// one, then the prompt. The transcript records only the prompt, because
     /// the preamble is addressed to the agent and the reader has the original.
     pub fn agent_prompt(&self) -> String {
+        let prompt = self.resolved_prompt.as_ref().unwrap_or(&self.prompt);
         match &self.preamble {
-            Some(preamble) => format!("{preamble}\n\n---\n\n{}", self.prompt),
-            None => self.prompt.clone(),
+            Some(preamble) => format!("{preamble}\n\n---\n\n{prompt}"),
+            None => prompt.clone(),
         }
     }
 
@@ -513,6 +527,19 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// can continue the other's conversations (`docs/accounts.md` §4.1).
     /// `None` means each login keeps its own.
     fn shared_state(&self) -> Option<crate::account::share::SharedState> {
+        None
+    }
+
+    /// Where the agent finds skills itself, relative to the home directory
+    /// and to a project. Empty for one that is not known to look.
+    fn skill_roots(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// `prompt` with its `$name` put as this agent's own call for a skill it
+    /// finds itself. `at_start` says nothing comes before it in the message.
+    /// `None` where the agent cannot be told, and the skill goes along.
+    fn skill_call(&self, _prompt: &str, _name: &str, _at_start: bool) -> Option<String> {
         None
     }
 

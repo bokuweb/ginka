@@ -405,8 +405,10 @@ fn skill_directories(root: &Path, cap: usize) -> Result<(Vec<PathBuf>, bool)> {
     let mut truncated = false;
     for path in entries
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
         .map(|entry| entry.path())
+        // Through links: installers keep one copy and link every agent's
+        // directory to it.
+        .filter(|path| path.is_dir())
     {
         if cap == 0 {
             return Ok((Vec::new(), true));

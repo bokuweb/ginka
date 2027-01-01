@@ -849,6 +849,17 @@ enum SettingsCommand {
         #[arg(long)]
         remove: bool,
     },
+    /// Mark a model as a favorite: the window offers those first, whichever
+    /// agent runs them. `agents --models` marks them.
+    Favorite {
+        /// The agent, as `ginka agents` names it.
+        agent: String,
+        /// The model's id, as `agents --models` prints it.
+        model: String,
+        /// Take the mark away.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Change one top-level setting. The value is JSON — `false`, `7`,
     /// `["codex"]` — and anything that is not is taken as a string.
     Set {
@@ -1085,6 +1096,9 @@ enum SkillsCommand {
         /// Only this project's skills, plus the user's own.
         #[arg(long)]
         project: Option<String>,
+        /// Only what an agent in this workspace finds.
+        #[arg(long, conflicts_with = "project")]
+        workspace: Option<String>,
     },
     /// Create a shared skill under the user or a registered project.
     Create {
@@ -2014,8 +2028,10 @@ fn request_for(command: Command) -> Result<Request> {
         Command::Skills(SkillsCommand::Install { force }) => {
             Request::InstallBundledSkills { force }
         }
-        Command::Skills(SkillsCommand::List { project }) => Request::ListSkills {
+        Command::Skills(SkillsCommand::List { project, workspace }) => Request::ListSkills {
             project: project.map(ProjectName),
+            workspace: workspace.map(WorkspaceId),
+            query: None,
         },
         Command::Skills(SkillsCommand::Create {
             name,
@@ -2438,6 +2454,15 @@ fn request_for(command: Command) -> Result<Request> {
             model,
             added: !remove,
         },
+        Command::Settings(SettingsCommand::Favorite {
+            agent,
+            model,
+            remove,
+        }) => Request::SetFavoriteModel {
+            agent,
+            model,
+            favorite: !remove,
+        },
         Command::Settings(SettingsCommand::Set { key, value }) => Request::UpdateDaemonSettings {
             key,
             value: if serde_json::from_str::<serde_json::Value>(&value).is_ok() {
@@ -2857,13 +2882,16 @@ fn agent_models(paths: &Paths) -> Result<()> {
                 .iter()
                 .map(|effort| effort.id.as_str())
                 .collect();
-            let note = if model.is_default {
-                rust_i18n::t!("cli.agents.default_model").to_string()
-            } else if model.added {
-                rust_i18n::t!("cli.agents.added_model").to_string()
-            } else {
-                String::new()
-            };
+            let note = [
+                (model.is_default, "cli.agents.default_model"),
+                (model.added, "cli.agents.added_model"),
+                (model.favorite, "cli.agents.favorite_model"),
+            ]
+            .into_iter()
+            .filter(|(applies, _)| *applies)
+            .map(|(_, key)| rust_i18n::t!(key).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
             println!(
                 "{}\t{}\t{}\t{}\t{note}",
                 agent.id,

@@ -319,6 +319,15 @@ impl AgentDriver for CodexDriver {
     /// Everything in Codex's home serves the conversations except the login
     /// itself and what one process writes for itself. The databases are found
     /// through their own variable.
+    fn skill_roots(&self) -> &'static [&'static str] {
+        &[".codex/skills", ".agents/skills"]
+    }
+
+    /// Codex reads `$name` itself, anywhere in a prompt.
+    fn skill_call(&self, prompt: &str, _name: &str, _at_start: bool) -> Option<String> {
+        Some(prompt.to_string())
+    }
+
     fn shared_state(&self) -> Option<SharedState> {
         Some(SharedState {
             default_dir: ".codex",

@@ -382,7 +382,8 @@ the same glance.
   signature rather than the filename, and every other file remains a filename
   chip. An attachment by itself is a sendable prompt; upload errors stay beside
   the chips. `@`
-  file mentions and `/` slash commands have an inline filtered menu. Ginka's
+  file mentions, `/` slash commands and `$` skills have an inline filtered menu,
+  whose highlighted row ↑ and ↓ move and Return takes; Escape puts it away. Ginka's
   `/goal` saves an objective and keeps starting turns until the agent says it is
   met or needs the reader, at most twenty; `/goal pause`, `resume` and `done`
   act on it, and Stop pauses it too,
@@ -713,6 +714,11 @@ fallback. (Codex exposes `model/list`; Claude currently needs its stable alias
 fallback because its CLI exposes no equivalent catalogue operation.) The last
 valid model chosen per provider is restored; when a
 later catalogue removes that id, the chip quietly returns to provider default.
+A star on each row marks a favorite. For a new conversation the rail leads
+with them, every agent's in one list, which is where the picker opens once
+there are any; in an agent's own list they come first. A search covers every
+agent at hand, each row then naming whose it is, and choosing one chooses its
+agent. ↑, ↓ and Return work from the search field.
 Effort and tier chips appear only when the selected model advertises choices.
 On an existing conversation they update the options used by its next turn;
 the daemon asks the driver whether the provider thread can absorb that change.

@@ -57,6 +57,7 @@ pub mod service;
 pub mod session;
 pub mod settings;
 pub mod setup;
+pub mod skill_calls;
 pub mod skills;
 pub mod terminal;
 pub mod tickets;

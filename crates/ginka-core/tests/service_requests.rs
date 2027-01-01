@@ -1698,6 +1698,8 @@ fn skill_requests_reach_names_beyond_the_previous_limit_and_toggle_all_copies() 
     std::fs::write(copy.join("SKILL.md.disabled"), "Instructions").unwrap();
     match fixture.ask(Request::ListSkills {
         project: Some(project.clone()),
+        workspace: None,
+        query: None,
     }) {
         Response::Skills { skills, truncated } => {
             assert!(!truncated);
@@ -1742,6 +1744,8 @@ fn a_projects_skills_are_listed_and_switched_off_without_being_deleted() {
 
     let listed = match fixture.ask(Request::ListSkills {
         project: Some(project.clone()),
+        workspace: None,
+        query: None,
     }) {
         Response::Skills { skills, truncated } => {
             assert!(!truncated);
@@ -1780,6 +1784,8 @@ fn a_projects_skills_are_listed_and_switched_off_without_being_deleted() {
     );
     match fixture.ask(Request::ListSkills {
         project: Some(project.clone()),
+        workspace: None,
+        query: None,
     }) {
         Response::Skills { skills, .. } => {
             let found = skills
@@ -1824,6 +1830,8 @@ fn creates_a_project_skill_and_rejects_a_duplicate() {
     assert!(path.is_file());
     let listed = fixture.ask(Request::ListSkills {
         project: Some(project),
+        workspace: None,
+        query: None,
     });
     let Response::Skills { skills, .. } = listed else {
         panic!("expected skills");
@@ -1855,7 +1863,11 @@ fn creates_a_user_skill_without_a_registered_project() {
             .join(".agents/skills/daily-review/SKILL.md")
             .is_file()
     );
-    let Response::Skills { skills, .. } = fixture.ask(Request::ListSkills { project: None }) else {
+    let Response::Skills { skills, .. } = fixture.ask(Request::ListSkills {
+        project: None,
+        workspace: None,
+        query: None,
+    }) else {
         panic!("expected skills");
     };
     assert!(skills.iter().any(|skill| skill.name == "daily-review"));
@@ -2815,7 +2827,11 @@ fn ginkas_own_skills_are_installed_where_the_agents_read_them() {
             .is_file()
     );
 
-    let listed = match fixture.ask(Request::ListSkills { project: None }) {
+    let listed = match fixture.ask(Request::ListSkills {
+        project: None,
+        workspace: None,
+        query: None,
+    }) {
         Response::Skills { skills, .. } => skills,
         other => panic!("expected skills, got {other:?}"),
     };

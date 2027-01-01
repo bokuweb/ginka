@@ -14,6 +14,13 @@ Notable changes, newest first.
 - A model Claude, Codex or Gemini takes but does not list can be added: type
   its name in the model picker's search, or `ginka settings model <agent>
   <model>`. Settings → Added models forgets it.
+- `$name` in a prompt calls a skill, with a list to pick from in the composer.
+  A skill installed for one agent works with every other. Skills that are
+  links to a shared copy are found too.
+- Models can be marked as favorites, across agents (the star in the model
+  picker, or `ginka settings favorite`). The picker's search covers every
+  agent, and its rows take the arrow keys and Return, as do those of `/` and
+  `@`. A new conversation starts with the agent used last.
 - A permission question from an ACP agent always shows the command, also when
   the agent titles it only *Bash*.
 - An ACP agent that fails says why instead of *Internal error*, and one that

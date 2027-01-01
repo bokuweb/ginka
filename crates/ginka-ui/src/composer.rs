@@ -72,6 +72,15 @@ pub fn recall(sent: usize, at: Option<usize>, back: bool) -> Option<usize> {
     }
 }
 
+/// The row an arrow key moves to in a list of `rows`, going round at the ends.
+pub fn step(at: usize, rows: usize, up: bool) -> usize {
+    match (rows, up) {
+        (0, _) => 0,
+        (_, true) => at.checked_sub(1).unwrap_or(rows - 1).min(rows - 1),
+        (_, false) => (at + 1) % rows,
+    }
+}
+
 /// Append one message to a draft as a Markdown blockquote.
 ///
 /// Line endings are normalized before quoting, blank lines remain part of the
@@ -108,6 +117,14 @@ pub fn append_quote(draft: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_keys_go_round_a_list() {
+        assert_eq!([step(0, 3, false), step(2, 3, false)], [1, 0]);
+        assert_eq!([step(0, 3, true), step(2, 3, true)], [2, 1]);
+        // The list got shorter under the highlight.
+        assert_eq!([step(9, 3, true), step(0, 0, true)], [2, 0]);
+    }
 
     #[test]
     fn the_arrows_walk_the_sent_prompts_and_come_back_to_an_empty_box() {
