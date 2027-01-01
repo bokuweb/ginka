@@ -1840,7 +1840,7 @@ impl SurfacePanel {
     /// The window has no title bar (`docs/ui.md` §3.1), so this is the right
     /// column's own header and it is the same height as the other two — three
     /// strips at three heights would read as three windows.
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .w_full()
             .flex_shrink_0()
@@ -1849,7 +1849,7 @@ impl SurfacePanel {
             // Filling the window, the strip starts where the traffic lights
             // are, and keeps clear of them the way the centre's does.
             .when(self.maximized, |this| {
-                this.pl(ginka_ui::layout::TRAFFIC_LIGHT_INSET)
+                this.pl(ginka_ui::layout::leading_inset(window.is_fullscreen()))
             })
             .justify_between()
             .items_center()
@@ -5368,7 +5368,7 @@ impl Render for SurfacePanel {
             .bg(surface_bg)
             .border_l_1()
             .border_color(border)
-            .child(self.toolbar(cx))
+            .child(self.toolbar(window, cx))
             .child(if self.choosing || self.dock.is_empty() {
                 self.empty_state(cx).into_any_element()
             } else {

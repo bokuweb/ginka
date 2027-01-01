@@ -18,7 +18,7 @@ use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::{ProjectName, SessionId, SubagentStepStatus, TaskStatus, WorkspaceId};
 use ginka_ui::Tokens;
 use ginka_ui::home;
-use ginka_ui::layout::{HEADER_HEIGHT, Layout, Panel, SIDEBAR_RANGE, TRAFFIC_LIGHT_INSET};
+use ginka_ui::layout::{HEADER_HEIGHT, Layout, Panel, SIDEBAR_RANGE, leading_inset};
 use ginka_ui::navigation::NavigationHistory;
 use ginka_ui::transcript::{
     Activity, Applied, Block as TranscriptBlock, Reveal, Transcript, head_of,
@@ -8388,14 +8388,14 @@ impl Shell {
     /// arrows. It sits on the sidebar while there is one and moves onto the
     /// centre column when the sidebar is closed, because the lights do not
     /// move with it.
-    fn window_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (can_go_back, can_go_forward) = self.navigation_capabilities(cx);
 
         let strip = h_flex()
             .id("window-controls")
             .flex_shrink_0()
             .h(HEADER_HEIGHT)
-            .pl(TRAFFIC_LIGHT_INSET)
+            .pl(leading_inset(window.is_fullscreen()))
             .pr_2()
             .gap_1()
             .items_center()
@@ -8447,7 +8447,7 @@ impl Shell {
     ///
     /// It carries the window controls too when the sidebar is closed, which is
     /// the only arrangement where the centre column is the leading one.
-    fn column_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn column_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // Copied out: the toggles below need `cx` mutably to bind their
         // listeners, and a borrow of the theme held across that is a borrow
         // held across the whole strip.
@@ -8526,7 +8526,9 @@ impl Shell {
             .pr_3()
             .gap_2()
             .items_center()
-            .when(leading, |this| this.pl(TRAFFIC_LIGHT_INSET))
+            .when(leading, |this| {
+                this.pl(leading_inset(window.is_fullscreen()))
+            })
             .when(!leading, |this| this.pl_4())
             .children(sidebar_toggle)
             .when(has_tabs, |this| {
@@ -11950,6 +11952,10 @@ impl Shell {
         );
         let picker = self.picker_panel(cx);
         let model_chip = self.model_chip_button(cx);
+        let model_flyout = (self.picker == Some(Picker::Model))
+            .then(|| self.model_picker_panel(cx))
+            .flatten()
+            .map(row_flyout);
         let effort_chip = self.reasoning_effort_chip_button(cx);
         let tier_chip = self.service_tier_chip_button(cx);
         let access_chip = self.access_chip_button(cx);
@@ -12186,12 +12192,14 @@ impl Shell {
                             // column and under whatever sits beside it.
                             .child(
                                 h_flex()
+                                    .relative()
                                     .flex_1()
                                     .min_w_0()
                                     .flex_wrap()
                                     .justify_end()
                                     .items_center()
                                     .gap_0p5()
+                                    .children(model_flyout)
                                     .children(model_chip)
                                     .children(effort_chip)
                                     .children(tier_chip)
@@ -12776,7 +12784,10 @@ impl Shell {
         Some(
             h_flex()
                 .w(px(440.))
-                .max_h(px(380.))
+                // One height for every provider and every search: the card
+                // grows upward, so a shorter list would move the rail from
+                // under the pointer that is choosing on it.
+                .h(px(320.))
                 .items_stretch()
                 .rounded(px(tokens.radius.card))
                 .bg(tokens.colors().popover())
@@ -12805,9 +12816,11 @@ impl Shell {
                     v_flex()
                         .flex_1()
                         .min_w_0()
+                        .h_full()
                         .child(
                             h_flex()
                                 .h(px(40.))
+                                .flex_shrink_0()
                                 .px_3()
                                 .gap_2()
                                 .items_center()
@@ -12830,7 +12843,8 @@ impl Shell {
                         .child(
                             v_flex()
                                 .id("model-options")
-                                .max_h(px(320.))
+                                .flex_1()
+                                .min_h_0()
                                 .p_1()
                                 .gap_0p5()
                                 .overflow_y_scroll()
@@ -12869,20 +12883,29 @@ impl Shell {
             .on_click(on_click)
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .text_size(px(13.))
                     .text_color(tokens.colors().text_primary)
                     .truncate()
                     .child(label),
             )
-            .children(note.map(|note| {
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.))
-                    .text_color(tokens.colors().text_muted)
-                    .child(note)
-            }))
+            // The name is what is being chosen, so a long note is cut before
+            // it is: the note gives up its width many times faster.
+            .child(
+                h_flex()
+                    .flex_grow(1.)
+                    .flex_shrink(1000.)
+                    .min_w_0()
+                    .justify_end()
+                    .children(note.map(|note| {
+                        div()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(tokens.colors().text_muted)
+                            .truncate()
+                            .child(note)
+                    })),
+            )
             .children(chosen.then(|| {
                 Icon::new(IconName::Check)
                     .size_3p5()
@@ -15320,6 +15343,8 @@ impl Shell {
             .and_then(|chosen| models.iter().find(|model| model.id == chosen));
         let label = selected
             .map(|model| model.label.clone())
+            // A model the agent no longer lists is still the one that runs.
+            .or_else(|| self.model_to_start())
             .unwrap_or_else(|| rust_i18n::t!("composer.model.default").to_string());
         let effort = self.model_options_to_start().0;
         let effort_label = selected
@@ -15329,14 +15354,10 @@ impl Shell {
             let agent = ginka_ui::workspace::Agent::from_id(&id);
             (agent.logo(), agent.brand_color())
         });
-        let flyout = (self.picker == Some(Picker::Model))
-            .then(|| self.model_picker_panel(cx))
-            .flatten()
-            .map(chip_flyout);
         let tokens = Tokens::global(cx);
 
         Some(
-            div().relative().children(flyout).child(
+            div().child(
                 h_flex()
                     .id("model-chip")
                     .h(px(28.))
@@ -16809,12 +16830,12 @@ impl Render for Shell {
                 .top_0()
                 .left_0()
                 .w_full()
-                .child(self.window_controls(cx))
+                .child(self.window_controls(window, cx))
                 .into_any_element()
         });
         let main: AnyElement = match place {
             crate::sidebar::Place::Workspace => {
-                let column_header = self.column_header(cx).into_any_element();
+                let column_header = self.column_header(window, cx).into_any_element();
                 let selected_text = TextSelection::selected_text(window, cx);
                 let selected_text =
                     ginka_ui::transcript::selected_quote(&selected_text).map(str::to_owned);
@@ -17142,6 +17163,23 @@ fn chip_flyout(card: AnyElement) -> Div {
                 .offset(point(px(0.), px(-6.)))
                 .snap_to_window_with_margin(px(8.))
                 .child(ginka_ui::motion::fade_in("chip-flyout", div().child(card))),
+        )
+        .with_priority(1),
+    )
+}
+
+/// A picker card floating from the trailing end of the composer's chip row.
+///
+/// For a picker whose choices change the chips themselves: a chip moves as
+/// the labels in the row change width, and would take its card along.
+fn row_flyout(card: AnyElement) -> Div {
+    div().absolute().top_0().right_0().child(
+        deferred(
+            anchored()
+                .anchor(Anchor::BottomRight)
+                .offset(point(px(0.), px(-6.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(ginka_ui::motion::fade_in("row-flyout", div().child(card))),
         )
         .with_priority(1),
     )

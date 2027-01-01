@@ -8,6 +8,7 @@
 
 mod control;
 mod limits;
+mod models;
 mod stream;
 
 use anyhow::Result;
@@ -17,7 +18,10 @@ use serde_json::{Value, json};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use super::{AgentDriver, CommandSpec, ParseState, PlanUsageProbe, ProviderModel, SessionSpec};
+use super::{
+    AgentDriver, CommandSpec, ModelCatalogueProbe, ParseState, PlanUsageProbe, ProviderModel,
+    SessionSpec,
+};
 use crate::account::share::{SharedRest, SharedState};
 use crate::driver::{AgentProcess, AgentSession, DriverError, ProcessSessionSpec};
 use ginka_protocol::model::PlanUsage;
@@ -110,6 +114,18 @@ impl ClaudeDriver {
         }
         args
     }
+
+    /// The CLI waiting for control requests, with no turn to run.
+    fn control_command(&self) -> CommandSpec {
+        CommandSpec::new(&self.program).args([
+            "--print",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ])
+    }
 }
 
 impl AgentDriver for ClaudeDriver {
@@ -126,6 +142,7 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn models(&self) -> Vec<ProviderModel> {
+        // The fallback for a CLI that does not list its own (`models`).
         // Aliases rather than dated ids: the CLI resolves them, so this list
         // does not go stale every time a model ships. The labels carry no
         // version for the same reason.
@@ -254,16 +271,20 @@ impl AgentDriver for ClaudeDriver {
         )
     }
 
+    fn model_catalogue_probe(&self) -> Option<ModelCatalogueProbe> {
+        Some(ModelCatalogueProbe {
+            command: self.control_command(),
+            input: models::request(),
+        })
+    }
+
+    fn parse_model_catalogue(&self, line: &str) -> Option<Vec<ProviderModel>> {
+        models::answer(line)
+    }
+
     fn plan_usage_probe(&self) -> Option<PlanUsageProbe> {
         Some(PlanUsageProbe {
-            command: CommandSpec::new(&self.program).args([
-                "--print",
-                "--verbose",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-            ]),
+            command: self.control_command(),
             input: limits::request(),
         })
     }

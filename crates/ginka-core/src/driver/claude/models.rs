@@ -1,0 +1,113 @@
+//! The models Claude Code offers, as the CLI itself lists them.
+//!
+//! The answer to the `initialize` control request carries what its own
+//! `/model` menu shows, without running a turn. What an alias stands for
+//! depends on the version installed, so only the CLI can say it.
+//!
+//! The shapes are Claude Code 2.1's. An answer without a list leaves the
+//! driver's static aliases in place.
+
+use ginka_protocol::provider::ProviderModel;
+use serde_json::{Value, json};
+
+/// The id the answer to the request carries.
+const MODELS: &str = "models";
+
+/// What is written to the CLI to have it list its models.
+pub fn request() -> Vec<String> {
+    vec![
+        json!({"type": "control_request", "request_id": MODELS, "request": {"subtype": "initialize"}})
+            .to_string(),
+    ]
+}
+
+/// The models in the answer to [`request`], if `line` is that answer.
+///
+/// The CLI's own `default` entry is left out: every picker already has a row
+/// for the provider's default, which is asked for by naming no model.
+pub fn answer(line: &str) -> Option<Vec<ProviderModel>> {
+    let value: Value = serde_json::from_str(line.trim()).ok()?;
+    let response = value.get("response")?;
+    if value["type"] != "control_response" || response["request_id"] != MODELS {
+        return None;
+    }
+    let rows = response.get("response")?.get("models")?.as_array()?;
+    Some(
+        rows.iter()
+            .filter_map(|row| {
+                let id = row["value"].as_str().filter(|id| *id != "default")?;
+                Some(ProviderModel::new(id, label(row).unwrap_or(id)))
+            })
+            .collect(),
+    )
+}
+
+/// What to call a model: with its version when the CLI says it.
+///
+/// `displayName` is the family alone (`Opus`); the version leads the
+/// description (`Opus 4.8 with 1M context · Best for …`).
+fn label(row: &Value) -> Option<&str> {
+    let name = row["displayName"].as_str().filter(|name| !name.is_empty());
+    let versioned = row["description"]
+        .as_str()
+        .and_then(|text| text.split_once(" · "))
+        .map(|(lead, _)| lead.trim())
+        .filter(|lead| name.is_some_and(|name| lead.starts_with(name)));
+    versioned.or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(line: &str) -> Option<Vec<(String, String)>> {
+        Some(
+            answer(line)?
+                .into_iter()
+                .map(|model| (model.id, model.label))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn the_cli_says_which_version_an_alias_is() {
+        // Claude Code 2.1.197, cut down to the fields read here.
+        let line = r#"{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"commands":[],"models":[
+            {"value":"default","displayName":"Default (recommended)","description":"Opus 4.8 with 1M context · Best for everyday, complex tasks"},
+            {"value":"opus[1m]","displayName":"Opus","description":"Opus 4.8 with 1M context · Best for everyday, complex tasks"},
+            {"value":"haiku","displayName":"Haiku","description":"Haiku 4.5 · Fastest for quick answers"}]}}}"#;
+        assert_eq!(
+            listed(line).unwrap(),
+            [
+                ("opus[1m]".into(), "Opus 4.8 with 1M context".into()),
+                ("haiku".into(), "Haiku 4.5".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_description_that_does_not_name_the_model_is_not_its_label() {
+        let line = r#"{"type":"control_response","response":{"request_id":"models","response":{"models":[
+            {"value":"custom","displayName":"Custom","description":"From settings · yours"},
+            {"value":"bare"}]}}}"#;
+        assert_eq!(
+            listed(line).unwrap(),
+            [
+                ("custom".into(), "Custom".into()),
+                ("bare".into(), "bare".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn anything_else_is_not_a_catalogue() {
+        for line in [
+            "not json",
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"control_response","response":{"request_id":"usage","response":{"models":[]}}}"#,
+            r#"{"type":"control_response","response":{"request_id":"models","subtype":"error"}}"#,
+        ] {
+            assert_eq!(answer(line), None, "{line}");
+        }
+    }
+}

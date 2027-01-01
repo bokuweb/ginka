@@ -139,7 +139,8 @@ window reads as one surface rather than as a bar laid over a layout. Nothing is
 left to the platform but the traffic lights, positioned (13, 15) to land on
 that line.
 
-- **Leading column** — room for the traffic lights (macOS only), then the
+- **Leading column** — room for the traffic lights (macOS only, and not in
+  full screen, where there are none), then the
   sidebar toggle, the app's name and the back/forward history. History spans project homes and workspace
   conversations, drops its forward branch after a new visit, retains the most
   recent 100 destinations, and skips projects or active workspaces that no
@@ -709,8 +710,10 @@ renders only installed CLI catalogues and their supported option metadata,
 never a view-owned model list. A CLI that reports itself signed out stays on
 the rail, dimmed, and its list opens with a note to sign in — hiding it made
 the provider look absent when the fix is one login away. A live catalogue wins over the driver's static offline
-fallback. (Codex exposes `model/list`; Claude currently needs its stable alias
-fallback because its CLI exposes no equivalent catalogue operation.) The last
+fallback. (Codex answers `model/list`; Claude lists its models in
+the answer to `initialize`, and each is labelled with the version its alias
+stands for.) The card hangs from the trailing end of the chip row at one fixed
+size, so changing provider moves neither it nor the rail. The last
 valid model chosen per provider is restored; when a
 later catalogue removes that id, the chip quietly returns to provider default.
 Effort and tier chips appear only when the selected model advertises choices.
