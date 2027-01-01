@@ -2479,12 +2479,25 @@ impl SessionSidebar {
                             .text_color(tokens.colors().text_muted),
                     )
                     .child(
-                        div()
+                        v_flex()
                             .flex_1()
-                            .text_sm()
-                            .text_color(tokens.colors().text_secondary)
-                            .truncate()
-                            .child(row.title.clone()),
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(tokens.colors().text_secondary)
+                                    .truncate()
+                                    .child(row.title.clone()),
+                            )
+                            .when(row.cleaned, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .truncate()
+                                        .child(rust_i18n::t!("sidebar.folder_removed").to_string()),
+                                )
+                            }),
                     )
                     .child(
                         div()

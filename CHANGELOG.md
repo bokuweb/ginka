@@ -66,6 +66,11 @@ Notable changes, newest first.
   their pull request is merged or closed and they have been quiet for an hour.
   Both are off until turned on in Settings → Daemon. A message brings such a
   workspace back.
+- The folders of workspaces archived long enough can be removed by rule, off
+  until turned on in Settings → Daemon. A folder goes only when nothing in it
+  would be lost; the branch and conversations stay, and restoring the
+  workspace makes it again. `ginka workspace cleanup` shows what would go.
+- The model picker's rows keep their height in a long list.
 - Pull requests are found for a project whose `origin` was added after the
   project was.
 - The Archived section no longer ends in a *Show 25 more* that did nothing.

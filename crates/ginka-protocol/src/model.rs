@@ -106,6 +106,26 @@ pub struct Worktree {
     /// [`SNOOZED_INDEFINITELY`] until it is woken, absent when it is not.
     #[serde(default)]
     pub snoozed_until: Option<i64>,
+    /// When the cleanup rule removed the folder at `path`, in Unix seconds;
+    /// absent while it is there. Restoring the workspace makes it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleaned_at: Option<i64>,
+}
+
+/// What the cleanup rule makes of one archived workspace, answering
+/// [`crate::rpc::Request::PreviewCleanup`].
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupCandidate {
+    /// The archived workspace.
+    pub workspace: WorkspaceId,
+    /// The folder that would go. A daemon-host path.
+    pub path: PathBuf,
+    /// From when the rule takes it, in Unix seconds, unless something happens
+    /// in it; absent while the rule is off.
+    pub due_at: Option<i64>,
+    /// Why the folder stays nonetheless; absent when nothing holds it back.
+    pub kept: Option<String>,
 }
 
 /// A [`Worktree::snoozed_until`] with no end of its own.
@@ -1539,6 +1559,7 @@ mod tests {
             archived: false,
             folder: None,
             snoozed_until: None,
+            cleaned_at: None,
         }
     }
 

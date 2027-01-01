@@ -27,17 +27,36 @@ pub fn toggles(json: &str) -> Vec<(&'static str, bool)> {
         .collect()
 }
 
-/// The choices for archiving idle workspaces, in days; 0 is never. One set
-/// from the CLI is offered too, so the page shows what is in force.
-pub fn idle_days(json: &str) -> Option<(u32, Vec<u32>)> {
-    let settings: serde_json::Value = serde_json::from_str(json).ok()?;
-    let now = u32::try_from(settings.get("archive_idle_days")?.as_u64()?).ok()?;
-    let mut choices = vec![0, 7, 14, 30];
-    if !choices.contains(&now) {
-        choices.push(now);
-        choices.sort_unstable();
-    }
-    Some((now, choices))
+/// A rule that counts in days, as the settings page offers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaysRule {
+    /// The daemon's name for the setting.
+    pub key: &'static str,
+    /// What is in force; 0 is never.
+    pub now: u32,
+    /// What can be chosen. One set from the CLI is offered too, so the page
+    /// shows what is in force.
+    pub choices: Vec<u32>,
+}
+
+/// The rules for archiving idle workspaces and for removing the folders of
+/// archived ones. One the daemon does not have is left out.
+pub fn days_rules(json: &str) -> Vec<DaysRule> {
+    let Ok(settings) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    ["archive_idle_days", "cleanup_archived_days"]
+        .into_iter()
+        .filter_map(|key| {
+            let now = u32::try_from(settings.get(key)?.as_u64()?).ok()?;
+            let mut choices = vec![0, 7, 14, 30];
+            if !choices.contains(&now) {
+                choices.push(now);
+                choices.sort_unstable();
+            }
+            Some(DaysRule { key, now, choices })
+        })
+        .collect()
 }
 
 /// What the user said models cost, as `(model, what was said)` in model
@@ -94,17 +113,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_idle_days_in_force_are_always_a_choice() {
-        let days = |json| idle_days(json);
+    fn the_days_in_force_are_always_a_choice() {
+        let rule = |key, now, choices: &[u32]| DaysRule {
+            key,
+            now,
+            choices: choices.to_vec(),
+        };
         assert_eq!(
-            days(r#"{"archive_idle_days": 7}"#),
-            Some((7, vec![0, 7, 14, 30]))
+            days_rules(r#"{"cleanup_archived_days": 10, "archive_idle_days": 7}"#),
+            [
+                rule("archive_idle_days", 7, &[0, 7, 14, 30]),
+                rule("cleanup_archived_days", 10, &[0, 7, 10, 14, 30]),
+            ]
         );
-        assert_eq!(
-            days(r#"{"archive_idle_days": 10}"#),
-            Some((10, vec![0, 7, 10, 14, 30]))
-        );
-        assert_eq!(days("{}"), None, "a daemon that has no such setting");
+        assert!(days_rules("{}").is_empty(), "a daemon without them");
     }
 
     #[test]

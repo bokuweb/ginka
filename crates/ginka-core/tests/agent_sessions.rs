@@ -873,6 +873,66 @@ fn manual_compaction_refuses_a_provider_without_an_explicit_operation() {
 }
 
 #[test]
+fn a_message_makes_a_cleaned_up_folder_again_and_goes_on_in_it() {
+    let mut fixture = Fixture::new();
+    let workspace = match fixture.ask(Request::CreateWorkspace {
+        project: fixture.workspace.parts().unwrap().0,
+        branch: "topic".into(),
+        base: None,
+    }) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    let (id, path) = (workspace.id(), workspace.worktree.path);
+    fixture.workspace = id.clone();
+    let reply = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"v-1"}"#;
+    let session = fixture.start(reply, "begin");
+    fixture.wait_for_state(&session, SessionState::Finished);
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: id.clone(),
+        archived: true,
+    });
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "cleanup_archived_days".into(),
+        value: "30".into(),
+    });
+
+    // The cleanup takes the service the way the daemon shares it.
+    let spare = tempfile::tempdir().unwrap();
+    let stand_in = Service::new(
+        Paths::with_root(spare.path().to_path_buf()),
+        db::open_in_memory().unwrap(),
+        Arc::new(ginka_core::service::NullSink),
+    );
+    let shared = std::sync::Mutex::new(std::mem::replace(&mut fixture.service, stand_in));
+    let later = chrono::Utc::now().timestamp() + 31 * 24 * 60 * 60;
+    assert_eq!(
+        ginka_core::service::clean_up_shared(&shared, later),
+        std::slice::from_ref(&id)
+    );
+    fixture.service = shared.into_inner().unwrap();
+    assert!(!path.exists());
+    assert!(
+        !fixture.transcript(&session).is_empty(),
+        "still there to be read"
+    );
+
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "one more thing".into(),
+    });
+    fixture.wait_for_state(&session, SessionState::Finished);
+    assert!(path.join("README.md").exists());
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let row = workspaces.iter().find(|row| row.id() == id).unwrap();
+    assert!(!row.worktree.archived && row.worktree.cleaned_at.is_none());
+}
+
+#[test]
 fn a_message_brings_back_what_a_rule_archived_but_not_what_the_user_did() {
     let mut fixture = Fixture::new();
     // The fixture works in the project's own checkout, which no rule touches.

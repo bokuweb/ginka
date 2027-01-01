@@ -681,7 +681,7 @@ pub struct Shell {
     daemon_toggles: Vec<(&'static str, bool)>,
     /// After how many idle days the daemon archives a workspace, and the
     /// choices for it; absent until read.
-    idle_days: Option<(u32, Vec<u32>)>,
+    days_rules: Vec<ginka_ui::daemon_settings::DaysRule>,
     /// The last update check's answer, and whether one is on its way.
     agent_updates: Option<Vec<ginka_protocol::model::AgentUpdate>>,
     checking_updates: bool,
@@ -2011,7 +2011,7 @@ impl Shell {
             provider_settings: Vec::new(),
             mcp_servers: Vec::new(),
             daemon_toggles: Vec::new(),
-            idle_days: None,
+            days_rules: Vec::new(),
             agent_updates: None,
             checking_updates: false,
             provider_program: None,
@@ -6087,7 +6087,7 @@ impl Shell {
                     this.approvals = approvals;
                 }
                 this.daemon_toggles = ginka_ui::daemon_settings::toggles(&json);
-                this.idle_days = ginka_ui::daemon_settings::idle_days(&json);
+                this.days_rules = ginka_ui::daemon_settings::days_rules(&json);
                 this.model_prices = ginka_ui::daemon_settings::model_prices(&json);
                 cx.notify();
             })
@@ -6336,27 +6336,28 @@ impl Shell {
                     .text_color(tokens.colors().text_muted)
                     .child(rust_i18n::t!("settings.daemon").to_string()),
             )
-            .children(self.idle_days.as_ref().map(|(now, choices)| {
+            .children(self.days_rules.iter().map(|rule| {
+                let key = rule.key;
                 let control = h_flex()
                     .p_0p5()
                     .gap_0p5()
                     .rounded(px(tokens.radius.row))
                     .bg(tokens.colors().bg_surface)
-                    .children(choices.iter().map(|&days| {
+                    .children(rule.choices.iter().map(|&days| {
                         choice(
-                            format!("daemon:archive_idle_days:{days}"),
+                            format!("daemon:{key}:{days}"),
                             if days == 0 {
                                 rust_i18n::t!("settings.off").to_string()
                             } else {
                                 rust_i18n::t!("settings.daemon.days", days = days).to_string()
                             },
-                            *now == days,
+                            rule.now == days,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_daemon_setting("archive_idle_days", days.to_string(), cx);
+                            this.set_daemon_setting(key, days.to_string(), cx);
                         }))
                     }));
-                daemon_row("archive_idle_days", control)
+                daemon_row(key, control)
             }))
             .children(self.daemon_toggles.iter().map(|&(key, on)| {
                 let control = h_flex()

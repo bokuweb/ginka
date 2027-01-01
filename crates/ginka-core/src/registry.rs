@@ -236,7 +236,8 @@ pub fn sync_worktrees(conn: &Connection, project: &Project) -> Result<SyncReport
         .map(|worktree| &worktree.path)
         .collect();
     for worktree in &known {
-        if !live_paths.contains(&&worktree.path) {
+        // One whose folder a cleanup removed is there to be restored.
+        if worktree.cleaned_at.is_none() && !live_paths.contains(&&worktree.path) {
             conn.execute(
                 "DELETE FROM worktrees WHERE project_name = ?1 AND path = ?2",
                 rusqlite::params![project.name.0, worktree.path.to_string_lossy()],
@@ -540,6 +541,7 @@ mod tests {
             archived: false,
             folder: None,
             snoozed_until: None,
+            cleaned_at: None,
         }];
         // `fix-a` and `fix/a` slugify identically; the second must not collide
         // with the first on a unique key.

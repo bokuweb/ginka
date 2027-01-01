@@ -74,6 +74,16 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
   changes: files and conversations stay, and a message brings a workspace back.
   Pinned, snoozed and scheduled ones, those with an agent at work, and a
   project's own checkout are left alone.
+- **Remove the folders of archived workspaces** in Settings → Daemon, or with
+  `ginka settings set cleanup_archived_days 30`. It is off until you turn it
+  on, and takes only worktrees Ginka made. A folder stays while it holds
+  uncommitted changes, an ignored file that is nowhere else (a `.env` unlike
+  the project's own, say; `node_modules`, `target` and the like do not count),
+  or commits that are neither pushed nor merged. So does one that is pinned,
+  snoozed, scheduled, locked, or has an agent or a terminal in it. The branch
+  and the conversations stay; restoring the workspace, or sending it a
+  message, makes the folder again. `ginka workspace cleanup` shows what would
+  go and why the rest stays.
 - **Snooze** a workspace from its row menu to clear it from the list for a
   while. Its agent goes on working, and it comes back early if the agent asks
   something or fails, or when you send it a message.

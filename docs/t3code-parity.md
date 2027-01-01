@@ -98,7 +98,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Linear and Jira | **Out** (§3.2). |
 | Several repositories in one project; submodules; sparse checkout; custom layout scripts | **Missing.** |
 | Setup scripts on a new worktree | **Done** per project; not read from a file in the repository. |
-| Worktree cleanup rules | **Missing.** |
+| Worktree cleanup rules | **Done**, *new*: `cleanup_archived_days`, off by default; only what loses nothing, and restoring makes the folder again. |
 | Clone or publish a repository | **Missing.** |
 
 ## Tools beside the conversation
@@ -135,8 +135,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 What is left that is cheap and changes daily use most:
 
-1. Worktree cleanup rules, which delete files and so need their own care.
-2. Models added by hand, for one a provider takes but does not list.
+1. Models added by hand, for one a provider takes but does not list.
 
 Each of the large ones — remote clients, workflows, devices, several
 repositories per project — is a milestone and needs its own design.

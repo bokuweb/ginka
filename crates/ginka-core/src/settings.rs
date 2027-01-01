@@ -323,6 +323,11 @@ pub struct DaemonSettings {
     /// Archive a workspace once its pull request is merged or closed and it
     /// has been quiet for an hour. A message brings it back.
     pub archive_closed_pull_requests: bool,
+    /// Remove the folder of a workspace that has been archived, and quiet, for
+    /// this many days; 0 keeps them all. Only one Ginka made, and only when
+    /// nothing in it would be lost ([`crate::cleanup`]). Its branch and
+    /// conversations stay, and restoring it makes the folder again.
+    pub cleanup_archived_days: u32,
     /// Fetch the public rate table, at most daily, to price the turns a
     /// vendor does not (§3.3 N13). Off, costs are only what vendors report.
     pub fetch_rates: bool,
@@ -459,6 +464,7 @@ impl Default for DaemonSettings {
             resume_after_limit: true,
             archive_idle_days: 0,
             archive_closed_pull_requests: false,
+            cleanup_archived_days: 0,
             fetch_rates: true,
             model_prices: BTreeMap::new(),
             model_aliases: BTreeMap::new(),

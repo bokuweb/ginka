@@ -8,10 +8,10 @@
 use crate::ids::{AccountId, CheckpointId, ProjectName, SessionId, TerminalId, WorkspaceId};
 use crate::model::{
     Account, AgentStatus, Attachment, BranchInfo, ChangeSource, Changes, Checkpoint,
-    ConnectorState, ContentMatch, DiffSide, FileContent, FileEntry, GitCommit, Note, PlanSnapshot,
-    Project, ReviewComment, Session, SessionMatch, SessionOrigin, Skill, SlashCommand,
-    TerminalInfo, TranscriptEntry, UsageRow, WorkspaceContentMatch, WorkspaceFileMatch,
-    WorkspaceFolder, WorkspaceSummary,
+    CleanupCandidate, ConnectorState, ContentMatch, DiffSide, FileContent, FileEntry, GitCommit,
+    Note, PlanSnapshot, Project, ReviewComment, Session, SessionMatch, SessionOrigin, Skill,
+    SlashCommand, TerminalInfo, TranscriptEntry, UsageRow, WorkspaceContentMatch,
+    WorkspaceFileMatch, WorkspaceFolder, WorkspaceSummary,
 };
 use crate::provider::{AccessMode, ProviderKind};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,12 @@ pub enum Request {
     ListWorkspaceFolders {
         /// The project whose catalog to read, including archived-only folders.
         project: ProjectName,
+    },
+    /// What the cleanup rule would do with each archived workspace whose
+    /// folder is there. Reads git in each; removes nothing.
+    PreviewCleanup {
+        /// Only this project's workspaces, when set.
+        project: Option<ProjectName>,
     },
     /// Create a worktree on `branch`, cutting it from `base` when the branch
     /// does not exist yet.
@@ -1533,6 +1539,13 @@ pub enum Response {
     WorkspaceFolders {
         /// Nonempty folders, each with active and archived member counts.
         folders: Vec<WorkspaceFolder>,
+    },
+    /// Answers [`Request::PreviewCleanup`].
+    Cleanup {
+        /// After how many days the rule takes a folder; 0 is never.
+        days: u32,
+        /// The archived workspaces, by project.
+        workspaces: Vec<CleanupCandidate>,
     },
     /// A workspace that was just created, by [`Request::CreateWorkspace`] or
     /// [`Request::CreateScratchWorkspace`].

@@ -337,6 +337,12 @@ impl Daemon {
                 // spends the reader's API allowance.
                 let pulls_every = std::time::Duration::from_secs(120);
                 let mut next_pulls = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                // The rule counts in days, and looking takes a `git status`
+                // in each folder that is due. Not at once, so a folder is
+                // not gone before a window has even opened.
+                let cleanup_every = std::time::Duration::from_secs(3_600);
+                let mut next_cleanup =
+                    std::time::Instant::now() + std::time::Duration::from_secs(300);
                 loop {
                     let now = std::time::Instant::now();
                     let wake = next_sync
@@ -344,7 +350,8 @@ impl Daemon {
                         .min(next_cron)
                         .min(next_rates)
                         .min(next_scan)
-                        .min(next_pulls);
+                        .min(next_pulls)
+                        .min(next_cleanup);
                     if wake > now {
                         smol::Timer::at(wake).await;
                     }
@@ -358,6 +365,16 @@ impl Daemon {
                     if now >= next_scan {
                         next_scan = now + scan_every;
                         scan_vendor_logs(&service).await;
+                    }
+                    if now >= next_cleanup {
+                        next_cleanup = now + cleanup_every;
+                        // On its own: deleting a large folder takes as long
+                        // as the disk does, and the beats go on meanwhile.
+                        let service = service.clone();
+                        smol::unblock(move || {
+                            ginka_core::service::clean_up_shared(&service, chrono_now());
+                        })
+                        .detach();
                     }
                     if now >= next_pulls {
                         next_pulls = now + pulls_every;

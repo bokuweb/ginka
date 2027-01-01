@@ -414,6 +414,100 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// What is in a worktree and in no commit.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LooseFiles {
+    /// Changed, staged or untracked paths, and tracked ones git was told not
+    /// to look at.
+    pub changed: Vec<String>,
+    /// Ignored paths; a directory that is ignored whole ends in `/`.
+    pub ignored: Vec<String>,
+}
+
+/// Everything in `worktree` that no commit holds, whatever the user's git is
+/// set to show.
+pub fn loose_files(worktree: &Path) -> Result<LooseFiles> {
+    let mut found = LooseFiles::default();
+    let status = git_raw(
+        worktree,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=normal",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    for entry in status.split('\0').filter(|entry| !entry.is_empty()) {
+        let (state, path) = entry.split_at_checked(3).unwrap_or(("", entry));
+        if state == "!! " {
+            found.ignored.push(path.to_string());
+        } else {
+            found.changed.push(path.to_string());
+        }
+    }
+    // `status` passes over a file marked assume-unchanged (a lower-case
+    // letter) or skip-worktree (`S`), and over what was done to it. A sparse
+    // checkout marks what it leaves out the same way; that is not there.
+    for entry in git_raw(worktree, &["ls-files", "-v", "-z"])?.split('\0') {
+        let Some((mark, path)) = entry.split_once(' ') else {
+            continue;
+        };
+        let unseen = mark == "S" || mark.starts_with(|c: char| c.is_ascii_lowercase());
+        if unseen && worktree.join(path).symlink_metadata().is_ok() {
+            found.changed.push(path.to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// The merge, rebase or the like that is halfway in `worktree`.
+pub fn operation_in_progress(worktree: &Path) -> Result<Option<&'static str>> {
+    let dir = PathBuf::from(git(worktree, &["rev-parse", "--absolute-git-dir"])?);
+    Ok([
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("sequencer", "cherry-pick"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    .into_iter()
+    .find(|(file, _)| dir.join(file).exists())
+    .map(|(_, operation)| operation))
+}
+
+/// Whether every commit of `branch`, checked out in `worktree`, is on a
+/// remote or in `default_branch`, or the branch would change nothing there
+/// any more — as after a squash merge. Goes by what was last fetched.
+pub fn is_pushed_or_merged(worktree: &Path, branch: &str, default_branch: &str) -> Result<bool> {
+    let local = format!("refs/heads/{default_branch}");
+    let remote = format!("refs/remotes/origin/{default_branch}");
+    let mut into = Vec::new();
+    if branch != default_branch && branch_exists(worktree, default_branch) {
+        into.push(local);
+    }
+    if git(worktree, &["rev-parse", "--verify", "--quiet", &remote]).is_ok() {
+        into.push(remote);
+    }
+    let mut args = vec!["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"];
+    args.extend(into.iter().map(String::as_str));
+    if git(worktree, &args)?.is_empty() {
+        return Ok(true);
+    }
+    Ok(into.iter().any(|base| {
+        let tree = git(worktree, &["rev-parse", &format!("{base}^{{tree}}")]);
+        // Fails on a conflict, and on a git too old to merge without a
+        // worktree; either way the commits count as not merged.
+        let merged = git(worktree, &["merge-tree", "--write-tree", base, "HEAD"]);
+        matches!((tree, merged), (Ok(tree), Ok(merged)) if tree == merged)
+    }))
+}
+
 /// Who a checkpoint is committed as.
 ///
 /// Not the user: these are the app's snapshots, and they should read as such

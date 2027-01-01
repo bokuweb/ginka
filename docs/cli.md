@@ -54,6 +54,7 @@ Manage workspaces, which are git worktrees
 - `ginka workspace folder-many` — Assign or clear one folder for 1–256 workspaces in a project atomically (`ginka workspace folder-many <PROJECT> <WORKSPACE>... [--name <NAME>]`). Omit `--name` to clear the labels; an invalid target rejects the whole batch.
 - `ginka workspace archive` — Archive a workspace without removing its worktree or conversation (`ginka workspace archive <WORKSPACE>`)
 - `ginka workspace archive-many` — Archive 1–256 project-local workspaces atomically (`ginka workspace archive-many <PROJECT> <WORKSPACE>... [--restore]`). Use `--restore` to restore every target; mixed active and archived rows are accepted and invalid targets reject the whole batch. Worktree files, running agents, conversations, pins and folders are preserved.
+- `ginka workspace cleanup` — Say what the cleanup rule would do with each archived workspace's folder, and why one stays (`ginka workspace cleanup [PROJECT]`). It removes nothing; `ginka settings set cleanup_archived_days <DAYS>` turns the rule on, and 0 turns it off.
 - `ginka workspace status` — Write the line of status the sidebar shows under a workspace, or clear it by giving none (`ginka workspace status <WORKSPACE> [NOTE]`)
 
 ## `ginka agents`

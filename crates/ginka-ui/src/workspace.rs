@@ -412,6 +412,8 @@ pub struct SessionRow {
     pub age: SharedString,
     /// Whether the worktree is archived; archived rows are left out of the list and of next/previous stepping.
     pub archived: bool,
+    /// Whether a cleanup removed its folder; restoring the row makes it again.
+    pub cleaned: bool,
     /// Project-local grouping that persists independently of the git branch.
     pub folder: Option<String>,
     /// Kept at the top of its project's list, in a section of its own.
@@ -511,6 +513,7 @@ impl SessionRow {
                 .unwrap_or_default()
                 .into(),
             archived: summary.worktree.archived,
+            cleaned: summary.worktree.cleaned_at.is_some(),
             folder: summary.worktree.folder.clone(),
             pinned: summary.worktree.pinned,
             snoozed_until: summary.worktree.snoozed_until,
@@ -612,6 +615,7 @@ impl SessionRow {
             folder: None,
             pinned: false,
             snoozed_until: None,
+            cleaned: false,
             queued: 0,
             indexed: false,
             pull_request: None,
@@ -1205,6 +1209,7 @@ mod tests {
                 archived: false,
                 folder: None,
                 snoozed_until: None,
+                cleaned_at: None,
             },
             status: BranchStatus::default(),
             session,

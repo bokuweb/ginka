@@ -31,6 +31,9 @@ use ginka_protocol::{CheckpointId, ProjectName, RpcError, SessionId, WorkspaceId
 use rusqlite::Connection;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod cleanup;
+pub use cleanup::clean_up_shared;
+
 /// Where the service announces things that happened.
 ///
 /// Every mutation is pushed as well as answered, because a second window and
@@ -301,7 +304,7 @@ impl Service {
         let rates = crate::usage::RateTable::load(&paths.rates_cache())
             .ok()
             .flatten();
-        Self {
+        let service = Self {
             cli,
             sessions: Supervisor::new(
                 conn.clone(),
@@ -333,7 +336,9 @@ impl Service {
             connectors: Vec::new(),
             cli_roots: None,
             cli_index: crate::cli_sessions::Index::default(),
-        }
+        };
+        service.resume_cleanups();
+        service
     }
 
     /// Let a hosted connector be asked about and tested through the
@@ -622,7 +627,49 @@ impl Service {
     /// hand back the waiting to be done with the service unlocked
     /// ([`handle_shared`]) and what to do with its outcome afterwards.
     fn begin(&mut self, request: Request) -> Step {
+        // What a cleanup removed is checked out again before anything that
+        // brings the workspace back.
+        let cleaned = match &request {
+            Request::ArchiveWorkspace {
+                workspace,
+                archived: false,
+            } => match self.to_restore(std::slice::from_ref(workspace)) {
+                Ok(cleaned) => cleaned,
+                Err(error) => return Step::Done(Err(error)),
+            },
+            // A batch with a stranger in it is refused whole, below.
+            Request::ArchiveWorkspaces {
+                project,
+                workspaces,
+                archived: false,
+            } if workspaces
+                .iter()
+                .all(|id| id.parts().is_some_and(|(name, _)| name == *project)) =>
+            {
+                match self.to_restore(workspaces) {
+                    Ok(cleaned) => cleaned,
+                    Err(error) => return Step::Done(Err(error)),
+                }
+            }
+            Request::SendMessage { session, .. } | Request::QueueMessage { session, .. } => {
+                self.cleaned_behind(session)
+            }
+            _ => Vec::new(),
+        };
+        if !cleaned.is_empty() {
+            return self.restore_then(
+                cleaned.clone(),
+                Box::new(move |service: &mut Service| {
+                    for worktree in &cleaned {
+                        project::set_archived(&service.conn(), &worktree.workspace_id(), false)
+                            .map_err(failed)?;
+                    }
+                    service.handle(request)
+                }),
+            );
+        }
         match request {
+            Request::PreviewCleanup { project } => self.preview_cleanup(project.as_ref()),
             Request::Push {
                 workspace,
                 force_with_lease,
@@ -804,7 +851,7 @@ impl Service {
                     let read: Vec<(Worktree, GitState)> = worktrees
                         .into_iter()
                         .map(|worktree| {
-                            let state = GitState::read(&worktree.path);
+                            let state = GitState::read(&worktree);
                             (worktree, state)
                         })
                         .collect();
@@ -858,6 +905,23 @@ impl Service {
                     .worktrees()
                     .join(&project.name.0)
                     .join(slugify(&branch));
+                match self.reclaim(&project, &path, &branch) {
+                    Ok(None) => {}
+                    Ok(Some(worktree)) => {
+                        let id = worktree.workspace_id();
+                        return self.restore_then(
+                            vec![worktree],
+                            Box::new(move |service: &mut Service| {
+                                project::set_archived(&service.conn(), &id, false)
+                                    .map_err(failed)?;
+                                Ok(Response::Workspace {
+                                    workspace: service.summarize(service.worktree(&id)?),
+                                })
+                            }),
+                        );
+                    }
+                    Err(error) => return Step::Done(Err(error)),
+                }
                 Step::Away(Box::new(move || {
                     let checked_out = check_out(&project.path, &path, &branch, &base);
                     Box::new(move |service: &mut Service| {
@@ -903,6 +967,19 @@ impl Service {
             // workspace is closed to every other request meanwhile, so no
             // agent is started in a directory halfway through its deletion.
             Request::RemoveWorkspace { workspace, force } => {
+                // Its folder is gone already; what is left is to forget it.
+                if let Some(worktree) = self.cleaned(std::slice::from_ref(&workspace)).pop() {
+                    return Step::Done(
+                        project::forget_worktree(&self.conn(), &workspace)
+                            .map_err(failed)
+                            .map(|()| {
+                                self.events.emit(DaemonEvent::WorkspacesChanged {
+                                    project: worktree.project,
+                                });
+                                Response::Ack
+                            }),
+                    );
+                }
                 let planned = self.worktree(&workspace).and_then(|worktree| {
                     self.refuse_while_running(|running| *running == workspace)?;
                     let project = self.project(&worktree.project)?;
@@ -1053,7 +1130,8 @@ impl Service {
             | Request::WorkspaceHistory { .. }
             | Request::WorkspaceFiles { .. }
             | Request::SearchContent { .. }
-            | Request::SearchProject { .. } => self.handle(request),
+            | Request::SearchProject { .. }
+            | Request::PreviewCleanup { .. } => self.handle(request),
 
             Request::ListProjects => Ok(Response::Projects {
                 projects: self.projects()?,
@@ -3390,7 +3468,8 @@ impl Service {
             0 => 0,
             days => now() - i64::from(days) * 24 * 60 * 60,
         };
-        let worktrees = project::list_worktrees(&self.conn(), name).map_err(failed)?;
+        let mut worktrees = project::list_worktrees(&self.conn(), name).map_err(failed)?;
+        worktrees.retain(|worktree| worktree.cleaned_at.is_none());
         let mut found = Vec::new();
         for worktree in worktrees {
             let workspace = worktree.workspace_id();
@@ -4303,7 +4382,9 @@ impl Service {
             // Drop the database guard before looking up each workspace again.
             let worktrees = project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
             for other in worktrees {
-                if checkpoint::undo::paths_overlap(&worktree.path, &other.path) {
+                if other.cleaned_at.is_none()
+                    && checkpoint::undo::paths_overlap(&worktree.path, &other.path)
+                {
                     let workspace = other.workspace_id();
                     self.worktree(&workspace)?;
                     if !affected.contains(&workspace) {
@@ -5141,9 +5222,16 @@ impl Service {
         if let Some(doing) = self.busy.get(workspace) {
             return Err(RpcError::failed(format!("{workspace} is {doing}")));
         }
-        project::find_worktree(&self.conn(), workspace)
+        let worktree = project::find_worktree(&self.conn(), workspace)
             .map_err(failed)?
-            .ok_or_else(|| RpcError::not_found(format!("no workspace named {workspace}")))
+            .ok_or_else(|| RpcError::not_found(format!("no workspace named {workspace}")))?;
+        if worktree.cleaned_at.is_some() {
+            return Err(RpcError::failed(format!(
+                "the folder of {workspace} was cleaned up after it was archived; restore the \
+                 workspace to work in it"
+            )));
+        }
+        Ok(worktree)
     }
 
     /// The workspace whose worktree holds `path` — the innermost one, since
@@ -5180,7 +5268,7 @@ impl Service {
     /// has been deleted under us reports a default status rather than failing
     /// the whole listing.
     fn summarize(&self, worktree: Worktree) -> WorkspaceSummary {
-        let state = GitState::read(&worktree.path);
+        let state = GitState::read(&worktree);
         self.summarize_with(worktree, state)
     }
 
@@ -5342,7 +5430,15 @@ struct GitState {
 }
 
 impl GitState {
-    fn read(worktree: &std::path::Path) -> Self {
+    fn read(worktree: &Worktree) -> Self {
+        if worktree.cleaned_at.is_some() {
+            return Self {
+                status: Default::default(),
+                last_commit_at: None,
+                indexed: false,
+            };
+        }
+        let worktree = worktree.path.as_path();
         Self {
             status: git::branch_status(worktree).unwrap_or_default(),
             last_commit_at: git::last_commit_time(worktree),
@@ -5473,6 +5569,19 @@ impl Service {
                 (branch, path, attempt)
             })
             .collect();
+        for (branch, path, _) in &planned {
+            match self.reclaim(&project, path, branch) {
+                Ok(None) => {}
+                Ok(Some(worktree)) => {
+                    return Step::Done(Err(RpcError::failed(format!(
+                        "{branch} belongs to {}, whose folder was cleaned up; choose another \
+                         name",
+                        worktree.workspace_id()
+                    ))));
+                }
+                Err(error) => return Step::Done(Err(error)),
+            }
+        }
         Step::Away(Box::new(move || {
             // The checkouts, without the service held; the sessions after,
             // with it.
@@ -5586,6 +5695,7 @@ impl Service {
             .iter()
             .filter_map(|project| project::list_worktrees(&self.conn(), &project.name).ok())
             .flatten()
+            .filter(|worktree| worktree.cleaned_at.is_none())
             .map(|worktree| (worktree.workspace_id(), worktree.path))
             .collect()
     }

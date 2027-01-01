@@ -71,6 +71,14 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "ginka_workspaces_cleanup",
+            description: "Say what the cleanup rule (setting cleanup_archived_days) would do with each archived workspace's folder, and why one stays. Reads git in each; removes nothing.",
+            schema: json!({
+                "type": "object",
+                "properties": { "project": {"type": "string"} },
+            }),
+        },
+        Tool {
             name: "ginka_workspace_folders",
             description: "List a project's assigned sidebar folders in name order, with active and archived workspace counts. Includes archived-only folders; never polls git.",
             schema: json!({
@@ -1108,6 +1116,9 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
             project: ProjectName(text("project")?),
             branch: text("branch")?,
             base: maybe("base"),
+        },
+        "ginka_workspaces_cleanup" => Request::PreviewCleanup {
+            project: maybe("project").map(ProjectName),
         },
         "ginka_workspace_folders" => Request::ListWorkspaceFolders {
             project: ProjectName(text("project")?),

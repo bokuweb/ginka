@@ -2502,6 +2502,12 @@ settings.daemon.archive_closed_pull_requests:
 settings.daemon.archive_closed_pull_requests.help:
   en: Once the workspace has been quiet for an hour.
   ja: ワークスペースに1時間動きがなければアーカイブします。
+settings.daemon.cleanup_archived_days:
+  en: Remove the folders of archived workspaces
+  ja: アーカイブしたワークスペースのフォルダを削除する
+settings.daemon.cleanup_archived_days.help:
+  en: After this many days in the archive, and only when nothing would be lost. Uncommitted changes, ignored files that are nowhere else, and commits neither pushed nor merged keep a folder. The branch and conversations stay, and restoring makes the folder again.
+  ja: アーカイブしてこの日数がたち、失うものがない場合だけ削除します。未コミットの変更、ほかにない無視ファイル、プッシュもマージもされていないコミットがあれば残します。ブランチと会話は残り、復元するとフォルダを作り直します。
 settings.daemon.days:
   en: "%{days} days"
   ja: "%{days} 日"
@@ -2635,6 +2641,27 @@ transcript.fork.same:
   en: "Fork here on %{agent}"
   ja: "ここから %{agent} のまま分岐"
 
+cli.cleanup.off:
+  en: "The rule is off; `ginka settings set cleanup_archived_days 30` turns it on."
+  ja: "自動整理はオフです。`ginka settings set cleanup_archived_days 30` で有効になります。"
+cli.cleanup.on:
+  en: "The folder of a workspace goes %{days} days after it was archived, if nothing would be lost."
+  ja: "アーカイブから %{days} 日たつと、失うものがなければフォルダを削除します。"
+cli.cleanup.kept:
+  en: "stays: %{reason}"
+  ja: "残す: %{reason}"
+cli.cleanup.could_go:
+  en: nothing would be lost
+  ja: 削除しても失うものはありません
+cli.cleanup.due:
+  en: goes at the next cleanup
+  ja: 次の整理で削除します
+cli.cleanup.goes_in:
+  en: "goes in %{days} d"
+  ja: "あと %{days} 日で削除します"
+sidebar.folder_removed:
+  en: No folder
+  ja: フォルダなし
 cli.folders.empty:
   en: No workspace folders in this project
   ja: このプロジェクトにフォルダーはありません

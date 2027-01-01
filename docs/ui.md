@@ -218,6 +218,8 @@ active conversation. With nothing selected, the rail stands alone.
   back, and its menu offers *Wake*.
 - **Workspace folders** — keyboard-focusable chevron headings scoped to the selected project. Collapsing hides unpinned active members and saves the exact project/label preference in `app.json`; pinned and archived rows remain visible in their own sections. Search temporarily opens matching folders without changing that preference; clearing search restores it. Collapse controls are disabled during search. Pinned rows lead the list, followed by ungrouped rows and folders in lexical name order. The row menu and palette offer *Move to folder…*: a searchable picker lists existing folders, including archived-only destinations, plus *Ungrouped* and *New folder…*. A new name opens a focused inline field that saves with Enter and cancels on blur or Escape. Picker actions remain distinct from real folders with the same translated label. Folder names participate in search; headings do not take a session number. Archive and restore retain the label. A Select workspaces button opens keyboard-focusable row toggles; Shift-click selects an inclusive range in displayed order. The selection count and Move to folder, Pin, Unpin, Archive and Restore buttons apply atomic metadata changes to up to 256 rows. Pin and Unpin set an explicit state for every target, including mixed selections; they preserve folder labels, archive state and git identity. Archive and Restore likewise set an explicit state without changing files, git identity, pins, folder labels or conversations. Expanded archived rows have the same keyboard selection controls and inline folder picker as active rows; collapsing the archive section drops its hidden selections. Selection is separate from the open conversation and drops hidden rows. The picker freezes its targets and cancels if any target disappears, is filtered out, or the project changes.
 - **Archived section** — collapsible header, one-line rows (glyph, title, age).
+  A row whose folder the cleanup rule removed says *No folder* under
+  its title; restoring it makes the folder again.
   Archive is durable workspace metadata: restoring a row returns it to its
   project without recreating the worktree or conversation. `Show N more` is a
   paging affordance once the archived list exceeds the first page.
@@ -555,7 +557,8 @@ Save applies the trimmed path, Use automatic clears the override, and errors sta
 beside the field. The daemon owns these settings; the window, CLI and MCP use the
 same request to set or clear an executable override.
 The Daemon section offers the archiving rules with its switches: the idle days
-as *Off*, 7, 14 and 30, plus whatever the CLI set.
+as *Off*, 7, 14 and 30, plus whatever the CLI set, and the days after which an
+archived workspace's folder goes, offered the same way.
 The Always allowed section lists what the user allowed for good, with its
 project and agent, and *Ask again* to take each back.
 The Model prices section lists what the user said models cost, each with

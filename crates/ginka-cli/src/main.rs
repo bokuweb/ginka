@@ -494,6 +494,12 @@ enum WorkspaceCommand {
         /// The project's name, as shown by `project list`.
         project: String,
     },
+    /// Say what the cleanup rule would do with each archived workspace's
+    /// folder, and why one stays. Removes nothing.
+    Cleanup {
+        /// Limit to one project.
+        project: Option<String>,
+    },
     /// List workspaces, reconciling against git first.
     List {
         /// Limit to one project.
@@ -1799,6 +1805,9 @@ fn request_for(command: Command) -> Result<Request> {
                 project: ProjectName(project),
             }
         }
+        Command::Workspace(WorkspaceCommand::Cleanup { project }) => Request::PreviewCleanup {
+            project: project.map(ProjectName),
+        },
         Command::Workspace(WorkspaceCommand::List { project }) => Request::ListWorkspaces {
             project: project.map(ProjectName),
         },
@@ -3117,6 +3126,28 @@ fn describe_daemon(paths: &Paths) -> String {
 }
 
 /// Print a response as a person reads it.
+/// What the cleanup rule is set to, and what it makes of each workspace.
+fn print_cleanup(days: u32, workspaces: &[ginka_protocol::model::CleanupCandidate]) {
+    if days == 0 {
+        println!("{}", rust_i18n::t!("cli.cleanup.off"));
+    } else {
+        println!("{}", rust_i18n::t!("cli.cleanup.on", days = days));
+    }
+    let now = chrono::Utc::now().timestamp();
+    for found in workspaces {
+        let verdict = match (&found.kept, found.due_at) {
+            (Some(reason), _) => rust_i18n::t!("cli.cleanup.kept", reason = reason),
+            (None, None) => rust_i18n::t!("cli.cleanup.could_go"),
+            (None, Some(due)) if due <= now => rust_i18n::t!("cli.cleanup.due"),
+            (None, Some(due)) => {
+                let days = (due - now + 24 * 60 * 60 - 1) / (24 * 60 * 60);
+                rust_i18n::t!("cli.cleanup.goes_in", days = days)
+            }
+        };
+        println!("{:<32} {verdict}", found.workspace.0);
+    }
+}
+
 fn print(response: Response, patch: bool) {
     match response {
         Response::Ack => println!("{}", rust_i18n::t!("cli.done")),
@@ -3139,6 +3170,7 @@ fn print(response: Response, patch: bool) {
                 );
             }
         }
+        Response::Cleanup { days, workspaces } => print_cleanup(days, &workspaces),
         Response::Workspace { workspace } => print_workspaces(std::slice::from_ref(&workspace)),
         Response::Agents { agents } => print_agents(&agents),
         Response::Accounts { accounts } => print_accounts(&accounts, &[]),
