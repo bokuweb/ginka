@@ -7,7 +7,10 @@
 //! theme a data change instead of a refactor.
 
 use ginka_core::settings::Appearance;
-use gpui::{App, Global, Hsla, Rgba, WindowAppearance};
+use gpui::{
+    App, Background, BoxShadow, Global, Hsla, Rgba, WindowAppearance, linear_color_stop,
+    linear_gradient, px,
+};
 use serde::{Deserialize, Deserializer};
 use std::time::Duration;
 
@@ -395,7 +398,7 @@ pub fn apply(mode: Mode, cx: &mut App) {
     // Buttons, for the same reason: unset, a plain button is the stock light
     // theme's white slab. A plain button is a raised surface like a chip, and
     // a primary one is the light fill our own primary actions use.
-    theme.colors.button = tokens.bg_raised;
+    theme.colors.button = tokens.lifted();
     theme.colors.button_foreground = tokens.text_primary;
     theme.colors.button_hover = tokens.surface_hover();
     theme.colors.button_active = tokens.row_active();
@@ -439,6 +442,7 @@ pub fn apply(mode: Mode, cx: &mut App) {
     // rather than from `colors`. Without regenerating them the window keeps the
     // toolkit's opaque default background, which cancels the glass surface.
     theme.tokens = (&theme.colors).into();
+    theme.tokens.button_primary.background = tokens.primary_gradient();
 
     // The Base layer mirrors radius/colour for scrollbars and resize handles;
     // without this they keep the previous theme's values.
@@ -456,6 +460,93 @@ impl Colors {
     /// Whether these are the light theme's colours.
     pub fn light(&self) -> bool {
         self.appearance == ThemeAppearance::Light
+    }
+
+    /// The recess cards sit in: a tint of the text colour, like a row's, so it
+    /// tones what is behind it without adding a coat of its own.
+    pub fn tray(&self) -> Hsla {
+        self.text_primary
+            .opacity(if self.light() { 0.05 } else { 0.035 })
+    }
+
+    /// The fill of what sits in a [`Self::tray`]: the lightest surface the
+    /// theme has, so a card reads as nearer than what it lies in. Close to
+    /// solid, because its own shadow lies under it and would grey it.
+    pub fn lifted(&self) -> Hsla {
+        let mut color = if self.light() {
+            self.bg_surface
+        } else {
+            self.bg_raised
+        };
+        color.a = 0.94;
+        color
+    }
+
+    /// The fill of the sidebar row that is on screen. White is nearer than
+    /// any sidebar on the light theme; on the dark one the desktop can make
+    /// the glass lighter than a card, so the row lifts what is there.
+    pub fn lit(&self) -> Hsla {
+        if self.light() {
+            self.lifted()
+        } else {
+            self.row_active()
+        }
+    }
+
+    /// [`Self::lifted`] with nothing showing through, for tiles that overlap.
+    pub fn tile(&self) -> Hsla {
+        self.bg_window_opaque()
+            .blend(self.tray())
+            .blend(self.lifted())
+    }
+
+    /// The edge of something lifted: a hairline and the shadow it casts. Drawn
+    /// as shadows, so putting one on does not change a control's size.
+    pub fn lift_shadow(&self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow::new(px(0.), px(0.), self.border_subtle).spread_radius(px(1.)),
+            self.cast(1., 2., 0., if self.light() { 0.07 } else { 0.3 }),
+        ]
+    }
+
+    /// The shadow under a menu, a dialog or the palette: wide and pulled in
+    /// at the sides, so it says "above" without drawing a second outline.
+    pub fn float_shadow(&self) -> Vec<BoxShadow> {
+        let (far, near) = if self.light() {
+            (0.2, 0.07)
+        } else {
+            (0.6, 0.3)
+        };
+        vec![
+            self.cast(18., 40., -12., far),
+            self.cast(4., 12., -4., near),
+        ]
+    }
+
+    fn cast(&self, down: f32, blur: f32, spread: f32, strength: f32) -> BoxShadow {
+        BoxShadow::new(px(0.), px(down), gpui::black().opacity(strength))
+            .blur_radius(px(blur))
+            .spread_radius(px(spread))
+    }
+
+    /// The wash behind a status word, in the word's own colour.
+    pub fn wash(&self, status: Hsla) -> Hsla {
+        status.opacity(if self.light() { 0.1 } else { 0.16 })
+    }
+
+    /// The fill of a primary action: [`Self::primary_fill`], a shade lighter
+    /// at its top edge, which is what makes it read as a key to press.
+    pub fn primary_gradient(&self) -> Background {
+        let (top, bottom) = if self.light() {
+            (0.84, 0.97)
+        } else {
+            (1., 0.86)
+        };
+        linear_gradient(
+            180.,
+            linear_color_stop(self.text_primary.opacity(top), 0.),
+            linear_color_stop(self.text_primary.opacity(bottom), 1.),
+        )
     }
 
     /// Opaque raised fill for content that floats above text.
@@ -590,14 +681,15 @@ mod tests {
     }
 
     #[test]
-    fn corners_are_tight_enough_to_read_as_a_tool() {
-        // Softer than this reads as a toy at this density; the window's own
-        // corner is the platform's and stays as it is.
+    fn each_corner_sits_inside_the_one_around_it() {
+        // A card in a tray, a row in a card, a mark in a row: each is a step
+        // tighter than what holds it, so nested corners stay concentric. The
+        // window's own corner is the platform's and stays as it is.
         for mode in [Mode::Dark, Mode::Light] {
             let radius = Tokens::load(mode).radius;
             assert_eq!(
                 (radius.card, radius.panel, radius.row, radius.control()),
-                (12.0, 7.0, 6.0, 3.0)
+                (14.0, 10.0, 8.0, 5.0)
             );
         }
     }
@@ -650,6 +742,11 @@ mod tests {
                 ("bg.window", window),
                 ("bg.surface", window.blend(colors.bg_surface)),
                 ("bg.raised", window.blend(colors.bg_raised)),
+                ("a tray", window.blend(colors.tray())),
+                (
+                    "a card in a tray",
+                    window.blend(colors.tray()).blend(colors.lifted()),
+                ),
             ] {
                 for (name, text) in [
                     ("text.primary", colors.text_primary),
@@ -668,6 +765,43 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_status_word_reads_on_its_own_wash() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let window = colors.bg_window_opaque();
+            let tray = window.blend(colors.tray());
+            for (surface, fill) in [
+                ("the window", window),
+                ("a tray", tray),
+                ("a card", tray.blend(colors.lifted())),
+            ] {
+                for (name, status) in [
+                    ("status.working", colors.status_working),
+                    ("status.attention", colors.status_attention),
+                    ("status.done", colors.status_done),
+                    ("status.error", colors.status_error),
+                ] {
+                    let contrast = contrast(status, fill.blend(colors.wash(status)));
+                    assert!(
+                        contrast >= 4.5,
+                        "{mode:?}: {name} on {surface} is {contrast:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_is_nearer_than_the_tray_it_lies_in() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let tray = colors.bg_window_opaque().blend(colors.tray());
+            let card = tray.blend(colors.lifted());
+            assert!(card.l > tray.l + 0.02, "{mode:?}: {} {}", card.l, tray.l);
         }
     }
 

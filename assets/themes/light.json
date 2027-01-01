@@ -13,12 +13,12 @@
     "text.secondary": "#47474E",
     "text.muted": "#606068",
     "accent": "#1F5FD1",
-    "status.working": "#1A62CC",
-    "status.attention": "#8F6000",
-    "status.done": "#187733",
-    "status.error": "#CF222E",
+    "status.working": "#185BBE",
+    "status.attention": "#7F5500",
+    "status.done": "#156B2D",
+    "status.error": "#B21824",
     "code.bg": "#0000000D"
   },
-  "radius": { "window": 12.0, "card": 12.0, "panel": 7.0, "row": 6.0 },
+  "radius": { "window": 12.0, "card": 14.0, "panel": 10.0, "row": 8.0 },
   "duration_ms": { "quick": 120, "fade": 200, "standard": 260 }
 }

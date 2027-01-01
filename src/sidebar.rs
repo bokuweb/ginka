@@ -10,8 +10,8 @@
 //! agent has checked out something else inside the worktree.
 //!
 //! One column holds all of it. The project the next chat belongs to is
-//! outlined with its rows, so "where am I" is answered by a shape around a
-//! group rather than by a second list beside the first.
+//! lies in a tray with its rows, so "where am I" is answered by a shape under
+//! a group rather than by a second list beside the first.
 //!
 //! The headings are themselves selectable, because a project is something the
 //! reader picks *before* there is a conversation: choosing one and then "new
@@ -20,6 +20,7 @@
 
 use ginka_protocol::{ProjectName, PullRequestState, SessionId, WorkspaceId};
 use ginka_ui::Tokens;
+use ginka_ui::chrome::{self, Tone};
 use ginka_ui::folders::{Destination, Selection};
 use ginka_ui::workspace::{AgentState, ProjectRow, SessionRow};
 use gpui::prelude::FluentBuilder as _;
@@ -590,7 +591,10 @@ impl SessionSidebar {
             .items_center()
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
-            .when(on, |this| this.bg(tokens.colors().row_active()))
+            .when(on, |this| {
+                this.bg(tokens.colors().lit())
+                    .shadow(tokens.colors().lift_shadow())
+            })
             .when(!on, |this| {
                 this.hover(|this| this.bg(tokens.colors().row_hover()))
             })
@@ -848,7 +852,7 @@ impl SessionSidebar {
     ) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
         // Lit only while the project itself is what is on screen. With one of
-        // its conversations open the row is lit instead, and the outline
+        // its conversations open the row is lit instead, and the tray
         // around the group says which project that is.
         let selected = self.place == Place::Workspace
             && self.selected.is_none()
@@ -1042,11 +1046,14 @@ impl SessionSidebar {
             .items_center()
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
-            .when(selected, |this| this.bg(tokens.colors().row_active()))
+            .when(selected, |this| {
+                this.bg(tokens.colors().lit())
+                    .shadow(tokens.colors().lift_shadow())
+            })
             .when(!selected, |this| {
                 this.hover(|this| this.bg(tokens.colors().row_hover()))
             })
-            .child(ginka_ui::chrome::project_mark(&project.0, &label, cx))
+            .child(chrome::project_mark(&project.0, &label, cx))
             .child(
                 div()
                     .flex_1()
@@ -1160,23 +1167,21 @@ impl SessionSidebar {
     /// The status pill, or the relative time when nothing is running.
     fn status(&self, row: &SessionRow, cx: &App) -> impl IntoElement {
         let tokens = Tokens::global(cx);
-        let color = match row.state {
-            AgentState::Working => tokens.colors().status_working,
-            AgentState::NeedsAttention => tokens.colors().status_attention,
-            AgentState::Idle => tokens.colors().text_muted,
-        };
-
         h_flex()
+            .flex_shrink_0()
             .gap_1p5()
             .items_center()
             .when_some(row.state.label(), |this, label| {
-                // A turning ring is running; a dot beside a word is waiting.
-                // The shape tells them apart as well as the colour (§6.4).
+                // A turning ring is running; a word on its own colour is
+                // waiting. The shape tells them apart as well (§6.4).
                 if row.state == AgentState::Working {
-                    this.child(Spinner::new().xsmall().color(color))
+                    this.child(
+                        Spinner::new()
+                            .xsmall()
+                            .color(tokens.colors().status_working),
+                    )
                 } else {
-                    this.child(div().size_1p5().rounded_full().bg(color))
-                        .child(div().text_xs().text_color(color).child(label))
+                    this.child(chrome::pill(label, Tone::Attention, cx))
                 }
             })
             .when(row.state.label().is_none(), |this| {
@@ -1284,7 +1289,13 @@ impl SessionSidebar {
                 .py(px(7.))
                 .gap_0p5()
                 .rounded(px(tokens.radius.row))
-                .when(selected || checked, |this| {
+                // The one on screen is a card like any other object there is;
+                // the ones ticked for an action are only tinted.
+                .when(selected, |this| {
+                    this.bg(tokens.colors().lit())
+                        .shadow(tokens.colors().lift_shadow())
+                })
+                .when(checked && !selected, |this| {
                     this.bg(tokens.colors().row_active())
                 })
                 .when(!selected && !checked, |this| {
@@ -2269,14 +2280,15 @@ impl SessionSidebar {
     }
 
     /// One item in its place: a group's rows share an inset, and the selected
-    /// project's run is drawn inside one outline. Each item draws its own
-    /// slice of that outline, so a virtualized list can show any part of it.
+    /// project's run lies in one tray. Each item draws its own
+    /// slice of that tray, so a virtualized list can show any part of it.
     fn framed_entry(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let item = self.session_entry(index, cx);
         let tokens = Tokens::global(cx);
-        let radius = px(tokens.radius.card);
-        let border = tokens.colors().border_strong;
-        let outlined = self
+        // Concentric with the rows inside it.
+        let radius = px(tokens.radius.row + chrome::TRAY_INSET);
+        let tray = tokens.colors().tray();
+        let lying = self
             .selected_project
             .as_ref()
             .and_then(|project| ginka_ui::session_list::group_span(&self.entries, project))
@@ -2285,12 +2297,12 @@ impl SessionSidebar {
             self.entries.get(index),
             Some(ginka_ui::session_list::Entry::Project(..))
         );
-        let Some(span) = outlined else {
+        let Some(span) = lying else {
             return div()
                 .w_full()
-                // The outline's hairline, kept clear, so selecting a project
+                // The tray's own margin, kept clear, so selecting a project
                 // does not move a single row sideways.
-                .px(px(5.))
+                .px(px(chrome::TRAY_INSET))
                 .when(heading, |this| this.pt_2())
                 .child(item)
                 .into_any_element();
@@ -2301,15 +2313,13 @@ impl SessionSidebar {
             .child(
                 div()
                     .w_full()
-                    .px_1()
-                    .border_l_1()
-                    .border_r_1()
-                    .border_color(border)
+                    .px(px(chrome::TRAY_INSET))
+                    .bg(tray)
                     .when(index == span.start, |this| {
-                        this.pt_1().border_t_1().rounded_t(radius)
+                        this.pt(px(chrome::TRAY_INSET)).rounded_t(radius)
                     })
                     .when(index + 1 == span.end, |this| {
-                        this.pb_0p5().border_b_1().rounded_b(radius)
+                        this.pb(px(2.)).rounded_b(radius)
                     })
                     .child(item),
             )
@@ -2941,7 +2951,7 @@ fn floating_menu(
                     .bg(tokens.colors().popover())
                     .border_1()
                     .border_color(tokens.colors().border_strong)
-                    .shadow_lg()
+                    .shadow(tokens.colors().float_shadow())
                     .on_mouse_down_out(dismiss)
                     .children(items),
             )),

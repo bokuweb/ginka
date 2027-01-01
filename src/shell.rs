@@ -17,6 +17,7 @@ use ginka_protocol::model::{AgentStatus, Attachment, Checkpoint, SessionState, T
 use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::{ProjectName, SessionId, SubagentStepStatus, TaskStatus, WorkspaceId};
 use ginka_ui::Tokens;
+use ginka_ui::chrome::{self, Tone};
 use ginka_ui::home;
 use ginka_ui::layout::{HEADER_HEIGHT, Layout, Panel, SIDEBAR_RANGE, TRAFFIC_LIGHT_INSET};
 use ginka_ui::navigation::NavigationHistory;
@@ -397,15 +398,61 @@ const STEP_SIZE: f32 = 12.5;
 /// tight enough to cut the tail off a `g`.
 const STEP_LINE: f32 = 20.;
 
-/// The colour a conversation's reason for waiting is written in, the same on
-/// the home screen and the agents board.
-fn reason_color(reason: home::Reason, tokens: &Tokens) -> Hsla {
+/// What a conversation's reason for waiting is about, the same on the home
+/// screen and the agents board.
+fn reason_tone(reason: home::Reason) -> Tone {
     match reason {
-        home::Reason::Failed | home::Reason::Conflict => tokens.colors().status_error,
-        home::Reason::Asked => tokens.colors().status_attention,
-        home::Reason::Review => tokens.colors().status_done,
-        home::Reason::Done => tokens.colors().text_muted,
+        home::Reason::Failed | home::Reason::Conflict => Tone::Failed,
+        home::Reason::Asked => Tone::Attention,
+        home::Reason::Review => Tone::Done,
+        home::Reason::Done => Tone::Quiet,
     }
+}
+
+/// The icon a kind of step is known by, on its own line and on the line that
+/// stands for a whole turn of them.
+fn step_icon(kind: &str) -> Icon {
+    match kind {
+        "run" => Icon::new(IconName::SquareTerminal),
+        "edit" => Icon::empty().path(ginka_ui::assets::icon::SQUARE_PEN),
+        "search" => Icon::new(IconName::Search),
+        "thinking" => Icon::new(IconName::Asterisk),
+        // A standing approval that answered in the reader's place.
+        ginka_ui::transcript::ALLOWED => Icon::new(IconName::Check),
+        _ => Icon::empty().path(ginka_ui::assets::icon::HAMMER),
+    }
+}
+
+/// The tray around something the agent asked: it says whether the reader is
+/// still needed, and the caller puts the question in it.
+fn asking(answered: bool, cx: &App) -> Div {
+    let (label, tone, icon) = if answered {
+        (
+            rust_i18n::t!("question.answered"),
+            Tone::Quiet,
+            IconName::Check,
+        )
+    } else {
+        (
+            rust_i18n::t!("notify.needs_you"),
+            Tone::Attention,
+            IconName::Bell,
+        )
+    };
+    let color = tone.color(Tokens::global(cx).colors());
+    chrome::tray(cx).child(
+        h_flex()
+            .min_h(px(32.))
+            .px(px(10.))
+            .gap_2()
+            .items_center()
+            .text_size(px(STEP_SIZE))
+            .line_height(px(STEP_LINE))
+            .font_medium()
+            .text_color(color)
+            .child(Icon::new(icon).size(px(14.)).text_color(color))
+            .child(label.to_string()),
+    )
 }
 
 /// One line of an agent's work, as [`Shell::step`] draws it.
@@ -3310,7 +3357,7 @@ impl Shell {
                 };
                 let working =
                     row.is_some_and(|row| row.state == ginka_ui::workspace::AgentState::Working);
-                ginka_ui::chrome::tab(("centre-tab", index), on, cx)
+                chrome::tab(("centre-tab", index), on, cx)
                     .min_w(px(90.))
                     .max_w(px(240.))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3334,17 +3381,18 @@ impl Shell {
                                     .unwrap_or(tokens.colors().text_secondary),
                             )
                             .into_any_element(),
-                        None => ginka_ui::chrome::tab_icon(Icon::new(IconName::Plus), on, cx)
-                            .into_any_element(),
+                        None => {
+                            chrome::tab_icon(Icon::new(IconName::Plus), on, cx).into_any_element()
+                        }
                     })
-                    .child(ginka_ui::chrome::tab_label(title).flex_1())
+                    .child(chrome::tab_label(title).flex_1())
                     .child(
-                        ginka_ui::chrome::tab_close(("close-tab", index), cx).on_click(
-                            cx.listener(move |this, _, window, cx| {
+                        chrome::tab_close(("close-tab", index), cx).on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(index, window, cx);
-                            }),
-                        ),
+                            },
+                        )),
                     )
                     .into_any_element()
             })
@@ -6318,31 +6366,26 @@ impl Shell {
         let tokens = Tokens::global(cx).clone();
         let appearance = self.settings.appearance;
         let locale = self.settings.locale.clone();
+        let quick_section = self.quick_settings(cx);
+        let logins_section = self.logins_settings(cx);
+        let added_models_section = self.added_models_settings(cx);
+        let prices_section = self.prices_settings(cx);
+        let approvals_section = self.approvals_settings(cx);
+        let cron_section = self.cron_settings(cx);
+        let mcp_form = self.mcp_add_form(cx);
         let choice = |id: String, label: String, on: bool| {
-            div()
-                .id(SharedString::from(id))
-                .px_3()
-                .py_1()
-                .rounded(px(5.))
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .when(on, |this| this.bg(tokens.colors().row_active()))
-                .hover(|this| this.bg(tokens.colors().row_hover()))
-                .text_color(if on {
-                    tokens.colors().text_primary
-                } else {
-                    tokens.colors().text_muted
-                })
-                .child(label)
+            chrome::segment(SharedString::from(id), label, on, cx)
         };
-        let row = |title: String, detail: String, control: AnyElement| {
+        let row = |first: bool, title: String, detail: String, control: AnyElement| {
             h_flex()
                 .w_full()
                 .py_3()
                 .gap_4()
                 .items_center()
-                .border_b_1()
-                .border_color(tokens.colors().border_subtle)
+                .when(!first, |this| {
+                    this.border_t_1()
+                        .border_color(tokens.colors().border_subtle)
+                })
                 .child(
                     v_flex()
                         .flex_1()
@@ -6381,11 +6424,7 @@ impl Shell {
             (Some("en"), "English".to_string()),
             (Some("ja"), "日本語".to_string()),
         ];
-        let appearance_control = h_flex()
-            .p_0p5()
-            .gap_0p5()
-            .rounded(px(tokens.radius.row))
-            .bg(tokens.colors().bg_surface)
+        let appearance_control = chrome::segmented(cx)
             .children(appearances.into_iter().map(|(mode, label)| {
                 choice(
                     format!("appearance:{mode:?}"),
@@ -6397,25 +6436,12 @@ impl Shell {
                 }))
             }))
             .into_any_element();
-        let quick_section = self.quick_settings(cx);
-        let logins_section = self.logins_settings(cx);
-        let added_models_section = self.added_models_settings(cx);
-        let prices_section = self.prices_settings(cx);
-        let approvals_section = self.approvals_settings(cx);
-        let cron_section = self.cron_settings(cx);
         // MonoCode's Settings → MCP, read-only: what each agent CLI is
         // configured with beside what Ginka hands it.
         let mcp_section = v_flex()
             .w_full()
-            .pt_5()
+            .py_2()
             .gap_1()
-            .child(
-                div()
-                    .pb_1()
-                    .text_size(px(11.5))
-                    .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("settings.mcp_servers").to_string()),
-            )
             .when(self.mcp_servers.is_empty(), |this| {
                 this.child(
                     div()
@@ -6488,7 +6514,7 @@ impl Shell {
                         )
                     })
             }))
-            .child(self.mcp_add_form(cx));
+            .child(mcp_form);
         // One of the daemon's settings: what it is, what it does, its control.
         let daemon_row = |key: &str, control: gpui::Div| {
             h_flex()
@@ -6521,74 +6547,50 @@ impl Shell {
         // The daemon's own switches, the ones `ginka settings set` flips.
         let daemon_section = v_flex()
             .w_full()
-            .pt_5()
+            .py_2()
             .gap_1()
-            .child(
-                div()
-                    .pb_1()
-                    .text_size(px(11.5))
-                    .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("settings.daemon").to_string()),
-            )
             .children(self.days_rules.iter().map(|rule| {
                 let key = rule.key;
-                let control = h_flex()
-                    .p_0p5()
-                    .gap_0p5()
-                    .rounded(px(tokens.radius.row))
-                    .bg(tokens.colors().bg_surface)
-                    .children(rule.choices.iter().map(|&days| {
-                        choice(
-                            format!("daemon:{key}:{days}"),
-                            if days == 0 {
-                                rust_i18n::t!("settings.off").to_string()
-                            } else {
-                                rust_i18n::t!("settings.daemon.days", days = days).to_string()
-                            },
-                            rule.now == days,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_daemon_setting(key, days.to_string(), cx);
-                        }))
-                    }));
+                let control = chrome::segmented(cx).children(rule.choices.iter().map(|&days| {
+                    choice(
+                        format!("daemon:{key}:{days}"),
+                        if days == 0 {
+                            rust_i18n::t!("settings.off").to_string()
+                        } else {
+                            rust_i18n::t!("settings.daemon.days", days = days).to_string()
+                        },
+                        rule.now == days,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_daemon_setting(key, days.to_string(), cx);
+                    }))
+                }));
                 daemon_row(key, control)
             }))
             .children(self.daemon_toggles.iter().map(|&(key, on)| {
-                let control = h_flex()
-                    .p_0p5()
-                    .gap_0p5()
-                    .rounded(px(tokens.radius.row))
-                    .bg(tokens.colors().bg_surface)
-                    .children(
-                        [(true, "settings.on"), (false, "settings.off")]
-                            .into_iter()
-                            .map(|(value, label)| {
-                                choice(
-                                    format!("daemon:{key}:{value}"),
-                                    rust_i18n::t!(label).to_string(),
-                                    on == value,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        if on != value {
-                                            this.set_daemon_toggle(key, value, cx);
-                                        }
-                                    },
-                                ))
-                            }),
-                    );
+                let control = chrome::segmented(cx).children(
+                    [(true, "settings.on"), (false, "settings.off")]
+                        .into_iter()
+                        .map(|(value, label)| {
+                            choice(
+                                format!("daemon:{key}:{value}"),
+                                rust_i18n::t!(label).to_string(),
+                                on == value,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if on != value {
+                                        this.set_daemon_toggle(key, value, cx);
+                                    }
+                                },
+                            ))
+                        }),
+                );
                 daemon_row(key, control)
             }));
         let provider_section = v_flex()
             .w_full()
-            .pt_5()
-            .child(
-                div()
-                    .pb_1()
-                    .text_size(px(11.5))
-                    .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("settings.providers").to_string()),
-            )
+            .py_2()
             // MonoCode's update check, on request only: the answer names
             // the command, and nothing is installed from here.
             .child(
@@ -6637,11 +6639,7 @@ impl Shell {
             )
             .children(self.provider_settings.iter().map(|setting| {
                 let provider = setting.provider;
-                let control = h_flex()
-                    .p_0p5()
-                    .gap_0p5()
-                    .rounded(px(tokens.radius.row))
-                    .bg(tokens.colors().bg_surface)
+                let control = chrome::segmented(cx)
                     .children(
                         [(true, "settings.on"), (false, "settings.off")]
                             .into_iter()
@@ -6679,6 +6677,7 @@ impl Shell {
                     )
                     .into_any_element();
                 row(
+                    false,
                     ginka_ui::workspace::Agent::name_of(provider.as_str()).to_string(),
                     setting
                         .program
@@ -6751,11 +6750,7 @@ impl Shell {
                     }))
             }));
         let notifying = self.settings.notifications;
-        let notifications_control = h_flex()
-            .p_0p5()
-            .gap_0p5()
-            .rounded(px(tokens.radius.row))
-            .bg(tokens.colors().bg_surface)
+        let notifications_control = chrome::segmented(cx)
             .children(
                 [(true, "settings.on"), (false, "settings.off")]
                     .into_iter()
@@ -6774,11 +6769,7 @@ impl Shell {
             )
             .into_any_element();
         let sounding = self.settings.notification_sounds;
-        let sounds_control = h_flex()
-            .p_0p5()
-            .gap_0p5()
-            .rounded(px(tokens.radius.row))
-            .bg(tokens.colors().bg_surface)
+        let sounds_control = chrome::segmented(cx)
             .children(
                 [(true, "settings.on"), (false, "settings.off")]
                     .into_iter()
@@ -6796,11 +6787,7 @@ impl Shell {
                     }),
             )
             .into_any_element();
-        let language_control = h_flex()
-            .p_0p5()
-            .gap_0p5()
-            .rounded(px(tokens.radius.row))
-            .bg(tokens.colors().bg_surface)
+        let language_control = chrome::segmented(cx)
             .children(locales.into_iter().map(|(tag, label)| {
                 let on = locale.as_deref() == tag;
                 let tag = tag.map(str::to_string);
@@ -6851,51 +6838,94 @@ impl Shell {
                             .mx_auto()
                             .px_6()
                             .py_5()
-                            .child(
-                                div()
-                                    .pb_1()
-                                    .text_size(px(11.5))
-                                    .text_color(tokens.colors().text_muted)
-                                    .child(rust_i18n::t!("settings.general").to_string()),
-                            )
-                            .child(row(
-                                rust_i18n::t!("settings.appearance").to_string(),
-                                rust_i18n::t!("settings.appearance.note").to_string(),
-                                appearance_control,
+                            .gap_4()
+                            .child(chrome::section(
+                                rust_i18n::t!("settings.general").to_string(),
+                                v_flex()
+                                    .w_full()
+                                    .child(row(
+                                        true,
+                                        rust_i18n::t!("settings.appearance").to_string(),
+                                        rust_i18n::t!("settings.appearance.note").to_string(),
+                                        appearance_control,
+                                    ))
+                                    .child(row(
+                                        false,
+                                        rust_i18n::t!("settings.language").to_string(),
+                                        rust_i18n::t!("settings.language.note").to_string(),
+                                        language_control,
+                                    ))
+                                    .child(row(
+                                        false,
+                                        rust_i18n::t!("settings.notifications").to_string(),
+                                        rust_i18n::t!("settings.notifications.note").to_string(),
+                                        notifications_control,
+                                    ))
+                                    .child(row(
+                                        false,
+                                        rust_i18n::t!("settings.sounds").to_string(),
+                                        rust_i18n::t!("settings.sounds.note").to_string(),
+                                        sounds_control,
+                                    ))
+                                    .child(row(
+                                        false,
+                                        rust_i18n::t!("settings.version").to_string(),
+                                        self.paths.root().display().to_string(),
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(tokens.colors().text_secondary)
+                                            .child(env!("CARGO_PKG_VERSION"))
+                                            .into_any_element(),
+                                    )),
+                                cx,
                             ))
-                            .child(row(
-                                rust_i18n::t!("settings.language").to_string(),
-                                rust_i18n::t!("settings.language.note").to_string(),
-                                language_control,
+                            .child(chrome::section(
+                                rust_i18n::t!("settings.quick").to_string(),
+                                quick_section,
+                                cx,
                             ))
-                            .child(row(
-                                rust_i18n::t!("settings.notifications").to_string(),
-                                rust_i18n::t!("settings.notifications.note").to_string(),
-                                notifications_control,
+                            .child(chrome::section(
+                                rust_i18n::t!("settings.providers").to_string(),
+                                provider_section,
+                                cx,
                             ))
-                            .child(row(
-                                rust_i18n::t!("settings.sounds").to_string(),
-                                rust_i18n::t!("settings.sounds.note").to_string(),
-                                sounds_control,
+                            .child(chrome::section(
+                                rust_i18n::t!("settings.logins").to_string(),
+                                logins_section,
+                                cx,
                             ))
-                            .child(row(
-                                rust_i18n::t!("settings.version").to_string(),
-                                self.paths.root().display().to_string(),
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(tokens.colors().text_secondary)
-                                    .child(env!("CARGO_PKG_VERSION"))
-                                    .into_any_element(),
+                            .child(chrome::section(
+                                rust_i18n::t!("settings.approvals").to_string(),
+                                approvals_section,
+                                cx,
                             ))
-                            .child(quick_section)
-                            .child(provider_section)
-                            .child(logins_section)
-                            .child(approvals_section)
-                            .children(added_models_section)
-                            .child(prices_section)
-                            .child(daemon_section)
-                            .child(mcp_section)
-                            .child(cron_section),
+                            .children(added_models_section.map(|section| {
+                                chrome::section(
+                                    rust_i18n::t!("settings.added_models").to_string(),
+                                    section,
+                                    cx,
+                                )
+                            }))
+                            .child(chrome::section(
+                                rust_i18n::t!("settings.prices").to_string(),
+                                prices_section,
+                                cx,
+                            ))
+                            .child(chrome::section(
+                                rust_i18n::t!("settings.daemon").to_string(),
+                                daemon_section,
+                                cx,
+                            ))
+                            .child(chrome::section(
+                                rust_i18n::t!("settings.mcp_servers").to_string(),
+                                mcp_section,
+                                cx,
+                            ))
+                            .child(chrome::section(
+                                rust_i18n::t!("settings.cron").to_string(),
+                                cron_section,
+                                cx,
+                            )),
                     ),
             )
     }
@@ -6906,21 +6936,7 @@ impl Shell {
     fn mcp_add_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let chip = |id: String, label: String, on: bool| {
-            div()
-                .id(SharedString::from(id))
-                .px_2()
-                .py_0p5()
-                .rounded(px(5.))
-                .text_xs()
-                .cursor_pointer()
-                .when(on, |this| this.bg(tokens.colors().row_active()))
-                .hover(|this| this.bg(tokens.colors().row_hover()))
-                .text_color(if on {
-                    tokens.colors().text_primary
-                } else {
-                    tokens.colors().text_muted
-                })
-                .child(label)
+            chrome::segment(SharedString::from(id), label, on, cx)
         };
         use ginka_protocol::model::McpScope;
         let scopes: &[McpScope] = if self.mcp_form.provider == "codex" {
@@ -7009,23 +7025,7 @@ impl Shell {
         let shell = self.quick_form.kind == ginka_protocol::model::QuickCommandKind::Shell;
         let project_only = self.quick_form.project_only;
         let project = self.target_project.clone();
-        let chip = |id: &'static str, label: String, on: bool| {
-            div()
-                .id(id)
-                .px_2()
-                .py_0p5()
-                .rounded(px(5.))
-                .text_xs()
-                .cursor_pointer()
-                .when(on, |this| this.bg(tokens.colors().row_active()))
-                .hover(|this| this.bg(tokens.colors().row_hover()))
-                .text_color(if on {
-                    tokens.colors().text_primary
-                } else {
-                    tokens.colors().text_muted
-                })
-                .child(label)
-        };
+        let chip = |id: &'static str, label: String, on: bool| chrome::segment(id, label, on, cx);
         let rows: Vec<AnyElement> = self
             .quick_commands
             .iter()
@@ -7101,14 +7101,8 @@ impl Shell {
             .collect();
         v_flex()
             .w_full()
-            .pt_5()
+            .py_2()
             .gap_2()
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("settings.quick").to_string()),
-            )
             .child(
                 div()
                     .text_xs()
@@ -7220,23 +7214,7 @@ impl Shell {
             })
             .map(|row| row.workspace.clone())
             .collect();
-        let chip = |id: &'static str, label: String, on: bool| {
-            div()
-                .id(id)
-                .px_2()
-                .py_0p5()
-                .rounded(px(5.))
-                .text_xs()
-                .cursor_pointer()
-                .when(on, |this| this.bg(tokens.colors().row_active()))
-                .hover(|this| this.bg(tokens.colors().row_hover()))
-                .text_color(if on {
-                    tokens.colors().text_primary
-                } else {
-                    tokens.colors().text_muted
-                })
-                .child(label)
-        };
+        let chip = |id: &'static str, label: String, on: bool| chrome::segment(id, label, on, cx);
         let rows: Vec<AnyElement> = self
             .cron_jobs
             .iter()
@@ -7405,14 +7383,8 @@ impl Shell {
             .collect();
         v_flex()
             .w_full()
-            .pt_5()
+            .py_2()
             .gap_2()
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("settings.cron").to_string()),
-            )
             .child(
                 div()
                     .text_xs()
@@ -7582,26 +7554,22 @@ impl Shell {
         let rows = self.sidebar.read(cx).rows().to_vec();
         let grouped = columns(&rows, project.as_deref());
         let scope = |id: &'static str, label: String, on: bool, one: bool| {
-            div()
-                .id(id)
-                .px_2p5()
-                .py_1()
-                .rounded(px(tokens.radius.row))
-                .text_xs()
-                .cursor_pointer()
-                .when(on, |this| this.bg(tokens.colors().row_active()))
-                .text_color(if on {
-                    tokens.colors().text_primary
-                } else {
-                    tokens.colors().text_muted
-                })
-                .hover(|this| this.bg(tokens.colors().row_hover()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.board_one_project = one;
-                    cx.notify();
-                }))
-                .child(label)
+            chrome::segment(id, label, on, cx).on_click(cx.listener(move |this, _, _, cx| {
+                this.board_one_project = one;
+                cx.notify();
+            }))
         };
+        let scopes = self.target_project.as_ref().map(|target| {
+            let label = self.sidebar.read(cx).project_title(&target.0).to_string();
+            chrome::segmented(cx)
+                .child(scope(
+                    "board-all",
+                    rust_i18n::t!("board.all_projects").to_string(),
+                    project.is_none(),
+                    false,
+                ))
+                .child(scope("board-one", label, project.is_some(), true))
+        });
         let header = h_flex()
             .w_full()
             .px_4()
@@ -7617,16 +7585,7 @@ impl Shell {
                     .text_color(tokens.colors().text_primary)
                     .child(rust_i18n::t!("nav.board").to_string()),
             )
-            .child(scope(
-                "board-all",
-                rust_i18n::t!("board.all_projects").to_string(),
-                project.is_none(),
-                false,
-            ))
-            .children(self.target_project.as_ref().map(|target| {
-                let label = self.sidebar.read(cx).project_title(&target.0).to_string();
-                scope("board-one", label, project.is_some(), true)
-            }));
+            .children(scopes);
 
         let lanes = grouped.into_iter().map(|(column, members)| {
             let count = members.len();
@@ -7634,40 +7593,31 @@ impl Shell {
                 .into_iter()
                 .map(|row| self.board_card(column, row, cx))
                 .collect();
-            v_flex()
+            let empty = cards.is_empty();
+            // A lane is as tall as what is in it, and scrolls past the window.
+            chrome::tray(cx)
                 .flex_1()
                 .min_w_0()
-                .h_full()
-                .gap_2()
+                .max_h_full()
                 .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(tokens.colors().text_secondary)
-                                .child(rust_i18n::t!(column.label_key()).to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(tokens.colors().text_muted)
-                                .child(count.to_string()),
-                        ),
+                    chrome::tray_head(rust_i18n::t!(column.label_key()).to_string(), cx)
+                        .child(chrome::count(count, cx)),
                 )
                 .child(
                     v_flex()
                         .id(SharedString::from(format!("board-lane:{column:?}")))
                         .flex_1()
-                        .gap_1p5()
+                        .min_h_0()
+                        .gap(px(chrome::TRAY_INSET))
                         .overflow_y_scroll()
-                        .when(cards.is_empty(), |this| {
+                        // Room for the cards' own hairlines, which are drawn
+                        // just outside them and would be cut off here.
+                        .p(px(1.))
+                        .when(empty, |this| {
                             this.child(
                                 div()
-                                    .px_2()
-                                    .py_3()
+                                    .px(px(10.))
+                                    .pb_3()
                                     .text_xs()
                                     .text_color(tokens.colors().text_muted)
                                     .child(rust_i18n::t!("board.empty").to_string()),
@@ -7712,20 +7662,21 @@ impl Shell {
         } else {
             row.state.label().map(|label| label.to_string())
         };
-        v_flex()
+        let tone = match column {
+            ginka_ui::board::Column::NeedsYou => reason_tone(home::Reason::of(row)),
+            ginka_ui::board::Column::Working => Tone::Working,
+            _ => Tone::Quiet,
+        };
+        chrome::card(cx)
             .id(SharedString::from(format!(
                 "board-card:{}",
                 row.workspace.0
             )))
-            .w_full()
+            .flex_shrink_0()
             .p_3()
-            .gap_2()
-            .rounded(px(tokens.radius.card))
-            .bg(tokens.colors().bg_surface)
-            .border_1()
-            .border_color(tokens.colors().border_subtle)
+            .gap_2p5()
             .cursor_pointer()
-            .hover(|this| this.bg(tokens.colors().row_hover()))
+            .hover(|this| this.bg(tokens.colors().surface_hover()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.sidebar
                     .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
@@ -7736,7 +7687,7 @@ impl Shell {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(ginka_ui::chrome::project_mark(&row.origin, &project, cx))
+                    .child(chrome::project_mark(&row.origin, &project, cx))
                     .child(
                         div()
                             .flex_1()
@@ -7772,18 +7723,7 @@ impl Shell {
                     .gap_1()
                     .items_center()
                     .text_xs()
-                    .children(state.map(|state| {
-                        div()
-                            .flex_shrink_0()
-                            .text_color(match column {
-                                ginka_ui::board::Column::NeedsYou => {
-                                    reason_color(home::Reason::of(row), &tokens)
-                                }
-                                ginka_ui::board::Column::Working => tokens.colors().status_working,
-                                _ => tokens.colors().text_muted,
-                            })
-                            .child(format!("{state} ·"))
-                    }))
+                    .children(state.map(|state| chrome::pill(state, tone, cx).mr_1()))
                     .child(
                         div()
                             .flex_1()
@@ -8621,7 +8561,7 @@ impl Shell {
         let mark = self
             .project_key()
             .zip(project.as_ref())
-            .map(|(name, label)| ginka_ui::chrome::project_mark(&name, label, cx));
+            .map(|(name, label)| chrome::project_mark(&name, label, cx));
         let title: Option<SharedString> = match &session {
             Some(session) => Some(session.title.clone()),
             None => project
@@ -9337,51 +9277,61 @@ impl Shell {
         .map(|(id, title, subtitle, (listed, total))| {
             let rows: Vec<AnyElement> = listed
                 .into_iter()
-                .map(|(row, reason)| self.home_row(id, row, reason, tokens, cx))
+                .enumerate()
+                .map(|(at, (row, reason))| self.home_row(id, at == 0, row, reason, tokens, cx))
                 .collect();
-            v_flex()
+            let waiting = id == "needs-you";
+            chrome::tray(cx)
                 .flex_1()
                 .flex_basis(px(300.))
                 .min_w_0()
-                .px_4()
-                .pt_3p5()
-                .pb_1()
-                .rounded(px(tokens.radius.card))
-                .bg(tokens.colors().bg_surface)
-                .border_1()
-                .border_color(tokens.colors().border_subtle)
                 .child(
                     h_flex()
                         .w_full()
-                        .items_start()
-                        .pb_3()
+                        .min_h(px(34.))
+                        .pl(px(10.))
+                        .pr(px(6.))
+                        .gap_2()
+                        .items_center()
+                        .text_size(px(12.5))
+                        .line_height(px(18.))
                         .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_semibold()
-                                        .text_color(tokens.colors().text_primary)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(tokens.colors().text_muted)
-                                        .child(subtitle),
-                                ),
+                            Icon::new(if waiting {
+                                IconName::Bell
+                            } else {
+                                IconName::Undo2
+                            })
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(if waiting {
+                                tokens.colors().status_attention
+                            } else {
+                                tokens.colors().text_muted
+                            }),
                         )
                         .child(
                             div()
-                                .text_sm()
+                                .flex_shrink_0()
+                                .font_medium()
+                                .text_color(if waiting {
+                                    tokens.colors().status_attention
+                                } else {
+                                    tokens.colors().text_secondary
+                                })
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
                                 .text_color(tokens.colors().text_muted)
-                                .child(total.to_string()),
-                        ),
+                                .child(subtitle),
+                        )
+                        .child(chrome::count(total, cx)),
                 )
-                .children(rows)
+                .child(chrome::card(cx).px_3().children(rows))
         })
         .collect::<Vec<_>>();
         Some(
@@ -9404,6 +9354,7 @@ impl Shell {
     fn home_row(
         &self,
         card: &'static str,
+        first: bool,
         row: &SessionRow,
         reason: home::Reason,
         tokens: &Tokens,
@@ -9413,7 +9364,6 @@ impl Shell {
         let project = self.sidebar.read(cx).project_title(&row.origin);
         let age = row.age.clone();
         let waiting = card == "needs-you";
-        let note = reason_color(reason, tokens);
         let open = cx.listener(move |this, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
             this.sidebar
@@ -9429,10 +9379,12 @@ impl Shell {
             .py_2p5()
             .gap_3()
             .items_center()
-            .border_t_1()
-            .border_color(tokens.colors().border_subtle)
+            .when(!first, |this| {
+                this.border_t_1()
+                    .border_color(tokens.colors().border_subtle)
+            })
             .cursor_pointer()
-            .child(ginka_ui::chrome::project_mark(&row.origin, &project, cx))
+            .child(chrome::project_mark(&row.origin, &project, cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -9449,15 +9401,25 @@ impl Shell {
                     .child(
                         h_flex()
                             .w_full()
-                            .gap_1()
+                            .gap_1p5()
+                            .items_center()
                             .text_xs()
-                            .child(div().flex_shrink_0().text_color(note).child(reason.label()))
+                            // Only what waits is said in colour: finished work is not
+                            // a list of green badges.
+                            .children(
+                                waiting
+                                    .then(|| chrome::pill(reason.label(), reason_tone(reason), cx)),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .text_color(tokens.colors().text_muted)
-                                    .child(format!("· {project} · {age}")),
+                                    .child(if waiting || reason == home::Reason::Done {
+                                        format!("{project} · {age}")
+                                    } else {
+                                        format!("{} · {project} · {age}", reason.label())
+                                    }),
                             ),
                     ),
             )
@@ -9465,17 +9427,18 @@ impl Shell {
                 div()
                     .flex_shrink_0()
                     .px_3()
-                    .h(px(28.))
+                    .h(px(26.))
                     .flex()
                     .items_center()
-                    .rounded_full()
+                    .rounded(px(tokens.radius.row))
                     .text_xs()
                     .font_medium()
-                    .text_color(tokens.colors().text_primary)
-                    .bg(if waiting {
-                        tokens.colors().row_active()
-                    } else {
-                        tokens.colors().row_hover()
+                    .map(|this| match waiting {
+                        true => this
+                            .text_color(tokens.colors().text_primary)
+                            .bg(tokens.colors().lifted())
+                            .shadow(tokens.colors().lift_shadow()),
+                        false => this.text_color(tokens.colors().text_secondary),
                     })
                     .child(reason.action()),
             )
@@ -9589,18 +9552,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
-        v_flex()
-            .w_full()
+        let body = chrome::card(cx)
             .p_4()
             .gap_3()
-            .rounded(px(tokens.radius.card))
-            .bg(tokens.colors().bg_surface)
-            .border_1()
-            .border_color(if answered {
-                tokens.colors().border_subtle
-            } else {
-                tokens.colors().status_attention.opacity(0.4)
-            })
             .child(
                 div()
                     .text_size(px(PROSE_SIZE))
@@ -9625,18 +9579,17 @@ impl Shell {
                             .py_1p5()
                             .rounded(px(tokens.radius.row))
                             .text_sm()
-                            .when(answered, |this| {
-                                this.text_color(tokens.colors().text_muted)
-                                    .border_1()
-                                    .border_color(tokens.colors().border_subtle)
+                            .bg(tokens.colors().lit())
+                            .text_color(if answered {
+                                tokens.colors().text_muted
+                            } else {
+                                tokens.colors().text_primary
                             })
                             .when(!answered, |this| {
-                                this.bg(tokens.colors().row_active())
-                                    .text_color(tokens.colors().text_primary)
+                                this.font_medium()
+                                    .shadow(tokens.colors().lift_shadow())
                                     .cursor_pointer()
-                                    .hover(|this| {
-                                        this.bg(tokens.colors().text_primary.opacity(0.18))
-                                    })
+                                    .hover(|this| this.bg(tokens.colors().surface_hover()))
                             })
                             .when(!answered, |this| {
                                 this.on_click(cx.listener(move |this, _, _, cx| {
@@ -9645,8 +9598,8 @@ impl Shell {
                             })
                             .child(option.clone())
                     })),
-            )
-            .into_any_element()
+            );
+        asking(answered, cx).child(body).into_any_element()
     }
 
     /// A plan the agent wants approved, with the two answers it can take.
@@ -9661,43 +9614,31 @@ impl Shell {
         let tokens = Tokens::global(cx).clone();
         let approve = id.to_string();
         let reject = id.to_string();
-        v_flex()
-            .w_full()
-            .p_4()
-            .gap_3()
-            .rounded(px(tokens.radius.card))
-            .bg(tokens.colors().bg_surface)
-            .border_1()
-            .border_color(if answered {
-                tokens.colors().border_subtle
-            } else {
-                tokens.colors().accent.opacity(0.55)
-            })
+        asking(answered, cx)
             .child(
-                div()
+                chrome::card(cx)
+                    .p_4()
                     .text_size(px(PROSE_SIZE))
                     .line_height(px(PROSE_LINE))
                     .text_color(tokens.colors().text_primary)
                     .child(
                         TextView::markdown(("plan", index), plan.to_string())
-                            .style(ginka_ui::chrome::answer_style(cx))
+                            .style(chrome::answer_style(cx))
                             .selectable(true),
                     ),
             )
             .children((!answered).then(|| {
                 h_flex()
+                    .px(px(6.))
+                    .pt(px(8.))
+                    .pb(px(4.))
                     .gap_2()
                     .child(
-                        div()
-                            .id(SharedString::from(format!("plan-yes-{index}")))
+                        Button::new(SharedString::from(format!("plan-yes-{index}")))
+                            .primary()
+                            .h(px(28.))
                             .px_3()
-                            .py_1p5()
-                            .rounded(px(tokens.radius.row))
-                            .bg(tokens.colors().primary_fill())
-                            .text_sm()
-                            .text_color(tokens.colors().bg_window_opaque())
-                            .cursor_pointer()
-                            .hover(|this| this.bg(tokens.colors().primary_hover()))
+                            .label(rust_i18n::t!("transcript.plan.approve").to_string())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 // English, because this one is read by the
                                 // agent rather than by the user: the label
@@ -9707,27 +9648,21 @@ impl Shell {
                                     "Approved. Go ahead with this plan.".into(),
                                     cx,
                                 )
-                            }))
-                            .child(rust_i18n::t!("transcript.plan.approve").to_string()),
+                            })),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("plan-no-{index}")))
+                        Button::new(SharedString::from(format!("plan-no-{index}")))
+                            .ghost()
+                            .h(px(28.))
                             .px_3()
-                            .py_1p5()
-                            .rounded(px(tokens.radius.row))
-                            .text_sm()
-                            .text_color(tokens.colors().text_muted)
-                            .cursor_pointer()
-                            .hover(|this| this.bg(tokens.colors().row_hover()))
+                            .label(rust_i18n::t!("transcript.plan.reject").to_string())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.respond(
                                     reject.clone(),
                                     "Not approved. Stop and wait for further instructions.".into(),
                                     cx,
                                 )
-                            }))
-                            .child(rust_i18n::t!("transcript.plan.reject").to_string()),
+                            })),
                     )
             }))
             .into_any_element()
@@ -9854,7 +9789,6 @@ impl Shell {
         let complete = form.is_complete();
         let questions = form.questions().get(form.current()).map(|question| {
             let q = form.current();
-            let current = form.questions().len() > 1;
             let choices = question.options.iter().enumerate().map(|(c, choice)| {
                 let picked = form.is_picked(q, c);
                 h_flex()
@@ -9865,17 +9799,7 @@ impl Shell {
                     .gap_3()
                     .items_start()
                     .rounded(px(tokens.radius.row))
-                    .bg(if picked {
-                        tokens.colors().row_active()
-                    } else {
-                        tokens.colors().bg_raised
-                    })
-                    .border_1()
-                    .border_color(if picked {
-                        tokens.colors().accent.opacity(0.6)
-                    } else {
-                        tokens.colors().border_subtle
-                    })
+                    .when(picked, |this| this.bg(tokens.colors().row_active()))
                     .cursor_pointer()
                     .hover(|this| this.bg(tokens.colors().row_hover()))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -9899,9 +9823,6 @@ impl Shell {
                                     .gap_2()
                                     .text_sm()
                                     .text_color(tokens.colors().text_primary)
-                                    // A mark as well as the tint: picked is
-                                    // not said by colour alone (§6.4).
-                                    .child(if picked { "✓" } else { " " })
                                     .child(choice.label.clone()),
                             )
                             .children(choice.description.clone().map(|description| {
@@ -9911,30 +9832,27 @@ impl Shell {
                                     .child(description)
                             })),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .rounded(px(tokens.radius.control()))
-                            .border_1()
-                            .border_color(tokens.colors().border_subtle)
-                            .text_xs()
-                            .text_color(tokens.colors().text_muted)
-                            .child((c + 1).to_string()),
-                    )
+                    // A mark as well as the tint: picked is not said by
+                    // colour alone (§6.4).
+                    .child(if picked {
+                        Icon::new(IconName::Check)
+                            .size(px(14.))
+                            .mt(px(2.))
+                            .text_color(tokens.colors().text_primary)
+                            .into_any_element()
+                    } else {
+                        chrome::key_cap((c + 1).to_string(), cx).into_any_element()
+                    })
                     .into_any_element()
             });
             let other_number = question.options.len() + 1;
             v_flex()
                 .w_full()
-                .gap_1p5()
-                .when(current, |this| {
-                    this.pl_2()
-                        .border_l_2()
-                        .border_color(tokens.colors().accent.opacity(0.6))
-                })
+                .gap_1()
                 .child(
                     h_flex()
+                        .px_3()
+                        .pb_1()
                         .gap_2()
                         .items_center()
                         .children(question.header.clone().map(|header| {
@@ -9966,6 +9884,8 @@ impl Shell {
                 .child(
                     h_flex()
                         .w_full()
+                        .px_3()
+                        .pt_1()
                         .gap_3()
                         .items_center()
                         .child(
@@ -9979,115 +9899,112 @@ impl Shell {
                                 .flex_1()
                                 .child(ginka_ui::field::input(&open.others[q])),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .rounded(px(tokens.radius.control()))
-                                .border_1()
-                                .border_color(tokens.colors().border_subtle)
-                                .text_xs()
-                                .text_color(tokens.colors().text_muted)
-                                .child(other_number.to_string()),
-                        ),
+                        .child(chrome::key_cap(other_number.to_string(), cx)),
                 )
                 .into_any_element()
         });
         Some(
             v_flex()
-                .id("question-form")
-                .track_focus(&open.focus)
-                .mx_3()
-                .mb_2()
-                .p_3()
-                .gap_3()
-                .rounded(px(tokens.radius.card))
-                .bg(tokens.colors().bg_surface)
-                .border_1()
-                .border_color(tokens.colors().status_attention.opacity(0.55))
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    this.question_form_key(event, window, cx)
-                }))
-                .when(form.questions().len() > 1, |this| {
-                    this.child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(tokens.colors().text_muted)
+                .w_full()
+                .max_w(px(COLUMN_MEASURE))
+                .mx_auto()
+                .px_4()
+                .pb_2()
+                .child(
+                    asking(false, cx)
+                        .id("question-form")
+                        .track_focus(&open.focus)
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            this.question_form_key(event, window, cx)
+                        }))
+                        .when(form.questions().len() > 1, |this| {
+                            this.child(
+                                h_flex()
+                                    .w_full()
+                                    .pl(px(10.))
+                                    .pr(px(4.))
+                                    .pb(px(4.))
+                                    .gap_2()
+                                    .items_center()
                                     .child(
-                                        rust_i18n::t!(
-                                            "question.progress",
-                                            current = form.current() + 1,
-                                            total = form.questions().len()
-                                        )
-                                        .to_string(),
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(tokens.colors().text_muted)
+                                            .child(
+                                                rust_i18n::t!(
+                                                    "question.progress",
+                                                    current = form.current() + 1,
+                                                    total = form.questions().len()
+                                                )
+                                                .to_string(),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("question-back")
+                                            .ghost()
+                                            .small()
+                                            .disabled(!form.can_go_back())
+                                            .label(rust_i18n::t!("question.back").to_string())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(open) = this.question_form.as_mut() {
+                                                    open.form.go_back();
+                                                    open.focus.focus(window, cx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("question-next")
+                                            .ghost()
+                                            .small()
+                                            .disabled(!form.can_go_next())
+                                            .label(rust_i18n::t!("question.next").to_string())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if let Some(open) = this.question_form.as_mut() {
+                                                    open.form.go_next();
+                                                    open.focus.focus(window, cx);
+                                                    cx.notify();
+                                                }
+                                            })),
                                     ),
                             )
-                            .child(
-                                Button::new("question-back")
-                                    .ghost()
-                                    .small()
-                                    .disabled(!form.can_go_back())
-                                    .label(rust_i18n::t!("question.back").to_string())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(open) = this.question_form.as_mut() {
-                                            open.form.go_back();
-                                            open.focus.focus(window, cx);
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Button::new("question-next")
-                                    .ghost()
-                                    .small()
-                                    .disabled(!form.can_go_next())
-                                    .label(rust_i18n::t!("question.next").to_string())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(open) = this.question_form.as_mut() {
-                                            open.form.go_next();
-                                            open.focus.focus(window, cx);
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                    )
-                })
-                .children(questions)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
+                        })
+                        .child(chrome::card(cx).px_1().py_3().children(questions))
                         .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(tokens.colors().text_muted)
-                                .child(rust_i18n::t!("question.keys").to_string()),
-                        )
-                        .child(
-                            Button::new("question-skip")
-                                .ghost()
-                                .small()
-                                .label(rust_i18n::t!("question.skip").to_string())
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.skip_question_form(cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("question-send")
-                                .primary()
-                                .small()
-                                .disabled(!complete)
-                                .label(rust_i18n::t!("question.send").to_string())
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.send_question_form(cx)),
+                            h_flex()
+                                .w_full()
+                                .pl(px(10.))
+                                .pr(px(4.))
+                                .pt(px(6.))
+                                .pb(px(2.))
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_muted)
+                                        .child(rust_i18n::t!("question.keys").to_string()),
+                                )
+                                .child(
+                                    Button::new("question-skip")
+                                        .ghost()
+                                        .small()
+                                        .label(rust_i18n::t!("question.skip").to_string())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.skip_question_form(cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("question-send")
+                                        .primary()
+                                        .small()
+                                        .disabled(!complete)
+                                        .label(rust_i18n::t!("question.send").to_string())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.send_question_form(cx)
+                                        })),
                                 ),
                         ),
                 )
@@ -10221,33 +10138,33 @@ impl Shell {
             None => label,
         };
 
+        // A capsule of its own, so the one thing that moves is not taken for
+        // another line of the log above it.
         Some(
             h_flex()
                 .w_full()
-                .gap_2()
-                .items_center()
                 .child(
-                    div()
-                        .size(px(6.))
+                    h_flex()
+                        .h(px(28.))
+                        .pl(px(9.))
+                        .pr(px(12.))
+                        .gap_2()
+                        .items_center()
                         .rounded_full()
-                        .bg(tokens.colors().status_working)
-                        // Breathing rather than blinking: the point is that
-                        // something is alive, not that something is wrong.
-                        .with_animation(
-                            "thinking-pulse",
-                            Animation::new(Duration::from_millis(1_400))
-                                .repeat_synced()
-                                .with_easing(gpui::ease_in_out),
-                            |this, delta| {
-                                this.opacity(0.35 + 0.65 * (1. - (delta - 0.5).abs() * 2.))
-                            },
+                        .bg(tokens.colors().lifted())
+                        .shadow(tokens.colors().lift_shadow())
+                        .child(
+                            Spinner::new()
+                                .xsmall()
+                                .color(tokens.colors().status_working),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(STEP_SIZE))
+                                .line_height(px(STEP_LINE))
+                                .text_color(tokens.colors().text_secondary)
+                                .child(label),
                         ),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(tokens.colors().text_muted)
-                        .child(label),
                 )
                 .into_any_element(),
         )
@@ -10328,7 +10245,7 @@ impl Shell {
                     .when(role == Role::Aside, |this| this.opacity(0.72))
                     .children((!formatted.is_empty()).then(|| {
                         TextView::markdown(("assistant", index), linked.markdown.clone())
-                            .style(ginka_ui::chrome::answer_style(cx))
+                            .style(chrome::answer_style(cx))
                             .selectable(true)
                             .on_link_click(move |href, event, window, cx| {
                                 if event.is_right_click() {
@@ -10420,33 +10337,25 @@ impl Shell {
                 questions,
                 answered,
                 ..
-            } if !questions.is_empty() => v_flex()
-                .w_full()
-                .p_3()
-                .gap_1()
-                .rounded(px(tokens.radius.card))
-                .bg(tokens.colors().bg_surface)
-                .border_1()
-                .border_color(if *answered {
-                    tokens.colors().border_subtle
-                } else {
-                    tokens.colors().status_attention.opacity(0.55)
-                })
+            } if !questions.is_empty() => chrome::tray(cx)
+                // Quiet, because the form below is what asks; two cards that
+                // both call for the reader are one too many.
+                .child(chrome::tray_head(
+                    if *answered {
+                        rust_i18n::t!("question.answered").to_string()
+                    } else {
+                        rust_i18n::t!("question.answer_below").to_string()
+                    },
+                    cx,
+                ))
                 .child(
-                    div()
+                    chrome::card(cx)
+                        .px_4()
+                        .py_3()
                         .text_size(px(PROSE_SIZE))
-                        .text_color(tokens.colors().text_secondary)
+                        .line_height(px(PROSE_LINE))
+                        .text_color(tokens.colors().text_primary)
                         .child(question.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(tokens.colors().text_muted)
-                        .child(if *answered {
-                            rust_i18n::t!("question.answered").to_string()
-                        } else {
-                            rust_i18n::t!("question.answer_below").to_string()
-                        }),
                 )
                 .into_any_element(),
             TranscriptBlock::Question {
@@ -11095,7 +11004,7 @@ impl Shell {
                             .text_color(tokens.colors().text_secondary)
                             .child(
                                 TextView::markdown(("compare-answer", index), answer)
-                                    .style(ginka_ui::chrome::answer_style(cx))
+                                    .style(chrome::answer_style(cx))
                                     .selectable(true),
                             )
                             .into_any_element(),
@@ -11564,7 +11473,7 @@ impl Shell {
     /// steps of a long run.
     fn work_heading(&self, heading: Heading, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
-        let (id, label, note, open) = match heading {
+        let (id, label, note, failed, open) = match heading {
             Heading::Work {
                 turn,
                 end,
@@ -11591,13 +11500,13 @@ impl Shell {
                         note.push(rust_i18n::t!("transcript.work.steps", count = steps).to_string())
                     }
                 }
-                if failed > 0 {
-                    note.push(rust_i18n::t!("transcript.work.failed", count = failed).to_string());
-                }
+                let failed = (failed > 0)
+                    .then(|| rust_i18n::t!("transcript.work.failed", count = failed).to_string());
                 (
                     format!("work-{turn}"),
                     label.to_string(),
                     note.join(" · "),
+                    failed,
                     open,
                 )
             }
@@ -11605,13 +11514,31 @@ impl Shell {
                 format!("earlier-{run}"),
                 rust_i18n::t!("transcript.work.earlier", count = hidden).to_string(),
                 String::new(),
+                None,
                 false,
             ),
+        };
+        // What the turn was made of, before how long it took: the same icons
+        // its steps carry, overlapping like a hand of cards.
+        let tiles: Vec<AnyElement> = match heading {
+            Heading::Work { end, .. } => ginka_ui::work::kinds(self.transcript.blocks(), end)
+                .into_iter()
+                .take(4)
+                .enumerate()
+                .map(|(at, kind)| {
+                    chrome::icon_tile(step_icon(kind), cx)
+                        .when(at > 0, |this| this.ml(px(-7.)))
+                        // Opaque, or each one shows the edge of the last.
+                        .bg(tokens.colors().tile())
+                        .into_any_element()
+                })
+                .collect(),
+            Heading::Earlier { .. } => Vec::new(),
         };
         let button = Button::new(SharedString::from(id))
             .ghost()
             .compact()
-            .h(px(26.))
+            .h(px(32.))
             .ml(px(-6.))
             .px(px(6.))
             .rounded(px(tokens.radius.row))
@@ -11636,6 +11563,12 @@ impl Shell {
                 h_flex()
                     .gap_1p5()
                     .items_center()
+                    .children((!tiles.is_empty()).then(|| {
+                        // Said outright: margins that pull back are not
+                        // counted in the width a row asks for.
+                        let width = 24. + 17. * (tiles.len() - 1) as f32;
+                        h_flex().w(px(width)).flex_shrink_0().mr_1().children(tiles)
+                    }))
                     .text_size(px(STEP_SIZE))
                     .line_height(px(STEP_LINE))
                     .text_color(tokens.colors().text_secondary)
@@ -11647,6 +11580,7 @@ impl Shell {
                                 .child(format!("· {note}")),
                         )
                     })
+                    .children(failed.map(|failed| chrome::pill(failed, Tone::Failed, cx)))
                     .child(
                         Icon::new(if open {
                             IconName::ChevronDown
@@ -11659,12 +11593,7 @@ impl Shell {
             );
         h_flex()
             .w_full()
-            .when(matches!(heading, Heading::Work { .. }), |this| {
-                this.pb_2()
-                    .mb_3()
-                    .border_b_1()
-                    .border_color(tokens.colors().border_subtle)
-            })
+            .when(matches!(heading, Heading::Work { .. }), |this| this.mb_3())
             .child(button)
             .into_any_element()
     }
@@ -11674,43 +11603,33 @@ impl Shell {
     fn step(&self, index: usize, step: Step<'_>, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let font = cx.theme_mono_font();
-        let (icon, verb) = match step.kind {
-            "run" => (
-                Icon::new(IconName::SquareTerminal),
-                Some(if step.running {
-                    rust_i18n::t!("transcript.step.running")
-                } else {
-                    rust_i18n::t!("transcript.step.run")
-                }),
-            ),
-            "edit" => (
-                Icon::empty().path(ginka_ui::assets::icon::SQUARE_PEN),
-                Some(if step.running {
-                    rust_i18n::t!("transcript.step.editing")
-                } else {
-                    rust_i18n::t!("transcript.step.edit")
-                }),
-            ),
-            "search" => (
-                Icon::new(IconName::Search),
-                Some(if step.running {
-                    rust_i18n::t!("transcript.step.searching")
-                } else {
-                    rust_i18n::t!("transcript.step.search")
-                }),
-            ),
-            "thinking" => (
-                Icon::new(IconName::Asterisk),
-                Some(rust_i18n::t!("transcript.step.thought")),
-            ),
-            // A standing approval that answered in the reader's place.
-            ginka_ui::transcript::ALLOWED => (
-                Icon::new(IconName::Check),
-                Some(rust_i18n::t!("transcript.allowed")),
-            ),
+        let icon = match step.kind {
+            "run" | "edit" | "search" | "thinking" | ginka_ui::transcript::ALLOWED => {
+                step_icon(step.kind)
+            }
+            _ if ginka_ui::work::is_path(&step.title) => Icon::new(IconName::File),
+            kind => step_icon(kind),
+        };
+        let verb = match step.kind {
+            "run" => Some(if step.running {
+                rust_i18n::t!("transcript.step.running")
+            } else {
+                rust_i18n::t!("transcript.step.run")
+            }),
+            "edit" => Some(if step.running {
+                rust_i18n::t!("transcript.step.editing")
+            } else {
+                rust_i18n::t!("transcript.step.edit")
+            }),
+            "search" => Some(if step.running {
+                rust_i18n::t!("transcript.step.searching")
+            } else {
+                rust_i18n::t!("transcript.step.search")
+            }),
+            "thinking" => Some(rust_i18n::t!("transcript.step.thought")),
+            ginka_ui::transcript::ALLOWED => Some(rust_i18n::t!("transcript.allowed")),
             // These titles say what was done themselves, or only name a file.
-            _ if ginka_ui::work::is_path(&step.title) => (Icon::new(IconName::File), None),
-            _ => (Icon::empty().path(ginka_ui::assets::icon::HAMMER), None),
+            _ => None,
         };
         let thought = step.kind == "thinking";
         // A thought of one line is all on its own line already.
@@ -11761,12 +11680,11 @@ impl Shell {
                     .child(step.title),
             )
             .when(step.failed, |this| {
-                this.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(tokens.colors().status_error)
-                        .child(rust_i18n::t!("transcript.step.failed").to_string()),
-                )
+                this.child(chrome::pill(
+                    rust_i18n::t!("transcript.step.failed").to_string(),
+                    Tone::Failed,
+                    cx,
+                ))
             })
             .when(opens, |this| {
                 this.child(
@@ -11806,20 +11724,39 @@ impl Shell {
                     .child(line),
             )
             .children(output.filter(|_| open).map(|output| {
-                div()
+                let copied = output.to_string();
+                chrome::card(cx)
+                    .relative()
+                    .w_auto()
                     .ml(px(22.))
                     .my_1()
                     .px_3()
-                    .py_2()
-                    .rounded(px(tokens.radius.row))
-                    .bg(tokens.colors().code_bg)
+                    .py(px(9.))
+                    .when(step.failed, |this| {
+                        this.bg(tokens.colors().wash(tokens.colors().status_error))
+                    })
                     .text_xs()
                     .line_height(px(18.))
                     .text_color(tokens.colors().text_secondary)
                     .when(!thought, |this| this.font_family(font))
                     // Bounded: a tool that printed a megabyte must not push
                     // the conversation off the screen.
-                    .child(head_of(output, 24))
+                    .child(div().pr_6().child(head_of(output, 24)))
+                    .child(
+                        div().absolute().top(px(5.)).right(px(5.)).child(
+                            Button::new(("copy-step", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(
+                                    Icon::new(IconName::Copy)
+                                        .text_color(tokens.colors().text_muted),
+                                )
+                                .tooltip(rust_i18n::t!("transcript.step.copy").to_string())
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                                }),
+                        ),
+                    )
             }))
             .into_any_element()
     }
@@ -11840,84 +11777,77 @@ impl Shell {
             count => rust_i18n::t!("transcript.files.many", count = count).to_string(),
         };
         Some(
-            v_flex()
-                .w_full()
-                .rounded(px(tokens.radius.card))
-                .border_1()
-                .border_color(tokens.colors().border_subtle)
-                .bg(tokens.colors().bg_surface)
-                .p_1p5()
+            chrome::tray(cx)
                 .child(
-                    h_flex()
-                        .w_full()
-                        .pl_2()
-                        .h(px(30.))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(STEP_SIZE))
-                                .font_medium()
-                                .text_color(tokens.colors().text_primary)
-                                .child(title),
-                        )
-                        .child(
-                            Button::new(("review-turn", end))
-                                .ghost()
-                                .small()
-                                .child(
-                                    div().text_xs().line_height(px(STEP_LINE)).child(
-                                        rust_i18n::t!("transcript.files.review").to_string(),
-                                    ),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_surface(ginka_ui::surface::Surface::Git, cx)
-                                })),
-                        ),
+                    chrome::tray_head(title, cx).child(
+                        Button::new(("review-turn", end))
+                            .ghost()
+                            .small()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(STEP_LINE))
+                                    .child(rust_i18n::t!("transcript.files.review").to_string()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_surface(ginka_ui::surface::Surface::Git, cx)
+                            })),
+                    ),
                 )
-                .children(files.into_iter().take(SHOWN).enumerate().map(|(at, path)| {
-                    let (folder, name) = match path.rsplit_once('/') {
-                        Some((folder, name)) => (format!("{folder}/"), name.to_string()),
-                        None => (String::new(), path.clone()),
-                    };
-                    Button::new(SharedString::from(format!("turn-file-{end}-{at}")))
-                        .ghost()
-                        .compact()
-                        .w_full()
-                        .h(px(28.))
-                        .px(px(8.))
-                        .justify_start()
-                        .rounded(px(tokens.radius.row))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_file(path.clone(), false, window, cx)
-                        }))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .font_family(font.clone())
-                                .text_xs()
-                                .line_height(px(STEP_LINE))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(tokens.colors().text_muted)
-                                        .child(folder),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_color(tokens.colors().text_primary)
-                                        .child(name),
-                                ),
-                        )
-                }))
+                .child(chrome::card(cx).p_1().children(
+                    files.into_iter().take(SHOWN).enumerate().map(|(at, path)| {
+                        let (folder, name) = match path.rsplit_once('/') {
+                            Some((folder, name)) => (format!("{folder}/"), name.to_string()),
+                            None => (String::new(), path.clone()),
+                        };
+                        Button::new(SharedString::from(format!("turn-file-{end}-{at}")))
+                            .ghost()
+                            .compact()
+                            .w_full()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .justify_start()
+                            .rounded(px(tokens.radius.row))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_file(path.clone(), false, window, cx)
+                            }))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .font_family(font.clone())
+                                    .text_xs()
+                                    .line_height(px(STEP_LINE))
+                                    .child(
+                                        Icon::new(IconName::File)
+                                            .size(px(13.))
+                                            .mr_2()
+                                            .flex_shrink_0()
+                                            .text_color(tokens.colors().text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(tokens.colors().text_muted)
+                                            .child(folder),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(tokens.colors().text_primary)
+                                            .child(name),
+                                    ),
+                            )
+                    }),
+                ))
                 .when(hidden > 0, |this| {
                     this.child(
                         div()
-                            .px(px(8.))
-                            .py_1()
+                            .px(px(10.))
+                            .pt(px(6.))
+                            .pb(px(4.))
                             .text_xs()
                             .text_color(tokens.colors().text_muted)
                             .child(
@@ -11945,64 +11875,89 @@ impl Shell {
         let tokens = Tokens::global(cx).clone();
         let (completed, total) = ginka_ui::transcript::task_progress(items);
 
-        v_flex()
-            .w_full()
-            .rounded(px(tokens.radius.row))
-            .border_1()
-            .border_color(tokens.colors().border_subtle)
-            .bg(tokens.colors().bg_surface)
+        let share = completed as f32 / total.max(1) as f32;
+        chrome::tray(cx)
             .child(
-                h_flex()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .items_center()
+                chrome::tray_head(rust_i18n::t!("transcript.tasks").to_string(), cx)
                     .child(
                         div()
-                            .flex_1()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(tokens.colors().text_secondary)
-                            .child(rust_i18n::t!("transcript.tasks").to_string()),
+                            .w(px(72.))
+                            .h(px(4.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(tokens.colors().row_active())
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(share))
+                                    .rounded_full()
+                                    .bg(tokens.colors().primary_fill()),
+                            ),
                     )
                     .child(
                         div()
+                            .pr(px(4.))
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(tokens.colors().text_muted)
                             .child(format!("{completed}/{total}")),
                     ),
             )
             .child(
-                v_flex()
-                    .w_full()
+                chrome::card(cx)
                     .px_3()
-                    .py_2()
-                    .gap_1p5()
-                    .border_t_1()
-                    .border_color(tokens.colors().border_subtle)
+                    .py_2p5()
+                    .gap_2()
                     .children(items.iter().map(|item| {
-                        let (mark, colour) = match item.status {
-                            TaskStatus::Pending => ("○", tokens.colors().text_muted),
-                            TaskStatus::InProgress => ("→", tokens.colors().status_working),
-                            TaskStatus::Completed => ("✓", tokens.colors().status_done),
-                            TaskStatus::Cancelled => ("×", tokens.colors().text_muted.opacity(0.7)),
+                        let done = item.status == TaskStatus::Completed;
+                        let dropped = item.status == TaskStatus::Cancelled;
+                        // A shape as well as a colour for each: a ring, a
+                        // turning one, a filled tick and a cross (§6.4).
+                        let mark = div()
+                            .size(px(15.))
+                            .mt(px(2.5))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full();
+                        let mark = match item.status {
+                            TaskStatus::Pending => {
+                                mark.border_1().border_color(tokens.colors().text_muted)
+                            }
+                            TaskStatus::InProgress => mark.child(
+                                Spinner::new()
+                                    .xsmall()
+                                    .color(tokens.colors().status_working),
+                            ),
+                            TaskStatus::Completed => mark.bg(tokens.colors().primary_fill()).child(
+                                Icon::new(IconName::Check)
+                                    .size(px(10.))
+                                    .text_color(tokens.colors().bg_window_opaque()),
+                            ),
+                            TaskStatus::Cancelled => mark.child(
+                                Icon::new(IconName::Close)
+                                    .size(px(11.))
+                                    .text_color(tokens.colors().text_muted),
+                            ),
                         };
                         h_flex()
                             .w_full()
-                            .gap_2()
+                            .gap_2p5()
                             .items_start()
-                            .text_sm()
-                            .text_color(colour)
-                            .child(div().min_w(px(14.)).child(mark))
+                            .text_size(px(13.))
+                            .line_height(px(STEP_LINE))
+                            .child(mark)
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_color(if item.status == TaskStatus::Cancelled {
+                                    .text_color(if done || dropped {
                                         tokens.colors().text_muted
                                     } else {
                                         tokens.colors().text_primary
                                     })
+                                    .when(dropped, |this| this.line_through())
                                     .child(item.label.clone()),
                             )
                     })),
@@ -12025,33 +11980,26 @@ impl Shell {
         let hidden = steps.len().saturating_sub(VISIBLE_STEPS);
         let shown = steps.iter().skip(hidden);
         let state = if summary.is_none() {
-            rust_i18n::t!("transcript.subagent.running").to_string()
+            (rust_i18n::t!("transcript.subagent.running"), Tone::Working)
         } else if is_error {
-            rust_i18n::t!("transcript.subagent.failed").to_string()
+            (rust_i18n::t!("transcript.subagent.failed"), Tone::Failed)
         } else {
-            rust_i18n::t!("transcript.subagent.completed").to_string()
+            (rust_i18n::t!("transcript.subagent.completed"), Tone::Done)
         };
+        let said = summary.is_some_and(|summary| !summary.is_empty());
 
-        v_flex()
-            .w_full()
-            .rounded(px(tokens.radius.row))
-            .border_1()
-            .border_color(if is_error {
-                tokens.colors().status_error.opacity(0.55)
-            } else {
-                tokens.colors().border_subtle
-            })
-            .bg(tokens.colors().bg_surface)
+        chrome::tray(cx)
             .child(
                 h_flex()
                     .w_full()
-                    .px_3()
-                    .py_1p5()
+                    .min_h(px(32.))
+                    .pl(px(10.))
+                    .pr(px(6.))
                     .gap_2()
                     .items_center()
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(STEP_SIZE))
                             .font_medium()
                             .text_color(tokens.colors().text_secondary)
                             .child(rust_i18n::t!("transcript.subagent").to_string()),
@@ -12059,89 +12007,104 @@ impl Shell {
                     .child(
                         div()
                             .flex_1()
-                            .text_xs()
+                            .text_size(px(STEP_SIZE))
                             .text_color(tokens.colors().text_primary)
                             .truncate()
                             .child(title.to_string()),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if is_error {
-                                tokens.colors().status_error
-                            } else {
-                                tokens.colors().text_muted
-                            })
-                            .child(state),
-                    ),
+                    .child(chrome::pill(state.0.to_string(), state.1, cx)),
             )
-            .when(!steps.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .gap_1p5()
-                        .border_t_1()
-                        .border_color(tokens.colors().border_subtle)
-                        .children((hidden > 0).then(|| {
-                            div()
-                                .text_xs()
-                                .text_color(tokens.colors().text_muted)
-                                .child(
-                                    rust_i18n::t!("transcript.subagent.earlier", count = hidden)
-                                        .to_string(),
-                                )
-                        }))
-                        .children(shown.map(|step| {
-                            let (mark, color) = match step.status {
-                                Some(SubagentStepStatus::Running) => {
-                                    ("·", tokens.colors().status_working)
-                                }
-                                Some(SubagentStepStatus::Completed) => {
-                                    ("✓", tokens.colors().text_muted)
-                                }
-                                Some(SubagentStepStatus::Failed) => {
-                                    ("×", tokens.colors().status_error)
-                                }
-                                None => ("›", tokens.colors().text_muted),
-                            };
-                            h_flex()
+            .children((said || !steps.is_empty()).then(|| {
+                chrome::card(cx)
+                    .when(!steps.is_empty(), |this| {
+                        this.child(
+                            v_flex()
                                 .w_full()
-                                .gap_2()
-                                .items_start()
-                                .child(div().w_3().text_xs().text_color(color).child(mark))
-                                .child(
+                                .px_3()
+                                .py_2()
+                                .gap_1p5()
+                                .children((hidden > 0).then(|| {
                                     div()
-                                        .flex_1()
-                                        .text_xs()
-                                        .line_height(px(18.))
-                                        .text_color(tokens.colors().text_secondary)
-                                        .child(step.text.clone()),
-                                )
-                        })),
-                )
-            })
-            .children(
-                summary
-                    .filter(|summary| !summary.is_empty())
-                    .map(|summary| {
-                        div()
-                            .w_full()
-                            .px_3()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(tokens.colors().border_subtle)
-                            .text_xs()
-                            .line_height(px(18.))
-                            .text_color(if is_error {
-                                tokens.colors().status_error
-                            } else {
-                                tokens.colors().text_secondary
-                            })
-                            .child(summary.to_string())
-                    }),
-            )
+                                        .text_size(px(STEP_SIZE))
+                                        .text_color(tokens.colors().text_muted)
+                                        .child(
+                                            rust_i18n::t!(
+                                                "transcript.subagent.earlier",
+                                                count = hidden
+                                            )
+                                            .to_string(),
+                                        )
+                                }))
+                                .children(shown.map(|step| {
+                                    let icon = |icon: IconName, color| {
+                                        Icon::new(icon)
+                                            .size(px(12.))
+                                            .text_color(color)
+                                            .into_any_element()
+                                    };
+                                    let mark = match step.status {
+                                        Some(SubagentStepStatus::Running) => Spinner::new()
+                                            .xsmall()
+                                            .color(tokens.colors().status_working)
+                                            .into_any_element(),
+                                        Some(SubagentStepStatus::Completed) => {
+                                            icon(IconName::Check, tokens.colors().text_muted)
+                                        }
+                                        Some(SubagentStepStatus::Failed) => {
+                                            icon(IconName::Close, tokens.colors().status_error)
+                                        }
+                                        None => {
+                                            icon(IconName::ChevronRight, tokens.colors().text_muted)
+                                        }
+                                    };
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_start()
+                                        .child(
+                                            div()
+                                                .w(px(14.))
+                                                .h(px(18.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(mark),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_size(px(STEP_SIZE))
+                                                .line_height(px(18.))
+                                                .text_color(tokens.colors().text_secondary)
+                                                .child(step.text.clone()),
+                                        )
+                                })),
+                        )
+                    })
+                    .children(
+                        summary
+                            .filter(|summary| !summary.is_empty())
+                            .map(|summary| {
+                                div()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .when(!steps.is_empty(), |this| {
+                                        this.border_t_1()
+                                            .border_color(tokens.colors().border_subtle)
+                                    })
+                                    .text_size(px(STEP_SIZE))
+                                    .line_height(px(18.))
+                                    .text_color(if is_error {
+                                        tokens.colors().status_error
+                                    } else {
+                                        tokens.colors().text_secondary
+                                    })
+                                    .child(summary.to_string())
+                            }),
+                    )
+            }))
             .into_any_element()
     }
 
@@ -12608,217 +12571,237 @@ impl Shell {
             .children(ticket_panel)
             .children(queue_panel)
             .child(
-                v_flex()
-                    .w_full()
-                    .px(px(COMPOSER_INSET))
-                    .pt(px(12.))
-                    .pb(px(8.))
-                    .gap(px(10.))
-                    .rounded(px(tokens.radius.card))
-                    .bg(tokens.colors().bg_surface)
-                    .border_1()
-                    // The border carries the focus, so the field inside needs
-                    // no chrome of its own.
-                    .border_color(if self.composer_focused {
-                        tokens.colors().accent.opacity(0.55)
-                    } else {
-                        tokens.colors().border_subtle
-                    })
-                    // The drop itself is taken by the whole conversation
-                    // column (see `center`); the card only lights up.
-                    .when(accepts_attachments, |this| {
-                        this.drag_over::<ExternalPaths>(|this, _, _, cx| {
-                            this.border_color(Tokens::global(cx).colors().accent)
-                        })
-                    })
-                    .key_context("Composer")
-                    .on_action(cx.listener(Self::paste_attachments))
-                    .on_action(cx.listener(Self::on_stash_prompt))
-                    .capture_action(cx.listener(
-                        |this, _: &gpui_component::input::MoveUp, window, cx| {
-                            this.recall_prompt(true, window, cx);
-                        },
-                    ))
-                    .capture_action(cx.listener(
-                        |this, _: &gpui_component::input::MoveDown, window, cx| {
-                            this.recall_prompt(false, window, cx);
-                        },
-                    ))
-                    .children((!attachment_chips.is_empty()).then(|| {
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .flex_wrap()
-                            .children(attachment_chips)
-                    }))
-                    .children(attachment_error.map(|error| {
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(tokens.colors().status_error)
-                            .child(
-                                rust_i18n::t!("composer.attachment.failed", error = error)
-                                    .to_string(),
-                            )
-                    }))
-                    .children(prompt_editing)
-                    .children(queue_editing)
+                chrome::tray(cx)
                     .child(
-                        Textarea::new(&self.composer)
-                            .appearance(false)
-                            .text_size(px(PROSE_SIZE)),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("attach-files")
-                                    .ghost()
-                                    .compact()
-                                    .disabled(self.attachment_busy || awaiting_input)
-                                    .tooltip(if self.attachment_busy {
-                                        rust_i18n::t!("composer.attachment.uploading").to_string()
-                                    } else {
-                                        rust_i18n::t!("composer.attachment.add").to_string()
-                                    })
-                                    .child(
-                                        Icon::empty()
-                                            .path(ginka_ui::assets::icon::PAPERCLIP)
-                                            .size_4()
-                                            .text_color(tokens.colors().text_muted),
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_attachments(window, cx)
-                                    })),
-                            )
-                            .when(self.can_fan_out(), |this| {
-                                this.child(
-                                    Button::new("fan-out")
-                                        .ghost()
-                                        .compact()
-                                        .tooltip(rust_i18n::t!("composer.fan_out").to_string())
-                                        .child(
-                                            Icon::new(IconName::LayoutDashboard)
-                                                .size_4()
-                                                .text_color(if self.fan_out.is_some() {
-                                                    tokens.colors().accent
-                                                } else {
-                                                    tokens.colors().text_muted
-                                                }),
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.toggle_fan_out(cx)),
-                                        ),
-                                )
+                        chrome::card(cx)
+                            .px(px(COMPOSER_INSET))
+                            .pt(px(12.))
+                            .pb(px(8.))
+                            .gap(px(10.))
+                            .border_1()
+                            // The border carries the focus, so the field inside needs
+                            // no chrome of its own.
+                            .border_color(if self.composer_focused {
+                                tokens.colors().accent.opacity(0.55)
+                            } else {
+                                gpui::transparent_black()
                             })
-                            // The chips wrap onto a second line, right
-                            // aligned, rather than running out of a narrow
-                            // column and under whatever sits beside it.
+                            // The drop itself is taken by the whole conversation
+                            // column (see `center`); the card only lights up.
+                            .when(accepts_attachments, |this| {
+                                this.drag_over::<ExternalPaths>(|this, _, _, cx| {
+                                    this.border_color(Tokens::global(cx).colors().accent)
+                                })
+                            })
+                            .key_context("Composer")
+                            .on_action(cx.listener(Self::paste_attachments))
+                            .on_action(cx.listener(Self::on_stash_prompt))
+                            .capture_action(cx.listener(
+                                |this, _: &gpui_component::input::MoveUp, window, cx| {
+                                    this.recall_prompt(true, window, cx);
+                                },
+                            ))
+                            .capture_action(cx.listener(
+                                |this, _: &gpui_component::input::MoveDown, window, cx| {
+                                    this.recall_prompt(false, window, cx);
+                                },
+                            ))
+                            .children((!attachment_chips.is_empty()).then(|| {
+                                h_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(attachment_chips)
+                            }))
+                            .children(attachment_error.map(|error| {
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(tokens.colors().status_error)
+                                    .child(
+                                        rust_i18n::t!("composer.attachment.failed", error = error)
+                                            .to_string(),
+                                    )
+                            }))
+                            .children(prompt_editing)
+                            .children(queue_editing)
+                            .child(
+                                Textarea::new(&self.composer)
+                                    .appearance(false)
+                                    .text_size(px(PROSE_SIZE)),
+                            )
                             .child(
                                 h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .justify_end()
+                                    .w_full()
+                                    .gap_2()
                                     .items_center()
-                                    .gap_0p5()
-                                    .children(model_chip)
-                                    .children(effort_chip)
-                                    .children(tier_chip)
-                                    .children(access_chip)
-                                    .child(agent_chip)
-                                    .children(account_chip)
-                                    .children(usage_chip)
-                                    .children(compact_chip)
                                     .child(
-                                        if primary_action == ginka_ui::composer::PrimaryAction::Stop
-                                        {
-                                            // With no follow-up waiting, stopping is the
-                                            // one useful action on a running turn. As
-                                            // soon as there is a draft this place turns
-                                            // back into Send for steer-or-queue.
-                                            div()
-                                                .id("stop")
-                                                .ml_1p5()
-                                                .size(px(28.))
-                                                .rounded_full()
-                                                .bg(tokens.colors().bg_raised)
-                                                .border_1()
-                                                .border_color(tokens.colors().border_strong)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|this| this.bg(tokens.colors().row_active()))
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new(
-                                                        rust_i18n::t!("composer.stop").to_string(),
-                                                    )
-                                                    .build(window, cx)
-                                                })
-                                                .on_click(
-                                                    cx.listener(|this, _, _, cx| this.stop(cx)),
+                                        Button::new("attach-files")
+                                            .ghost()
+                                            .compact()
+                                            .disabled(self.attachment_busy || awaiting_input)
+                                            .tooltip(if self.attachment_busy {
+                                                rust_i18n::t!("composer.attachment.uploading")
+                                                    .to_string()
+                                            } else {
+                                                rust_i18n::t!("composer.attachment.add").to_string()
+                                            })
+                                            .child(
+                                                Icon::empty()
+                                                    .path(ginka_ui::assets::icon::PAPERCLIP)
+                                                    .size_4()
+                                                    .text_color(tokens.colors().text_muted),
+                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.choose_attachments(window, cx)
+                                            })),
+                                    )
+                                    .when(self.can_fan_out(), |this| {
+                                        this.child(
+                                            Button::new("fan-out")
+                                                .ghost()
+                                                .compact()
+                                                .tooltip(
+                                                    rust_i18n::t!("composer.fan_out").to_string(),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .size(px(9.))
-                                                        .rounded(px(2.5))
-                                                        .bg(tokens.colors().text_primary),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .id("send")
-                                                .ml_1p5()
-                                                .size(px(28.))
-                                                .rounded_full()
-                                                .bg(if ready {
-                                                    tokens.colors().primary_fill()
-                                                } else {
-                                                    tokens.colors().row_active()
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .when(ready, |this| {
-                                                    this.cursor_pointer().hover(|this| {
-                                                        this.bg(tokens.colors().primary_hover())
-                                                    })
-                                                })
-                                                .tooltip(|window, cx| {
-                                                    Tooltip::new(
-                                                        rust_i18n::t!("composer.send").to_string(),
-                                                    )
-                                                    .build(window, cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.submit(window, cx)
-                                                }))
-                                                .child(
-                                                    Icon::new(IconName::ArrowUp)
+                                                    Icon::new(IconName::LayoutDashboard)
                                                         .size_4()
-                                                        .text_color(if ready {
-                                                            tokens.colors().bg_window_opaque()
+                                                        .text_color(if self.fan_out.is_some() {
+                                                            tokens.colors().accent
                                                         } else {
                                                             tokens.colors().text_muted
                                                         }),
                                                 )
-                                                .into_any_element()
-                                        },
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_fan_out(cx)
+                                                })),
+                                        )
+                                    })
+                                    // The chips wrap onto a second line, right
+                                    // aligned, rather than running out of a narrow
+                                    // column and under whatever sits beside it.
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex_wrap()
+                                            .justify_end()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .children(model_chip)
+                                            .children(effort_chip)
+                                            .children(tier_chip)
+                                            .children(access_chip)
+                                            .child(agent_chip)
+                                            .children(account_chip)
+                                            .children(usage_chip)
+                                            .children(compact_chip)
+                                            .child(
+                                                if primary_action
+                                                    == ginka_ui::composer::PrimaryAction::Stop
+                                                {
+                                                    // With no follow-up waiting, stopping is the
+                                                    // one useful action on a running turn. As
+                                                    // soon as there is a draft this place turns
+                                                    // back into Send for steer-or-queue.
+                                                    div()
+                                                        .id("stop")
+                                                        .ml_1p5()
+                                                        .size(px(28.))
+                                                        .rounded_full()
+                                                        .bg(tokens.colors().bg_raised)
+                                                        .border_1()
+                                                        .border_color(tokens.colors().border_strong)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(|this| {
+                                                            this.bg(tokens.colors().row_active())
+                                                        })
+                                                        .tooltip(|window, cx| {
+                                                            Tooltip::new(
+                                                                rust_i18n::t!("composer.stop")
+                                                                    .to_string(),
+                                                            )
+                                                            .build(window, cx)
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.stop(cx)
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .size(px(9.))
+                                                                .rounded(px(2.5))
+                                                                .bg(tokens.colors().text_primary),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .id("send")
+                                                        .ml_1p5()
+                                                        .size(px(28.))
+                                                        .rounded_full()
+                                                        .map(|this| match ready {
+                                                            true => this.bg(tokens
+                                                                .colors()
+                                                                .primary_gradient()),
+                                                            false => this
+                                                                .bg(tokens.colors().row_active()),
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .when(ready, |this| {
+                                                            this.cursor_pointer().hover(|this| {
+                                                                this.bg(tokens
+                                                                    .colors()
+                                                                    .primary_hover())
+                                                            })
+                                                        })
+                                                        .tooltip(|window, cx| {
+                                                            Tooltip::new(
+                                                                rust_i18n::t!("composer.send")
+                                                                    .to_string(),
+                                                            )
+                                                            .build(window, cx)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.submit(window, cx)
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(IconName::ArrowUp)
+                                                                .size_4()
+                                                                .text_color(if ready {
+                                                                    tokens
+                                                                        .colors()
+                                                                        .bg_window_opaque()
+                                                                } else {
+                                                                    tokens.colors().text_muted
+                                                                }),
+                                                        )
+                                                        .into_any_element()
+                                                },
+                                            ),
                                     ),
                             ),
+                    )
+                    // Where it will run, in the tray's own margin: what the prompt
+                    // is about rather than part of it.
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt(px(chrome::TRAY_INSET))
+                            .pr(px(2.))
+                            .gap_2()
+                            .flex_wrap()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(self.context_bar(cx)))
+                            .children(new_session),
                     ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .flex_wrap()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().child(self.context_bar(cx)))
-                    .children(new_session),
             )
     }
 
@@ -13314,7 +13297,7 @@ impl Shell {
                 .bg(tokens.colors().popover())
                 .border_1()
                 .border_color(tokens.colors().border_strong)
-                .shadow_lg()
+                .shadow(tokens.colors().float_shadow())
                 .overflow_hidden()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     // The chip toggles itself; anywhere else puts it away.
@@ -13635,7 +13618,7 @@ impl Shell {
                 .bg(tokens.colors().popover())
                 .border_1()
                 .border_color(tokens.colors().border_strong)
-                .shadow_lg()
+                .shadow(tokens.colors().float_shadow())
                 .overflow_hidden()
                 .child(
                     div()
@@ -14276,14 +14259,8 @@ impl Shell {
             .collect::<Vec<_>>();
         v_flex()
             .w_full()
-            .pt_5()
+            .py_2()
             .gap_2()
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("settings.approvals").to_string()),
-            )
             .child(
                 div()
                     .text_xs()
@@ -14341,14 +14318,8 @@ impl Shell {
         Some(
             v_flex()
                 .w_full()
-                .pt_5()
+                .py_2()
                 .gap_2()
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(tokens.colors().text_muted)
-                        .child(rust_i18n::t!("settings.added_models").to_string()),
-                )
                 .child(
                     div()
                         .text_xs()
@@ -14403,14 +14374,8 @@ impl Shell {
             .collect::<Vec<_>>();
         v_flex()
             .w_full()
-            .pt_5()
+            .py_2()
             .gap_2()
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("settings.prices").to_string()),
-            )
             .child(
                 div()
                     .text_xs()
@@ -14696,7 +14661,7 @@ impl Shell {
             .bg(tokens.colors().popover())
             .border_1()
             .border_color(tokens.colors().border_strong)
-            .shadow_lg()
+            .shadow(tokens.colors().float_shadow())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if !this.picker_chip_hovered {
                     this.picker = None;
@@ -15349,7 +15314,7 @@ impl Shell {
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
-                        .shadow_lg()
+                        .shadow(tokens.colors().float_shadow())
                         .child(
                             h_flex()
                                 .w_full()
@@ -15543,7 +15508,7 @@ impl Shell {
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
-                        .shadow_lg()
+                        .shadow(tokens.colors().float_shadow())
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             this.add_project_key(event, window, cx)
                         }))
@@ -15735,7 +15700,7 @@ impl Shell {
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
-                        .shadow_lg()
+                        .shadow(tokens.colors().float_shadow())
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                             this.add_account_key(event, cx)
                         }))
@@ -16359,7 +16324,7 @@ impl Shell {
                                     // Buttons inside, so the title and the
                                     // close are each reachable by keyboard;
                                     // the tab around them is the shared shape.
-                                    ginka_ui::chrome::tab(
+                                    chrome::tab(
                                         SharedString::from(format!("terminal-tab:{}", tab.id)),
                                         showing,
                                         cx,
@@ -16379,13 +16344,13 @@ impl Shell {
                                             h_flex()
                                                 .gap(px(6.))
                                                 .items_center()
-                                                .child(ginka_ui::chrome::tab_icon(
+                                                .child(chrome::tab_icon(
                                                     Icon::new(IconName::SquareTerminal),
                                                     showing,
                                                     cx,
                                                 ))
                                                 .child(
-                                                    ginka_ui::chrome::tab_label(tab.title.clone())
+                                                    chrome::tab_label(tab.title.clone())
                                                         .text_size(px(12.5))
                                                         .text_color(if showing {
                                                             tokens.colors().text_primary
@@ -17545,20 +17510,33 @@ impl Shell {
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
-                        .shadow_lg()
+                        .shadow(tokens.colors().float_shadow())
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             this.palette_key(event, window, cx)
                         }))
                         .child(
-                            div()
+                            h_flex()
                                 .w_full()
-                                .px_2()
-                                .py_1p5()
+                                .items_center()
+                                .pl(px(14.))
+                                .pr_2()
+                                .py_2()
                                 .border_b_1()
                                 .border_color(tokens.colors().border_subtle)
                                 // The palette is the field: a box inside it
                                 // would be a second frame around one thing.
-                                .child(Input::new(&palette.query).appearance(false)),
+                                .child(
+                                    Icon::new(IconName::Search)
+                                        .size(px(15.))
+                                        .flex_shrink_0()
+                                        .text_color(tokens.colors().text_muted),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&palette.query).appearance(false)),
+                                ),
                         )
                         .child(
                             v_flex()
@@ -17566,7 +17544,7 @@ impl Shell {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .p_1()
+                                .p(px(6.))
                                 .children(found.iter().enumerate().map(|(index, entry)| {
                                     let command = entry.command.clone();
                                     h_flex()
@@ -17603,12 +17581,12 @@ impl Shell {
                                                 .truncate()
                                                 .child(entry.label.clone()),
                                         )
-                                        .children(entry.hint.clone().map(|hint| {
-                                            div()
-                                                .text_xs()
-                                                .text_color(tokens.colors().text_muted)
-                                                .child(hint)
-                                        }))
+                                        .children(
+                                            entry
+                                                .hint
+                                                .clone()
+                                                .map(|hint| chrome::key_cap(hint, cx)),
+                                        )
                                 }))
                                 .children(found.is_empty().then(|| {
                                     div()
@@ -17880,7 +17858,7 @@ impl Shell {
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
-                        .shadow_lg()
+                        .shadow(tokens.colors().float_shadow())
                         .text_sm()
                         .text_color(tokens.colors().text_primary)
                         .child(text),
@@ -18175,7 +18153,7 @@ impl Shell {
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
-                        .shadow_lg()
+                        .shadow(tokens.colors().float_shadow())
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             this.everywhere_key(event, window, cx)
                         }))
@@ -18479,7 +18457,7 @@ impl Shell {
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
-                        .shadow_lg()
+                        .shadow(tokens.colors().float_shadow())
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             this.resume_key(event, window, cx)
                         }))
@@ -18687,15 +18665,8 @@ impl Shell {
         });
         v_flex()
             .w_full()
-            .pt_5()
+            .py_2()
             .gap_1()
-            .child(
-                div()
-                    .pb_1()
-                    .text_size(px(11.5))
-                    .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("settings.logins").to_string()),
-            )
             .children(rows)
             .child(h_flex().gap_2().children(add))
             .into_any_element()
@@ -19115,7 +19086,7 @@ impl Shell {
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
-                        .shadow_lg()
+                        .shadow(tokens.colors().float_shadow())
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                             this.import_key(event, cx)
                         }))
