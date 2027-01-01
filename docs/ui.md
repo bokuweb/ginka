@@ -1,38 +1,41 @@
 # Ginka UI Specification
 
 > Companion to [`roadmap.md`](roadmap.md). The roadmap says *what* we build and when; this document says *what it looks like* and *which components render it*.
-> Last updated: 2026-09-13
+> Last updated: 2027-01-01
 
 ## 1. Design direction
 
-The reference is a four-region agent workstation on a dark, glass-tinted
-surface. The two leading regions form one navigator: a stable project rail and,
-only after a project is selected, that project's resizable session list. With
-no selection the rail is 188 px and the new-session surface takes the rest.
+The reference is a three-region agent workstation on a dark, neutral glass
+surface: one sidebar that holds every project and its conversations, the
+conversation itself, and a right panel that is there when it is wanted.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────┐
-│ ●●● Projects │ Workspace     │ Session title        │ Surfaces           │
-├──────────────┼───────────────┼──────────────────────┼────────────────────┤
-│ ⌸ comet      │ + New chat    │                      │ Files · Git · ...  │
-│ ⌸ ginka      │               │ transcript           │                    │
-│              │ ▸ session     │                      │ editor / diff      │
-│              │ ▸ session     │                      │                    │
-│              │               ├──────────────────────┤                    │
-│              │ Archived      │ composer             │                    │
-│              │ ▸ ...         │ [model][mode][usage] │                    │
-├──────────────┴───────────────┼──────────────────────┤                    │
-│ account · headroom           │ terminal dock        │                    │
-└──────────────────────────────┴──────────────────────┴────────────────────┘
+│ ●●● Ginka  ‹ ›     │ GI ginka / Session title      │ Surfaces            │
+├────────────────────┼───────────────────────────────┼─────────────────────┤
+│ Search   ⌯ ☑ ✎     │                               │ Files · Git · ...   │
+│ Agents             │ transcript                    │                     │
+│ Inbox              │                               │ editor / diff       │
+│ Notes              │                               │                     │
+│ Projects         + │                               │                     │
+│ CO comet         ⌄ │                               │                     │
+│    session      4h │                               │                     │
+│ ╭ GI ginka     ⌄ ╮ ├───────────────────────────────┤                     │
+│ │  session    2m │ │ composer                      │                     │
+│ │  session  ● …  │ │ [model][agent][usage]      (↑)│                     │
+│ ╰────────────────╯ ├───────────────────────────────┤                     │
+│ account  ☼ ⚙       │ terminal dock                 │                     │
+└────────────────────┴───────────────────────────────┴─────────────────────┘
 ```
 
-Five properties define the look:
+Six properties define the look:
 
 1. **Glass over the desktop.** The window is translucent with a vibrancy blur; the user's wallpaper shows through at low contrast. Rounded window corners, no native title bar.
 2. **Chromeless.** Borders are 6–8 % white hairlines, never solid lines. Panels are separated by tone, not by rules.
-3. **Density with air.** The sidebar is dense (three lines per row), the transcript is generous (1.65 line-height, ~72ch measure).
+3. **Density with air.** The sidebar is dense (one line per row, two for the row you are on), the transcript is generous (22 px lines, a 720 px measure).
 4. **Status is ambient.** Agent state appears as a small animated glyph and a coloured word, never as a modal or a toast.
 5. **Motion is short and consistent.** ~260 ms ease-out for list reordering; 200 ms for a panel coming in (fade, and a 14 px slide from its own edge) or going (the reverse, drawn until it has gone); 140 ms for a dialog to fade in and for a menu or picker card to fade and rise into place; a right-panel tab fades in as it comes to the front; ~120 ms for hover/press. Nothing bounces (`ginka_ui::motion`).
+6. **Colour is information.** Surfaces, rows and primary buttons have no hue. What is coloured is a status, a link or focus, a project's mark, or a vendor's.
 
 ## 2. Design tokens
 
@@ -42,25 +45,27 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg.window` | `#0E0C12` @ 72 % + blur | window base, translucent |
-| `bg.sidebar` | `#F2EEF8` @ 6 % | project rail |
-| `bg.surface` | `#1B1624` @ 66 % | cards, composer, fields |
-| `bg.raised` | `#241E2F` @ 72 % | raised surfaces |
-| `bg.terminal` | `#0A090E` | terminal pane |
+| `bg.window` | `#0B0B0D` @ 72 % + blur | window base, translucent |
+| `bg.sidebar` | `#FFFFFF` @ 4 % | sidebar |
+| `bg.surface` | `#17171A` @ 69 % | cards, composer, fields |
+| `bg.raised` | `#222225` @ 78 % | raised surfaces |
+| `bg.terminal` | `#08080A` | terminal pane |
 | `border.subtle` | `#FFFFFF` @ 6 % | panel separators |
 | `border.strong` | `#FFFFFF` @ 12 % | focused input, selected row |
-| `text.primary` | `#EDEAF4` | titles, the reader's own messages |
-| `text.secondary` | `#A9A1BA` | subtitles, metadata |
-| `text.muted` | `#716A83` | timestamps, placeholders |
-| `accent` | `#AC94F1` | selection, links, focus ring |
-| `status.working` | `#E97DB6` | running agent |
+| `text.primary` | `#F2F2F4` | titles, the conversation |
+| `text.secondary` | `#ABABB3` | subtitles, metadata |
+| `text.muted` | `#8E8E97` | timestamps, placeholders |
+| `accent` | `#8AB4FF` | links, focus, a merged pull request |
+| `status.working` | `#6CB2FF` | running agent |
 | `status.attention` | `#E8B737` | agent waiting on the user |
 | `status.done` | `#57D184` | completed |
 | `status.error` | `#ED7C7C` | failed |
-| `code.bg` | `#AF9AEB` @ 10 % | inline code |
+| `code.bg` | `#FFFFFF` @ 8 % | inline code |
 
-Two derived tints, computed from `accent` rather than stored: `row.hover` (14 %)
-and `row.active` (22 %). Rows are otherwise transparent — they are told apart by
+Two derived tints, computed from `text.primary` rather than stored: `row.hover`
+(6 % dark, 5 % light) and `row.active` (11 % dark, 9 % light). They lift what
+the glass is showing without adding a hue to it. The row you are on
+keeps its own tint under the pointer. Rows are otherwise transparent — they are told apart by
 the space between them, and a grey fill over a translucent window is what turns
 glass into cardboard.
 
@@ -73,9 +78,14 @@ sidebar, the centre column and each card paint themselves once. Three coats of
 solved the same problem.)
 
 The one deliberate exception is where text is read at length: the conversation
-column and the right panel lay a second coat of `bg.window` over the glass, the
-way e1's conversation column does, so the desktop shows through the sidebar
-and not under a paragraph.
+column and the right panel lay a second coat of `bg.window` at 75 % over the
+glass (50 % on the light theme, whose window is nearly opaque already;
+`Colors::reading`), so the desktop shows through the sidebar and not under a
+paragraph. A test holds text on that coat to AA over a white and over a black
+desktop.
+
+A project's mark is its two-letter monogram in a hue derived from its name
+(`Colors::project_tint`): nobody chooses it, and it is the same every launch.
 
 Text is drawn without macOS glyph thickening unless the user set a smoothing
 level for the whole system (`ginka_ui::theme::font_smoothing_override`): the
@@ -93,25 +103,29 @@ crate later without rewriting their views.
 | Role | Font | Size / line-height | Weight |
 | --- | --- | --- | --- |
 | Toolkit base | UI sans (system / Inter) | 13 / toolkit default | 400 |
-| Transcript body | UI sans, `text.secondary` | 11.5 / 1.6 | 400 |
-| Session title | UI sans | 14 / 1.3 | 500 |
+| Transcript body | UI sans, `text.primary` | 13.5 / 22 px | 400 |
+| Home question | UI sans | 30 / toolkit default | 600 |
+| Session title | UI sans | 13 / 1.3 | 500 |
 | Metadata | UI sans | 11–12 / 1.3 | 400 |
 | Code / terminal | Mono (system mono / JetBrains Mono) | 11.5–13 / 1.35–1.5 | 400 |
 
 ### Geometry
 
-4 px spacing grid. Radii: window 12 (the platform's), **card 10** (the composer
-and anything else holding a group of controls — a card is an object on the
+4 px spacing grid. Radii: window 12 (the platform's), **card 12** (the composer,
+a message of the reader's, and anything else holding a group of controls — a card is an object on the
 surface and the corner is what says so), panel 7, row 6, control 3. Tight on
 purpose: softer corners at this density read as a toy rather than a tool.
-Chips are rows, not pills: 28 px tall, 6 px radius, 12 px type. Buttons follow
+Chips are rows, not pills: 28 px tall, 6 px radius, 12 px type, and no fill
+until the pointer is on them or their picker is open — a row of filled chips
+competes with the one action beside it. Buttons follow
 the chips: toolkit buttons and fields take the row radius (control 3 is for
-marks inside a row), the composer's Send/Stop are 28 px row-radius squares
-rather than circles, and a primary action (Send, Commit, Approve) is the accent
-at 90 % with the opaque window colour on it — never a white slab. Markdown
-table headers are an accent tint, like a row, not the toolkit's stock grey. Navigator default 520 px (resizable 420–720), with a fixed
-188 px project rail and a flexible session list shown only for the selected
-project. Right panel
+marks inside a row). The composer's Send/Stop is the one circle, 28 px,
+because it is the one thing on the surface that starts an agent; a primary
+action (Send, Commit, Approve) is `text.primary` at 90 % with the opaque window
+colour on it. Markdown tables are ruled, not boxed: a hairline under each row,
+no outline, no column lines, no fill (`chrome::answer_style`). The sidebar is
+288 px (resizable 240–400); a width saved by the earlier two-column navigator
+falls back to the default. Right panel
 default 420 px (resizable, collapsible). Terminal dock default 30 % of the centre
 column height.
 
@@ -120,21 +134,22 @@ column height.
 ### 3.1 Headers — there is no title bar
 
 The window has no bar of its own. Each column paints itself to the top of the
-window and carries its own 44 px header, and the four regions sit on one line, so the
+window and carries its own 44 px header, and the three regions sit on one line, so the
 window reads as one surface rather than as a bar laid over a layout. Nothing is
 left to the platform but the traffic lights, positioned (13, 15) to land on
 that line.
 
-- **Leading column** — room for the traffic lights, then the sidebar toggle and
-  the back/forward history. History spans project homes and workspace
+- **Leading column** — room for the traffic lights (macOS only), then the
+  sidebar toggle, the app's name and the back/forward history. History spans project homes and workspace
   conversations, drops its forward branch after a new visit, retains the most
   recent 100 destinations, and skips projects or active workspaces that no
   longer exist. It is the sidebar's header while there is a
   sidebar, and moves onto the centre column when the sidebar is closed, because
   the lights do not move with it.
-- **Centre column** — the agent glyph, the conversation's title and its
-  `project` subtitle; on the right, new chat and the toggles for the terminal
-  dock and the right panel. Nothing on the left when there is no conversation
+- **Centre column** — a breadcrumb: the project's mark and name, a slash and
+  the conversation's title; on the right, new chat and the toggles for the
+  terminal dock and the right panel. With a second conversation open the
+  breadcrumb gives way to the tab strip (§3.5 *Conversation tabs*). Nothing on the left when there is no conversation
   and no project: an empty window is not an error, and a placeholder title
   would be the only thing claiming otherwise.
 - **Right panel** — the surfaces toolbar, at the same height.
@@ -143,22 +158,22 @@ Dragging any header moves the window and a double click zooms it. A drag is a
 press that then moved, never the press alone, or every click on a control in
 the strip would carry the window off with it.
 
-### 3.2 Project rail and session list
+### 3.2 Sidebar
 
-Two adjacent navigation levels. The rail keeps projects stable while the
-session list appears and changes with the selected project, matching the
-spatial model used by e1 and leaving the centre column exclusively for the
-active conversation. With nothing selected, the rail stands alone.
+One column, the whole height of the window: every project and every
+conversation in it. Where the reader is, and what else is waiting, are then
+the same glance.
 
-- **Project rail** — app header, then the places that are not projects —
-  **Inbox** and **Notes** — the `Projects` action row, selectable project
-  rows, and **Settings** (`⌘,`) at its foot. MonoCode's navigation: a place
-  replaces the session list, the centre column and the right panel with
-  columns of its own (§3.5–3.7), and picking a project comes back. The
-  selected project remains highlighted while one of its sessions is open, and
-  a lit place outranks it. The rail cannot be closed while a place other than
-  a project is showing: there would be nothing on screen to get back from.
-- **Row menu** — a `…` on each session row opens its actions under it:
+- **Search row** — the field, then *filter*, *select* (when a project is
+  selected) and *new chat* as icons, each named by its tooltip.
+- **Places** — **Agents**, **Inbox** and **Notes**, an icon and a word each. A
+  place replaces the centre column and the right panel with columns of its own
+  (§3.5–3.7), and picking a project or a conversation comes back. A lit place
+  outranks the selected project. The sidebar cannot be closed while a place
+  other than a project is showing: there would be nothing on screen to get
+  back from.
+- **Row menu** — a `…` on each session row, drawn while the pointer is on the
+  row, while it is selected or while its menu is open, opens its actions under it:
   *Rename* (the title becomes a field; ↩ keeps it), *Status note…* (the
   note line becomes a field; ↩ writes it, an empty field clears it), *Pin* / *Unpin*
   (pinned rows lead the list and carry a star), *Archive* and *Delete
@@ -169,19 +184,17 @@ active conversation. With nothing selected, the rail stands alone.
   offer *Restore* and *Delete*, which asks again before removing the worktree
   and is refused while it has uncommitted work. A change the daemon refuses
   says why in a notice at the foot of the window. A row with prompts waiting says how many.
-- **Status filter** — a chip beside the session search cycles *All*,
-  *Working*, *Needs you* and *Done*; `⌘1–9` pick only the rows it shows.
-- **Session list header** — `Workspace` and a `+` for a new session. The whole
-  sessions column is absent until a project is selected.
-- **Conversation search** — directly below the header, with the rail's search
-  icon focusing it and an explicit clear action. Matching is fuzzy and local
-  over the row metadata already pushed by the daemon: title, model, provider,
-  project and branch. Transcript contents remain the daemon-side N10 search;
-  filtering this list never starts a second content-search path in the view.
-- **New chat** — the first row under the search field, inset by the field's
-  margin and a step below it so its hover reads as a list row. It clears the centre column
-  for a conversation aimed at whatever is selected: a project, the project of
-  the selected workspace, or nothing at all.
+- **Status filter** — the filter icon cycles *All*, *Working*, *Needs you* and
+  *Done* across every project, and is lit while it is not *All*.
+- **Conversation search** — filters as the reader types, with an explicit clear
+  action; a project with nothing matching leaves the list. Matching is fuzzy
+  and local over the row metadata already pushed by the daemon: title, model,
+  provider, project and branch. Transcript contents remain the daemon-side N10
+  search; filtering this list never starts a second content-search path in the
+  view.
+- **New chat** — clears the centre column for a conversation aimed at whatever
+  is selected: a project, the project of the selected workspace, or nothing at
+  all.
 - **Section label** — `Projects`, small and muted, over the run of groups, with
   a `+` beside it that opens the add-project modal. The modal keeps the
   reader-facing project name and source-folder chooser in one card; selecting
@@ -190,52 +203,65 @@ active conversation. With nothing selected, the rail stands alone.
   The `+` and the equivalent composer row are absent for an externally
   addressed daemon: a folder picked on the client is not a path on that
   daemon's host.
-- **Project heading** — folder icon + project name, muted, and **selectable**:
-  a project is something the reader picks *before* there is a conversation, and
-  picking one shows the home screen aimed at it. It stays highlighted while a
-  session inside it is selected, because the two highlights identify different
-  navigation levels.
+- **Project heading** — the project's mark and name, and **selectable**: a
+  project is something the reader picks *before* there is a conversation, and
+  picking one shows the home screen aimed at it. The selected project and its
+  conversations sit inside one hairline rounded outline, which says what the
+  project is without filling it. A chevron closes the group, and a closed group
+  shows how many conversations it holds; the choice is kept in `app.json`
+  (`collapsed_projects`), and a search or a filter opens it for as long as it
+  lasts. Projects stay in the order the reader put them in.
 - **Nothing registered** — one muted line under the section label. The adjacent
   `+` remains the single visual way into project registration; the CLI remains
-  available without being repeated in the empty rail.
-- **Workspace row**, indented under its project (6 px radius, selected =
-  `bg.raised` fill):
-  1. Agent glyph, session title, the pull request mark when the branch has
-     one, right-aligned status: relative time (`now`, `46m`, `4h`) **or** a
-     status pill (animated dot + `Working`). The pull request mark is its
+  available without being repeated in the empty list.
+- **Workspace row** (6 px radius, selected = `row.active`):
+  1. Session title, the pull request mark when the branch has one, a ring when
+     there is uncommitted work, then how long ago the conversation moved
+     (`now`, `46m`, `4h`) **or** a status (a dot or a spinner, and a word), and
+     the agent's own mark at the right edge, which becomes the row menu's `…`
+     under the pointer. The pull request mark is its
      state's shape and colour — open in `status.done`, draft in `text.muted`,
      merged in `accent`, closed in `status.error` — names `#12 merged` on
      hover and opens the pull request on click.
-  2. *Only when it says something the title does not:* git-branch icon +
-     branch name (truncated from the left), the dirty dot, and the divergence.
-     A workspace is named after the branch it was cut on, so this line appears
-     when an agent has checked out something else inside the worktree — which
-     is exactly when it matters.
-- **Workspace folders** — keyboard-focusable chevron headings scoped to the selected project. Collapsing hides unpinned active members and saves the exact project/label preference in `app.json`; pinned and archived rows remain visible in their own sections. Search temporarily opens matching folders without changing that preference; clearing search restores it. Collapse controls are disabled during search. Pinned rows lead the list, followed by ungrouped rows and folders in lexical name order. The row menu and palette offer *Move to folder…*: a searchable picker lists existing folders, including archived-only destinations, plus *Ungrouped* and *New folder…*. A new name opens a focused inline field that saves with Enter and cancels on blur or Escape. Picker actions remain distinct from real folders with the same translated label. Folder names participate in search; headings do not take a session number. Archive and restore retain the label. A Select workspaces button opens keyboard-focusable row toggles; Shift-click selects an inclusive range in displayed order. The selection count and Move to folder, Pin, Unpin, Archive and Restore buttons apply atomic metadata changes to up to 256 rows. Pin and Unpin set an explicit state for every target, including mixed selections; they preserve folder labels, archive state and git identity. Archive and Restore likewise set an explicit state without changing files, git identity, pins, folder labels or conversations. Expanded archived rows have the same keyboard selection controls and inline folder picker as active rows; collapsing the archive section drops its hidden selections. Selection is separate from the open conversation and drops hidden rows. The picker freezes its targets and cancels if any target disappears, is filtered out, or the project changes.
+  2. *On the selected row only:* git-branch icon + branch name (truncated from
+     the left) and the divergence. A workspace is named after the branch it was
+     cut on, so for every other row this line would say the title twice.
+- **Workspace folders** — keyboard-focusable chevron headings inside their project. Collapsing hides unpinned active members and saves the exact project/label preference in `app.json`; pinned and archived rows remain visible in their own sections. Search temporarily opens matching folders without changing that preference; clearing search restores it. Collapse controls are disabled during search. Pinned rows lead the list, followed by ungrouped rows and folders in lexical name order. The row menu and palette offer *Move to folder…*: a searchable picker lists existing folders, including archived-only destinations, plus *Ungrouped* and *New folder…*. A new name opens a focused inline field that saves with Enter and cancels on blur or Escape. Picker actions remain distinct from real folders with the same translated label. Folder names participate in search; headings do not take a session number. Archive and restore retain the label. The header's *Select* button opens keyboard-focusable row toggles; Shift-click selects an inclusive range in displayed order. The selection count and Move to folder, Pin, Unpin, Archive and Restore buttons apply atomic metadata changes to up to 256 rows. Pin and Unpin set an explicit state for every target, including mixed selections; they preserve folder labels, archive state and git identity. Archive and Restore likewise set an explicit state without changing files, git identity, pins, folder labels or conversations. Expanded archived rows have the same keyboard selection controls and inline folder picker as active rows; collapsing the archive section drops its hidden selections. Selection is separate from the open conversation and drops hidden rows. The picker freezes its targets and cancels if any target disappears, is filtered out, or the project changes.
 - **Archived section** — collapsible header, one-line rows (glyph, title, age).
   Archive is durable workspace metadata: restoring a row returns it to its
   project without recreating the worktree or conversation. `Show N more` is a
   paging affordance once the archived list exceeds the first page.
-- **Footer** — avatar, user name, and the account in use with its headroom —
+- **Archived** is closed until it is opened, in each project that has any.
+- **Footer** — the light/dark switch, **Settings** (`⌘,`), and the account in use with its headroom —
   the plan label this line used to reserve, now attached to the login it
   describes (`docs/accounts.md` §11).
 - Rows reorder within their pin/folder section on an attention sort (working → needs-attention → recent) with
-  the 260 ms curve, and a project is ordered by the most urgent row in it, so a
-  project with an agent working in it rises the way a row does. Reordering must
+  the 260 ms curve. A project does not move when its rows do: a heading that
+  trades places while being aimed at is worse than one that has to be looked
+  for, and the home screen already gathers what needs the reader. Reordering must
   never move the row under the cursor mid-click.
 
 ### 3.3 Centre column
 
 - **Home screen** — what the column is before there is a conversation in it,
-  which is how the window opens and where every "new chat" leaves it. One
-  question at 30px — *What shall we build?*, or *What shall we build in
-  `project`?* when one is chosen — over four starter cards (explore, build,
-  review, fix) at the measure. A card fills the composer rather than sending
-  it: a starter is the first half of a sentence the reader finishes, and a
+  which is how the window opens and where every "new chat" leaves it. In
+  the order they are used, centred in the column: one question at 30 px —
+  *What shall we build?*, or *What shall we build in `project`?* when one is
+  chosen — with a line under it saying what will happen; the **composer**
+  itself; and then what the reader most likely came for. With conversations to
+  return to, that is two cards of up to four rows: **Needs you** (approvals,
+  questions and failures, each row ending in the verb that deals with it —
+  *Answer*, *Review*, *Open*) and **Pick up where you left off**; the columns
+  are the Agents board's own (`ginka_ui::home::returning`), so the two never
+  disagree. With nothing to return to, it is four quiet starter rows (explain,
+  build, review, fix), two across. A conversation whose history is still being
+  read is not the home screen. It scrolls when the window is short, and the composer goes to the
+  foot of the column with the first prompt. A starter fills the composer
+  rather than sending it: it is the first half of a sentence the reader finishes, and a
   prompt that sent itself would start an agent on a question nobody asked. The
   scrolling transcript takes over the moment a prompt is away, before the first
   word arrives, because that is where the activity line lives.
-  With a workspace chosen, a quiet line under the cards offers to **resume a
+  With a workspace chosen, a quiet line under the starters offers to **resume a
   conversation started in claude or codex**: a dialog lists what the agents'
   own CLIs kept for that directory (newest first, filtered as the reader
   types, each row saying which CLI, how many prompts and how long ago), and
@@ -302,7 +328,7 @@ active conversation. With nothing selected, the rail stands alone.
   Enter/Shift+Enter or its buttons move through open-session matches in reading
   order, show the current excerpt and count, and reveal the folded block that
   owns the persisted sequence. The chosen block is visibly highlighted. A
-  compact *Prompts (N)* strip expands into a bounded, numbered outline of
+  compact *Prompts (N)* button over the conversation expands into a bounded, numbered outline of
   top-level user prompts; choosing one reveals its folded block. Answers to an
   inline question or plan are not promoted into separate outline turns. The
   same toggle is available from the command palette. Workspace file locations
@@ -314,7 +340,7 @@ active conversation. With nothing selected, the rail stands alone.
   and what it is doing (thinking, or the tool it is waiting on). Hidden while
   text is arriving, when the words are the indicator.
 - **Composer** — one card: a multi-line auto-growing input with the
-  `Do anything…` placeholder, and beneath it the attachment button on the left,
+  placeholder *Describe a task — / for commands, @ for files*, and beneath it the attachment button on the left,
   then the model, effort and tier controls, the mode and agent chips, the
   account chip when that agent has more than one login, and a separate usage
   chip for the chosen login's tightest rate-limit window. The model chip also
@@ -324,7 +350,8 @@ active conversation. With nothing selected, the rail stands alone.
   (`docs/accounts.md` §11). Choosing an account persists it as that provider's
   default for future chats in every client; a continuing session keeps and
   displays its original account. Removing the active named account falls back
-  to the provider's implicit default. While a session is working, the circular
+  to the provider's implicit default. Send takes the primary fill
+  only when there is a draft or an attachment to send. While a session is working, the
   action is Stop when the draft is empty and Send as soon as a follow-up has been typed;
   that send steers or queues according to the driver's existing policy. The
   attachment button selects several files, and files dropped anywhere on the
@@ -418,7 +445,7 @@ Dragging across the terminal grid selects exact character cells in either direct
   line that replaced it; either side is clickable for a review comment.
   A waiting comment carries an × that takes it back before the review is
   sent.
-- **Project menu** — a project in the rail has a ⋯ that opens *Rename*
+- **Project menu** — a project in the sidebar has a ⋯ that opens *Rename*
   (in place), *Move up*, *Move down*, the notification mutes and *Remove from
   Ginka*, which asks again and forgets the project while its folder stays on
   disk. All but removing are in the command palette for the selected project.
@@ -480,7 +507,7 @@ list column — the place's header, the connections (GitHub, and *Add
 connection*, which says GitHub is the one there is), section chips (Inbox,
 My PRs, Reviews, Assigned) and e1's list — then e1's
 detail in the centre and its *Ask* pane at the far right while open. e1's own
-navigation, window controls and palette stay behind. The rail shows a dot
+navigation, window controls and palette stay behind. The sidebar shows a dot
 beside *Inbox* while anything is unread, known only once the client has been
 opened. Without the feature, the list column keeps its header and the centre
 names the build command.
@@ -490,7 +517,7 @@ every theme change, so a system appearance switch reaches both.
 
 ### 3.5a Agents board
 
-A place in the rail above Inbox: every workspace's agent, across projects,
+A place in the sidebar above Inbox: every workspace's agent, across projects,
 in four columns by what it needs from the reader — *Needs you* (a question,
 a permission, a failed turn, a worktree stopped on conflicts), *Working* (a
 running turn, or a queue holding work), *To review* (a finished turn that
@@ -522,7 +549,7 @@ reopening the note, including from a client on another machine.
 Appearance (System, Dark, Light), language (System, English, 日本語) and
 notifications (on, off), each
 a segmented control that applies at once and persists to `app.json`, and the
-version with the state directory. Opened from the rail or `⌘,`.
+version with the state directory. Opened from the sidebar or `⌘,`.
 The Providers section lists each shipped driver with its executable override and
 an immediate enable/disable control. Edit path opens a focused executable field;
 Save applies the trimmed path, Use automatic clears the override, and errors stay
@@ -629,8 +656,7 @@ SQS requests directly without AWS CLI.
 
 The model picker is a searchable popover with a provider rail. The rail shows
 each provider's own mark (Claude's starburst, Codex's prompt cloud, Gemini's
-sparkle, OpenCode's frame) in its colour, and the model chip carries the same mark; the sidebar keeps
-the neutral agent glyphs, because a row is scanned rather than chosen. It
+sparkle, OpenCode's frame) in its colour, and the model chip and each sidebar row carry the same mark. It
 renders only installed CLI catalogues and their supported option metadata,
 never a view-owned model list. A CLI that reports itself signed out stays on
 the rail, dimmed, and its list opens with a note to sign in — hiding it made
@@ -670,7 +696,7 @@ Four things are not in any library and are load-bearing for the product's identi
 
 ## 6. Interaction rules
 
-- **Keyboard-first.** Every action reachable from the command palette (`⌘K`); no action mouse-only. `⌘P` quick open, `⌘⇧F` search, `⌘1..9` switch among the first nine visible active sessions in the selected project, `⌘[` / `⌘]` moves through project/session history (`Ctrl+Alt+↑/↓` elsewhere), `⌘⇧[` / `⌘⇧]` cycles terminal tabs while the terminal is focused (`Ctrl+PageUp/PageDown` elsewhere), and `⌘⌥←/→` cycles surfaces. Session numbers follow the same pinned/folder/attention stable order as the list; archived, collapsed or search-hidden rows do not take a number, and a number beyond the visible rows does nothing.
+- **Keyboard-first.** Every action reachable from the command palette (`⌘K`); no action mouse-only. `⌘P` quick open, `⌘⇧F` search, `⌘1..9` switch among the first nine conversations the sidebar shows, across projects, `⌘[` / `⌘]` moves through project/session history (`Ctrl+Alt+↑/↓` elsewhere), `⌘⇧[` / `⌘⇧]` cycles terminal tabs while the terminal is focused (`Ctrl+PageUp/PageDown` elsewhere), and `⌘⌥←/→` cycles surfaces. Session numbers follow the same pinned/folder/attention stable order as the list; archived, collapsed or search-hidden rows do not take a number, and a number beyond the visible rows does nothing.
 - **Panels open and close independently**, on VS Code's chords: `⌘B` sidebar, `⌘⌥B` right panel, `⌘J` terminal dock (`ctrl` elsewhere). Each also has a title-bar control, and the control's icon reports the *state* rather than the action — an open panel shows the "close" variant — so it reads without hovering. A closed panel keeps its size. Sidebar visibility and width are global navigation preferences; right-panel visibility/width, terminal visibility/height and the active surface persist by immutable workspace id in `app.json`, so switching or restarting restores what that workspace last showed. The centre column is not a panel and cannot be closed.
 - **Focus is explicit.** A visible ring on the focused pane; `⌘K` never steals focus from a running terminal without returning it.
 - **No blocking modals** except destructive confirmations (delete worktree, force push).
@@ -679,7 +705,7 @@ Four things are not in any library and are load-bearing for the product's identi
 
 ## 7. Accessibility
 
-AA contrast for all token pairs in both themes. Full keyboard traversal. Respect the system reduce-motion setting — when set, transitions become instant and the status glyph stops animating (it still changes colour and shape). Minimum hit target 28 px.
+AA contrast for all token pairs in both themes, held by a test over every text, accent and status colour on the window, surface and raised fills (`ginka_ui::theme`). Full keyboard traversal. Respect the system reduce-motion setting — when set, transitions become instant and the status glyph stops animating (it still changes colour and shape). Minimum hit target 28 px.
 
 Next and previous conversation are ⌥⌘↓ / ⌥⌘↑ (⇧⌥↓ / ⇧⌥↑ elsewhere), stepping through the session list as it is filtered and sorted, wrapping at the ends; the palette also offers *Close all tabs*.
 
@@ -694,6 +720,6 @@ The **silver flower** (銀花): six prompt chevrons (`❯`) pointing in at an op
 | `ginka-mark.svg` | the mark alone on the 24-grid in `currentColor`, for anything one-coloured |
 | `ginka-icon.svg` | the app icon: an 824 px rounded tile (`#231D31`) centred on macOS's 1024 px grid, the mark at 60 % of the tile |
 
-On dark the mark is `#EDEAF4` with `#AC94F1`, on light `#1B1624` with `#6B3FD4`: the themes' own text and accent. Only the upper-right chevron ever takes the accent, and the mark is never rotated. In one colour all six match.
+On dark the mark is `#EDEAF4` with `#AC94F1`, on light `#1B1624` with `#6B3FD4`: the logo's own colours, which do not follow the theme's neutral text and blue accent (§2). Only the upper-right chevron ever takes the accent, and the mark is never rotated. In one colour all six match.
 
 `packaging/macos/AppIcon.icns` and `packaging/linux/ginka.png` (256 px) are rendered from `ginka-icon.svg`; render both again when it changes.

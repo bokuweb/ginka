@@ -19,8 +19,8 @@ pub struct AppSettings {
     pub appearance: Appearance,
     /// Whether the session sidebar is shown; global across workspaces.
     pub sidebar_open: bool,
-    /// Sidebar width in logical pixels; widths under 420 saved by older builds
-    /// are replaced by the default on restore.
+    /// Sidebar width in logical pixels; widths of 420 and more were saved for
+    /// the two-column navigator and are replaced by the default on restore.
     pub sidebar_width: f32,
     /// Surface-panel visibility for a workspace with no saved layout of its own.
     pub right_panel_open: bool,
@@ -34,6 +34,8 @@ pub struct AppSettings {
     pub workspace_layouts: BTreeMap<String, WorkspaceLayoutSettings>,
     /// Sidebar folder visibility, scoped by immutable project name and exact label.
     pub collapsed_workspace_folders: CollapsedWorkspaceFolders,
+    /// Projects closed to their heading in the sidebar, by immutable name.
+    pub collapsed_projects: BTreeSet<String>,
     /// Restored on launch when the workspace still exists.
     pub last_workspace: Option<String>,
     /// BCP-47 tag; `None` follows the system locale.
@@ -63,7 +65,7 @@ impl Default for AppSettings {
             appearance: Appearance::System,
             // The defaults in docs/ui.md §2.
             sidebar_open: true,
-            sidebar_width: 520.0,
+            sidebar_width: 288.0,
             // Closed until they have something in them: the right panel's
             // surfaces and the terminal both land in M3, and two empty panels
             // either side of the conversation is a worse first impression than
@@ -74,6 +76,7 @@ impl Default for AppSettings {
             terminal_dock_height: 220.0,
             workspace_layouts: BTreeMap::new(),
             collapsed_workspace_folders: CollapsedWorkspaceFolders::default(),
+            collapsed_projects: BTreeSet::new(),
             last_workspace: None,
             locale: None,
             recent_models: BTreeMap::new(),

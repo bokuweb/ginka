@@ -4,6 +4,27 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Window
+- One sidebar holds every project and its conversations, replacing the project
+  rail and the separate session list. The selected project is outlined,
+  projects close to a count, and the filter and search span all of them.
+- A neutral palette: surfaces, rows and primary buttons have no hue, so colour
+  means a status, a link, a project or an agent. Answers are set larger, in
+  the primary text colour, on a near-solid ground.
+- The home screen lists what needs you and what you left off, each row ending
+  in what to do about it.
+- Markdown tables are ruled rather than boxed, and links and inline code are
+  readable on the dark theme.
+- A conversation's history is read the moment it is opened, rather than on the
+  next refresh with the home screen showing meanwhile.
+- The home screen puts the composer at its centre, under the question and
+  over four quiet starters, instead of leaving it at the foot of an empty
+  column.
+- Send lights up only when there is something to send, and the composer's
+  option chips have no fill until pointed at, so one control stands out.
+- Muted text, and the light theme's status colours, now meet WCAG AA on
+  every surface; a test holds them there.
+
 ### Packaging
 - Ginka has a logo and an app icon: six prompt chevrons set as a silver
   flower. The macOS bundle and the Linux desktop entry both carry it.

@@ -113,6 +113,18 @@ pub fn valid_targets(targets: &[WorkspaceId], order: &[WorkspaceId]) -> bool {
             .all(|id| order.contains(id) && id.parts().is_some_and(|(owner, _)| owner == project))
 }
 
+/// The rows of `order` that belong to `project`, in the same order.
+///
+/// A batch lives inside one project while the list shows every project, so a
+/// range dragged across the list must not pick up a neighbour's rows.
+pub fn within(project: &ProjectName, order: &[WorkspaceId]) -> Vec<WorkspaceId> {
+    order
+        .iter()
+        .filter(|id| id.parts().is_some_and(|(owner, _)| owner == *project))
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +134,20 @@ mod tests {
             .iter()
             .map(|name| WorkspaceId(format!("comet/{name}")))
             .collect()
+    }
+
+    #[test]
+    fn a_batch_sees_only_its_own_projects_rows() {
+        let order = [
+            ids(&["a"]),
+            vec![WorkspaceId("nebula/x".into())],
+            ids(&["b"]),
+        ]
+        .concat();
+        assert_eq!(
+            within(&ProjectName("comet".into()), &order),
+            ids(&["a", "b"])
+        );
     }
 
     #[test]

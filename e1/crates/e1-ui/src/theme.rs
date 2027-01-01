@@ -445,20 +445,20 @@ impl Colors {
         self.appearance == ThemeAppearance::Light
     }
 
-    /// A row under the pointer: the accent at a fraction of itself rather
-    /// than a grey fill, because a grey fill over a translucent window is what
-    /// turns glass into cardboard.
+    /// A row under the pointer: the text colour at a fraction of itself rather
+    /// than a grey fill, so it lifts what the glass shows without adding a hue.
     ///
-    /// The fraction is smaller on the light theme. A tint reads against a
-    /// dark ground by adding light, which is gentle; against a light one it
-    /// reads by adding colour, which at the same strength is a stain.
+    /// The fraction is smaller on the light theme, where near-black marks the
+    /// ground sooner than near-white lifts a dark one.
     pub fn row_hover(&self) -> Hsla {
-        self.accent.opacity(if self.light() { 0.08 } else { 0.14 })
+        self.text_primary
+            .opacity(if self.light() { 0.05 } else { 0.06 })
     }
 
     /// The row you are on.
     pub fn row_active(&self) -> Hsla {
-        self.accent.opacity(if self.light() { 0.14 } else { 0.22 })
+        self.text_primary
+            .opacity(if self.light() { 0.09 } else { 0.11 })
     }
 
     /// A popover's fill: the raised surface made opaque, because a menu
