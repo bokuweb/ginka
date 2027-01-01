@@ -15,6 +15,7 @@ pub mod attachment;
 pub mod attribution;
 pub mod blob;
 pub mod browser;
+pub mod browser_calls;
 pub mod browser_history;
 pub mod checkpoint;
 pub mod checks;

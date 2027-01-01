@@ -2813,8 +2813,8 @@ fn ginkas_own_skills_are_installed_where_the_agents_read_them() {
         Response::BundledSkillsInstalled { results } => results,
         other => panic!("expected results, got {other:?}"),
     };
-    // Four skills into Claude Code's directory and Codex's.
-    assert_eq!(installed.len(), 8, "{installed:?}");
+    // Five skills into Claude Code's directory and Codex's.
+    assert_eq!(installed.len(), 10, "{installed:?}");
     assert!(installed.iter().all(|result| result.outcome == "written"));
     assert!(
         home.path()
@@ -4099,4 +4099,82 @@ fn a_models_price_is_kept_until_it_is_forgotten() {
     };
     assert!(fixture.service.handle(set(Some(negative), None)).is_err());
     assert!(fixture.service.handle(set(None, Some("orbit-2"))).is_err());
+}
+
+#[test]
+fn a_window_does_what_is_asked_of_a_workspaces_browser() {
+    use ginka_core::service::handle_shared;
+    use ginka_protocol::model::{BrowserAction, BrowserPage};
+
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let workspace = WorkspaceId(format!("{}/main", project.0));
+    let recorder = fixture.recorder.clone();
+    recorder.taken();
+    let service = Arc::new(Mutex::new(fixture.service));
+
+    let stranger = handle_shared(
+        &service,
+        Request::UseBrowser {
+            workspace: WorkspaceId("comet/nowhere".into()),
+            action: BrowserAction::Read,
+        },
+    );
+    assert!(stranger.is_err());
+    assert!(recorder.taken().is_empty(), "no window is bothered with it");
+
+    let asker = {
+        let (service, workspace) = (service.clone(), workspace.clone());
+        std::thread::spawn(move || {
+            handle_shared(
+                &service,
+                Request::UseBrowser {
+                    workspace,
+                    action: BrowserAction::Click { target: "3".into() },
+                },
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let ask = loop {
+        let asked = recorder.taken().into_iter().find_map(|event| match event {
+            DaemonEvent::BrowserAsked {
+                ask,
+                workspace: whose,
+                action,
+            } => {
+                assert_eq!(whose, workspace);
+                assert_eq!(action, BrowserAction::Click { target: "3".into() });
+                Some(ask)
+            }
+            _ => None,
+        });
+        if let Some(ask) = asked {
+            break ask;
+        }
+        assert!(std::time::Instant::now() < deadline, "no window was asked");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+
+    // The daemon still answers while the browser is busy.
+    let take = || handle_shared(&service, Request::TakeBrowserAsk { ask: ask.clone() });
+    assert_eq!(take().unwrap(), Response::Ack);
+    assert!(take().is_err(), "a second window leaves it alone");
+    let page = BrowserPage {
+        url: "http://localhost:3000/".into(),
+        ..BrowserPage::default()
+    };
+    handle_shared(
+        &service,
+        Request::AnswerBrowserAsk {
+            ask: ask.clone(),
+            page: Some(page.clone()),
+            error: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        Response::BrowserPage { page }
+    );
 }

@@ -144,7 +144,11 @@ into the branch your project is on first.
   reaches the clipboard.
 - The **Browser** surface is a web view per workspace, with history
   completion and find in page; **Inspect** sends a page element to the
-  composer.
+  composer, and the frame button shows the page at a phone's or a tablet's
+  size.
+- Agents can use that browser too, so *check it in the browser* works: you
+  watch them open, click and type. The browser asks you the first time, since
+  it may hold your sign-ins, and the robot button takes it back.
 
 ## On a schedule
 
@@ -197,7 +201,7 @@ because it cannot be undone.
 ## Letting agents drive Ginka
 
 `ginka skills install` gives Claude Code and Codex skills for starting other
-agents, following a session, using a terminal and running a review loop —
+agents, following a session, using a terminal or the browser and running a review loop —
 all through the `ginka` command. Agents Ginka starts are also given Ginka's
 MCP server.
 

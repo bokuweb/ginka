@@ -258,6 +258,8 @@ pub struct Service {
     /// The home whose skills directories are read and written, when a test
     /// says; otherwise the daemon user's.
     skills_home: Option<std::path::PathBuf>,
+    /// What was asked of the browsers and not answered yet.
+    browser_calls: crate::browser_calls::BrowserCalls,
     /// Set when a sign-in terminal closed: whatever the vendor said before,
     /// the next `Accounts` asks again.
     accounts_stale: Arc<std::sync::atomic::AtomicBool>,
@@ -332,6 +334,7 @@ impl Service {
             drivers_follow_settings: false,
             vendor_logs: None,
             skills_home: None,
+            browser_calls: Default::default(),
             accounts_stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connectors: Vec::new(),
             cli_roots: None,
@@ -766,6 +769,28 @@ impl Service {
                     })
                 }))
             }
+            // The window does it, and a user may be asked first.
+            Request::UseBrowser { workspace, action } => {
+                if let Err(error) = self.worktree(&workspace) {
+                    return Step::Done(Err(error));
+                }
+                let call = self.browser_calls.open();
+                self.events.emit(DaemonEvent::BrowserAsked {
+                    ask: call.id.clone(),
+                    workspace,
+                    action,
+                });
+                Step::Away(Box::new(move || {
+                    let page = call.wait(
+                        crate::browser_calls::TAKE_WITHIN,
+                        crate::browser_calls::ANSWER_WITHIN,
+                    );
+                    Box::new(move |_: &mut Service| {
+                        page.map(|page| Response::BrowserPage { page })
+                            .map_err(RpcError::failed)
+                    })
+                }))
+            }
             // Searching walks and reads the whole worktree, which in a large
             // repository is long enough to stall every other client — and the
             // reader is typing, so it is asked again on every keystroke.
@@ -1112,6 +1137,7 @@ impl Service {
             // Waiting on a remote or the project's hooks: [`Service::begin`]
             // splits these.
             Request::Commit { .. }
+            | Request::UseBrowser { .. }
             | Request::MergeWorkspace { .. }
             | Request::Push { .. }
             | Request::Pull { .. }
@@ -2058,6 +2084,23 @@ impl Service {
                     now(),
                 )
                 .map_err(failed)?;
+                Ok(Response::Ack)
+            }
+            Request::TakeBrowserAsk { ask } => {
+                if self.browser_calls.take(&ask) {
+                    Ok(Response::Ack)
+                } else {
+                    Err(RpcError::failed("that ask is taken or over"))
+                }
+            }
+            Request::AnswerBrowserAsk { ask, page, error } => {
+                // An asker who gave up is not the window's problem.
+                self.browser_calls.answer(
+                    &ask,
+                    page.ok_or_else(|| {
+                        error.unwrap_or_else(|| "the browser could not do that".into())
+                    }),
+                );
                 Ok(Response::Ack)
             }
             Request::BrowserSuggestions {

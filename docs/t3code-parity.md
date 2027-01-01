@@ -108,7 +108,8 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | T3 Code | Ginka |
 | --- | --- |
 | Terminals that outlive the window | **Done.** |
-| Browser with element picking | **Done** on macOS; no recording, profiles or cookie import, and agents do not drive it. |
+| Browser with element picking | **Done** on macOS and Windows, with page sizes and Chrome's cookies (macOS). No recording or profiles. |
+| Agents use the browser | **Done**, *new*: open, read, click, type, wait, evaluate, once the user allows it. No screenshots. |
 | Files, editing, previews | **Done.** |
 | MCP servers, per environment and project | **Partial**: lists and edits the vendors' own. |
 | Skills, enabled and disabled | **Done.** Those inside Claude Code's plugins are not listed. |

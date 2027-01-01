@@ -180,6 +180,18 @@ Save an existing UTF-8 workspace file without overwriting a newer edit
 
 The skills the agents can load, and whether each is on
 
+- `ginka browser open` — Open a web page in a workspace's browser, in the Ginka window (macOS and Windows). Every `browser` command prints the page as it is afterwards, with a number before everything that can be used. The user is asked to allow it the first time
+- `ginka browser read` — Read the page that is open
+- `ginka browser click` — Click something, by its number or a CSS selector
+- `ginka browser type` — Put text in a field, or choose an option by its label. `--submit` presses Enter afterwards
+- `ginka browser press` — Press a key, such as `Enter` or `Escape`
+- `ginka browser scroll` — Scroll most of a screen (`--up` the other way), or to something
+- `ginka browser wait` — Wait until the page shows some text
+- `ginka browser evaluate` — Run a JavaScript expression in the page and print what it gives
+- `ginka browser back` — Go back one page
+- `ginka browser forward` — Go forward one page
+- `ginka browser reload` — Load the page again
+- `ginka browser resize` — Show the page at a width and height, or at the panel's own size when none is given
 - `ginka skills list` — List every skill, grouped across the places it was installed. `--workspace <id>` lists what an agent there finds
 - `ginka skills create` — Create a shared skill in the user root, or a registered project's root with `--project` (`ginka skills create <NAME> --description <TEXT> --body <MARKDOWN> [--project <PROJECT>]`)
 - `ginka skills enable` — Turn every copy of a skill on (`ginka skills enable <NAME>`)

@@ -1474,8 +1474,31 @@ pub enum Request {
         /// Maximum pages; 8 when absent, at most 50.
         limit: Option<u32>,
     },
+    /// Do something in a workspace's browser and answer with the page. The
+    /// browser is in the app's window, which asks the user the first time.
+    UseBrowser {
+        /// The workspace whose browser to use.
+        workspace: WorkspaceId,
+        /// What to do there.
+        action: crate::model::BrowserAction,
+    },
+    /// A window will carry out an ask it was told of in `BrowserAsked`.
+    /// Refused when another window has it, or nobody waits for it any more.
+    TakeBrowserAsk {
+        /// The ask's id.
+        ask: String,
+    },
+    /// What came of an ask a window took.
+    AnswerBrowserAsk {
+        /// The ask's id.
+        ask: String,
+        /// The page; absent when it could not be done.
+        page: Option<crate::model::BrowserPage>,
+        /// Why it could not be done.
+        error: Option<String>,
+    },
     /// Put the skills that teach an agent to drive Ginka — `ginka-start`,
-    /// `ginka-chat`, `ginka-terminal`, `ginka-loop` — into Claude Code's and
+    /// `ginka-chat`, `ginka-terminal`, `ginka-browser`, `ginka-loop` — into Claude Code's and
     /// Codex's skills directories on the daemon's host. A different file
     /// already there is left alone unless `force`.
     InstallBundledSkills {
@@ -1874,6 +1897,11 @@ pub enum Response {
         providers: Vec<ProviderSetting>,
     },
     /// Pages the address bar can offer.
+    BrowserPage {
+        /// The page as it is now.
+        page: crate::model::BrowserPage,
+    },
+    /// Answer to `BrowserSuggestions`.
     BrowserSuggestions {
         /// Most frecent first.
         pages: Vec<crate::model::VisitedPage>,

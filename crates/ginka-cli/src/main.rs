@@ -176,6 +176,10 @@ enum Command {
         #[arg(long)]
         text: Option<String>,
     },
+    /// Use a workspace's browser in the Ginka window. Every command prints
+    /// the page as it is afterwards.
+    #[command(subcommand)]
+    Browser(BrowserCommand),
     /// The skills the agents can load, and whether each is on.
     #[command(subcommand)]
     Skills(SkillsCommand),
@@ -1086,6 +1090,153 @@ enum TicketsCommand {
         /// The ticket's id, as shown by `tickets list`.
         ticket: String,
     },
+}
+
+/// `ginka browser …`.
+#[derive(Subcommand)]
+enum BrowserCommand {
+    /// Open a web page.
+    Open {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The address, such as `localhost:3000`.
+        url: String,
+    },
+    /// Read the page that is open.
+    Read {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Click something on the page.
+    Click {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// A number from the last output, or a CSS selector.
+        target: String,
+    },
+    /// Put text in a field, or choose an option by its label.
+    Type {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// A number from the last output, or a CSS selector.
+        target: String,
+        /// What the field is to hold, in place of what it holds.
+        text: String,
+        /// Press Enter afterwards.
+        #[arg(long)]
+        submit: bool,
+    },
+    /// Press a key, such as `Enter`, `Escape` or `ArrowDown`.
+    Press {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The key, as `KeyboardEvent.key` names it.
+        key: String,
+        /// What has it; whatever is focused when omitted.
+        target: Option<String>,
+    },
+    /// Scroll most of a screen, or to something.
+    Scroll {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// A number from the last output, or a CSS selector.
+        target: Option<String>,
+        /// Up rather than down.
+        #[arg(long, conflicts_with = "target")]
+        up: bool,
+    },
+    /// Wait until the page shows some text.
+    Wait {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The text.
+        text: String,
+    },
+    /// Run a JavaScript expression in the page and print what it gives.
+    Evaluate {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The expression, awaited if it is a promise.
+        script: String,
+    },
+    /// Go back one page.
+    Back {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Go forward one page.
+    Forward {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Load the page again.
+    Reload {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Show the page at a size, or at the panel's own when none is given.
+    Resize {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// Width in CSS pixels.
+        #[arg(requires = "height")]
+        width: Option<u32>,
+        /// Height in CSS pixels.
+        height: Option<u32>,
+    },
+}
+
+impl BrowserCommand {
+    fn request(self) -> Request {
+        use ginka_protocol::model::BrowserAction;
+        let (workspace, action) = match self {
+            Self::Open { workspace, url } => (workspace, BrowserAction::Open { url }),
+            Self::Read { workspace } => (workspace, BrowserAction::Read),
+            Self::Click { workspace, target } => (workspace, BrowserAction::Click { target }),
+            Self::Type {
+                workspace,
+                target,
+                text,
+                submit,
+            } => (
+                workspace,
+                BrowserAction::Type {
+                    target,
+                    text,
+                    submit,
+                },
+            ),
+            Self::Press {
+                workspace,
+                key,
+                target,
+            } => (workspace, BrowserAction::Press { key, target }),
+            Self::Scroll {
+                workspace,
+                target,
+                up,
+            } => (workspace, BrowserAction::Scroll { target, up }),
+            Self::Wait { workspace, text } => (workspace, BrowserAction::Wait { text }),
+            Self::Evaluate { workspace, script } => (workspace, BrowserAction::Evaluate { script }),
+            Self::Back { workspace } => (workspace, BrowserAction::Back),
+            Self::Forward { workspace } => (workspace, BrowserAction::Forward),
+            Self::Reload { workspace } => (workspace, BrowserAction::Reload),
+            Self::Resize {
+                workspace,
+                width,
+                height,
+            } => (
+                workspace,
+                BrowserAction::Resize {
+                    size: width.zip(height),
+                },
+            ),
+        };
+        Request::UseBrowser {
+            workspace: WorkspaceId(workspace),
+            action,
+        }
+    }
 }
 
 /// `ginka skills …`.
@@ -2025,6 +2176,7 @@ fn request_for(command: Command) -> Result<Request> {
             into,
             message,
         },
+        Command::Browser(command) => command.request(),
         Command::Skills(SkillsCommand::Install { force }) => {
             Request::InstallBundledSkills { force }
         }
@@ -3303,6 +3455,13 @@ fn print(response: Response, patch: bool) {
                 );
             }
         }
+        Response::BrowserPage { page } => match page.value {
+            Some(value) => println!("{value}"),
+            None => println!(
+                "{}\n{}\n{}×{}\n\n{}",
+                page.title, page.url, page.width, page.height, page.text
+            ),
+        },
         Response::BrowserSuggestions { pages } => {
             for page in pages {
                 println!(

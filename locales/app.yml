@@ -427,6 +427,51 @@ surface.browser.find:
 surface.browser.reload:
   en: Reload
   ja: 再読み込み
+surface.browser.stop:
+  en: Stop
+  ja: 読み込みを中止
+surface.browser.outside:
+  en: Open in your browser
+  ja: 普段のブラウザで開く
+surface.browser.viewport:
+  en: Page size
+  ja: 表示サイズ
+surface.browser.viewport.fit:
+  en: Panel
+  ja: パネルに合わせる
+surface.browser.viewport.small_phone:
+  en: Small phone
+  ja: 小型スマホ
+surface.browser.viewport.phone:
+  en: Phone
+  ja: スマホ
+surface.browser.viewport.tablet:
+  en: Tablet
+  ja: タブレット
+surface.browser.viewport.laptop:
+  en: Laptop
+  ja: ノートPC
+surface.browser.viewport.desktop:
+  en: Desktop
+  ja: デスクトップ
+surface.browser.viewport.turn:
+  en: Turn
+  ja: 縦横を入れ替え
+surface.browser.agent.ask:
+  en: "An agent wants to use this browser: read its pages, click and type, with the sign-ins you have here."
+  ja: "エージェントがこのブラウザを使おうとしています。ページの閲覧、クリック、入力を、ここでのログイン状態のまま行えます。"
+surface.browser.agent.allow:
+  en: Allow
+  ja: 許可
+surface.browser.agent.refuse:
+  en: Not now
+  ja: 今はしない
+surface.browser.agent.off:
+  en: Agents can use this browser. Click to take it back.
+  ja: エージェントがこのブラウザを使えます。クリックすると取り消します。
+surface.browser.agent.elsewhere:
+  en: "An agent wants to use the browser of %{workspace}. Open that workspace to allow it."
+  ja: "エージェントが %{workspace} のブラウザを使おうとしています。そのワークスペースを開くと許可できます。"
 surface.browser.inspect:
   en: Inspect
   ja: 要素を選択

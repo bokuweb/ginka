@@ -509,8 +509,9 @@ pub struct Bundled {
 }
 
 /// The skills that teach an agent to drive `ginka`: start another agent,
-/// follow a session, use a workspace terminal, and run a review loop.
-pub fn bundled() -> [Bundled; 4] {
+/// follow a session, use a workspace terminal or browser, and run a review
+/// loop.
+pub fn bundled() -> [Bundled; 5] {
     [
         Bundled {
             name: "ginka-start",
@@ -523,6 +524,10 @@ pub fn bundled() -> [Bundled; 4] {
         Bundled {
             name: "ginka-terminal",
             text: include_str!("../../../skills/ginka-terminal/SKILL.md"),
+        },
+        Bundled {
+            name: "ginka-browser",
+            text: include_str!("../../../skills/ginka-browser/SKILL.md"),
         },
         Bundled {
             name: "ginka-loop",

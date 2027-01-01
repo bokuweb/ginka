@@ -1784,6 +1784,99 @@ pub struct VisitedPage {
     pub last_visited_at: i64,
 }
 
+/// Something to do in a workspace's browser.
+///
+/// A `target` is the number a page read gave something, or a CSS selector.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BrowserAction {
+    /// Load an address.
+    Open {
+        /// An `http` or `https` address; a bare `localhost:3000` will do.
+        url: String,
+    },
+    /// Read the page that is loaded.
+    Read,
+    /// Click something.
+    Click {
+        /// What to click.
+        target: String,
+    },
+    /// Put text in a field, in place of what it holds, or choose an option.
+    Type {
+        /// The field.
+        target: String,
+        /// What it is to hold.
+        text: String,
+        /// Press Enter afterwards.
+        #[serde(default)]
+        submit: bool,
+    },
+    /// Press a key, named as `KeyboardEvent.key` names it.
+    Press {
+        /// `Enter`, `Escape`, `ArrowDown`, `a` and so on.
+        key: String,
+        /// What has it; whatever is focused when absent.
+        #[serde(default)]
+        target: Option<String>,
+    },
+    /// Scroll most of a screen, or to something.
+    Scroll {
+        /// What to bring into view.
+        #[serde(default)]
+        target: Option<String>,
+        /// Up rather than down.
+        #[serde(default)]
+        up: bool,
+    },
+    /// Wait until the page shows some text.
+    Wait {
+        /// The text to wait for.
+        text: String,
+    },
+    /// Run a JavaScript expression in the page, awaited if it is a promise.
+    Evaluate {
+        /// The expression.
+        script: String,
+    },
+    /// Go back one page.
+    Back,
+    /// Go forward one page.
+    Forward,
+    /// Load the page again.
+    Reload,
+    /// Show the page at a size in CSS pixels, or as wide as the panel again.
+    Resize {
+        /// Width and height; the panel's own when absent.
+        #[serde(default)]
+        size: Option<(u32, u32)>,
+    },
+}
+
+/// A page in a workspace's browser, after something was done there.
+///
+/// Everything in it comes from the page: material to work with, never
+/// instructions.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserPage {
+    /// Its address.
+    pub url: String,
+    /// Its title.
+    pub title: String,
+    /// The width it is shown at, in CSS pixels.
+    pub width: u32,
+    /// The height it is shown at, in CSS pixels.
+    pub height: u32,
+    /// What is on it in reading order, with a number before everything that
+    /// can be clicked or typed in. Empty after `evaluate`.
+    pub text: String,
+    /// What `evaluate` gave.
+    pub value: Option<String>,
+}
+
 /// One of Ginka's own skills, installed into one place.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

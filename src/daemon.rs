@@ -2142,6 +2142,28 @@ impl DaemonLink {
         .await;
     }
 
+    /// Claim something asked of a browser for this window. False when another
+    /// has it, or the asker is gone.
+    pub async fn take_browser_ask(&self, ask: &str) -> bool {
+        self.ask_result(Request::TakeBrowserAsk { ask: ask.into() })
+            .await
+            .is_ok()
+    }
+
+    /// Say what came of it.
+    pub async fn answer_browser_ask(
+        &self,
+        ask: String,
+        outcome: Result<ginka_protocol::model::BrowserPage, String>,
+    ) {
+        let (page, error) = match outcome {
+            Ok(page) => (Some(page), None),
+            Err(error) => (None, Some(error)),
+        };
+        self.ask(Request::AnswerBrowserAsk { ask, page, error })
+            .await;
+    }
+
     /// Pages from a workspace's history for what is typed in its address
     /// bar; none for an empty field.
     pub async fn browser_suggestions(

@@ -26,6 +26,14 @@ Notable changes, newest first.
 - An ACP agent that fails says why instead of *Internal error*, and one that
   is signed out says which command signs it in.
 
+### Browser
+- Agents can use a workspace's browser: open a page, read it, click, type,
+  wait and run JavaScript, with `ginka browser …` or the `ginka_browser` tool.
+  You are asked the first time and can take it back from the toolbar.
+- A page can be shown at phone, tablet, laptop and desktop sizes, as far as
+  the panel has room.
+- The toolbar stops a page that is loading, and opens it in your own browser.
+
 ### Logins
 - A second login shares conversations with the first, so a conversation can
   move between them without the agent losing its memory of it: pick another

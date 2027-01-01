@@ -1779,6 +1779,7 @@ impl Shell {
         })
         .detach();
 
+        let window_handle = window.window_handle();
         // The tick is the backstop. What makes the window feel live is the
         // daemon's own stream: an agent's text arrives as it is produced,
         // rather than up to a tick later.
@@ -2010,6 +2011,20 @@ impl Shell {
                                 cx.notify();
                             })
                             .map_err(|_| ()),
+                        DaemonEvent::BrowserAsked {
+                            ask,
+                            workspace,
+                            action,
+                        } => {
+                            // A browser is made in a window, so this needs it.
+                            cx.update_window(window_handle, |_, window, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.browser_asked(ask, workspace, action, window, cx)
+                                })
+                            })
+                            .map_err(|_| ())
+                            .and_then(|followed| followed.map_err(|_| ()))
+                        }
                         // A chat connector came or went. Nothing in the
                         // window draws one yet; `ginka slack status` does.
                         DaemonEvent::ConnectorStateChanged { .. } => Ok(()),
@@ -17678,6 +17693,71 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// An agent asked for something to be done in a workspace's browser: do it
+    /// here if this window has one, and ask the user the first time.
+    fn browser_asked(
+        &mut self,
+        ask: String,
+        workspace: WorkspaceId,
+        action: ginka_protocol::model::BrowserAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(needs_leave) = self.surfaces.update(cx, |surfaces, cx| {
+            surfaces.browser_for_agent(&workspace, window, cx)
+        }) else {
+            return;
+        };
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let (claim, asked) = (link.clone(), ask.clone());
+            if !cx
+                .background_spawn(async move { claim.take_browser_ask(&asked).await })
+                .await
+            {
+                return;
+            }
+            let Ok(acting) = this.update(cx, |this, cx| {
+                if needs_leave {
+                    this.show_browser_request(&workspace, cx);
+                }
+                this.surfaces.update(cx, |surfaces, cx| {
+                    surfaces.use_browser(&workspace, action, cx)
+                })
+            }) else {
+                return;
+            };
+            let outcome = acting.await;
+            cx.background_spawn(async move { link.answer_browser_ask(ask, outcome).await })
+                .await;
+        })
+        .detach();
+    }
+
+    /// Put the question whether an agent may use the browser where the user
+    /// will see it: in the browser when its workspace is on screen, and
+    /// otherwise as a word about which workspace asks.
+    fn show_browser_request(&mut self, workspace: &WorkspaceId, cx: &mut Context<Self>) {
+        let here = self
+            .session
+            .as_ref()
+            .is_some_and(|row| row.workspace == *workspace);
+        if here {
+            if !self.layout.is_open(Panel::RightPanel) {
+                self.toggle(Panel::RightPanel, cx);
+            }
+            self.surfaces.update(cx, |surfaces, cx| {
+                surfaces.show(ginka_ui::surface::Surface::Browser, cx)
+            });
+        } else {
+            let text = rust_i18n::t!(
+                "surface.browser.agent.elsewhere",
+                workspace = workspace.0.as_str()
+            );
+            self.show_notice(text.to_string(), cx);
+        }
     }
 
     /// Say something short at the foot of the window, for a moment.
