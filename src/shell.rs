@@ -42,8 +42,8 @@ use gpui_component::slider::{SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName,
-    InteractiveElementExt as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -602,14 +602,15 @@ struct TerminalDrag {
 /// One daemon-owned upload waiting in the composer, plus an optional local thumbnail.
 struct ComposerAttachment {
     attachment: Attachment,
-    preview_url: Option<String>,
+    preview: Option<Arc<gpui::Image>>,
 }
 
 /// One image being annotated before it is returned to the composer.
 struct ImageMarkup {
-    source_reference: String,
+    source_reference: Option<String>,
     source_name: String,
-    preview_url: String,
+    preview: Arc<gpui::Image>,
+    capture_size: Option<Size<Pixels>>,
     document: ginka_ui::markup::MarkupDocument,
     tool: ginka_ui::markup::MarkupTool,
     canvas_bounds: Bounds<Pixels>,
@@ -624,12 +625,13 @@ async fn upload_attachment_payloads(
 ) -> Result<Vec<ComposerAttachment>, String> {
     let mut uploaded = Vec::with_capacity(payloads.len());
     for (name, bytes) in payloads {
-        let preview_url = ginka_core::files::preview_image(&bytes)
-            .map(|image| format!("data:{};base64,{}", image.media_type, image.data_base64));
+        let preview = ginka_core::files::preview_image(&bytes)
+            .and_then(|image| gpui::ImageFormat::from_mime_type(&image.media_type))
+            .map(|format| Arc::new(gpui::Image::from_bytes(format, bytes.clone())));
         let attachment = link.upload_attachment(name, bytes).await?;
         uploaded.push(ComposerAttachment {
             attachment,
-            preview_url,
+            preview,
         });
     }
     Ok(uploaded)
@@ -813,10 +815,8 @@ pub struct Shell {
     composer_focused: bool,
     /// Whether a press landed on a header strip and has not been released.
     ///
-    /// With no title bar the strips are what the window is dragged by, and a
-    /// drag is a press that then moved: acting on the press alone would move
-    /// the window whenever a control on the strip was clicked.
-    dragging: bool,
+    /// A pending press in the window-wide header, before the drag threshold.
+    header_drag: ginka_ui::layout::HeaderDrag,
     /// Which picker is open above the composer, if any.
     picker: Option<Picker>,
     /// The skills offered for the `$` being typed, if one is.
@@ -1426,6 +1426,29 @@ impl Shell {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 crate::surfaces::SurfaceEvent::AddBrowserContext(context) => {
                     this.add_browser_context(context, window, cx)
+                }
+                #[cfg(target_os = "macos")]
+                crate::surfaces::SurfaceEvent::AnnotateBrowser(image, (width, height)) => {
+                    if !this.accepts_attachments() || this.image_markup.is_some() {
+                        this.show_notice(
+                            rust_i18n::t!("surface.browser.annotate_busy").to_string(),
+                            cx,
+                        );
+                        return;
+                    }
+                    let viewport = window.viewport_size();
+                    let width = (*width).max(1) as f32;
+                    let height = (*height).max(1) as f32;
+                    let scale = ((viewport.width.as_f32() - 48.).clamp(1., 880.) / width)
+                        .min((viewport.height.as_f32() - 190.).clamp(1., 500.) / height);
+                    this.start_markup(
+                        None,
+                        "browser".into(),
+                        image.clone(),
+                        Some(size(px(width * scale), px(height * scale))),
+                        window,
+                        cx,
+                    );
                 }
                 crate::surfaces::SurfaceEvent::WriteTerminalSelection(selection) => {
                     this.write_terminal_selection(selection.clone(), window, cx)
@@ -2044,7 +2067,6 @@ impl Shell {
                                 this.plans.push(snapshot.clone());
                                 this.surfaces
                                     .update(cx, |surfaces, cx| surfaces.set_plan(snapshot, cx));
-                                this.sync_footer(cx);
                                 cx.notify();
                             })
                             .map_err(|_| ()),
@@ -2059,7 +2081,6 @@ impl Shell {
                                         // authoritative, including when
                                         // another client made the choice.
                                         this.chosen_account = None;
-                                        this.sync_footer(cx);
                                         cx.notify();
                                     })
                                     .map_err(|_| ()),
@@ -2224,7 +2245,7 @@ impl Shell {
             session_state: None,
             submitted: false,
             composer_focused: false,
-            dragging: false,
+            header_drag: Default::default(),
             picker: None,
             skills: Vec::new(),
             picker_at: 0,
@@ -2643,19 +2664,45 @@ impl Shell {
 
     /// Open the non-destructive annotation dialog for an uploaded image.
     fn open_image_markup(&mut self, reference: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(attachment) = self.attachments.iter().find(|attachment| {
-            attachment.attachment.reference == reference && attachment.preview_url.is_some()
-        }) else {
+        let Some(attachment) = self
+            .attachments
+            .iter()
+            .find(|a| a.attachment.reference == reference)
+        else {
             return;
         };
+        let Some(preview) = attachment.preview.clone() else {
+            return;
+        };
+        self.start_markup(
+            Some(reference.to_string()),
+            attachment.attachment.name.clone(),
+            preview,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn start_markup(
+        &mut self,
+        source_reference: Option<String>,
+        source_name: String,
+        preview: Arc<gpui::Image>,
+        capture_size: Option<Size<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachment_error = None;
         let text = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("composer.markup.text_placeholder").to_string())
         });
         self.image_markup = Some(ImageMarkup {
-            source_reference: reference.to_string(),
-            source_name: attachment.attachment.name.clone(),
-            preview_url: attachment.preview_url.clone().unwrap_or_default(),
+            source_reference,
+            source_name,
+            preview,
+            capture_size,
             document: ginka_ui::markup::MarkupDocument::default(),
             tool: ginka_ui::markup::MarkupTool::Pen,
             canvas_bounds: Bounds::default(),
@@ -2725,16 +2772,16 @@ impl Shell {
         let Some(markup) = self.image_markup.as_ref() else {
             return;
         };
-        let Some(svg) = ginka_ui::markup::compose_svg(
-            &markup.preview_url,
-            markup.canvas_bounds.size.width.as_f32(),
-            markup.canvas_bounds.size.height.as_f32(),
-            &markup.document,
-        ) else {
+        if self.attachment_busy || markup.document.shapes().is_empty() {
             return;
-        };
+        }
+        let preview = markup.preview.clone();
+        let dimensions = markup.canvas_bounds.size;
+        let document = markup.document.clone();
         let source_reference = markup.source_reference.clone();
         let name = format!("annotated-{}.svg", markup.source_name);
+        #[cfg(target_os = "macos")]
+        let browser = source_reference.is_none();
         let link = self.link.clone();
         let generation = self.attachment_generation;
         self.attachment_busy = true;
@@ -2743,7 +2790,31 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let uploaded = cx
                 .background_spawn(async move {
-                    upload_attachment_payloads(link, vec![(name, svg.into_bytes())]).await
+                    use base64::Engine as _;
+                    let url = format!(
+                        "data:{};base64,{}",
+                        preview.format.mime_type(),
+                        base64::engine::general_purpose::STANDARD.encode(&preview.bytes)
+                    );
+                    let svg = ginka_ui::markup::compose_svg(
+                        &url,
+                        dimensions.width.as_f32(),
+                        dimensions.height.as_f32(),
+                        &document,
+                    )
+                    .ok_or_else(|| rust_i18n::t!("surface.browser.capture_failed").to_string())?;
+                    #[cfg(target_os = "macos")]
+                    let payload = if browser {
+                        (
+                            "annotated-browser.png".to_owned(),
+                            crate::annotation::png(&svg)?,
+                        )
+                    } else {
+                        (name, svg.into_bytes())
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let payload = (name, svg.into_bytes());
+                    upload_attachment_payloads(link, vec![payload]).await
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -2754,7 +2825,7 @@ impl Shell {
                 match uploaded {
                     Ok(uploaded) => {
                         this.attachments.retain(|attachment| {
-                            attachment.attachment.reference != source_reference
+                            Some(&attachment.attachment.reference) != source_reference.as_ref()
                         });
                         this.attachments.extend(uploaded);
                         this.image_markup = None;
@@ -7077,24 +7148,21 @@ impl Shell {
         v_flex()
             .size_full()
             .child(
-                self.draggable(
-                    h_flex()
-                        .id("settings-header")
-                        .h(HEADER_HEIGHT)
-                        .flex_shrink_0()
-                        .px_6()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(tokens.colors().border_subtle)
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.colors().text_primary)
-                                .child(rust_i18n::t!("nav.settings").to_string()),
-                        ),
-                    cx,
-                ),
+                h_flex()
+                    .id("settings-header")
+                    .h(HEADER_HEIGHT)
+                    .flex_shrink_0()
+                    .px_6()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(tokens.colors().border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.colors().text_primary)
+                            .child(rust_i18n::t!("nav.settings").to_string()),
+                    ),
             )
             .child(
                 h_flex()
@@ -8694,27 +8762,30 @@ impl Shell {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(panel, cx)))
     }
 
-    /// Make a strip the window can be dragged by.
-    ///
-    /// There is no title bar to do it (`docs/ui.md` §3.1), so each column's
-    /// header does. A drag is a press that then moved: acting on the press
-    /// alone would carry the window off whenever a control on the strip was
-    /// clicked.
-    fn draggable(&self, strip: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
-        strip
-            .on_double_click(|_, window, _| window.titlebar_double_click())
+    /// Handle presses bubbling from every column, including empty panes.
+    /// Modals and popovers are siblings, outside this drag target.
+    fn window_body(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = true),
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.header_drag.press(event.position);
+                }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
+                cx.listener(|this, event: &MouseUpEvent, window, _| {
+                    if this.header_drag.release(event.position) && event.click_count == 2 {
+                        window.titlebar_double_click();
+                    }
+                }),
             )
-            .on_mouse_down_out(cx.listener(|this, _, _, _| this.dragging = false))
-            .on_mouse_move(cx.listener(|this, _, window, _| {
-                if this.dragging {
-                    this.dragging = false;
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                let held = event.pressed_button == Some(MouseButton::Left) && !cx.has_active_drag();
+                if this.header_drag.moved(event.position, held) {
                     window.start_window_move();
                 }
             }))
@@ -8729,7 +8800,7 @@ impl Shell {
     fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (can_go_back, can_go_forward) = self.navigation_capabilities(cx);
 
-        let strip = h_flex()
+        h_flex()
             .id("window-controls")
             .flex_shrink_0()
             .h(HEADER_HEIGHT)
@@ -8790,9 +8861,7 @@ impl Shell {
                     .on_click(
                         cx.listener(|this, _, window, cx| this.navigate_history(false, window, cx)),
                     ),
-            );
-
-        self.draggable(strip, cx)
+            )
     }
 
     /// The strip across the top of the centre column: what the conversation is,
@@ -8871,7 +8940,7 @@ impl Shell {
         });
         let tab_strip = has_tabs.then(|| self.tab_strip(cx));
 
-        let strip = h_flex()
+        h_flex()
             .id("column-header")
             .flex_shrink_0()
             .w_full()
@@ -8928,9 +8997,7 @@ impl Shell {
                     .child(new_chat)
                     .child(dock_toggle)
                     .child(right_toggle),
-            );
-
-        self.draggable(strip, cx)
+            )
     }
 
     /// The conversation, folded from the daemon's event stream.
@@ -12878,19 +12945,15 @@ impl Shell {
                 let content = h_flex()
                     .gap_1()
                     .items_center()
-                    .children(attachment.preview_url.clone().map(|preview_url| {
+                    .children(attachment.preview.clone().map(|preview| {
                         div()
                             .size(px(36.))
                             .rounded(px(tokens.radius.row))
                             .overflow_hidden()
-                            .child(
-                                img(SharedString::from(preview_url))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            )
+                            .child(img(preview).size_full().object_fit(ObjectFit::Cover))
                     }))
                     .child(div().max_w(px(180.)).truncate().text_xs().child(name));
-                let content = if attachment.preview_url.is_some() {
+                let content = if attachment.preview.is_some() {
                     Button::new(SharedString::from(format!(
                         "annotate-attachment-{open_reference}"
                     )))
@@ -13865,7 +13928,7 @@ impl Shell {
     ) {
         self.model_favorites = agent.is_none();
         if let Some(agent) = agent {
-            self.choose_agent(agent, cx);
+            self.choose_agent(agent);
         }
         self.model_filter.clear();
         self.model_query
@@ -13876,13 +13939,12 @@ impl Shell {
 
     /// Start the next conversation with `agent`. The model and the login
     /// belonged to the one before; they mean nothing to the new one.
-    fn choose_agent(&mut self, agent: String, cx: &mut Context<Self>) {
+    fn choose_agent(&mut self, agent: String) {
         self.chosen_agent = Some(agent);
         self.chosen_model = None;
         self.chosen_reasoning_effort = None;
         self.chosen_service_tier = None;
         self.chosen_account = None;
-        self.sync_footer(cx);
     }
 
     /// Do what a row of the model picker stands for.
@@ -13898,7 +13960,7 @@ impl Shell {
             return self.add_model(choice.agent, id, cx);
         }
         if self.starting_new_session() && self.agent_to_start().as_ref() != Some(&choice.agent) {
-            self.choose_agent(choice.agent, cx);
+            self.choose_agent(choice.agent);
         }
         let model = match choice.pick {
             Pick::Model(model) => Some(model.id),
@@ -15807,7 +15869,7 @@ impl Shell {
                     note,
                     chosen,
                     cx.listener(move |this, _, _, cx| {
-                        this.choose_agent(id.clone(), cx);
+                        this.choose_agent(id.clone());
                         this.picker = None;
                         cx.notify();
                     }),
@@ -15862,7 +15924,6 @@ impl Shell {
                         if signed_out {
                             this.sign_in(id.clone(), window, cx);
                         }
-                        this.sync_footer(cx);
                         cx.notify();
                     }),
                     cx,
@@ -15934,28 +15995,6 @@ impl Shell {
             }),
             cx,
         ))
-    }
-
-    /// Tell the sidebar's footer which login the next prompt runs on and
-    /// how much of its window is left.
-    fn sync_footer(&self, cx: &mut Context<Self>) {
-        let now = crate::daemon::now();
-        let account = self.account_to_start().map(|account| {
-            let display = self
-                .agents
-                .iter()
-                .find(|agent| agent.id == account.provider.as_str())
-                .map(|agent| agent.display_name.clone())
-                .unwrap_or_else(|| account.provider.to_string());
-            let label = if account.is_default {
-                display
-            } else {
-                format!("{} · {display}", account.label)
-            };
-            (label, self.account_note(account, now))
-        });
-        self.sidebar
-            .update(cx, |sidebar, cx| sidebar.set_account(account, cx));
     }
 
     /// Open the dialog that adds a login for `provider`.
@@ -16035,7 +16074,6 @@ impl Shell {
                         // the record now is what lets the chip say it before
                         // the push lands.
                         this.accounts.push(account);
-                        this.sync_footer(cx);
                     }
                     Err(message) => {
                         if let Some(dialog) = this.add_account.as_mut() {
@@ -16085,7 +16123,8 @@ impl Shell {
     fn image_markup_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let markup = self.image_markup.as_ref()?;
         let tokens = Tokens::global(cx).clone();
-        let preview_url = markup.preview_url.clone();
+        let preview = markup.preview.clone();
+        let capture_size = markup.capture_size;
         let selected_tool = markup.tool;
         let text_input = markup.text.clone();
         let shapes = markup.document.shapes().to_vec();
@@ -16146,6 +16185,7 @@ impl Shell {
                                 )
                                 .child(
                                     Button::new("close-image-markup")
+                                        .disabled(busy)
                                         .ghost()
                                         .compact()
                                         .icon(IconName::Close)
@@ -16202,14 +16242,20 @@ impl Shell {
                         .child(
                             div()
                                 .relative()
-                                .w_full()
-                                .h(px(500.))
+                                .map(|canvas| match capture_size {
+                                    Some(size) => canvas
+                                        .w(size.width)
+                                        .h(size.height)
+                                        .mx_auto()
+                                        .flex_shrink_0(),
+                                    None => canvas.w_full().h(px(500.)),
+                                })
                                 .overflow_hidden()
                                 .rounded(px(tokens.radius.row))
                                 .bg(tokens.colors().bg_window)
                                 .cursor_crosshair()
                                 .child(
-                                    img(SharedString::from(preview_url))
+                                    img(preview)
                                         .absolute()
                                         .size_full()
                                         .object_fit(ObjectFit::Fill),
@@ -16259,8 +16305,16 @@ impl Shell {
                                 .w_full()
                                 .justify_end()
                                 .gap_2()
+                                .children(self.attachment_error.clone().map(|error| {
+                                    div()
+                                        .flex_1()
+                                        .text_sm()
+                                        .text_color(tokens.colors().status_attention)
+                                        .child(error)
+                                }))
                                 .child(
                                     Button::new("cancel-image-markup")
+                                        .disabled(busy)
                                         .ghost()
                                         .label(rust_i18n::t!("composer.markup.cancel").to_string())
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -18234,7 +18288,6 @@ async fn pull_rows(
             this.surfaces
                 .update(cx, |surfaces, cx| surfaces.set_usage(usage, cx));
         }
-        this.sync_footer(cx);
         this.projects = projects.iter().map(ProjectRow::from_project).collect();
         let listed = this.projects.clone();
         this.sidebar
@@ -18557,86 +18610,92 @@ impl Render for Shell {
             // No background here: `Root` already paints the translucent window
             // and painting it again composites the alpha away.
             .text_color(tokens.colors().text_primary)
-            .when(maximized, |this| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .overflow_hidden()
-                        .child(self.surfaces.clone()),
-                )
-            })
-            .when(!maximized, |this| {
-                this.child(
-                    div().flex_1().w_full().overflow_hidden().child(
-                        h_resizable(SharedString::from(format!("shell-columns:{}", slots.len())))
-                            .on_resize({
-                                let this = cx.entity();
-                                let slots = slots.clone();
-                                move |state, _, cx| {
+            .child(
+                self.window_body(cx)
+                    .when(maximized, |this| {
+                        this.child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(self.surfaces.clone()),
+                        )
+                    })
+                    .when(!maximized, |this| {
+                        this.child(
+                            div().flex_1().w_full().overflow_hidden().child(
+                                h_resizable(SharedString::from(format!(
+                                    "shell-columns:{}",
+                                    slots.len()
+                                )))
+                                .on_resize({
+                                    let this = cx.entity();
                                     let slots = slots.clone();
-                                    let state = state.clone();
-                                    this.update(cx, |this, cx| {
-                                        this.record_resize(slots, &state, cx)
-                                    });
-                                }
-                            })
-                            .when(sidebar_open, |this| {
-                                this.child(
-                                    resizable_panel()
-                                        .size(sidebar_width)
-                                        .size_range(SIDEBAR_RANGE)
-                                        .child(
-                                            // The column runs to the top of the
-                                            // window and carries the window's own
-                                            // controls in its top strip, over
-                                            // its own background.
-                                            panel_entrance(
-                                                div()
-                                                    .relative()
-                                                    .size_full()
-                                                    .child(self.sidebar.clone())
-                                                    .children(window_controls),
-                                                sidebar_motion,
-                                                -1.0,
+                                    move |state, _, cx| {
+                                        let slots = slots.clone();
+                                        let state = state.clone();
+                                        this.update(cx, |this, cx| {
+                                            this.record_resize(slots, &state, cx)
+                                        });
+                                    }
+                                })
+                                .when(sidebar_open, |this| {
+                                    this.child(
+                                        resizable_panel()
+                                            .size(sidebar_width)
+                                            .size_range(SIDEBAR_RANGE)
+                                            .child(
+                                                // The column runs to the top of the
+                                                // window and carries the window's own
+                                                // controls in its top strip, over
+                                                // its own background.
+                                                panel_entrance(
+                                                    div()
+                                                        .relative()
+                                                        .size_full()
+                                                        .child(self.sidebar.clone())
+                                                        .children(window_controls),
+                                                    sidebar_motion,
+                                                    -1.0,
+                                                ),
                                             ),
+                                    )
+                                })
+                                // The conversation keeps a readable measure: the
+                                // panels either side give way before it does, and
+                                // what is left over is clipped rather than drawn
+                                // under them.
+                                .child(
+                                    resizable_panel()
+                                        .size_range(CENTRE_MIN_WIDTH..Pixels::MAX)
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .overflow_hidden()
+                                                // Text is read here, so the glass
+                                                // gets a second coat: the desktop
+                                                // still colours it, but no longer
+                                                // moves under the words.
+                                                .bg(tokens.colors().reading())
+                                                .child(main),
                                         ),
                                 )
-                            })
-                            // The conversation keeps a readable measure: the
-                            // panels either side give way before it does, and
-                            // what is left over is clipped rather than drawn
-                            // under them.
-                            .child(
-                                resizable_panel()
-                                    .size_range(CENTRE_MIN_WIDTH..Pixels::MAX)
-                                    .child(
-                                        div()
-                                            .size_full()
-                                            .overflow_hidden()
-                                            // Text is read here, so the glass
-                                            // gets a second coat: the desktop
-                                            // still colours it, but no longer
-                                            // moves under the words.
-                                            .bg(tokens.colors().reading())
-                                            .child(main),
-                                    ),
-                            )
-                            .when(right_open, |this| {
-                                this.child(
-                                    resizable_panel()
-                                        .size(right_width)
-                                        .size_range(RIGHT_PANEL_RANGE)
-                                        .child(panel_entrance(
-                                            div().size_full().child(self.surfaces.clone()),
-                                            right_motion,
-                                            1.0,
-                                        )),
-                                )
-                            }),
-                    ),
-                )
-            })
+                                .when(right_open, |this| {
+                                    this.child(
+                                        resizable_panel()
+                                            .size(right_width)
+                                            .size_range(RIGHT_PANEL_RANGE)
+                                            .child(panel_entrance(
+                                                div().size_full().child(self.surfaces.clone()),
+                                                right_motion,
+                                                1.0,
+                                            )),
+                                    )
+                                }),
+                            ),
+                        )
+                    }),
+            )
             .children(self.notice_view(cx))
             .children(
                 self.everywhere_view(cx)
@@ -19076,7 +19135,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(needs_leave) = self.surfaces.update(cx, |surfaces, cx| {
-            surfaces.browser_for_agent(&workspace, window, cx)
+            surfaces.browser_for_agent(&action, &workspace, window, cx)
         }) else {
             return;
         };

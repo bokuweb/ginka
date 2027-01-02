@@ -13,6 +13,18 @@ for binary in ginka ginka-helper ginka-cli ginka-daemon ginka-agent; do
     chmod +x "$work/built/$binary"
 done
 
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
+# dev-macos uses the bundler's plist directly. The release script replaces it.
+export CEF_PATH="${CEF_PATH:-$HOME/.local/share/cef}"
+cp "$work/built/ginka" "$work/built/ginka-app"
+dev=$(cd "$root" && cargo run -q -p ginka-bundle -- --binaries "$work/built" --out "$work/dev")
+[ "$(plutil -extract LSFileQuarantineEnabled raw "$dev/Contents/Info.plist")" = false ] ||
+    fail "local builds launched by the development app must not be quarantined"
+helper_plist="$dev/Contents/Frameworks/ginka-app Helper.app/Contents/Info.plist"
+[ "$(plutil -extract LSFileQuarantineEnabled raw "$helper_plist")" = true ] ||
+    fail "Chromium helpers keep their quarantine policy"
+
 image=$(sh "$root/scripts/package-macos" --bin-dir "$work/built" --out-dir "$work/out" --version 9.9.9)
 mkdir -p "$work/unzipped"
 ditto -x -k "$work/out/Ginka-9.9.9.zip" "$work/unzipped"
@@ -23,7 +35,6 @@ mount=$(mktemp -d)
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" "$image"
 trap 'hdiutil detach -quiet "$mount" 2>/dev/null; rm -rf "$work" "$mount"' EXIT
 app="$mount/Ginka.app"
-fail() { echo "FAIL: $1" >&2; exit 1; }
 
 [ "$("$app/Contents/MacOS/ginka-app")" = "ginka" ] || fail "the bundle's executable is the window"
 [ "$("$app/Contents/MacOS/ginka")" = "ginka-cli" ] || fail "ginka is the command line"

@@ -99,7 +99,17 @@
       const children = node.tagName === "SLOT" && node.assignedNodes().length
         ? node.assignedNodes() : inside.childNodes;
       for (const child of children) walk(child);
-      if (node.tagName === "IFRAME") push("(a frame, which is not read)");
+      if (node.tagName === "IFRAME") {
+        // The browser returns null for cross-origin or sandboxed documents.
+        flush();
+        const body = node.contentDocument?.body;
+        if (body) {
+          push("(frame)");
+          walk(body);
+          flush();
+          push("(end frame)");
+        } else push("(inaccessible frame)");
+      }
       if (block) flush();
     };
     if (document.body) walk(document.body);
@@ -114,7 +124,13 @@
       if (!element?.isConnected) throw new Error(`there is no [${target.replace(/\D/g, "")}] on the page now; read it again`);
       return element;
     }
-    const element = document.querySelector(target);
+    // Each >>> crosses exactly one open shadow root or same-origin frame.
+    let root = document;
+    let element;
+    for (const selector of target.split(/\s+>>>\s+/)) {
+      element = root?.querySelector(selector);
+      root = element?.shadowRoot || element?.contentDocument;
+    }
     if (!element) throw new Error(`nothing on the page matches ${target}`);
     return element;
   };
@@ -138,15 +154,27 @@
     } else if (/^(INPUT|TEXTAREA)$/.test(element.tagName)) {
       if (element.disabled || element.readOnly) throw new Error("that field cannot be written in");
       // The prototype's setter: frameworks watch the element's own.
-      const owner = element.tagName === "INPUT" ? HTMLInputElement : HTMLTextAreaElement;
+      const view = element.ownerDocument.defaultView;
+      const owner = element.tagName === "INPUT" ? view.HTMLInputElement : view.HTMLTextAreaElement;
       Object.getOwnPropertyDescriptor(owner.prototype, "value").set.call(element, text);
     } else if (element.isContentEditable) {
-      getSelection().selectAllChildren(element);
-      document.execCommand("insertText", false, text);
+      element.ownerDocument.getSelection().selectAllChildren(element);
+      element.ownerDocument.execCommand("insertText", false, text);
       return;
     } else throw new Error("that is not something to type in");
     element.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     element.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const highlight = (element) => {
+    const box = element.getBoundingClientRect();
+    const doc = element.ownerDocument;
+    const dot = doc.createElement("div");
+    dot.setAttribute("aria-hidden", "true");
+    dot.style.cssText = "position:fixed;pointer-events:none;z-index:2147483647;" +
+      "width:14px;height:14px;border-radius:100%;background:Highlight;border:2px solid Canvas;" +
+      `left:${box.left + box.width / 2 - 9}px;top:${box.top + box.height / 2 - 9}px`;
+    doc.documentElement.appendChild(dot);
+    setTimeout(() => dot.remove(), 260);
   };
   const act = async () => {
     const { target } = action;
@@ -155,6 +183,7 @@
         const element = find(target);
         if (element.disabled) throw new Error("that is disabled");
         element.scrollIntoView({ block: "center" });
+        highlight(element);
         const box = element.getBoundingClientRect();
         const options = {
           bubbles: true, cancelable: true, composed: true, view: window, button: 0,
@@ -174,6 +203,7 @@
       case "type": {
         const element = find(target);
         type(element, action.text);
+        highlight(element);
         if (action.submit) press(element, "Enter");
         return;
       }
@@ -186,7 +216,7 @@
         return;
       // Asked again until it does.
       case "wait":
-        if (!document.body?.innerText.includes(action.text)) {
+        if (!document.body?.innerText.includes(action.text) && !outline().includes(action.text)) {
           throw new Error(`the page never showed ${JSON.stringify(action.text)}`);
         }
         return;

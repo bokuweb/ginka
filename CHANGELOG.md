@@ -4,6 +4,20 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Window
+- Drag the window from the top of any pane, including empty space in Notes.
+  The sidebar footer now keeps Settings and the theme switch in one row.
+  The composer still shows the agent and its usage.
+
+### Workspace browser
+- On macOS, choose Annotate to mark up a screenshot and attach the PNG to the current draft.
+- Agents can switch tabs, work inside same-origin frames and open shadow roots,
+  and hand control back to you. The window asks before granting access to each site.
+- On macOS, each workspace starts with its own Chromium profile. Sign in again
+  or import Chrome cookies into the workspaces that need them. Agents can compare
+  screenshots, move the pointer, drag, and inspect console and HTTP activity.
+  Update the window, CLI and daemon together for protocol 55.
+
 ### Agents
 - Ginka comes with an agent of its own, for an OpenAI API key and no other CLI.
   Enter the key on the home screen or with `ginka account api-key ginka`. It
@@ -196,6 +210,8 @@ Notable changes, newest first.
   still running after it is done.
 
 ### Packaging
+- The macOS development app no longer marks local build outputs as downloads.
+  This prevents repeated Gatekeeper prompts when agents run Rust build scripts.
 - The logo sits small and dim beside the name at the top of the sidebar.
 - Ginka has a logo and an app icon: six prompt chevrons set as a silver
   flower. The macOS bundle and the Linux desktop entry both carry it.

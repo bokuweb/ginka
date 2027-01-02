@@ -7,7 +7,7 @@
 
 use ginka_core::settings::{AppSettings, WorkspaceLayoutSettings};
 use ginka_protocol::WorkspaceId;
-use gpui::{Pixels, px};
+use gpui::{Pixels, Point, px};
 
 /// How tall the strip across the top of each column is.
 ///
@@ -16,6 +16,40 @@ use gpui::{Pixels, px};
 /// makes the window read as one surface rather than as a bar over a layout.
 /// The three strips share this height so their contents sit on one line.
 pub const HEADER_HEIGHT: Pixels = px(44.);
+
+/// Window coordinates cover the entire header even when a pane is empty.
+#[derive(Default)]
+pub struct HeaderDrag(Option<Point<Pixels>>);
+
+impl HeaderDrag {
+    /// Remember a primary press only if it starts inside the header.
+    pub fn press(&mut self, position: Point<Pixels>) {
+        self.0 = (px(0.)..HEADER_HEIGHT)
+            .contains(&position.y)
+            .then_some(position);
+    }
+
+    /// Begin moving once, unless the button was released or another drag took over.
+    pub fn moved(&mut self, position: Point<Pixels>, held: bool) -> bool {
+        if !held {
+            self.0 = None;
+        }
+        if let Some(start) = self.0
+            && (position - start).magnitude() >= 3.0
+        {
+            self.0 = None;
+            return true;
+        }
+        false
+    }
+
+    /// Return whether this was a click eligible for the system double-click action.
+    pub fn release(&mut self, position: Point<Pixels>) -> bool {
+        self.0
+            .take()
+            .is_some_and(|start| (position - start).magnitude() < 3.0)
+    }
+}
 
 /// What macOS reserves at the leading edge for the traffic lights; elsewhere
 /// the window's buttons are not ours to make room for, and this is a margin.
@@ -276,6 +310,27 @@ impl Layout {
 mod tests {
     use super::*;
     use ginka_core::settings::SurfaceArrangement;
+
+    #[test]
+    fn drag_can_start_anywhere_across_the_header_and_only_once() {
+        let mut drag = HeaderDrag::default();
+        for x in [90., 310., 1100.] {
+            let at = |y| gpui::point(px(x), px(y));
+            drag.press(at(43.));
+            assert!(!drag.moved(at(44.), true));
+            assert!(drag.moved(at(49.), true));
+            assert!(!drag.moved(at(55.), true));
+            assert!(!drag.release(at(43.)));
+            drag.press(at(44.));
+            assert!(!drag.moved(at(20.), true));
+            drag.press(at(12.));
+            assert!(drag.release(at(13.)));
+            assert!(!drag.moved(at(24.), true));
+            drag.press(at(12.));
+            assert!(!drag.moved(at(22.), false));
+            assert!(!drag.moved(at(24.), true));
+        }
+    }
 
     /// Settings with every panel open.
     ///

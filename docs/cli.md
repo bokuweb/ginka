@@ -178,11 +178,17 @@ Save an existing UTF-8 workspace file without overwriting a newer edit
 
 `ginka save --expected-revision <EXPECTED_REVISION> <WORKSPACE> <PATH>`
 
-## `ginka skills`
+## `ginka browser`
 
-The skills the agents can load, and whether each is on
+Each action takes a workspace ID first. The Ginka window asks for permission
+per origin. Reads and DOM actions return numbered page elements on macOS and Windows.
 
-- `ginka browser open` — Open a web page in a workspace's browser, in the Ginka window (macOS and Windows). Every `browser` command prints the page as it is afterwards, with a number before everything that can be used. The user is asked to allow it the first time
+- `ginka browser tabs` — List tab numbers and mark the active one
+- `ginka browser new-tab` — Open an HTTP or HTTPS address in a new tab
+- `ginka browser switch-tab` — Activate a tab by number
+- `ginka browser close-tab` — Close the active tab while keeping at least one open
+- `ginka browser handoff` — Revoke access for workspace agents and return control to the user
+- `ginka browser open` — Navigate the active tab to an address
 - `ginka browser read` — Read the page that is open
 - `ginka browser click` — Click something, by its number or a CSS selector
 - `ginka browser type` — Put text in a field, or choose an option by its label. `--submit` presses Enter afterwards
@@ -194,6 +200,22 @@ The skills the agents can load, and whether each is on
 - `ginka browser forward` — Go forward one page
 - `ginka browser reload` — Load the page again
 - `ginka browser resize` — Show the page at a width and height, or at the panel's own size when none is given
+
+On macOS the embedded Chromium browser also supports these actions.
+All pointer coordinates are viewport CSS pixels.
+
+- `ginka browser screenshot` — Print a JPEG data URL and remember the visible page
+- `ginka browser compare` — Print the remembered and current images on separate lines
+- `ginka browser console` — Read recent console messages and exceptions
+- `ginka browser network` — Read request outcomes without headers, query strings or bodies
+- `ginka browser click-at` — Click at `x y`
+- `ginka browser hover` — Move the pointer to `x y`
+- `ginka browser drag` — Drag from `x y` to `to_x to_y`
+
+## `ginka skills`
+
+The skills the agents can load, and whether each is on
+
 - `ginka skills list` — List every skill, grouped across the places it was installed. `--workspace <id>` lists what an agent there finds
 - `ginka skills create` — Create a shared skill in the user root, or a registered project's root with `--project` (`ginka skills create <NAME> --description <TEXT> --body <MARKDOWN> [--project <PROJECT>]`)
 - `ginka skills enable` — Turn every copy of a skill on (`ginka skills enable <NAME>`)

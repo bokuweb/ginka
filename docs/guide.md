@@ -142,13 +142,29 @@ into the branch your project is on first.
 - *Copy terminal context* in the palette copies the terminal's last lines,
   scrollback included; a program's own copy (OSC 52, as in vim or tmux)
   reaches the clipboard.
-- The **Browser** surface is a web view per workspace, with history
+- The **Browser** surface has up to eight tabs per workspace, with history
   completion and find in page; **Inspect** sends a page element to the
   composer, and the frame button shows the page at a phone's or a tablet's
   size.
+- On macOS, select **Annotate** in the tab strip to capture the visible page.
+  Draw or add text, then choose **Attach annotation** to put one PNG in the
+  draft. Describe the change you want and send when ready. Cancel discards
+  the capture. Check for private information before sending the screenshot.
+  This action does not grant an agent access to your browser.
 - Agents can use that browser too, so *check it in the browser* works: you
-  watch them open, click and type. The browser asks you the first time, since
-  it may hold your sign-ins, and the robot button takes it back.
+  watch them open, click and type. Approve the displayed origin only if you
+  trust the agents in that workspace to act with your sign-ins. A different
+  port or scheme needs a separate approval. The robot button revokes all grants
+  for that workspace in the current window. Agents can also hand control back.
+- On macOS, tabs in one workspace share a Chromium profile. Other workspaces
+  have separate cookies and site storage. The old shared profile stays on disk.
+  Importing Chrome cookies applies only to this workspace. An approved agent can
+  see screenshots, JavaScript console output and the paths and outcomes of HTTP
+  requests. Console messages and paths can contain sensitive information.
+- Try asking an agent to open a local app, reproduce a layout issue, take a
+  screenshot, fix it and compare the same view after reloading. The browser
+  returns both images to an MCP client that supports images. See the
+  [browser skill](../skills/ginka-browser/SKILL.md) for the CLI equivalents.
 
 ## On a schedule
 

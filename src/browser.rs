@@ -2,6 +2,11 @@
 
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
+#[cfg(target_os = "macos")]
+mod devtools;
+mod tabs;
+use std::collections::{BTreeMap, HashSet};
+
 use ginka_core::browser::{BrowserCapture, sanitize_capture};
 use ginka_protocol::model::{BrowserAction, BrowserPage};
 use ginka_ui::Tokens;
@@ -18,6 +23,9 @@ use std::time::{Duration, Instant};
 pub enum BrowserEvent {
     /// The page's untrusted payload after Rust-side validation and bounds.
     Inspected(Box<BrowserCapture>),
+    /// A user-initiated local capture, separate from agent access.
+    #[cfg(target_os = "macos")]
+    Annotate(std::sync::Arc<Image>, (u32, u32)),
     /// A page finished loading: history for the address bar.
     Visited { url: String, title: Option<String> },
     /// The address bar's text changed: time to offer pages from history.
@@ -47,6 +55,17 @@ impl Global for BrowserEngine {}
 /// One browser view with toolbar state scoped to the selected workspace.
 pub struct BrowserPane {
     webview: Entity<Webview>,
+    window: AnyWindowHandle,
+    #[cfg(target_os = "macos")]
+    profile: cef::RequestContext,
+    tabs: BTreeMap<u32, Entity<Webview>>,
+    active: u32,
+    last_tab: u32,
+    grants: HashSet<String>,
+    requested: String,
+    generation: u64,
+    #[cfg(target_os = "macos")]
+    tools: Option<devtools::Tools>,
     address: Entity<InputState>,
     /// The page's address as the address bar last took it over.
     shown_url: String,
@@ -72,14 +91,14 @@ pub struct BrowserPane {
     agents: AgentUse,
     /// An agent's action is under way; the next one waits for it.
     acting: bool,
+    pointer: Option<(u32, u32)>,
     /// How many scripts were run for agents, which tells their answers apart.
     calls: u64,
     /// The answer to the last of them, once the page gave it.
     reply: Option<ginka_ui::browser::AgentReply>,
 }
 
-/// Whether agents may use a browser. It holds the user's sign-ins, so they
-/// are asked, once for each workspace and window.
+/// Each permission covers one web origin within this workspace and window.
 #[derive(Clone, Copy, PartialEq)]
 enum AgentUse {
     /// Nobody has asked, or the user took it back.
@@ -113,7 +132,11 @@ enum CookieImport {
 
 impl BrowserPane {
     /// Create a browser view in this window, or say why there is none.
-    pub fn create(window: &mut Window, cx: &mut App) -> Result<Entity<Self>, String> {
+    pub fn create(
+        _workspace: &ginka_protocol::WorkspaceId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Entity<Self>, String> {
         if let Some(BrowserEngine {
             status: Err(reason),
             ..
@@ -121,6 +144,27 @@ impl BrowserPane {
         {
             return Err(reason.clone());
         }
+        #[cfg(target_os = "macos")]
+        let profile = {
+            use sha2::{Digest, Sha256};
+            let name = format!("{:x}", Sha256::digest(_workspace.0.as_bytes()));
+            cx.global::<BrowserEngine>()
+                .runtime
+                .as_ref()
+                .ok_or_else(|| rust_i18n::t!("surface.browser.import.no_engine").to_string())?
+                .profile(&name)
+                .map_err(|e| e.to_string())?
+        };
+        #[cfg(target_os = "macos")]
+        let webview = cx.new(|cx| {
+            Webview::new_in_context(
+                window,
+                cx,
+                WebviewOptions::url("about:blank"),
+                Some(profile.clone()),
+            )
+        });
+        #[cfg(target_os = "windows")]
         let webview = cx.new(|cx| Webview::new(window, cx, WebviewOptions::url("about:blank")));
         let address = cx.new(|cx| {
             InputState::new(window, cx)
@@ -148,22 +192,20 @@ impl BrowserPane {
                 },
             )
             .detach();
-            cx.subscribe(&webview, |this: &mut Self, _, event: &WebviewEvent, cx| {
-                let WebviewEvent::Message(body) = event;
-                this.receive(body, cx);
-            })
-            .detach();
-            cx.observe(&webview, |this: &mut Self, webview, cx| {
-                let loading = webview.read(cx).is_loading();
-                if this.loading && !loading {
-                    this.page_loaded(&webview, cx);
-                }
-                this.loading = loading;
-                cx.notify();
-            })
-            .detach();
+            Self::watch(&webview, cx);
             Self {
                 webview,
+                window: window.window_handle(),
+                #[cfg(target_os = "macos")]
+                profile,
+                tabs: BTreeMap::new(),
+                active: 1,
+                last_tab: 1,
+                grants: HashSet::new(),
+                requested: String::new(),
+                generation: 0,
+                #[cfg(target_os = "macos")]
+                tools: None,
                 address,
                 shown_url: String::new(),
                 typing: false,
@@ -178,6 +220,7 @@ impl BrowserPane {
                 choosing_viewport: false,
                 agents: AgentUse::Off,
                 acting: false,
+                pointer: None,
                 calls: 0,
                 reply: None,
             }
@@ -263,6 +306,10 @@ impl BrowserPane {
         };
         self.complaint = None;
         self.suggestions.clear();
+        #[cfg(target_os = "macos")]
+        if let Some(tools) = self.tools.as_mut() {
+            tools.reset_logs();
+        }
         self.webview.read(cx).load_url(&url);
         cx.notify();
     }
@@ -406,9 +453,11 @@ impl BrowserPane {
                         })?;
                     let specs: Vec<gpui_cef::CookieSpec> =
                         cookies.iter().map(cookie_spec).collect();
-                    let accepted = runtime
-                        .set_cookies(&specs)
-                        .map_err(|error| error.to_string())?;
+                    #[cfg(target_os = "macos")]
+                    let result = runtime.set_profile_cookies(&this.profile, &specs);
+                    #[cfg(target_os = "windows")]
+                    let result = runtime.set_cookies(&specs);
+                    let accepted = result.map_err(|error| error.to_string())?;
                     Ok(rust_i18n::t!(
                         "surface.browser.import.done",
                         count = accepted,
@@ -489,55 +538,155 @@ impl BrowserPane {
     }
 }
 
+fn origin(address: &str) -> Option<String> {
+    let url = url::Url::parse(address).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
+}
+
 /// What agents do here.
 impl BrowserPane {
-    /// Whether the user has still to say if agents may use this browser.
-    pub fn agents_need_leave(&self) -> bool {
-        self.agents != AgentUse::Allowed
+    /// Whether the requested origin still needs approval.
+    pub fn agents_need_leave(&self, action: &BrowserAction, cx: &App) -> bool {
+        self.destination(action, cx)
+            .is_ok_and(|key| !key.is_empty() && !self.grants.contains(&key))
     }
 
-    /// Do `action` for an agent, once the user allows it and what was asked
-    /// before is done. Answers with the page as it is then.
+    fn destination(&self, action: &BrowserAction, cx: &App) -> Result<String, String> {
+        let address = match action {
+            BrowserAction::Open { url } | BrowserAction::NewTab { url } => {
+                ginka_ui::browser::agent_address(url)?
+            }
+            BrowserAction::SwitchTab { tab } if *tab != self.active => {
+                self.tabs.get(tab).ok_or("no such tab")?.read(cx).url()
+            }
+            BrowserAction::Handoff => return Ok(String::new()),
+            _ => self.webview.read(cx).url(),
+        };
+        if address == "about:blank"
+            && matches!(
+                action,
+                BrowserAction::Tabs
+                    | BrowserAction::SwitchTab { .. }
+                    | BrowserAction::CloseTab
+                    | BrowserAction::Resize { .. }
+            )
+        {
+            return Ok(address);
+        }
+        origin(&address).ok_or_else(|| "open an HTTP or HTTPS page first".into())
+    }
+
+    fn check_access(&self, cx: &App) -> Result<(), String> {
+        let url = self.webview.read(cx).url();
+        if self.agents == AgentUse::Allowed
+            && origin(&url).is_some_and(|key| self.grants.contains(&key))
+        {
+            return Ok(());
+        }
+        Err(
+            "browser access changed or the page moved to another origin; ask to read it again"
+                .into(),
+        )
+    }
+
+    fn refresh_tools(&mut self, _cx: &App) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.check_access(_cx).is_err() {
+                self.tools = None;
+            } else if self.tools.is_none() {
+                self.tools = devtools::Tools::attach(self.webview.read(_cx));
+            }
+        }
+    }
+
+    /// Serialize the prompt with the action so two requests cannot share an
+    /// approval for different sites. Revocation cancels queued requests.
     pub fn act(
         &mut self,
         action: BrowserAction,
         cx: &mut Context<Self>,
     ) -> Task<Result<BrowserPage, String>> {
-        if self.agents != AgentUse::Allowed {
-            self.agents = AgentUse::Asked;
-            cx.notify();
-        }
+        let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            let asked = Instant::now();
-            loop {
-                let agents = this.update(cx, |this, _| this.agents).map_err(gone)?;
-                match agents {
-                    AgentUse::Allowed => break,
-                    AgentUse::Asked if asked.elapsed() < ALLOW_WITHIN => {}
-                    AgentUse::Asked => {
-                        return Err("the user has not allowed agents to use this browser yet; the Browser panel asks them, so try again once they have".into());
-                    }
-                    AgentUse::Off | AgentUse::Refused => {
-                        return Err("the user does not want agents to use this browser".into());
-                    }
-                }
-                cx.background_executor().timer(LOOK_AGAIN).await;
-            }
+            let queued = Instant::now();
             while this
                 .update(cx, |this, _| std::mem::replace(&mut this.acting, true))
                 .map_err(gone)?
             {
+                if queued.elapsed() > Duration::from_secs(10) {
+                    return Err(
+                        "browser is busy, try again when the previous action finishes".to_owned(),
+                    );
+                }
                 cx.background_executor().timer(LOOK_AGAIN).await;
             }
-            let outcome = perform(&this, action, cx).await;
-            this.update(cx, |this, _| this.acting = false).ok();
+            let outcome = async {
+                let key = this
+                    .update(cx, |this, cx| -> Result<String, String> {
+                        if generation != this.generation {
+                            return Err("browser request cancelled".to_owned());
+                        }
+                        let key = this.destination(&action, cx)?;
+                        if !key.is_empty() && !this.grants.contains(&key) {
+                            this.requested = key.clone();
+                            this.agents = AgentUse::Asked;
+                        }
+                        cx.notify();
+                        Ok(key)
+                    })
+                    .map_err(gone)??;
+                if !key.is_empty() {
+                    let asked = Instant::now();
+                    loop {
+                        let allowed = this
+                            .update(cx, |this, cx| {
+                                if generation != this.generation
+                                    || this.destination(&action, cx)? != key
+                                {
+                                    return Err("browser request cancelled or destination changed"
+                                        .to_owned());
+                                }
+                                match this.agents {
+                                    AgentUse::Allowed if this.grants.contains(&key) => Ok(true),
+                                    AgentUse::Asked if asked.elapsed() < ALLOW_WITHIN => Ok(false),
+                                    _ => {
+                                        Err("browser permission was refused or expired".to_owned())
+                                    }
+                                }
+                            })
+                            .map_err(gone)??;
+                        if allowed {
+                            break;
+                        }
+                        cx.background_executor().timer(LOOK_AGAIN).await;
+                    }
+                }
+                perform(&this, action, cx).await
+            }
+            .await;
+            this.update(cx, |this, cx| {
+                this.acting = false;
+                this.pointer = None;
+                if this.agents == AgentUse::Asked {
+                    this.let_agents(AgentUse::Off, cx);
+                }
+                cx.notify();
+            })
+            .ok();
             outcome
         })
     }
 
-    /// Say whether agents may use this browser.
     fn let_agents(&mut self, agents: AgentUse, cx: &mut Context<Self>) {
+        if agents == AgentUse::Allowed {
+            self.grants.insert(self.requested.clone());
+        } else {
+            self.grants.clear();
+            self.generation += 1;
+        }
         self.agents = agents;
+        self.refresh_tools(cx);
         cx.notify();
     }
 
@@ -554,10 +703,13 @@ impl BrowserPane {
         Some(
             strip(cx)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(rust_i18n::t!("surface.browser.agent.ask").to_string()),
+                    div().flex_1().min_w_0().child(
+                        rust_i18n::t!(
+                            "surface.browser.agent.ask",
+                            origin = self.requested.as_str()
+                        )
+                        .to_string(),
+                    ),
                 )
                 .child(
                     Button::new("browser-agent-allow")
@@ -653,6 +805,36 @@ async fn perform(
     cx: &mut AsyncApp,
 ) -> Result<BrowserPage, String> {
     match &action {
+        BrowserAction::Handoff => {
+            pane.update(cx, |this, cx| this.let_agents(AgentUse::Off, cx))
+                .map_err(gone)?;
+            return Ok(BrowserPage {
+                value: Some("Control returned to the user. Wait for them to resume.".into()),
+                ..Default::default()
+            });
+        }
+        BrowserAction::Tabs
+        | BrowserAction::SwitchTab { .. }
+        | BrowserAction::CloseTab
+        | BrowserAction::NewTab { .. } => {
+            let list = tabs::change(pane, &action, cx)?;
+            if !matches!(action, BrowserAction::NewTab { .. }) {
+                return Ok(list);
+            }
+            settle(pane, true, cx).await?;
+        }
+        BrowserAction::ClickAt { .. }
+        | BrowserAction::Hover { .. }
+        | BrowserAction::Drag { .. }
+        | BrowserAction::Screenshot
+        | BrowserAction::Compare
+        | BrowserAction::Console
+        | BrowserAction::Network => {
+            #[cfg(target_os = "macos")]
+            return devtools::run(pane, &action, cx).await;
+            #[cfg(not(target_os = "macos"))]
+            return Err("this action needs Chromium on macOS".into());
+        }
         BrowserAction::Open { url } => {
             let url = ginka_ui::browser::agent_address(url)?;
             pane.update(cx, |this, cx| this.navigate(&url, cx))
@@ -731,8 +913,11 @@ async fn ask_page(
     cx: &mut AsyncApp,
 ) -> Result<BrowserPage, String> {
     pane.update(cx, |this, cx| {
-        if this.agents != AgentUse::Allowed {
-            return Err("the user took the browser back".to_string());
+        if !(matches!(action, BrowserAction::Read)
+            && this.webview.read(cx).url() == "about:blank"
+            && this.grants.contains("about:blank"))
+        {
+            this.check_access(cx)?;
         }
         this.calls += 1;
         this.reply = None;
@@ -742,14 +927,32 @@ async fn ask_page(
             reads,
             &gpui_cef::post_message_script("reply"),
         );
-        this.webview.read(cx).eval(&script);
-        Ok(())
+        // A queued script can arrive in a new document. Bind it to the
+        // approved origin again in the renderer before running any action.
+        let view = this.webview.read(cx);
+        let expected = origin(&view.url()).unwrap_or_else(|| "null".to_owned());
+        view.eval(&format!(
+            "if (location.origin === {expected:?}) {{ {script} }}"
+        ));
+        Ok::<(), String>(())
     })
     .map_err(gone)??;
     let started = Instant::now();
     loop {
         cx.background_executor().timer(LOOK_AGAIN).await;
-        let reply = pane.update(cx, |this, _| this.reply.take()).map_err(gone)?;
+        let reply = pane
+            .update(cx, |this, cx| -> Result<_, String> {
+                if this.webview.read(cx).url() != "about:blank"
+                    || !this.grants.contains("about:blank")
+                {
+                    this.check_access(cx)?;
+                }
+                if this.agents != AgentUse::Allowed {
+                    return Err("the user took the browser back".to_string());
+                }
+                Ok(this.reply.take())
+            })
+            .map_err(gone)??;
         if let Some(reply) = reply {
             return reply.outcome();
         }
@@ -823,8 +1026,24 @@ impl Render for BrowserPane {
         let tokens = Tokens::global(cx).clone();
         self.follow_address(window, cx);
         let loading = self.webview.read(cx).is_loading();
+        let content = div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(self.webview.clone())
+            .children(self.pointer.map(|(x, y)| {
+                div()
+                    .absolute()
+                    .left(px(x as f32 - 7.))
+                    .top(px(y as f32 - 7.))
+                    .size(px(14.))
+                    .rounded_full()
+                    .bg(tokens.colors().accent)
+                    .border_2()
+                    .border_color(tokens.colors().bg_surface)
+            }));
         let page = match self.viewport {
-            None => div().flex_1().min_h_0().child(self.webview.clone()),
+            None => div().flex_1().min_h_0().child(content),
             // Never larger than the panel: the page is a native view on
             // Windows, which nothing would clip.
             Some((width, height)) => div()
@@ -842,7 +1061,7 @@ impl Render for BrowserPane {
                         .flex_shrink_0()
                         .border_x_1()
                         .border_color(tokens.colors().border_subtle)
-                        .child(self.webview.clone()),
+                        .child(content),
                 ),
         };
         v_flex()
@@ -954,6 +1173,7 @@ impl Render for BrowserPane {
                             .on_click(cx.listener(Self::toggle_inspect)),
                     ),
             )
+            .child(self.tab_bar(cx))
             .children(self.agent_strip(cx))
             .children(self.viewport_strip(cx))
             .children(self.import_strip(cx))
@@ -1122,3 +1342,22 @@ const INSPECT_SCRIPT: &str = r#"
   };
 })();
 "#;
+
+#[cfg(test)]
+mod origin_tests {
+    use super::origin;
+    #[test]
+    fn grants_are_exact_origins() {
+        assert_eq!(
+            origin("https://example.com:443/x?q=1").as_deref(),
+            Some("https://example.com")
+        );
+        assert_ne!(
+            origin("http://localhost:3000"),
+            origin("http://localhost:3001")
+        );
+        assert_ne!(origin("https://a.test"), origin("https://a.test@b.test"));
+        assert!(origin("file:///tmp/foo").is_none());
+        assert!(origin("data:text/html,x").is_none());
+    }
+}

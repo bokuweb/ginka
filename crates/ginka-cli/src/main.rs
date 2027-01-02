@@ -176,8 +176,8 @@ enum Command {
         #[arg(long)]
         text: Option<String>,
     },
-    /// Use a workspace's browser in the Ginka window. Every command prints
-    /// the page as it is afterwards.
+    /// Use a workspace's browser in the Ginka window. Page reads and DOM actions
+    /// print the resulting page. Other commands return images, logs or status.
     #[command(subcommand)]
     Browser(BrowserCommand),
     /// The skills the agents can load, and whether each is on.
@@ -1109,6 +1109,86 @@ enum TicketsCommand {
 /// `ginka browser …`.
 #[derive(Subcommand)]
 enum BrowserCommand {
+    /// Capture the visible page and remember it for comparison.
+    Screenshot {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Return the last screenshot and a new one, in that order.
+    Compare {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Recent console messages and exceptions for this page.
+    Console {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Recent request outcomes without headers or bodies.
+    Network {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Click a point in the viewport.
+    ClickAt {
+        /// The workspace id.
+        workspace: String,
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+    },
+    /// Move the pointer to a point in the viewport.
+    Hover {
+        /// The workspace id.
+        workspace: String,
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+    },
+    /// Drag between two points in the viewport.
+    Drag {
+        /// The workspace id.
+        workspace: String,
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+        /// Final horizontal coordinate in CSS pixels.
+        to_x: u32,
+        /// Final vertical coordinate in CSS pixels.
+        to_y: u32,
+    },
+    /// List open tabs and the active tab.
+    Tabs {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Open a web address in a new tab.
+    NewTab {
+        /// The workspace id.
+        workspace: String,
+        /// An HTTP or HTTPS address.
+        url: String,
+    },
+    /// Select a tab by its stable number.
+    SwitchTab {
+        /// The workspace id.
+        workspace: String,
+        /// Tab number from the tab list.
+        tab: u32,
+    },
+    /// Close the active tab, keeping at least one.
+    CloseTab {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Stop agent control and return the browser to the user.
+    Handoff {
+        /// The workspace id.
+        workspace: String,
+    },
     /// Open a web page.
     Open {
         /// The workspace id, as shown by `workspace list`.
@@ -1204,6 +1284,24 @@ impl BrowserCommand {
     fn request(self) -> Request {
         use ginka_protocol::model::BrowserAction;
         let (workspace, action) = match self {
+            Self::Screenshot { workspace } => (workspace, BrowserAction::Screenshot),
+            Self::Compare { workspace } => (workspace, BrowserAction::Compare),
+            Self::Console { workspace } => (workspace, BrowserAction::Console),
+            Self::Network { workspace } => (workspace, BrowserAction::Network),
+            Self::ClickAt { workspace, x, y } => (workspace, BrowserAction::ClickAt { x, y }),
+            Self::Hover { workspace, x, y } => (workspace, BrowserAction::Hover { x, y }),
+            Self::Drag {
+                workspace,
+                x,
+                y,
+                to_x,
+                to_y,
+            } => (workspace, BrowserAction::Drag { x, y, to_x, to_y }),
+            Self::Tabs { workspace } => (workspace, BrowserAction::Tabs),
+            Self::NewTab { workspace, url } => (workspace, BrowserAction::NewTab { url }),
+            Self::SwitchTab { workspace, tab } => (workspace, BrowserAction::SwitchTab { tab }),
+            Self::CloseTab { workspace } => (workspace, BrowserAction::CloseTab),
+            Self::Handoff { workspace } => (workspace, BrowserAction::Handoff),
             Self::Open { workspace, url } => (workspace, BrowserAction::Open { url }),
             Self::Read { workspace } => (workspace, BrowserAction::Read),
             Self::Click { workspace, target } => (workspace, BrowserAction::Click { target }),
@@ -3513,6 +3611,11 @@ fn print(response: Response, patch: bool) {
                     },
                     provider.program.unwrap_or_default()
                 );
+            }
+        }
+        Response::BrowserPage { page } if !page.images.is_empty() => {
+            for image in page.images {
+                println!("data:{};base64,{}", image.media_type, image.data_base64);
             }
         }
         Response::BrowserPage { page } => match page.value {
