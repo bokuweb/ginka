@@ -1100,6 +1100,9 @@ surface.files.search:
 surface.files.scope.workspace:
   en: This workspace
   ja: このワークスペース
+surface.files.scope.repository:
+  en: This repository
+  ja: このリポジトリー
 surface.files.scope.project:
   en: All workspaces
   ja: 全ワークスペース

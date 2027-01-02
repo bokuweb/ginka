@@ -70,10 +70,10 @@ enum Step {
     Away(Box<dyn FnOnce() -> Finish + Send>),
 }
 
-/// Search a project's worktrees for paths and lines matching `query`, up
+/// Search the checkouts of a project for paths and lines matching `query`, up
 /// to `limit` of each across all of them, in the order given.
 fn search_worktrees(
-    worktrees: &[Worktree],
+    checkouts: &[(WorkspaceId, std::path::PathBuf)],
     query: &str,
     limit: Option<u32>,
 ) -> Result<(
@@ -87,13 +87,12 @@ fn search_worktrees(
     let mut remaining_matches = limit;
     let mut files = Vec::new();
     let mut matches = Vec::new();
-    for worktree in worktrees {
+    for (workspace, path) in checkouts {
         if remaining_files == 0 && remaining_matches == 0 {
             break;
         }
-        let workspace = worktree.workspace_id();
         if remaining_files > 0 {
-            let paths = crate::files::list(&worktree.path)?;
+            let paths = crate::files::list(path)?;
             let found = crate::files::search(&paths, query, remaining_files);
             remaining_files = remaining_files.saturating_sub(found.len());
             files.extend(
@@ -105,7 +104,7 @@ fn search_worktrees(
                     }),
             );
         }
-        let found = crate::files::search_content(&worktree.path, query, remaining_matches)?;
+        let found = crate::files::search_content(path, query, remaining_matches)?;
         remaining_matches = remaining_matches.saturating_sub(found.len());
         matches.extend(
             found
@@ -802,18 +801,12 @@ impl Service {
                 query,
                 limit,
             } => {
-                let planned = self
-                    .project(&project)
-                    .and_then(|_| project::list_worktrees(&self.conn(), &project).map_err(failed));
-                let worktrees: Vec<Worktree> = match planned {
-                    Ok(worktrees) => worktrees
-                        .into_iter()
-                        .filter(|worktree| !worktree.archived)
-                        .collect(),
+                let checkouts = match self.checkouts_of(&project) {
+                    Ok(checkouts) => checkouts,
                     Err(error) => return Step::Done(Err(error)),
                 };
                 Step::Away(Box::new(move || {
-                    let found = search_worktrees(&worktrees, &query, limit);
+                    let found = search_worktrees(&checkouts, &query, limit);
                     Box::new(move |_: &mut Service| {
                         let (files, matches) = found.map_err(failed)?;
                         Ok(Response::WorkspaceMatches { files, matches })
@@ -5724,6 +5717,30 @@ impl Service {
     fn repositories_of(&self, worktree: &Worktree) -> Result<Vec<Repository>, RpcError> {
         let project = self.project(&worktree.project)?;
         repositories::list(&self.conn(), &project, worktree).map_err(failed)
+    }
+
+    /// Every checkout of the project's active workspaces, each repository's
+    /// included. A folder several of them work in where it is comes once.
+    fn checkouts_of(
+        &self,
+        project: &ProjectName,
+    ) -> Result<Vec<(WorkspaceId, std::path::PathBuf)>, RpcError> {
+        let project = self.project(project)?;
+        let worktrees = project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
+        let mut found: Vec<(WorkspaceId, std::path::PathBuf)> = Vec::new();
+        for worktree in worktrees.into_iter().filter(|worktree| !worktree.archived) {
+            let id = worktree.workspace_id();
+            let others = repositories::list(&self.conn(), &project, &worktree).map_err(failed)?;
+            found.push((id.clone(), worktree.path));
+            for other in others {
+                if repositories::is_checked_out(&other.path)
+                    && !found.iter().any(|(_, path)| *path == other.path)
+                {
+                    found.push((id.in_repository(&other.name), other.path));
+                }
+            }
+        }
+        Ok(found)
     }
 
     /// The checkout that what [`Service::checkout_of`] answered is a worktree

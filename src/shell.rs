@@ -1293,7 +1293,7 @@ impl Shell {
                     old_path,
                     source,
                 } => {
-                    if let Some(workspace) = this.git_target(cx) {
+                    if let Some(workspace) = this.repository_target(cx) {
                         let (link, surfaces) = (this.link.clone(), this.surfaces.clone());
                         let (path, old_path, source) =
                             (path.clone(), old_path.clone(), source.clone());
@@ -1313,7 +1313,7 @@ impl Shell {
                     }
                 }
                 crate::surfaces::SurfaceEvent::LoadChecks => {
-                    if let Some(workspace) = this.git_target(cx) {
+                    if let Some(workspace) = this.repository_target(cx) {
                         let link = this.link.clone();
                         let surfaces = this.surfaces.clone();
                         cx.spawn(async move |_, cx| {
@@ -1332,7 +1332,7 @@ impl Shell {
                     }
                 }
                 crate::surfaces::SurfaceEvent::FixChecks => {
-                    if let Some(workspace) = this.git_target(cx) {
+                    if let Some(workspace) = this.repository_target(cx) {
                         let link = this.link.clone();
                         let surfaces = this.surfaces.clone();
                         cx.spawn(async move |this, cx| {
@@ -1370,7 +1370,7 @@ impl Shell {
                 }
                 crate::surfaces::SurfaceEvent::Publish => this.publish_project(cx),
                 crate::surfaces::SurfaceEvent::FixCommit { message, output } => {
-                    if let Some(workspace) = this.git_target(cx) {
+                    if let Some(workspace) = this.repository_target(cx) {
                         let (link, message, output) =
                             (this.link.clone(), message.clone(), output.clone());
                         this.after_row_change(
@@ -1406,8 +1406,8 @@ impl Shell {
                 crate::surfaces::SurfaceEvent::FindFiles(query) => {
                     this.find_files(query.clone(), cx)
                 }
-                crate::surfaces::SurfaceEvent::OpenFile(path) => {
-                    this.open_file(path.clone(), false, window, cx)
+                crate::surfaces::SurfaceEvent::OpenFile(place) => {
+                    this.open_file_in(place.clone(), false, window, cx)
                 }
                 crate::surfaces::SurfaceEvent::OpenWorkspaceFile { workspace, path } => {
                     this.open_workspace_file(workspace.clone(), path.clone(), window, cx)
@@ -1415,8 +1415,8 @@ impl Shell {
                 crate::surfaces::SurfaceEvent::OpenDefinition { workspace, target } => {
                     this.open_definition(workspace, target.clone(), window, cx)
                 }
-                crate::surfaces::SurfaceEvent::OpenFileFromHistory(path) => {
-                    this.open_file(path.clone(), true, window, cx)
+                crate::surfaces::SurfaceEvent::OpenFileFromHistory(place) => {
+                    this.open_file_in(place.clone(), true, window, cx)
                 }
                 crate::surfaces::SurfaceEvent::SaveFile {
                     workspace,
@@ -1808,8 +1808,9 @@ impl Shell {
                             this.find_files(String::new(), cx);
                         }
                         if let Some((workspace, path)) = this.pending_file_open.take() {
-                            if this.session.as_ref().map(|row| &row.workspace) == Some(&workspace) {
-                                this.open_file(path, false, window, cx);
+                            if this.repository_root(&workspace).is_some() {
+                                let place = ginka_ui::editor::FilePlace { workspace, path };
+                                this.open_file_in(place, false, window, cx);
                             } else {
                                 this.pending_file_open = Some((workspace, path));
                             }
@@ -2093,7 +2094,7 @@ impl Shell {
                             error,
                         } => this
                             .update(cx, |this, cx| {
-                                if this.git_target(cx) == Some(workspace) {
+                                if this.repository_target(cx) == Some(workspace) {
                                     let result = url.ok_or_else(|| error.unwrap_or_default());
                                     this.surfaces.update(cx, |surfaces, cx| {
                                         surfaces.set_pull_request(result, cx)
@@ -2115,7 +2116,7 @@ impl Shell {
                             error,
                         } => this
                             .update(cx, |this, cx| {
-                                if this.git_target(cx) == Some(workspace) {
+                                if this.repository_target(cx) == Some(workspace) {
                                     this.surfaces.update(cx, |surfaces, cx| {
                                         surfaces.set_generated(
                                             generation_id.as_deref(),
@@ -3936,9 +3937,9 @@ impl Shell {
         .detach();
     }
 
-    /// What the Git surface works on: the workspace on screen, or the one of
+    /// What the Git and Files surfaces work on: the workspace on screen, or the one of
     /// its other repositories chosen there.
-    fn git_target(&self, cx: &App) -> Option<WorkspaceId> {
+    fn repository_target(&self, cx: &App) -> Option<WorkspaceId> {
         let workspace = &self.session.as_ref()?.workspace;
         let chosen = self.surfaces.read(cx).shown_repository();
         Some(
@@ -3962,7 +3963,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use crate::surfaces::CommitThen;
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4005,7 +4006,7 @@ impl Shell {
 
     /// Synchronize the selected branch through the daemon-owned git path.
     fn sync_git(&mut self, action: RemoteAction, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4043,7 +4044,7 @@ impl Shell {
         paths: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4067,7 +4068,7 @@ impl Shell {
 
     /// Put a file into the next commit, or take it back out.
     fn stage(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4082,7 +4083,7 @@ impl Shell {
 
     /// Move one exact hunk across the index boundary and surface stale views.
     fn stage_hunk(&mut self, path: String, header: String, staged: bool, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4103,7 +4104,7 @@ impl Shell {
 
     /// Permanently discard one exact unstaged hunk and surface stale views.
     fn revert_hunk(&mut self, path: String, header: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4122,7 +4123,7 @@ impl Shell {
 
     /// Throw away a file's uncommitted work.
     fn revert(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4141,7 +4142,7 @@ impl Shell {
         self.surfaces.update(cx, |surfaces, cx| {
             surfaces.set_has_worktree(has_worktree, cx)
         });
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4170,7 +4171,7 @@ impl Shell {
                 })
                 .await;
             let still_shown = this
-                .read_with(cx, |this, cx| this.git_target(cx) == Some(asked))
+                .read_with(cx, |this, cx| this.repository_target(cx) == Some(asked))
                 .unwrap_or(false);
             if !still_shown {
                 return;
@@ -4195,7 +4196,7 @@ impl Shell {
     /// Refresh bounded history only while the reader has expanded it.
     /// Read what one commit did, for the Git surface's commit view.
     fn open_commit(&mut self, commit: ginka_protocol::model::GitCommit, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4262,7 +4263,7 @@ impl Shell {
     /// Only a refusal to start comes back here; the outcome is the
     /// `PullRequestOpened` event.
     fn create_generated_pull_request(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_pull_request(
                     Err(rust_i18n::t!("surface.git.create_pr.no_workspace").to_string()),
@@ -4287,7 +4288,7 @@ impl Shell {
     }
 
     fn create_pull_request(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_pull_request(
                     Err(rust_i18n::t!("surface.git.create_pr.no_workspace").to_string()),
@@ -4324,7 +4325,7 @@ impl Shell {
     }
 
     fn refresh_history(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4340,7 +4341,7 @@ impl Shell {
 
     /// Find the workspace's files that match what was typed into the finder.
     fn find_files(&mut self, query: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let scope = self.surfaces.read(cx).file_search_scope();
@@ -4389,7 +4390,8 @@ impl Shell {
             .detach();
             return;
         }
-        cx.spawn(async move |_, cx| {
+        let asked = workspace.clone();
+        cx.spawn(async move |this, cx| {
             let (found, matched) = cx
                 .background_spawn(async move {
                     // Both at once: a reader who knows what the code says and
@@ -4399,6 +4401,13 @@ impl Shell {
                     (found, matched)
                 })
                 .await;
+            // What is found is opened in the repository that is shown.
+            let still_shown = this
+                .read_with(cx, |this, cx| this.repository_target(cx) == Some(asked))
+                .unwrap_or(false);
+            if !still_shown {
+                return;
+            }
             surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_files(found, cx);
                 surfaces.set_matches(matched, cx);
@@ -4415,88 +4424,142 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.as_ref().map(|row| &row.workspace) == Some(&workspace) {
-            self.open_file(path, false, window, cx);
+        if self.repository_root(&workspace).is_some() {
+            let place = ginka_ui::editor::FilePlace { workspace, path };
+            self.open_file_in(place, false, window, cx);
             return;
         }
-        self.pending_file_open = Some((workspace.clone(), path));
+        let switch_to = workspace.workspace();
+        self.pending_file_open = Some((workspace, path));
         self.sidebar
-            .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
+            .update(cx, |sidebar, cx| sidebar.select_workspace(&switch_to, cx));
+    }
+
+    /// Where the workspace on screen has a repository, if `id` is one of its.
+    fn repository_root(&self, id: &WorkspaceId) -> Option<std::path::PathBuf> {
+        let row = self.session.as_ref()?;
+        if row.workspace == *id {
+            return Some(row.path.clone());
+        }
+        row.repositories
+            .iter()
+            .find(|known| known.id == *id)
+            .map(|known| known.path.clone())
+    }
+
+    /// Which repository of the workspace on screen a path an agent named is
+    /// in. A relative one is in the workspace's own, where the agent works.
+    fn place_of(&self, path: String) -> Option<ginka_ui::editor::FilePlace> {
+        let row = self.session.as_ref()?;
+        let named = std::path::Path::new(&path);
+        let (workspace, path) = std::iter::once((&row.workspace, &row.path))
+            .chain(
+                row.repositories
+                    .iter()
+                    .map(|known| (&known.id, &known.path)),
+            )
+            .find_map(|(id, root)| {
+                let inside = named.strip_prefix(root).ok()?;
+                Some((id, inside.to_string_lossy().into_owned()))
+            })
+            .unwrap_or((&row.workspace, path));
+        Some(ginka_ui::editor::FilePlace {
+            workspace: workspace.clone(),
+            path,
+        })
+    }
+
+    /// Show a file the conversation or a terminal named.
+    fn open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(place) = self.place_of(path) {
+            self.open_file_in(place, false, window, cx);
+        }
+    }
+
+    /// Show a file the conversation or a terminal named, at `range`.
+    fn open_file_at(
+        &mut self,
+        path: String,
+        range: lsp_types::Range,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(place) = self.place_of(path) {
+            let target = ginka_ui::editor::DefinitionTarget {
+                path: place.path,
+                range,
+            };
+            self.open_definition(&place.workspace, target, window, cx);
+        }
     }
 
     /// Read a file and show it in the files surface.
-    fn open_file(
+    fn open_file_in(
         &mut self,
-        path: String,
+        place: ginka_ui::editor::FilePlace,
         from_history: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(root) = self.repository_root(&place.workspace) else {
             return;
         };
-        let worktree = self
-            .session
-            .as_ref()
-            .map(|row| row.path.clone())
-            .expect("the selected session has a worktree");
-        let link = self.link.clone();
-        let surfaces = self.surfaces.clone();
-        let should_read = surfaces.update(cx, |surfaces, cx| {
-            surfaces.begin_file_open(workspace.clone(), path.clone(), from_history, cx)
+        let should_read = self.surfaces.update(cx, |surfaces, cx| {
+            surfaces.begin_file_open(
+                place.workspace.clone(),
+                place.path.clone(),
+                from_history,
+                cx,
+            )
         });
-        if !should_read {
-            return;
+        if should_read {
+            self.read_file_in(place, root, window, cx);
         }
-        let read_workspace = workspace.clone();
-        let read_path = path.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let file = cx
-                .background_spawn(async move { link.read_file(&read_workspace, &read_path).await })
-                .await;
-            let _ = surfaces.update_in(cx, |surfaces, window, cx| {
-                surfaces.set_file(workspace, worktree, path, file, window, cx)
-            });
-        })
-        .detach();
     }
 
-    /// Open a language-server definition in this workspace and select it.
+    /// Open a language-server definition in the repository it was asked from
+    /// and select it.
     fn open_definition(
         &mut self,
-        source_workspace: &WorkspaceId,
+        workspace: &WorkspaceId,
         target: ginka_ui::editor::DefinitionTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(root) = self.repository_root(workspace) else {
             return;
         };
-        if &workspace != source_workspace {
-            return;
-        }
-        let worktree = self
-            .session
-            .as_ref()
-            .map(|row| row.path.clone())
-            .expect("the selected session has a worktree");
-        let link = self.link.clone();
-        let surfaces = self.surfaces.clone();
-        let path = target.path.clone();
-        let should_read = surfaces.update(cx, |surfaces, cx| {
+        let place = ginka_ui::editor::FilePlace {
+            workspace: workspace.clone(),
+            path: target.path.clone(),
+        };
+        let should_read = self.surfaces.update(cx, |surfaces, cx| {
             surfaces.begin_definition_open(workspace.clone(), target, window, cx)
         });
-        if !should_read {
-            return;
+        if should_read {
+            self.read_file_in(place, root, window, cx);
         }
-        let read_workspace = workspace.clone();
-        let read_path = path.clone();
+    }
+
+    /// Read a file the surface is waiting for, and hand it over.
+    fn read_file_in(
+        &mut self,
+        place: ginka_ui::editor::FilePlace,
+        root: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let link = self.link.clone();
+        let surfaces = self.surfaces.clone();
+        let asked = place.clone();
         cx.spawn_in(window, async move |_, cx| {
             let file = cx
-                .background_spawn(async move { link.read_file(&read_workspace, &read_path).await })
+                .background_spawn(
+                    async move { link.read_file(&asked.workspace, &asked.path).await },
+                )
                 .await;
             let _ = surfaces.update_in(cx, |surfaces, window, cx| {
-                surfaces.set_file(workspace, worktree, path, file, window, cx)
+                surfaces.set_file(place.workspace, root, place.path, file, window, cx)
             });
         })
         .detach();
@@ -5569,7 +5632,7 @@ impl Shell {
         text: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -5589,7 +5652,7 @@ impl Shell {
 
     /// Take a waiting comment back.
     fn remove_comment(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.git_target(cx) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -5609,7 +5672,7 @@ impl Shell {
     /// Send the waiting comments to the agent as one message.
     fn send_review(&mut self, cx: &mut Context<Self>) {
         let (Some(workspace), Some(session)) = (
-            self.git_target(cx),
+            self.repository_target(cx),
             self.session.as_ref().and_then(|row| row.session.clone()),
         ) else {
             return;
@@ -10716,7 +10779,13 @@ impl Shell {
                 let linked = Arc::new(
                     self.session
                         .as_ref()
-                        .map(|row| ginka_ui::transcript::link_file_locations(formatted, &row.path))
+                        .map(|row| {
+                            ginka_ui::transcript::link_file_locations(
+                                formatted,
+                                &row.path,
+                                &other_roots(row),
+                            )
+                        })
                         .unwrap_or_else(|| ginka_ui::transcript::LinkedMarkdown {
                             markdown: formatted.to_string(),
                             targets: Vec::new(),
@@ -10748,21 +10817,10 @@ impl Shell {
                                 };
                                 let path = target.path.clone();
                                 let _ = shell.update(cx, |this, cx| {
-                                    if let Some(range) = target.selection_range()
-                                        && let Some(workspace) =
-                                            this.session.as_ref().map(|row| row.workspace.clone())
-                                    {
-                                        this.open_definition(
-                                            &workspace,
-                                            ginka_ui::editor::DefinitionTarget {
-                                                path: path.clone(),
-                                                range,
-                                            },
-                                            window,
-                                            cx,
-                                        );
+                                    if let Some(range) = target.selection_range() {
+                                        this.open_file_at(path.clone(), range, window, cx);
                                     } else {
-                                        this.open_file(path.clone(), false, window, cx);
+                                        this.open_file(path.clone(), window, cx);
                                     }
                                 });
                             })
@@ -12302,7 +12360,7 @@ impl Shell {
                             .justify_start()
                             .rounded(px(tokens.radius.row))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_file(path.clone(), false, window, cx)
+                                this.open_file(path.clone(), window, cx)
                             }))
                             .child(
                                 h_flex()
@@ -18138,6 +18196,7 @@ impl Shell {
             .filter(|drag| drag.terminal == *terminal)
             .map(|drag| drag.selection);
         let worktree = self.session.as_ref().map(|row| row.path.clone());
+        let others = self.session.as_ref().map(other_roots).unwrap_or_default();
         let active = self.terminals.active_id().as_ref() == Some(terminal);
         let focus_terminal = terminal.clone();
         let drag_terminal = terminal.clone();
@@ -18185,7 +18244,7 @@ impl Shell {
                 let text = row.iter().map(|cell| cell.text).collect::<String>();
                 let links = worktree
                     .as_deref()
-                    .map(|root| ginka_ui::terminal::file_links(&text, root))
+                    .map(|root| ginka_ui::terminal::file_links(&text, root, &others))
                     .unwrap_or_default();
                 let mut elements = Vec::new();
                 let mut column = 0;
@@ -18231,21 +18290,10 @@ impl Shell {
                                 ),
                             ))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(range) = click_link.selection_range()
-                                    && let Some(workspace) =
-                                        this.session.as_ref().map(|row| row.workspace.clone())
-                                {
-                                    this.open_definition(
-                                        &workspace,
-                                        ginka_ui::editor::DefinitionTarget {
-                                            path: path.clone(),
-                                            range,
-                                        },
-                                        window,
-                                        cx,
-                                    );
+                                if let Some(range) = click_link.selection_range() {
+                                    this.open_file_at(path.clone(), range, window, cx);
                                 } else {
-                                    this.open_file(path.clone(), false, window, cx);
+                                    this.open_file(path.clone(), window, cx);
                                 }
                             }))
                             .into_any_element(),
@@ -18394,6 +18442,14 @@ fn terminal_cell(
         .into_any_element()
 }
 
+/// Where a workspace's other repositories are.
+fn other_roots(row: &ginka_ui::workspace::SessionRow) -> Vec<std::path::PathBuf> {
+    row.repositories
+        .iter()
+        .map(|known| known.path.clone())
+        .collect()
+}
+
 /// Re-read the workspaces and hand back the selected session, if any.
 ///
 /// `Err` means the window has gone, which is how both loops know to stop.
@@ -18411,7 +18467,7 @@ async fn pull_rows(
             let git = surfaces.shows(ginka_ui::surface::Surface::Git);
             (
                 this.session.as_ref().map(|row| row.workspace.clone()),
-                this.git_target(cx),
+                this.repository_target(cx),
                 // Only while the surface that shows them is on screen: reading
                 // a diff runs git over the whole worktree, and a panel nobody
                 // is looking at is not worth that on every tick.
@@ -18528,7 +18584,7 @@ async fn pull_rows(
             this.workspace_sessions = workspace_sessions;
         }
         // Turned to another repository since, it has been read for already.
-        let still_shown = this.git_target(cx) == requested_target;
+        let still_shown = this.repository_target(cx) == requested_target;
         if still_shown {
             this.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_checkpoints(target_checkpoints, cx)
@@ -18752,7 +18808,7 @@ impl Render for Shell {
                 .map(|row| row.repositories.clone())
                 .unwrap_or_default();
             let own_dirty = self.session.as_ref().is_some_and(|row| row.status.dirty);
-            let target = self.git_target(cx);
+            let target = self.repository_target(cx);
             let other = repositories
                 .iter()
                 .find(|known| Some(&known.id) == target.as_ref())

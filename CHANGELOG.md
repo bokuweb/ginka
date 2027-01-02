@@ -16,7 +16,8 @@ Notable changes, newest first.
   `ginka project folders`. Agents read and change all of them.
 - A new worktree in such a project comes with a worktree of every Git
   repository in it, on a branch of the same name. The Git surface switches
-  between them for changes, commits, pushes and pull requests, and undoing or
+  between them for changes, commits, pushes and pull requests, the Files
+  surface for browsing, searching and editing, and undoing or
   rewinding a turn covers them all. The project's own checkout, and worktrees
   made before a folder was added, go on using the folder itself.
 - The add-project dialog is smaller and calmer, and needs no name: the folder's

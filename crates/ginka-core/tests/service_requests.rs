@@ -4472,6 +4472,56 @@ fn with_another_repository(fixture: &mut Fixture) -> (ProjectName, std::path::Pa
 }
 
 #[test]
+fn searching_a_project_covers_every_repository_and_a_shared_folder_once() {
+    let mut fixture = Fixture::new();
+    // Made before the folder was added, so it works in the folder itself, as
+    // the project's own checkout does.
+    let project = fixture.with_project();
+    let older = new_workspace(&mut fixture, &project, "older").unwrap();
+    let api = fixture.work.path().canonicalize().unwrap().join("api");
+    support::repository(&api);
+    fixture.ask(Request::EditProjectFolders {
+        project: project.clone(),
+        add: vec![api.clone()],
+        remove: Vec::new(),
+    });
+    let cart = new_workspace(&mut fixture, &project, "cart").unwrap();
+    std::fs::write(api.join("shared-needle.txt"), "needle\n").unwrap();
+    std::fs::write(cart.repositories[0].path.join("own-needle.txt"), "needle\n").unwrap();
+
+    let (files, matches) = match fixture.ask(Request::SearchProject {
+        project,
+        query: "needle".into(),
+        limit: None,
+    }) {
+        Response::WorkspaceMatches { files, matches } => (files, matches),
+        other => panic!("expected workspace matches, got {other:?}"),
+    };
+    let own = files
+        .iter()
+        .find(|hit| hit.path == "own-needle.txt")
+        .expect("the workspace's worktree of the other repository is searched");
+    assert_eq!(own.workspace, cart.id().in_repository("api"));
+    assert!(matches.iter().any(|hit| hit.workspace == own.workspace));
+    let shared: Vec<_> = files
+        .iter()
+        .filter(|hit| hit.path == "shared-needle.txt")
+        .collect();
+    assert_eq!(shared.len(), 1, "{shared:?}");
+    assert_ne!(shared[0].workspace.workspace(), cart.id());
+    assert!(older.repositories.is_empty());
+
+    // What was found is read under the id it was found with.
+    match fixture.ask(Request::ReadFile {
+        workspace: own.workspace.clone(),
+        path: own.path.clone(),
+    }) {
+        Response::FileContent { file } => assert_eq!(file.text, "needle\n"),
+        other => panic!("expected the file, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_new_workspace_has_a_worktree_of_every_repository_and_git_works_in_each() {
     let mut fixture = Fixture::new();
     let (project, api) = with_another_repository(&mut fixture);

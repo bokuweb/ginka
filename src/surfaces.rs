@@ -16,8 +16,9 @@ use ginka_ui::commit_selection::{CommitMessageGeneration, CommitSelection};
 use ginka_ui::diff_filter::DiffFilter;
 use ginka_ui::dock::{DockNode, SurfaceDock};
 use ginka_ui::editor::{
-    DefinitionTarget, FileTabs, PreviewKind, SaveState, definition_selection, language_for_path,
-    markdown_preview, preview_kind, save_state, saved_selection_reference, selected_text,
+    DefinitionTarget, FilePlace, FileTabs, PreviewKind, SaveState, definition_selection,
+    language_for_path, markdown_preview, preview_kind, save_state, saved_selection_reference,
+    selected_text,
 };
 use ginka_ui::file_explorer::{ExplorerOpen, FileExplorer};
 use ginka_ui::file_search::FileSearchScope;
@@ -65,6 +66,46 @@ struct FileBuffer {
     /// The daemon refused the last save — the file changed on disk — so it
     /// is not saved again without the reader.
     conflicted: bool,
+    /// Where the repository is, for one that is not the workspace's own: what
+    /// names one of its files to an agent working in the other.
+    root: Option<std::path::PathBuf>,
+}
+
+impl FileBuffer {
+    fn place(&self) -> FilePlace {
+        FilePlace {
+            workspace: self.workspace.clone(),
+            path: self.file.path.clone(),
+        }
+    }
+
+    fn is(&self, place: &FilePlace) -> bool {
+        self.workspace == place.workspace && self.file.path == place.path
+    }
+
+    /// Its path as the reader sees it, with the repository unless it is the
+    /// workspace's own.
+    fn heading(&self) -> String {
+        named(&self.workspace, self.file.path.clone())
+    }
+
+    /// Its path as an agent in the workspace finds it.
+    fn for_agent(&self) -> FileContent {
+        let mut file = self.file.clone();
+        if let Some(root) = &self.root {
+            file.path = root.join(&file.path).to_string_lossy().into_owned();
+        }
+        file
+    }
+}
+
+/// `label` after the name of the repository it is in, unless that is the
+/// workspace's own.
+fn named(workspace: &WorkspaceId, label: String) -> String {
+    match workspace.repository() {
+        Some(repository) => format!("{repository} · {label}"),
+        None => label,
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -156,7 +197,7 @@ pub struct SurfacePanel {
     repositories: Vec<ginka_protocol::model::WorkspaceRepository>,
     /// Whether the project's own has uncommitted work.
     own_dirty: bool,
-    /// The one of them the Git surface shows, or the project's own.
+    /// The one of them the Git and Files surfaces show, or the project's own.
     repository: Option<WorkspaceId>,
     /// The pull request's checks are listed under the remote actions.
     checks_open: bool,
@@ -224,7 +265,7 @@ pub struct SurfacePanel {
     /// Identity of the latest project request, rejecting older async answers.
     project_search: Option<(ProjectName, String)>,
     /// Open file paths and the tab currently in front.
-    file_tabs: FileTabs,
+    file_tabs: FileTabs<FilePlace>,
     /// The independently editable buffer behind each open tab.
     file_buffers: Vec<FileBuffer>,
     /// Whether the finder is in front while open tabs remain behind it.
@@ -391,7 +432,7 @@ pub enum SurfaceEvent {
     /// Look for files whose path matches this.
     FindFiles(String),
     /// Read a file and show it.
-    OpenFile(String),
+    OpenFile(FilePlace),
     /// Select another workspace and open one of its project-search hits.
     OpenWorkspaceFile {
         workspace: WorkspaceId,
@@ -403,7 +444,7 @@ pub enum SurfaceEvent {
         target: DefinitionTarget,
     },
     /// Reload a closed file selected by back/forward history.
-    OpenFileFromHistory(String),
+    OpenFileFromHistory(FilePlace),
     /// Save an editor buffer against the revision it was opened from.
     SaveFile {
         workspace: WorkspaceId,
@@ -473,11 +514,7 @@ impl SurfacePanel {
         .detach();
         let file_explorer = cx.new(FileExplorer::new);
         cx.subscribe(&file_explorer, |this, _, event: &ExplorerOpen, cx| {
-            if !event.preview {
-                this.file_tabs.pin(&event.path);
-            }
-            this.preview_next = event.preview;
-            cx.emit(SurfaceEvent::OpenFile(event.path.clone()));
+            this.open_listed(event.path.clone(), event.preview, cx);
         })
         .detach();
         let diff_finder = cx.new(|cx| {
@@ -819,11 +856,20 @@ impl SurfacePanel {
     /// (MonoCode's preview tabs). The keyboard keeps it too.
     fn open_from_list(&mut self, path: String, event: &ClickEvent, cx: &mut Context<Self>) {
         let single = matches!(event, ClickEvent::Mouse(click) if click.up.click_count < 2);
-        if !single {
-            self.file_tabs.pin(&path);
+        self.open_listed(path, single, cx);
+    }
+
+    /// Open a file of the repository that is shown.
+    fn open_listed(&mut self, path: String, preview: bool, cx: &mut Context<Self>) {
+        let Some(workspace) = self.repository.clone().or(self.browser_workspace.clone()) else {
+            return;
+        };
+        let place = FilePlace { workspace, path };
+        if !preview {
+            self.file_tabs.pin(&place);
         }
-        self.preview_next = single;
-        cx.emit(SurfaceEvent::OpenFile(path));
+        self.preview_next = preview;
+        cx.emit(SurfaceEvent::OpenFile(place));
     }
 
     /// Mark the workspace and path whose asynchronous read is current.
@@ -838,17 +884,14 @@ impl SurfacePanel {
         cx: &mut Context<Self>,
     ) -> bool {
         self.definition = None;
-        if self
-            .file_buffers
-            .iter()
-            .any(|buffer| buffer.workspace == workspace && buffer.file.path == path)
-        {
+        let place = FilePlace { workspace, path };
+        if self.file_buffers.iter().any(|buffer| buffer.is(&place)) {
             if from_history {
-                self.file_tabs.restore(path);
+                self.file_tabs.restore(place);
             } else if std::mem::take(&mut self.preview_next) {
-                self.file_tabs.open_preview(path);
+                self.file_tabs.open_preview(place);
             } else {
-                self.file_tabs.open(path);
+                self.file_tabs.open(place);
             }
             self.browsing_files = false;
             cx.notify();
@@ -859,7 +902,7 @@ impl SurfacePanel {
         } else {
             FileOpenMode::Visit
         };
-        self.opening = Some((workspace, path, mode));
+        self.opening = Some((place.workspace, place.path, mode));
         cx.notify();
         true
     }
@@ -930,6 +973,7 @@ impl SurfacePanel {
         let surface = cx.entity().downgrade();
         let definition_workspace = workspace.clone();
         let local_paths = self.local_paths;
+        let root = workspace.repository().is_some().then(|| worktree.clone());
         let editor = (!file.binary && !file.truncated).then(|| {
             let editor = cx.new(|cx| {
                 EditorState::new(window, cx)
@@ -943,10 +987,13 @@ impl SurfacePanel {
             });
             let lsp = crate::lsp::EditorLspBinding::default();
             let lsp_for_changes = lsp.clone();
-            let edited_path = file.path.clone();
+            let edited = FilePlace {
+                workspace: workspace.clone(),
+                path: file.path.clone(),
+            };
             cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.note_edit(&edited_path, cx);
+                    this.note_edit(&edited, cx);
                     let text = editor.read(cx).value().to_string();
                     let (version, server) = lsp_for_changes.change_target();
                     if let Some(server) = server {
@@ -999,28 +1046,26 @@ impl SurfacePanel {
             last_edit: None,
             saving: false,
             conflicted: false,
+            root,
         });
-        let path = self
+        let place = self
             .file_buffers
             .last()
             .expect("a file buffer was just inserted")
-            .file
-            .path
-            .clone();
+            .place();
         match mode {
             FileOpenMode::Visit if std::mem::take(&mut self.preview_next) => {
                 // The previewed file this one replaces: its buffer goes
                 // with its tab, unless it holds unsaved work, in which case
                 // it was kept the moment it was edited and is not displaced.
-                if let Some(displaced) = self.file_tabs.open_preview(path.clone()) {
-                    self.file_buffers
-                        .retain(|buffer| buffer.file.path != displaced);
+                if let Some(displaced) = self.file_tabs.open_preview(place.clone()) {
+                    self.file_buffers.retain(|buffer| !buffer.is(&displaced));
                 }
             }
-            FileOpenMode::Visit => self.file_tabs.open(path.clone()),
-            FileOpenMode::History => self.file_tabs.restore(path.clone()),
+            FileOpenMode::Visit => self.file_tabs.open(place.clone()),
+            FileOpenMode::History => self.file_tabs.restore(place.clone()),
         }
-        self.apply_definition(&workspace, &path, window, cx);
+        self.apply_definition(&place.workspace, &place.path, window, cx);
         self.browsing_files = false;
         cx.notify();
     }
@@ -1075,38 +1120,30 @@ impl SurfacePanel {
         }
     }
 
-    /// The reader typed in `path`: autosave it once typing pauses for
+    /// The reader typed in `place`: autosave it once typing pauses for
     /// [`ginka_ui::editor::AUTOSAVE_AFTER`] (MonoCode's autosave).
-    fn note_edit(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(buffer) = self
-            .file_buffers
-            .iter_mut()
-            .find(|buffer| buffer.file.path == path)
-        else {
+    fn note_edit(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        let Some(buffer) = self.file_buffers.iter_mut().find(|buffer| buffer.is(place)) else {
             return;
         };
         buffer.last_edit = Some(std::time::Instant::now());
         // An edited preview is kept: it is no longer only being looked at.
-        self.file_tabs.pin(path);
-        let path = path.to_string();
+        self.file_tabs.pin(place);
+        let place = place.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(ginka_ui::editor::AUTOSAVE_AFTER)
                 .await;
-            this.update(cx, |this, cx| this.autosave(&path, cx)).ok();
+            this.update(cx, |this, cx| this.autosave(&place, cx)).ok();
         })
         .detach();
     }
 
-    /// Save `path` if [`ginka_ui::editor::autosave_due`] says so — the timer
+    /// Save `place` if [`ginka_ui::editor::autosave_due`] says so — the timer
     /// of an earlier keystroke finds the buffer still being typed in, and
     /// does nothing.
-    fn autosave(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(buffer) = self
-            .file_buffers
-            .iter_mut()
-            .find(|buffer| buffer.file.path == path)
-        else {
+    fn autosave(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        let Some(buffer) = self.file_buffers.iter_mut().find(|buffer| buffer.is(place)) else {
             return;
         };
         let Some(editor) = buffer.editor.as_ref() else {
@@ -1155,14 +1192,12 @@ impl SurfacePanel {
     }
 
     fn active_file(&self) -> Option<&FileBuffer> {
-        let path = self.file_tabs.active()?;
-        self.file_buffers
-            .iter()
-            .find(|buffer| buffer.file.path == path)
+        let place = self.file_tabs.active()?;
+        self.file_buffers.iter().find(|buffer| buffer.is(place))
     }
 
-    fn focus_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.file_tabs.focus(path);
+    fn focus_file(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        self.file_tabs.focus(place);
         self.browsing_files = false;
         cx.notify();
     }
@@ -1172,11 +1207,11 @@ impl SurfacePanel {
         cx.notify();
     }
 
-    fn toggle_file_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+    fn toggle_file_preview(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
         if let Some(buffer) = self
             .file_buffers
             .iter_mut()
-            .find(|buffer| buffer.file.path == path && preview_kind(&buffer.file).is_some())
+            .find(|buffer| buffer.is(place) && preview_kind(&buffer.file).is_some())
         {
             buffer.previewing = !buffer.previewing;
             cx.notify();
@@ -1184,39 +1219,27 @@ impl SurfacePanel {
     }
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.file_tabs.go_back() {
+        if let Some(place) = self.file_tabs.go_back() {
             self.browsing_files = false;
-            if !self
-                .file_buffers
-                .iter()
-                .any(|buffer| buffer.file.path == path)
-            {
-                cx.emit(SurfaceEvent::OpenFileFromHistory(path));
+            if !self.file_buffers.iter().any(|buffer| buffer.is(&place)) {
+                cx.emit(SurfaceEvent::OpenFileFromHistory(place));
             }
             cx.notify();
         }
     }
 
     fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.file_tabs.go_forward() {
+        if let Some(place) = self.file_tabs.go_forward() {
             self.browsing_files = false;
-            if !self
-                .file_buffers
-                .iter()
-                .any(|buffer| buffer.file.path == path)
-            {
-                cx.emit(SurfaceEvent::OpenFileFromHistory(path));
+            if !self.file_buffers.iter().any(|buffer| buffer.is(&place)) {
+                cx.emit(SurfaceEvent::OpenFileFromHistory(place));
             }
             cx.notify();
         }
     }
 
-    fn close_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(buffer) = self
-            .file_buffers
-            .iter()
-            .find(|buffer| buffer.file.path == path)
-        else {
+    fn close_file(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        let Some(buffer) = self.file_buffers.iter().find(|buffer| buffer.is(place)) else {
             return;
         };
         let state = buffer
@@ -1224,14 +1247,10 @@ impl SurfacePanel {
             .as_ref()
             .map(|editor| save_state(&buffer.file, &editor.read(cx).value()))
             .unwrap_or(SaveState::ReadOnly);
-        if !self.file_tabs.close(path, state) {
-            self.file_tabs.focus(path);
+        if !self.file_tabs.close(place, state) {
+            self.file_tabs.focus(place);
             self.browsing_files = false;
-            if let Some(buffer) = self
-                .file_buffers
-                .iter_mut()
-                .find(|buffer| buffer.file.path == path)
-            {
+            if let Some(buffer) = self.file_buffers.iter_mut().find(|buffer| buffer.is(place)) {
                 buffer.complaint = Some(
                     rust_i18n::t!("surface.files.close_dirty")
                         .to_string()
@@ -1241,7 +1260,7 @@ impl SurfacePanel {
             cx.notify();
             return;
         }
-        self.file_buffers.retain(|buffer| buffer.file.path != path);
+        self.file_buffers.retain(|buffer| !buffer.is(place));
         self.browsing_files = self.file_tabs.active().is_none();
         cx.notify();
     }
@@ -1925,26 +1944,43 @@ impl SurfacePanel {
         cx.notify();
     }
 
-    /// The repository the Git surface shows, unless it is the project's own.
+    /// The repository the Git and Files surfaces show, unless it is the project's own.
     pub fn shown_repository(&self) -> Option<&ginka_protocol::model::WorkspaceRepository> {
         let shown = self.repository.as_ref()?;
         self.repositories.iter().find(|known| known.id == *shown)
     }
 
-    /// Turn the Git surface to another repository, and have it read.
+    /// Turn the Git and Files surfaces to another repository, and have it
+    /// read.
     fn show_repository(&mut self, repository: Option<WorkspaceId>, cx: &mut Context<Self>) {
         if self.repository == repository {
             return;
         }
         self.repository = repository;
         self.forget_repository();
+        // The open files stay: each tab knows its repository.
+        self.files.clear();
+        self.matches.clear();
+        self.tree_workspace = None;
+        self.file_explorer
+            .update(cx, |explorer, cx| explorer.clear(cx));
+        if self.shows(Surface::Files) {
+            self.browsing_files = true;
+            let query = self.finder.read(cx).value().to_string();
+            cx.emit(SurfaceEvent::FindFiles(query));
+        }
         cx.emit(SurfaceEvent::RepositoryChanged);
         cx.notify();
     }
 
     /// Which of the workspace's repositories the surface shows. Nothing in a
     /// workspace that has only the one.
-    fn repository_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// `surface` keeps the two that can be on screen at once apart.
+    fn repository_picker(
+        &self,
+        surface: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         if self.repositories.is_empty() {
             return None;
         }
@@ -1969,7 +2005,7 @@ impl SurfacePanel {
             let on = self.repository == id;
             picker = picker.child(
                 chrome::segment(
-                    SharedString::from(format!("git-repository:{name}")),
+                    SharedString::from(format!("{surface}-repository:{name}")),
                     name,
                     on,
                     cx,
@@ -1999,7 +2035,7 @@ impl SurfacePanel {
                 .border_color(tokens.colors().border_subtle)
                 .child(
                     h_flex()
-                        .id("git-repositories")
+                        .id(SharedString::from(format!("{surface}-repositories")))
                         .w_full()
                         .overflow_x_scroll()
                         .child(picker),
@@ -2235,7 +2271,7 @@ impl SurfacePanel {
         v_flex()
             .flex_1()
             .min_h_0()
-            .children(self.repository_picker(cx))
+            .children(self.repository_picker("git", cx))
             .child(self.git_changes(cx))
             .into_any_element()
     }
@@ -4913,6 +4949,7 @@ impl SurfacePanel {
         v_flex()
             .flex_1()
             .min_h_0()
+            .children(self.repository_picker("files", cx))
             .child(
                 v_flex()
                     .w_full()
@@ -4925,7 +4962,15 @@ impl SurfacePanel {
                         h_flex().child(
                             chrome::segmented(cx).children(
                                 [
-                                    (FileSearchScope::Workspace, "surface.files.scope.workspace"),
+                                    (
+                                        FileSearchScope::Workspace,
+                                        // One of several is what it searches.
+                                        if self.repositories.is_empty() {
+                                            "surface.files.scope.workspace"
+                                        } else {
+                                            "surface.files.scope.repository"
+                                        },
+                                    ),
                                     (FileSearchScope::Project, "surface.files.scope.project"),
                                 ]
                                 .map(|(scope, key)| {
@@ -4957,7 +5002,7 @@ impl SurfacePanel {
 
     fn file_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
-        let active = self.file_tabs.active().map(str::to_owned);
+        let active = self.file_tabs.active().cloned();
         h_flex()
             .id("file-tabs")
             .w_full()
@@ -4995,26 +5040,29 @@ impl SurfacePanel {
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.browse_files(cx))),
             )
-            .children(self.file_tabs.paths().iter().map(|path| {
-                let focusing = path.clone();
-                let closing = path.clone();
+            .children(self.file_tabs.paths().iter().map(|place| {
+                let focusing = place.clone();
+                let closing = place.clone();
+                let path = &place.path;
+                let id = format!("{}:{path}", place.workspace);
                 let label = std::path::Path::new(path)
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or(path)
                     .to_string();
-                let showing = active.as_deref() == Some(path);
+                let label = named(&place.workspace, label);
+                let showing = active.as_ref() == Some(place);
                 // A preview tab is said in words, not only in italics: the
                 // next single click replaces it.
-                let label = if self.file_tabs.is_preview(path) {
+                let label = if self.file_tabs.is_preview(place) {
                     rust_i18n::t!("surface.files.preview_tab", name = label).to_string()
                 } else {
                     label
                 };
-                chrome::tab(SharedString::from(format!("file-tab:{path}")), showing, cx)
+                chrome::tab(SharedString::from(format!("file-tab:{id}")), showing, cx)
                     .gap_0p5()
                     .child(
-                        Button::new(SharedString::from(format!("focus-file-tab:{path}")))
+                        Button::new(SharedString::from(format!("focus-file-tab:{id}")))
                             .text()
                             .xsmall()
                             .max_w(px(150.))
@@ -5024,12 +5072,15 @@ impl SurfacePanel {
                             ),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("close-file-tab:{path}")))
+                        Button::new(SharedString::from(format!("close-file-tab:{id}")))
                             .ghost()
                             .xsmall()
                             .accessibility_label(
-                                rust_i18n::t!("surface.files.close", path = path.clone())
-                                    .to_string(),
+                                rust_i18n::t!(
+                                    "surface.files.close",
+                                    path = named(&place.workspace, path.clone())
+                                )
+                                .to_string(),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_file(&closing, cx);
@@ -5296,7 +5347,7 @@ impl SurfacePanel {
                 saved_selection_reference(file, &editor.value(), editor.selected_range()).is_none()
             };
             let editor = editor.clone();
-            let file = file.clone();
+            let file = buffer.for_agent();
             (
                 disabled,
                 cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -5383,7 +5434,7 @@ impl SurfacePanel {
                             .text_xs()
                             .text_color(tokens.colors().text_secondary)
                             .truncate()
-                            .child(file.path.clone()),
+                            .child(buffer.heading()),
                     )
                     .child(
                         Button::new("save-file")
@@ -5404,14 +5455,14 @@ impl SurfacePanel {
                             .on_click(open)
                     }))
                     .children(preview_toggle.map(|label| {
-                        let path = file.path.clone();
+                        let place = buffer.place();
                         Button::new("toggle-file-preview")
                             .label(label)
                             .ghost()
                             .compact()
                             .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_file_preview(&path, cx)
+                                this.toggle_file_preview(&place, cx)
                             }))
                     }))
                     .children((!buffer.previewing).then_some(find).flatten().map(|find| {
@@ -5484,7 +5535,10 @@ impl SurfacePanel {
                     .p_4()
                     .child(
                         TextView::markdown(
-                            SharedString::from(format!("file-preview:{}", file.path)),
+                            SharedString::from(format!(
+                                "file-preview:{}:{}",
+                                buffer.workspace, file.path
+                            )),
                             markdown,
                         )
                         .markdown_mdx(),
