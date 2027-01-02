@@ -471,7 +471,10 @@ impl NotesView {
                                 Button::new(SharedString::from(format!("note-tag:{tag}")))
                                     .ghost()
                                     .flex_shrink_0()
-                                    .when(selected, |this| this.bg(tokens.colors().row_active()))
+                                    .when(selected, |this| {
+                                        this.bg(tokens.colors().lit())
+                                            .shadow(tokens.colors().lift_shadow())
+                                    })
                                     .child(if selected {
                                         format!("✓ {tag}")
                                     } else {
@@ -511,8 +514,13 @@ impl NotesView {
                             .gap_0p5()
                             .rounded(px(tokens.radius.row))
                             .cursor_pointer()
-                            .when(chosen, |this| this.bg(tokens.colors().row_active()))
-                            .hover(|this| this.bg(tokens.colors().row_hover()))
+                            .when(chosen, |this| {
+                                this.bg(tokens.colors().lit())
+                                    .shadow(tokens.colors().lift_shadow())
+                            })
+                            .when(!chosen, |this| {
+                                this.hover(|this| this.bg(tokens.colors().row_hover()))
+                            })
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.open(Some(&picked), cx)),
                             )
@@ -617,20 +625,7 @@ impl NotesView {
         let preview = self.preview;
         let body_text = self.body.read(cx).value().to_string();
         let segment = |id: &'static str, label: String, on: bool| {
-            div()
-                .id(id)
-                .px_2()
-                .py_0p5()
-                .rounded(px(5.))
-                .text_size(px(11.5))
-                .cursor_pointer()
-                .when(on, |this| this.bg(tokens.colors().row_active()))
-                .text_color(if on {
-                    tokens.colors().text_primary
-                } else {
-                    tokens.colors().text_muted
-                })
-                .child(label)
+            ginka_ui::chrome::segment(id, label, on, cx)
         };
 
         v_flex()
@@ -646,11 +641,7 @@ impl NotesView {
                     .border_color(tokens.colors().border_subtle)
                     .child(div().flex_1())
                     .child(
-                        h_flex()
-                            .p_0p5()
-                            .gap_0p5()
-                            .rounded(px(tokens.radius.row))
-                            .bg(tokens.colors().bg_surface)
+                        ginka_ui::chrome::segmented(cx)
                             .child(
                                 segment(
                                     "note-edit",

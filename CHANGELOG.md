@@ -92,6 +92,20 @@ Notable changes, newest first.
 - The Archived section no longer ends in a *Show 25 more* that did nothing.
 
 ### Window
+- Making the window shorter no longer pushes the foot of the composer out of
+  it, and at the smallest window with both side panels open nothing runs off
+  the right edge.
+- Groups are drawn one way everywhere: a soft tray with a raised card in it,
+  in the composer, transcript, home screen, agents board, settings and sidebar.
+  Corners are rounder and follow one another.
+- What waits, works or failed is a word on a tint of its own colour, and
+  choices such as theme, on/off or diff layout are segmented controls.
+- A finished turn's line shows which kinds of steps it took and how many
+  failed. An opened step has a button that copies its output.
+- The Tasks card has a progress bar, and the palette shows its shortcuts as
+  keys.
+- The Git surface's actions wrap in a narrow panel; the last ones used to be
+  cut off at its edge.
 - An agent's steps are single lines instead of a card each, and a finished
   turn folds them into one (*Worked for 4m 48s · 9 steps*) above its answer.
 - The end of a turn lists the files it changed, with *Review changes*, and its
@@ -107,7 +121,7 @@ Notable changes, newest first.
 - Agents board cards, settings and tabs show a project's own name and the
   agent's logo, and only one sidebar row is lit at a time.
 - One sidebar holds every project and its conversations, replacing the project
-  rail and the separate session list. The selected project is outlined,
+  rail and the separate session list. The selected project is set apart,
   projects close to a count, and the filter and search span all of them.
 - A neutral palette: surfaces, rows and primary buttons have no hue, so colour
   means a status, a link, a project or an agent. Answers are set larger, in

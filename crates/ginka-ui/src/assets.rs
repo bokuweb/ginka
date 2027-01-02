@@ -142,6 +142,10 @@ const ICONS: &[(&str, &str)] = &[
         "icons/board.svg",
         include_str!("../../../assets/icons/board.svg"),
     ),
+    (
+        "icons/worktree.svg",
+        include_str!("../../../assets/icons/worktree.svg"),
+    ),
 ];
 
 /// Our icons, addressed the way [`gpui_component::Icon::path`] expects.
@@ -215,6 +219,9 @@ pub mod icon {
     pub const GIT_PULL_REQUEST_CLOSED: &str = "icons/git-pull-request-closed.svg";
     /// The agents board, in the sidebar: three columns of cards.
     pub const BOARD: &str = "icons/board.svg";
+    /// A linked worktree, on its row and on the way to make one: a checkout
+    /// with others hanging from it.
+    pub const WORKTREE: &str = "icons/worktree.svg";
 }
 
 impl AssetSource for Assets {
@@ -282,6 +289,7 @@ mod tests {
             icon::LOCK,
             icon::LOCK_OPEN,
             icon::QUOTE,
+            icon::WORKTREE,
         ] {
             assert!(
                 ICONS.iter().any(|(name, _)| *name == path),

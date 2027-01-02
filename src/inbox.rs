@@ -199,24 +199,13 @@ mod mounted {
                         .border_color(tokens.colors().border_subtle)
                         .children(sections.into_iter().map(|(section, label)| {
                             let chosen = self.section == section;
-                            div()
-                                .id(SharedString::from(format!("inbox-section:{section:?}")))
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(5.))
-                                .text_size(px(11.5))
-                                .cursor_pointer()
-                                .when(chosen, |this| this.bg(tokens.colors().row_active()))
-                                .hover(|this| this.bg(tokens.colors().row_hover()))
-                                .text_color(if chosen {
-                                    tokens.colors().text_primary
-                                } else {
-                                    tokens.colors().text_muted
-                                })
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.focus(section, cx)),
-                                )
-                                .child(label.to_string())
+                            ginka_ui::chrome::segment(
+                                SharedString::from(format!("inbox-section:{section:?}")),
+                                label.to_string(),
+                                chosen,
+                                cx,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.focus(section, cx)))
                         }))
                         .child(div().flex_1())
                         .child(

@@ -48,6 +48,18 @@ pub const fn leading_inset(fullscreen: bool) -> Pixels {
 /// its age at one end, and short of the old two-column navigator at the other.
 pub const SIDEBAR_RANGE: std::ops::Range<Pixels> = px(240.)..px(400.);
 
+/// The narrowest and widest the right panel can be dragged.
+pub const RIGHT_PANEL_RANGE: std::ops::Range<Pixels> = px(280.)..px(720.);
+
+/// How narrow the centre column may get before the panels beside it give way.
+///
+/// With both panels at their narrowest this is exactly what the smallest
+/// window leaves: any wider and the right panel runs off the window's edge.
+pub const CENTRE_MIN_WIDTH: Pixels = px(360.);
+
+/// The narrowest the window can be made.
+pub const WINDOW_MIN_WIDTH: Pixels = px(880.);
+
 /// The narrowest width the two-column navigator could be saved at. A saved
 /// width from here up describes that layout, not a single column.
 const TWO_COLUMN_WIDTH: f32 = 420.;
@@ -322,6 +334,12 @@ mod tests {
         }
         assert!(SIDEBAR_RANGE.contains(&px(AppSettings::default().sidebar_width)));
         assert!(SIDEBAR_RANGE.end < px(TWO_COLUMN_WIDTH));
+    }
+
+    #[test]
+    fn every_column_fits_the_narrowest_window() {
+        let narrowest = SIDEBAR_RANGE.start + CENTRE_MIN_WIDTH + RIGHT_PANEL_RANGE.start;
+        assert!(narrowest <= WINDOW_MIN_WIDTH);
     }
 
     #[test]

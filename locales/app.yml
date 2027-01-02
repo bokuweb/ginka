@@ -1713,6 +1713,27 @@ composer.queue.resume:
 composer.queue.clear:
   en: Clear
   ja: すべて削除
+sidebar.checkout.project:
+  en: Project folder
+  ja: プロジェクト本体
+sidebar.checkout.worktree:
+  en: Worktree
+  ja: ワークツリー
+sidebar.checkout.plain:
+  en: Folder
+  ja: フォルダ
+sidebar.checkout.empty:
+  en: "%{checkout} · no conversation yet"
+  ja: "%{checkout} · 会話はまだありません"
+sidebar.worktree.new:
+  en: New worktree…
+  ja: 新しいワークツリー…
+sidebar.worktree.placeholder:
+  en: Branch name, then ↩
+  ja: ブランチ名を入力して ↩
+sidebar.worktree.creating:
+  en: "Creating the worktree %{branch}…"
+  ja: "ワークツリー %{branch} を作成しています…"
 sidebar.queued:
   en: "%{count} queued"
   ja: "%{count} 件待ち"
@@ -2646,6 +2667,9 @@ palette.row.resolve:
 palette.project.rename:
   en: Rename this project
   ja: このプロジェクトの名前を変更
+palette.project.new_worktree:
+  en: New worktree in this project
+  ja: このプロジェクトに新しいワークツリーを作る
 palette.project.move_up:
   en: Move this project up
   ja: このプロジェクトを上へ
@@ -2922,8 +2946,11 @@ transcript.step.search:
 transcript.step.thought:
   en: "Thought"
   ja: "思考"
+transcript.step.copy:
+  en: Copy output
+  ja: 出力をコピー
 transcript.step.failed:
-  en: "failed"
+  en: "Failed"
   ja: "失敗"
 transcript.files.one:
   en: "1 file changed"

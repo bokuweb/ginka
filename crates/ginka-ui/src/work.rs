@@ -263,6 +263,26 @@ pub fn answer_before(blocks: &[Block], end: usize) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
+/// The kinds of step the turn ending at `end` took, each once, in the order
+/// it first took them.
+pub fn kinds(blocks: &[Block], end: usize) -> Vec<&str> {
+    let end = end.min(blocks.len());
+    let start = blocks[..end]
+        .iter()
+        .rposition(|block| matches!(block, Block::TurnEnd { .. }))
+        .map_or(0, |index| index + 1);
+    let mut found: Vec<&str> = Vec::new();
+    for block in &blocks[start..end] {
+        if let Block::Tool { name, .. } = block
+            && name != ALLOWED
+            && !found.contains(&name.as_str())
+        {
+            found.push(name);
+        }
+    }
+    found
+}
+
 /// The files the turn ending at `end` changed, relative to `worktree` where
 /// they are inside it, in the order it first touched them.
 ///
@@ -380,6 +400,25 @@ mod tests {
             .into_iter()
             .map(|place| place.role)
             .collect()
+    }
+
+    #[test]
+    fn a_turn_names_each_kind_of_step_once_and_no_other_turns() {
+        let blocks = [
+            asked(),
+            step("edit", "earlier", false),
+            end(1),
+            asked(),
+            step("search", "x", false),
+            step(ALLOWED, "test", false),
+            step("command", "test", true),
+            step("search", "y", false),
+            end(2),
+        ];
+        assert_eq!(kinds(&blocks, 8), ["search", "command"]);
+        assert_eq!(kinds(&blocks, 2), ["edit"]);
+        assert!(kinds(&blocks, 0).is_empty());
+        assert_eq!(kinds(&blocks, 99), Vec::<&str>::new());
     }
 
     #[test]
