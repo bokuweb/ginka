@@ -33,9 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// JSON-RPC's "method not found", for requests this client does not serve.
 const METHOD_NOT_FOUND: i64 = -32601;
 
-pub use crate::driver::{ALLOW, ALLOW_SESSION};
-/// The choice that refuses it; the agent carries on without it.
-pub const DENY: &str = "Deny";
+pub use crate::driver::{ALLOW, ALLOW_SESSION, DENY};
 
 /// How long a command is shown in a card before it is cut.
 const SHOWN_CHARS: usize = 400;
@@ -56,6 +54,8 @@ pub struct AppState {
     next_id: u64,
     /// Branch [`AppState::resume`] rather than continue it.
     fork: bool,
+    /// Do not keep the thread ([`SessionSpec::throwaway`]).
+    throwaway: bool,
     /// The `thread/start`, `thread/resume` or `thread/fork` in flight.
     thread: Option<u64>,
     /// The project's other folders, which the sandbox lets it write in.
@@ -112,6 +112,9 @@ impl AppState {
             }
             None => {
                 self.resuming = false;
+                if self.throwaway {
+                    params["ephemeral"] = json!(true);
+                }
                 "thread/start"
             }
         };
@@ -229,6 +232,7 @@ pub fn begin(spec: &SessionSpec, resume: Option<&str>, state: &mut ParseState) -
         access: spec.access_mode,
         resume: resume.map(str::to_string),
         fork: spec.fork_thread,
+        throwaway: spec.throwaway,
         ..AppState::default()
     };
     let (_, initialize) = app.request(
@@ -1043,6 +1047,10 @@ mod tests {
         assert_eq!(open["params"]["sandbox"], "workspace-write");
         assert_eq!(open["params"]["approvalPolicy"], "on-request");
         assert_eq!(open["params"]["model"], "gpt-5.6-luna");
+        assert_eq!(open["params"]["ephemeral"], Value::Null, "it is kept");
+        let once = spec(AccessMode::ReadOnly).with_throwaway(true);
+        let lines = begin(&once, None, &mut ParseState::default());
+        assert_eq!(sent(&lines[2])["params"]["ephemeral"], true);
         assert_eq!(policy(AccessMode::ReadOnly), ("read-only", "on-request"));
         assert_eq!(policy(AccessMode::Auto), ("workspace-write", "never"));
         assert_eq!(policy(AccessMode::Full), ("danger-full-access", "never"));

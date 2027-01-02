@@ -96,7 +96,7 @@ cp "$bin_dir/ginka-cli" "$app/Contents/MacOS/ginka"
 cp "$bin_dir/ginka-daemon" "$app/Contents/MacOS/ginka-daemon"
 cp "$bin_dir/ginka-agent" "$app/Contents/MacOS/ginka-agent"
 chmod 0755 "$app/Contents/MacOS/"*
-sed -e "s|@BUNDLE_ID@|$bundle_id|" -e "s|@VERSION@|$version|" \
+sed -e "s|@BUNDLE_ID@|$bundle_id|g" -e "s|@VERSION@|$version|" \
     "$root/packaging/macos/Info.plist.in" >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 

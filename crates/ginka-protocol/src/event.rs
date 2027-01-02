@@ -448,6 +448,19 @@ pub enum DaemonEvent {
         error: Option<String>,
     },
 
+    /// What the user might say next in a conversation, asked for with
+    /// `SuggestPrompt`. Pushed for the same reason as
+    /// `CommitMessageGenerated`.
+    PromptSuggested {
+        /// The conversation it was asked for.
+        session: SessionId,
+        /// The suggestion; `None` when nothing clearly follows, when the
+        /// conversation has gone on since, or when it failed.
+        text: Option<String>,
+        /// Why there is none, when asking failed.
+        error: Option<String>,
+    },
+
     /// What `CheckAgentUpdates` found, one row per installed agent.
     AgentUpdatesChecked {
         /// One row per installed agent Ginka knows a package for.

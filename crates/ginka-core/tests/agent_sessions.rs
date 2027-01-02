@@ -4264,6 +4264,124 @@ fn stopping_the_turn_keeps_a_message_the_model_has_not_read() {
     fixture.ask(Request::RemoveQueuedMessage { session, id });
 }
 
+/// What `event` picks out of everything pushed so far, once something is.
+fn pushed<T>(fixture: &Fixture, mut pick: impl FnMut(DaemonEvent) -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(found) = fixture.recorder.all().into_iter().find_map(&mut pick) {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "it was never pushed");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn an_agent_spoken_to_over_a_protocol_writes_a_commit_message() {
+    for (agent, file, answer) in [
+        ("codex", "parser.rs", "[codex:Write a git commit message"),
+        ("gemini", "parser.rs", "[acp:"),
+        ("ginka", "parser.rs", "[acp:"),
+        // It asks to do something first, and there is nobody to ask.
+        ("codex", "permission.rs", "[decision:decline]"),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.use_codex_app_server();
+        let worktree = match fixture.ask(Request::ListWorkspaces { project: None }) {
+            Response::Workspaces { workspaces } => workspaces
+                .into_iter()
+                .find(|summary| summary.id() == fixture.workspace)
+                .map(|summary| summary.worktree.path)
+                .unwrap(),
+            other => panic!("expected workspaces, got {other:?}"),
+        };
+        std::fs::write(worktree.join(file), "fn parse() {}\n").unwrap();
+        fixture.ask(Request::GenerateCommitMessage {
+            workspace: fixture.workspace.clone(),
+            generation_id: None,
+            agent: Some(agent.into()),
+            staged: false,
+            paths: Vec::new(),
+        });
+        let (message, error) = pushed(&fixture, |event| match event {
+            DaemonEvent::CommitMessageGenerated { message, error, .. } => Some((message, error)),
+            _ => None,
+        });
+        assert_eq!(error, None, "{agent}");
+        let message = message.unwrap();
+        assert!(message.starts_with(answer), "{agent}: {message}");
+    }
+}
+
+#[test]
+fn the_next_prompt_is_suggested_once_for_where_a_conversation_stands() {
+    let said = |text: &str| {
+        [
+            r#"{"type":"system","subtype":"init","session_id":"one"}"#.to_string(),
+            serde_json::json!({"type": "assistant",
+                "message": {"content": [{"type": "text", "text": text}]}})
+            .to_string(),
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"one"}"#
+                .to_string(),
+        ]
+        .join("\n")
+    };
+    let suggestions = |fixture: &Fixture| -> Vec<(Option<String>, Option<String>)> {
+        fixture
+            .recorder
+            .all()
+            .into_iter()
+            .filter_map(|event| match event {
+                DaemonEvent::PromptSuggested { text, error, .. } => Some((text, error)),
+                _ => None,
+            })
+            .collect()
+    };
+    let wait_for = |fixture: &Fixture, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while suggestions(fixture).len() < count {
+            assert!(Instant::now() < deadline, "no suggestion was pushed");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        suggestions(fixture).pop().unwrap()
+    };
+    let mut fixture = Fixture::new();
+    let session = fixture.start(&said("Fixed; it has no test yet."), "Fix the parser");
+    fixture.settle(&session);
+    let ask = || Request::SuggestPrompt {
+        session: session.clone(),
+    };
+
+    std::fs::write(&fixture.script, said("Add a test for it")).unwrap();
+    fixture.ask(ask());
+    let first = (Some("Add a test for it".to_string()), None);
+    assert_eq!(wait_for(&fixture, 1), first);
+
+    // Nothing was said since: the same again, and no model is asked.
+    std::fs::write(&fixture.script, said("Something else")).unwrap();
+    fixture.ask(ask());
+    assert_eq!(wait_for(&fixture, 2), first);
+
+    // The conversation goes on, and neither question became part of it.
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "And the docs".into(),
+    });
+    fixture.settle(&session);
+    fixture.ask(ask());
+    assert_eq!(
+        wait_for(&fixture, 3),
+        (Some("Something else".to_string()), None)
+    );
+    match fixture.ask(Request::ListSessions {
+        workspace: None,
+        origin: None,
+    }) {
+        Response::Sessions { sessions } => assert_eq!(sessions.len(), 1),
+        other => panic!("expected sessions, got {other:?}"),
+    }
+}
+
 #[test]
 fn codex_reads_a_message_in_the_turn_that_is_running() {
     let mut fixture = Fixture::new();
@@ -6453,6 +6571,74 @@ fn a_cited_conversation_reaches_the_agent_and_the_transcript_keeps_the_citation(
     assert_eq!(titles(&mut fixture, "the cart"), 1);
     assert_eq!(titles(&mut fixture, "%"), 0);
     assert_eq!(titles(&mut fixture, ""), 2);
+}
+
+#[test]
+fn a_link_finds_the_checkout_and_the_conversation_it_names() {
+    let mut fixture = Fixture::new();
+    let root = fixture._work.path().join("orbit");
+    support::repository(&root);
+    let added = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["remote", "add", "upstream", "git@github.com:Acme/Orbit.git"])
+        .status();
+    assert!(added.unwrap().success());
+    fixture.ask(Request::AddProject {
+        path: root,
+        label: None,
+    });
+    let session = fixture.start(
+        r#"{"type":"result","subtype":"success","is_error":false,"session_id":"one"}"#,
+        "hello",
+    );
+    fixture.settle(&session);
+    let opened = |fixture: &mut Fixture, link: &str| {
+        let link = link.to_string();
+        match fixture.ask(Request::OpenLink { link }) {
+            Response::LinkTarget { target } => target,
+            other => panic!("expected a target, got {other:?}"),
+        }
+    };
+
+    let here = opened(&mut fixture, "ginka://new?prompt=go&repo=acme/orbit");
+    assert_eq!(here.project, Some(ProjectName("orbit".into())));
+    assert_eq!(here.prompt.as_deref(), Some("go"));
+    let asked = opened(&mut fixture, "ginka://new?pr=acme/orbit/7&prompt=go");
+    assert_eq!(asked.prompt.as_deref(), Some("#7 go"));
+    let away = opened(&mut fixture, "ginka://new?pr=acme/moon/7");
+    assert_eq!(away.project, None);
+    assert_eq!(away.missing_repository.as_deref(), Some("acme/moon"));
+    assert_eq!(away.prompt.as_deref(), Some("acme/moon#7 "));
+
+    let made = |fixture: &mut Fixture, session: Option<SessionId>, project: Option<&str>| {
+        fixture.service.handle(Request::MakeLink {
+            session,
+            prompt: Some("go".into()),
+            workspace: None,
+            project: project.map(|name| ProjectName(name.into())),
+            agent: None,
+            model: None,
+        })
+    };
+    match made(&mut fixture, None, Some("orbit")) {
+        Ok(Response::Link { link }) => {
+            assert_eq!(link, "ginka://new?prompt=go&repo=Acme%2FOrbit")
+        }
+        other => panic!("expected a link, got {other:?}"),
+    }
+    let Ok(Response::Link { link }) = made(&mut fixture, Some(session.clone()), None) else {
+        panic!("expected a link");
+    };
+    let target = opened(&mut fixture, &link);
+    assert_eq!(target.session, Some(session));
+    assert!(target.workspace.is_some());
+
+    let gone = "ginka://session/00000000-dead-4000-8000-000000000000";
+    for refused in [gone, "https://example.com"] {
+        let link = refused.to_string();
+        assert!(fixture.service.handle(Request::OpenLink { link }).is_err());
+    }
 }
 
 #[test]

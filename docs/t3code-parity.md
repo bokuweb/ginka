@@ -60,16 +60,16 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | `/clear` | **Done**, *new*. |
 | Edit an earlier prompt | **Done.** |
 | Attach files; paste images; `@` paths | **Done.** |
-| `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: conversations and single messages, in any project, *new*, and quoting a selection. No `@` for a model or `#` for a pull request. |
+| `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: conversations and single messages, in any project, *new*; quoting a selection; `#` for a pull request, *new*, which puts its number in the prompt where T3 Code sends its title and description along. No `@` for a model. |
 | Prompt stash; recall sent prompts with Up | **Done**, *new*. |
-| Suggested next prompt | **Missing.** |
+| Suggested next prompt | **Done**, *new*, for every agent: `suggest_prompts`, off by default, and `session suggest`. Only for the conversation that is open. |
 | Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |
 | An approval remembered for the project, and taken back | **Done** for Claude and Codex, *new*, and wider: an exact command as well as Ginka's own tools. |
 | Questions, approvals and plans as cards | **Done.** No files on an answer. |
 | Activity log with diffs, zen mode, LaTeX | **Partial**: activity and diffs. |
 | HTML visuals and MCP apps inline | **Missing.** |
 | Voice input, read aloud | **Missing.** |
-| Prompt links and thread links | **Missing.** |
+| Prompt links and thread links | **Done**, *new*, as `ginka://` links: prompt, repository, agent, model, pull request, and a conversation. T3 Code's go through its own site, which makes them clickable where only `https` is; Ginka has none. A pull request without a workspace opens a prompt that names it rather than a worktree on its branch. |
 
 ## Organizing work
 

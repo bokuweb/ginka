@@ -255,6 +255,8 @@ pub struct AcpState {
     model_added: bool,
     /// The reasoning level to run at, until the agent has been told.
     effort: Option<String>,
+    /// Nobody goes back to this conversation ([`SessionSpec::throwaway`]).
+    throwaway: bool,
     /// What the open conversation offers.
     offer: Offer,
     /// The request that sets one of them, and the model it set where the
@@ -465,6 +467,18 @@ impl AcpState {
     /// agent does not offer fails the turn: running on something else
     /// unasked would be worse, and not every agent refuses it itself.
     fn proceed(&mut self, session: &str, state: &mut ParseState) -> Result<(), String> {
+        // A throwaway question names a kind of model rather than one: the
+        // agent's own of that kind answers it, or else whatever it is on.
+        if self.throwaway
+            && let Some(kind) = self.model.take()
+        {
+            let offered = &self.offer.models;
+            self.model = offered
+                .iter()
+                .find(|offered| offered.id == kind)
+                .or_else(|| offered.iter().find(|offered| offered.id.contains(&kind)))
+                .map(|offered| offered.id.clone());
+        }
         if let Some(model) = self.model.take()
             && self.offer.model.as_ref() != Some(&model)
         {
@@ -731,6 +745,7 @@ impl AgentDriver for AcpDriver {
         acp.built_in = self.is_built_in();
         acp.model_added = spec.model_added;
         acp.effort = spec.reasoning_effort.clone();
+        acp.throwaway = spec.throwaway;
         acp.prompt = match vendor_session_id {
             Some(_) => spec.agent_prompt(),
             None => spec.prompt_naming_folders(),
@@ -1003,6 +1018,15 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
                     cost_usd: None,
                 },
             });
+        }
+        if state.acp.throwaway
+            && state.acp.can_delete
+            && let Some(session) = state.vendor_session_id.clone()
+        {
+            let (_, line) = state
+                .acp
+                .request("session/delete", json!({"sessionId": session}));
+            state.outbox.push(line);
         }
         events.extend([
             AgentEvent::TurnEnd { turn: state.turn },
@@ -1365,6 +1389,54 @@ mod tests {
                 .args,
             vec!["--experimental-acp"]
         );
+    }
+
+    #[test]
+    fn a_throwaway_question_runs_on_the_kind_of_model_offered_and_is_deleted() {
+        for (offered, chosen) in [
+            (&["pro-3", "swift-3-flash", "flash"][..], Some("flash")),
+            (&["pro-3", "swift-3-flash"][..], Some("swift-3-flash")),
+            (&["pro-3"][..], None),
+        ] {
+            let driver = AcpDriver::gemini();
+            let mut state = ParseState::default();
+            let spec = SessionSpec::new("/tmp/wt", "hello")
+                .with_model(Some("flash".into()))
+                .with_throwaway(true);
+            driver.begin(&spec, None, &mut state);
+            feed(
+                &driver,
+                &mut state,
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1,
+                    "agentCapabilities": {"sessionCapabilities": {"delete": {}}}}}),
+            );
+            sent(&mut state);
+            let models: Vec<Value> = offered
+                .iter()
+                .map(|id| json!({"modelId": id, "name": id}))
+                .collect();
+            feed(
+                &driver,
+                &mut state,
+                json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s-1",
+                    "models": {"currentModelId": "pro-3", "availableModels": models}}}),
+            );
+            let mut next = sent(&mut state).remove(0);
+            if let Some(chosen) = chosen {
+                assert_eq!(next["method"], "session/set_model");
+                assert_eq!(next["params"]["modelId"], chosen);
+                let answer = json!({"jsonrpc": "2.0", "id": next["id"], "result": {}});
+                feed(&driver, &mut state, answer);
+                next = sent(&mut state).remove(0);
+            }
+            assert_eq!(next["method"], "session/prompt");
+            let end = json!({"jsonrpc": "2.0", "id": next["id"],
+                "result": {"stopReason": "end_turn"}});
+            feed(&driver, &mut state, end);
+            let last = sent(&mut state).remove(0);
+            assert_eq!(last["method"], "session/delete");
+            assert_eq!(last["params"]["sessionId"], "s-1");
+        }
     }
 
     #[test]

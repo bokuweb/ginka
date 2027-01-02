@@ -254,8 +254,11 @@ status.attention:
   ja: 要対応
 
 composer.placeholder:
-  en: Describe a task — / for commands, $ for skills, @ for files and chats
-  ja: 作業内容を入力 — / でコマンド、$ でスキル、@ でファイルと会話
+  en: "Describe a task — / for commands, $ for skills, @ for files and chats, # for PRs"
+  ja: "作業内容を入力 — / でコマンド、$ でスキル、@ でファイルと会話、# でPR"
+composer.suggestion:
+  en: "%{text}  — Tab to use, Esc to dismiss"
+  ja: "%{text}  — Tab で入力、Esc で消す"
 composer.send:
   en: Send
   ja: 送信
@@ -1105,6 +1108,18 @@ transcript.note_failed:
 mention.conversation:
   en: Conversation · %{workspace}
   ja: 会話 · %{workspace}
+mention.pull_request.open:
+  en: Open · %{branch}
+  ja: オープン · %{branch}
+mention.pull_request.draft:
+  en: Draft · %{branch}
+  ja: 下書き · %{branch}
+mention.pull_request.merged:
+  en: Merged · %{branch}
+  ja: マージ済み · %{branch}
+mention.pull_request.closed:
+  en: Closed · %{branch}
+  ja: クローズ済み · %{branch}
 transcript.cite:
   en: Cite elsewhere
   ja: ほかの会話で引用
@@ -2721,6 +2736,9 @@ sidebar.unseen:
 surface.git.comment_lines:
   en: "Lines %{lines} — shift-click another line to cover a range"
   ja: "%{lines} 行目 — Shift+クリックで範囲を広げられます"
+cli.prs.none:
+  en: "no pull request matches"
+  ja: "該当するプルリクエストはありません"
 cli.checks.none:
   en: "no checks have reported on this pull request"
   ja: "このプルリクエストにはまだチェック結果がありません"
@@ -2916,6 +2934,30 @@ palette.session.previous:
 palette.tabs.close_all:
   en: Close all tabs
   ja: すべてのタブを閉じる
+sidebar.action.copy_link:
+  en: Copy link
+  ja: リンクをコピー
+palette.session.copy-link:
+  en: Copy a link to this conversation
+  ja: この会話へのリンクをコピー
+palette.prompt_link.plain:
+  en: Copy the prompt as a link
+  ja: 入力中の内容をリンクとしてコピー
+palette.prompt_link.placed:
+  en: Copy the prompt as a link, with repository, agent and model
+  ja: 入力中の内容を、リポジトリ・エージェント・モデル付きのリンクとしてコピー
+link.copied:
+  en: Link copied
+  ja: リンクをコピーしました
+link.draft_kept:
+  en: "You were writing something, so the link's prompt was left out."
+  ja: "書きかけの内容があるため、リンクのプロンプトは入れませんでした。"
+link.cleaned:
+  en: "Characters that do not show were removed from the link's prompt."
+  ja: "リンクのプロンプトから、目に見えない文字を取り除きました。"
+link.missing:
+  en: "Not here: %{what}."
+  ja: "この環境にないもの: %{what}"
 sidebar.action.copy_id:
   en: Copy conversation id
   ja: 会話IDをコピー
@@ -3057,6 +3099,12 @@ settings.daemon.keep_awake:
 settings.daemon.keep_awake.help:
   en: Lets the machine sleep again once the agent has finished. macOS only.
   ja: エージェントが終わると再びスリープできます。macOS のみ。
+settings.daemon.suggest_prompts:
+  en: Suggest the next prompt
+  ja: 次の指示を提案する
+settings.daemon.suggest_prompts.help:
+  en: When a turn ends in the conversation you have open, a cheap model is asked what you might say next. Uses your plan.
+  ja: 開いている会話でエージェントの作業が終わるたびに、次に言いそうなことを安価なモデルに聞きます。プランの利用枠を使います。
 settings.daemon.resume_after_limit:
   en: Resume after a usage limit resets
   ja: 利用上限がリセットされたら再開する

@@ -31,6 +31,8 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 grep -q "Exec=$work/prefix/bin/ginka-app" "$work/prefix/share/applications/ginka.desktop" \
     || fail "the desktop entry starts the installed window"
 
+grep -q '^MimeType=x-scheme-handler/ginka;$' "$work/prefix/share/applications/ginka.desktop" \
+    || fail "the desktop entry opens ginka:// links"
 grep -q '^Icon=ginka$' "$work/prefix/share/applications/ginka.desktop" || fail "the desktop entry names its icon"
 icons="$work/prefix/share/icons/hicolor"
 [ -s "$icons/scalable/apps/ginka.svg" ] || fail "the scalable icon is installed"

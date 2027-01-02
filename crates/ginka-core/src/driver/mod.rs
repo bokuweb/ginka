@@ -203,6 +203,9 @@ pub struct SessionSpec {
     /// of it: the first turn of a fork that shares the original's thread
     /// (only for a driver whose [`AgentDriver::branches_threads`] is true).
     pub fork_thread: bool,
+    /// Nobody goes back to this conversation: the vendor is told not to keep
+    /// it, where it can be told, so it is not listed among the user's own.
+    pub throwaway: bool,
 }
 
 impl SessionSpec {
@@ -225,7 +228,14 @@ impl SessionSpec {
             mcp_servers: Vec::new(),
             attachments: None,
             fork_thread: false,
+            throwaway: false,
         }
+    }
+
+    /// Say that the conversation is not to be kept ([`SessionSpec::throwaway`]).
+    pub fn with_throwaway(mut self, throwaway: bool) -> Self {
+        self.throwaway = throwaway;
+        self
     }
 
     /// Say whether the model is one the user added
@@ -418,6 +428,8 @@ impl ParseState {
 pub const ALLOW: &str = "Allow";
 /// The choice that lets it, and the same again, go ahead for the session.
 pub const ALLOW_SESSION: &str = "Allow for this session";
+/// The choice that refuses it; the agent carries on without it.
+pub const DENY: &str = "Deny";
 
 /// One vendor's CLI, normalized.
 pub trait AgentDriver: Send + Sync + 'static {

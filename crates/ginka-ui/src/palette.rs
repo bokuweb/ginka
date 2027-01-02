@@ -92,8 +92,28 @@ pub enum Command {
     OpenInCli,
     /// Copy the command that does so, for a terminal of the reader's own.
     CopyCliCommand,
+    /// Copy a link to the conversation on screen.
+    CopyConversationLink,
+    /// Copy a link that puts what is in the composer in another one; `true`
+    /// names the repository, the agent and the model too.
+    CopyPromptLink(bool),
     /// Open a window on another machine's daemon.
     OpenHost(String),
+}
+
+/// Copying what is in the composer as a link, while there is something;
+/// `placed` says there is a repository to name.
+pub fn prompt_link_entries(written: bool, placed: bool) -> Vec<Entry> {
+    [("plain", false), ("placed", true)]
+        .into_iter()
+        .filter(|(_, whole)| written && (placed || !whole))
+        .map(|(id, whole)| Entry {
+            id: format!("prompt-link:{id}"),
+            label: rust_i18n::t!(format!("palette.prompt_link.{id}")).to_string(),
+            hint: None,
+            command: Command::CopyPromptLink(whole),
+        })
+        .collect()
 }
 
 /// A window on each of the other machines there are; not on `current`, the
@@ -167,6 +187,7 @@ pub fn row_entries(row: Option<&SessionRow>) -> Vec<Entry> {
         for (id, command) in [
             ("open-cli", Command::OpenInCli),
             ("copy-cli", Command::CopyCliCommand),
+            ("copy-link", Command::CopyConversationLink),
         ] {
             entries.push(Entry {
                 id: format!("session:{id}"),
@@ -520,7 +541,9 @@ impl Command {
             | Self::TogglePromptOutline
             | Self::ResumeFromCli
             | Self::OpenInCli
-            | Self::CopyCliCommand => Group::Workspace,
+            | Self::CopyCliCommand
+            | Self::CopyConversationLink
+            | Self::CopyPromptLink(_) => Group::Workspace,
             Self::RunQuick(_) => Group::Quick,
             Self::NewTerminal
             | Self::ToggleTerminalSplit

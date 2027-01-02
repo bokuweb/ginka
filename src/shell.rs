@@ -132,6 +132,8 @@ enum Picker {
     Command,
     /// Which skill the `$` being typed means.
     Skill,
+    /// Which pull request the `#` being typed means.
+    PullRequest,
 }
 
 /// The settings page's form for a new quick command.
@@ -788,6 +790,8 @@ pub struct Shell {
     /// A conversation to search once its workspace is on screen, from
     /// searching everywhere.
     pending_transcript_query: Option<(WorkspaceId, String)>,
+    /// The conversation to show once its workspace's are listed.
+    pending_conversation: Option<(WorkspaceId, SessionId)>,
     /// Searching conversations and files at once, while its dialog is open.
     everywhere: Option<Everywhere>,
     /// Choosing a CLI conversation to bring in, while its dialog is open.
@@ -857,6 +861,8 @@ pub struct Shell {
     picker: Option<Picker>,
     /// The skills offered for the `$` being typed, if one is.
     skills: Vec<ginka_protocol::model::Skill>,
+    /// The pull requests the `#` being typed may mean.
+    named_pull_requests: Vec<ginka_ui::pull_request_mentions::Named>,
     /// The row of a typed-into picker that Return takes.
     picker_at: usize,
     /// Keeps that row in view.
@@ -1068,6 +1074,11 @@ pub struct Shell {
     /// Which sent prompt the composer is showing, counted back from the
     /// newest, and its text: once edited, it is a draft like any other.
     recalled: Option<(usize, String)>,
+    /// What the agent thinks the user might say next, and in which
+    /// conversation. Shown in the composer while it is empty.
+    suggested: Option<(SessionId, String)>,
+    /// What the composer's placeholder was last set to.
+    placeholder: String,
     /// The scheduled jobs of the project on screen.
     cron_jobs: Vec<ginka_protocol::model::CronJob>,
     /// The job whose run history is open, and its firings, newest first.
@@ -1095,6 +1106,8 @@ pub struct Places {
     pub view: Paths,
     /// The other machine the window is for.
     pub host: Option<ginka_client::SshHost>,
+    /// The `ginka://` links the window is asked to open.
+    pub links: async_channel::Receiver<String>,
 }
 
 impl Shell {
@@ -1109,6 +1122,7 @@ impl Shell {
             home,
             view: paths,
             host,
+            links,
         } = places;
         let host_name = host.as_ref().map(|host| host.name.clone());
         if let Some(name) = &host_name {
@@ -2038,9 +2052,9 @@ impl Shell {
                     // A mention being chosen is not a message being sent.
                     // Something being chosen is not a message being sent.
                     match this.picker {
-                        Some(Picker::Mention | Picker::Command | Picker::Skill) => {
-                            this.take_highlighted(window, cx)
-                        }
+                        Some(
+                            Picker::Mention | Picker::Command | Picker::Skill | Picker::PullRequest,
+                        ) => this.take_highlighted(window, cx),
                         _ => this.submit(window, cx),
                     }
                 }
@@ -2148,6 +2162,7 @@ impl Shell {
                         DaemonEvent::SessionStateChanged { session, state } => this
                             .update(cx, |this, cx| {
                                 let before = this.session_states.insert(session.clone(), state);
+                                this.ask_for_suggestion(&session, before, state, cx);
                                 if this.settings.notifications
                                     && !this.window_active
                                     && let Some(notable) = ginka_ui::notify::notable(before, state)
@@ -2255,6 +2270,23 @@ impl Shell {
                                 }
                             })
                             .map_err(|_| ()),
+                        DaemonEvent::PromptSuggested {
+                            session,
+                            text,
+                            error,
+                        } => this
+                            .update(cx, |this, cx| {
+                                // An extra, so its failure is not put in
+                                // front of the reader.
+                                if let Some(error) = error {
+                                    tracing::info!(%error, "no next prompt was suggested");
+                                }
+                                if this.shown_session() == Some(&session) {
+                                    this.suggested = text.map(|text| (session, text));
+                                    cx.notify();
+                                }
+                            })
+                            .map_err(|_| ()),
                         DaemonEvent::AgentUpdatesChecked { updates } => this
                             .update(cx, |this, cx| {
                                 this.checking_updates = false;
@@ -2345,6 +2377,30 @@ impl Shell {
             }
         })
         .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(link) = links.recv().await {
+                // Where a window opens, and which agents there are, is known
+                // after its first refresh.
+                while this
+                    .read_with(cx, |this, _| this.agents.is_empty())
+                    .unwrap_or(false)
+                {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(100))
+                        .await;
+                }
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        window.activate_window();
+                        this.open_link(link, window, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
         // A window that opens with the dock already open has shells waiting
         // for it: the daemon kept them running, and finding them is what makes
         // the process split visible rather than theoretical.
@@ -2396,6 +2452,7 @@ impl Shell {
             header_drag: Default::default(),
             picker: None,
             skills: Vec::new(),
+            named_pull_requests: Vec::new(),
             picker_at: 0,
             picker_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
@@ -2436,6 +2493,7 @@ impl Shell {
             board_one_project: false,
             pending_file_open: None,
             pending_transcript_query: None,
+            pending_conversation: None,
             everywhere: None,
             resume: None,
             import: None,
@@ -2498,6 +2556,8 @@ impl Shell {
             model_prices: Vec::new(),
             approvals: Vec::new(),
             recalled: None,
+            suggested: None,
+            placeholder: rust_i18n::t!("composer.placeholder").to_string(),
             cron_jobs: Vec::new(),
             cron_history: None,
             cron_form,
@@ -9269,6 +9329,10 @@ impl Shell {
             &self.quick_commands,
             self.session.is_some(),
         ));
+        entries.extend(ginka_ui::palette::prompt_link_entries(
+            !self.composer.read(cx).value().trim().is_empty(),
+            self.target_project.is_some(),
+        ));
         entries.extend(ginka_ui::palette::host_entries(
             &self.hosts.read(cx).names(),
             self.link.host(),
@@ -9358,6 +9422,8 @@ impl Shell {
             Command::ImportFromCli => self.open_import(window, cx),
             Command::OpenInCli => self.open_in_cli(window, cx),
             Command::CopyCliCommand => self.copy_cli_command(cx),
+            Command::CopyConversationLink => self.copy_conversation_link(cx),
+            Command::CopyPromptLink(placed) => self.copy_prompt_link(placed, cx),
             Command::NewTerminal => {
                 self.bring_terminals_on_screen(cx);
                 self.open_terminal(window, cx);
@@ -11388,6 +11454,13 @@ impl Shell {
                                     return;
                                 }
                                 let Some(target) = linked_click.target(href).cloned() else {
+                                    if href.starts_with(ginka_core::links::SCHEME) {
+                                        let link = href.to_string();
+                                        shell
+                                            .update(cx, |this, cx| this.open_link(link, window, cx))
+                                            .ok();
+                                        return;
+                                    }
                                     cx.open_url(href);
                                     return;
                                 };
@@ -13649,9 +13722,9 @@ impl Shell {
             !awaiting_input && !self.attachments.is_empty(),
         );
         let completions = match self.picker {
-            Some(kind @ (Picker::Command | Picker::Mention | Picker::Skill)) => {
-                self.picker_flyout(kind, cx)
-            }
+            Some(
+                kind @ (Picker::Command | Picker::Mention | Picker::Skill | Picker::PullRequest),
+            ) => self.picker_flyout(kind, cx),
             _ => None,
         };
         let model_chip = self.model_chip_button(cx);
@@ -13825,8 +13898,22 @@ impl Shell {
                                 },
                             ))
                             .capture_action(cx.listener(
+                                |this, _: &gpui_component::input::IndentInline, window, cx| {
+                                    this.take_suggestion(window, cx);
+                                },
+                            ))
+                            .capture_action(cx.listener(
+                                |this, _: &gpui_component::input::MoveRight, window, cx| {
+                                    this.take_suggestion(window, cx);
+                                },
+                            ))
+                            .capture_action(cx.listener(
                                 |this, _: &gpui_component::input::Escape, window, cx| {
-                                    if this.picker.is_some() {
+                                    if this.suggestion(cx).is_some() {
+                                        this.suggested = None;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    } else if this.picker.is_some() {
                                         this.picker = None;
                                         this.composer.read(cx).focus_handle(cx).focus(window, cx);
                                         cx.stop_propagation();
@@ -14233,6 +14320,25 @@ impl Shell {
                     )
                 })
                 .collect(),
+            Picker::PullRequest => self
+                .named_pull_requests
+                .iter()
+                .enumerate()
+                .map(|(at, named)| {
+                    let reference = named.reference.clone();
+                    let (key, branch) = named.note();
+                    self.picker_row(
+                        SharedString::from(format!("pull-request:{reference}")),
+                        named.label(),
+                        Some(rust_i18n::t!(key, branch = branch).to_string()),
+                        at == self.picker_at,
+                        cx.listener(move |this, _, window, cx| {
+                            this.choose_pull_request(&reference, window, cx)
+                        }),
+                        cx,
+                    )
+                })
+                .collect(),
             Picker::Mention => self
                 .mentions
                 .iter()
@@ -14348,7 +14454,10 @@ impl Shell {
                 .max_h(px(320.))
                 .overflow_y_scroll()
                 .when(
-                    matches!(picker, Picker::Command | Picker::Mention | Picker::Skill),
+                    matches!(
+                        picker,
+                        Picker::Command | Picker::Mention | Picker::Skill | Picker::PullRequest
+                    ),
                     |list| list.track_scroll(&self.picker_scroll),
                 )
                 .children(rows)
@@ -15547,6 +15656,72 @@ impl Shell {
         true
     }
 
+    /// Offer the pull requests the `#` being typed may mean, in every
+    /// repository of the workspace or in the project chosen for the next chat.
+    /// Answers whether one is being typed.
+    fn offer_pull_requests(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        /// Long enough that a word typed at once is asked about once.
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
+        let Some(query) = ginka_ui::transcript::pull_request_being_typed(text) else {
+            if self.picker == Some(Picker::PullRequest) {
+                self.picker = None;
+                self.named_pull_requests.clear();
+            }
+            return false;
+        };
+        let query = query.to_string();
+        if self.picker == Some(Picker::PullRequest) {
+            let shown = std::mem::take(&mut self.named_pull_requests);
+            self.named_pull_requests = ginka_ui::pull_request_mentions::narrowed(shown, &query);
+            self.highlight(0);
+            if self.named_pull_requests.is_empty() {
+                self.picker = None;
+            }
+        }
+        let workspace = self.session.as_ref().map(|row| row.workspace.clone());
+        let others: Vec<WorkspaceId> = self
+            .session
+            .iter()
+            .flat_map(|row| &row.repositories)
+            .map(|known| known.id.clone())
+            .collect();
+        let project = self.target_project.clone();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let still = |this: &Self, cx: &App| {
+                let text = this.composer.read(cx).value();
+                ginka_ui::transcript::pull_request_being_typed(&text) == Some(query.as_str())
+            };
+            cx.background_executor().timer(PAUSE).await;
+            if !this.update(cx, |this, cx| still(this, cx)).unwrap_or(false) {
+                return;
+            }
+            let asked = query.clone();
+            let found = cx
+                .background_spawn(async move {
+                    let own = link.find_pull_requests(workspace, project, &asked).await;
+                    let mut elsewhere = Vec::new();
+                    for id in others {
+                        elsewhere.push(link.find_pull_requests(Some(id), None, &asked).await);
+                    }
+                    ginka_ui::pull_request_mentions::listed(own, elsewhere)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if !still(this, cx) {
+                    return;
+                }
+                this.named_pull_requests = found;
+                this.highlight(0);
+                this.picker = (!this.named_pull_requests.is_empty()).then_some(Picker::PullRequest);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
     /// What the composer does on every keystroke.
     ///
     /// Two things, both of which have to be cheap: keep the draft, so leaving
@@ -15555,7 +15730,7 @@ impl Shell {
         // Send is lit by what is in the draft, with a workspace or without.
         cx.notify();
         let text = self.composer.read(cx).value().to_string();
-        if self.offer_skills(&text, cx) {
+        if self.offer_skills(&text, cx) || self.offer_pull_requests(&text, cx) {
             return self.save_composer_draft(text, cx);
         }
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
@@ -15666,6 +15841,76 @@ impl Shell {
                     cx.notify();
                 }
             }
+        }
+    }
+
+    /// The conversation on screen.
+    fn shown_session(&self) -> Option<&SessionId> {
+        self.session.as_ref().and_then(|row| row.session.as_ref())
+    }
+
+    /// A conversation moved from `before` to `now`: forget what was suggested
+    /// for where it stood, and ask again when it is the one on screen, its
+    /// turn has ended and nothing is waiting to be sent or being written.
+    fn ask_for_suggestion(
+        &mut self,
+        session: &SessionId,
+        before: Option<SessionState>,
+        now: SessionState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.suggested.as_ref().is_some_and(|(of, _)| of == session) {
+            self.suggested = None;
+        }
+        if !ginka_ui::composer::turn_ended(before, now)
+            || self.shown_session() != Some(session)
+            || !self.queued_messages.is_empty()
+            || !self.composer.read(cx).value().is_empty()
+        {
+            return;
+        }
+        let link = self.link.clone();
+        let session = session.clone();
+        cx.background_spawn(async move { link.suggest_prompt(session).await })
+            .detach();
+    }
+
+    /// The suggestion the composer is showing, if it is.
+    fn suggestion(&self, cx: &App) -> Option<&str> {
+        let (session, text) = self.suggested.as_ref()?;
+        let showing = self.shown_session() == Some(session)
+            && self.session_state != Some(SessionState::AwaitingInput)
+            && self.picker.is_none()
+            && self.attachments.is_empty()
+            && self.editing_prompt.is_none()
+            && self.editing_queued_message.is_none()
+            && self.composer.read(cx).value().is_empty();
+        showing.then_some(text.as_str())
+    }
+
+    /// Put the suggestion in the composer, to be changed or sent. Answers
+    /// whether there was one.
+    fn take_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.suggestion(cx).map(str::to_string) else {
+            return false;
+        };
+        self.suggested = None;
+        self.fill_composer(text, window, cx);
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    /// Say in the empty composer what it is for, or what is suggested.
+    fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = match self.suggestion(cx) {
+            Some(text) => rust_i18n::t!("composer.suggestion", text = text).to_string(),
+            None => rust_i18n::t!("composer.placeholder").to_string(),
+        };
+        if self.placeholder != wanted {
+            self.placeholder = wanted.clone();
+            self.composer
+                .update(cx, |state, cx| state.set_placeholder(wanted, window, cx));
         }
     }
 
@@ -16070,6 +16315,21 @@ impl Shell {
         cx.notify();
     }
 
+    /// Put a chosen pull request into the prompt in place of what was typed.
+    fn choose_pull_request(
+        &mut self,
+        reference: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.composer.read(cx).value().to_string();
+        let completed = ginka_ui::transcript::complete_pull_request(&text, reference);
+        self.fill_composer(completed, window, cx);
+        self.picker = None;
+        self.named_pull_requests.clear();
+        cx.notify();
+    }
+
     /// Make row `at` of the open picker the one Return takes.
     fn highlight(&mut self, at: usize) {
         self.picker_at = at;
@@ -16082,6 +16342,7 @@ impl Shell {
             Some(Picker::Command) => self.commands.len(),
             Some(Picker::Mention) => self.mentions.len(),
             Some(Picker::Skill) => self.skills.len(),
+            Some(Picker::PullRequest) => self.named_pull_requests.len(),
             Some(Picker::Model) => self.model_choices().len(),
             _ => return false,
         };
@@ -16108,6 +16369,12 @@ impl Shell {
             Some(Picker::Skill) => {
                 if let Some(name) = self.skills.get(at).map(|skill| skill.name.clone()) {
                     self.choose_skill(&name, window, cx);
+                }
+            }
+            Some(Picker::PullRequest) => {
+                if let Some(named) = self.named_pull_requests.get(at) {
+                    let reference = named.reference.clone();
+                    self.choose_pull_request(&reference, window, cx);
                 }
             }
             Some(Picker::Model) => {
@@ -16152,6 +16419,185 @@ impl Shell {
     ) {
         self.picker = None;
         self.start_new_chat(project, window, cx);
+    }
+
+    /// Show the conversation that was asked for, once its workspace is the one
+    /// on screen and its conversations are known.
+    fn show_pending_conversation(&mut self, cx: &mut Context<Self>) {
+        let Some((workspace, session)) = self.pending_conversation.clone() else {
+            return;
+        };
+        if self.session.as_ref().map(|row| &row.workspace) != Some(&workspace) {
+            // The reader went elsewhere, unless it is still on its way.
+            if self.sidebar.read(cx).selection() != Some(&workspace) {
+                self.pending_conversation = None;
+            }
+            return;
+        }
+        if self.workspace_sessions.is_empty() {
+            return;
+        }
+        self.pending_conversation = None;
+        if self.shown_session() != Some(&session) {
+            self.choose_conversation(&session, cx);
+        }
+    }
+
+    /// Open a `ginka://` link: at its conversation, or at a new one. Its prompt
+    /// goes into the composer and no further, and never over a draft.
+    fn open_link(&mut self, link: String, window: &mut Window, cx: &mut Context<Self>) {
+        let daemon = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let asking = daemon.clone();
+            let found = cx
+                .background_spawn(async move { asking.open_link(link).await })
+                .await;
+            let target = match found {
+                Ok(target) => target,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.show_notice(error, cx)).ok();
+                    return;
+                }
+            };
+            let Some(workspace) = target.workspace.clone() else {
+                this.update_in(cx, |this, window, cx| {
+                    this.start_from_link(target, window, cx)
+                })
+                .ok();
+                return;
+            };
+            // The draft is the workspace's and the daemon's, so the prompt is
+            // put there first and read with the workspace.
+            let shown = this
+                .read_with(cx, |this, cx| {
+                    let here = this.session.as_ref().map(|row| &row.workspace) == Some(&workspace);
+                    here.then(|| this.composer.read(cx).value().to_string())
+                })
+                .ok()
+                .flatten();
+            let on_screen = shown.is_some();
+            let draft = match shown {
+                Some(draft) => draft,
+                None => {
+                    let (asking, of) = (daemon.clone(), workspace.clone());
+                    cx.background_spawn(async move { asking.draft(&of).await })
+                        .await
+                }
+            };
+            let prompt = target.prompt.clone().unwrap_or_default();
+            let kept = !prompt.is_empty() && !draft.trim().is_empty() && draft != prompt;
+            if !prompt.is_empty() && !kept && !on_screen {
+                let (of, text) = (workspace.clone(), prompt.clone());
+                cx.background_spawn(async move { daemon.save_draft(&of, text).await })
+                    .await;
+            }
+            this.update_in(cx, |this, window, cx| {
+                this.pending_conversation = target
+                    .session
+                    .clone()
+                    .map(|session| (workspace.clone(), session));
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
+                if on_screen {
+                    this.show_pending_conversation(cx);
+                    if !prompt.is_empty() && !kept {
+                        this.fill_composer(prompt, window, cx);
+                    }
+                }
+                // What a conversation runs on is its own; only what the
+                // reader would miss is said.
+                let cleaned = target.cleaned && !kept;
+                if let Some(text) = ginka_ui::links::notice(&[], cleaned, kept) {
+                    this.show_notice(text, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A new conversation as a link asks for it, for the reader to send.
+    fn start_from_link(
+        &mut self,
+        target: ginka_protocol::model::LinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A draft without a workspace is kept nowhere but in the composer.
+        if self.session.is_none() && !self.composer.read(cx).value().trim().is_empty() {
+            let text = rust_i18n::t!("link.draft_kept").to_string();
+            return self.show_notice(text, cx);
+        }
+        let start = ginka_ui::links::start(&target, &self.agents);
+        self.start_new_chat(target.project, window, cx);
+        if let Some(agent) = start.agent {
+            self.choose_agent(agent);
+            // Not remembered: a link does not change what the reader starts
+            // with next time.
+            self.chosen_model = start.model;
+        }
+        if let Some(prompt) = target.prompt {
+            self.fill_composer(prompt, window, cx);
+        }
+        if let Some(text) = ginka_ui::links::notice(&start.missing, target.cleaned, false) {
+            self.show_notice(text, cx);
+        }
+        cx.notify();
+    }
+
+    /// Copy a link to the conversation on screen.
+    fn copy_conversation_link(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.shown_session().cloned() else {
+            return;
+        };
+        let wanted = ginka_protocol::rpc::Request::MakeLink {
+            session: Some(session),
+            prompt: None,
+            workspace: None,
+            project: None,
+            agent: None,
+            model: None,
+        };
+        self.copy_link(wanted, cx);
+    }
+
+    /// Copy what is in the composer as a link; `placed` names the repository,
+    /// the agent and the model too.
+    fn copy_prompt_link(&mut self, placed: bool, cx: &mut Context<Self>) {
+        let prompt = self.composer.read(cx).value().to_string();
+        let agent = self.agent_to_start().filter(|_| placed);
+        let model = self.selected_model().filter(|_| placed);
+        let wanted = ginka_protocol::rpc::Request::MakeLink {
+            session: None,
+            prompt: Some(prompt),
+            workspace: None,
+            project: self.target_project.clone().filter(|_| placed),
+            agent,
+            model: model.map(|model| model.id),
+        };
+        self.copy_link(wanted, cx);
+    }
+
+    fn copy_link(&mut self, wanted: ginka_protocol::rpc::Request, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let made = cx
+                .background_spawn(async move { link.make_link(wanted).await })
+                .await;
+            this.update(cx, |this, cx| {
+                let notice = match made {
+                    Ok(link) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(link));
+                        rust_i18n::t!("link.copied").to_string()
+                    }
+                    Err(error) => error,
+                };
+                this.show_notice(notice, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Show another conversation without changing its workspace.
@@ -19650,6 +20096,7 @@ async fn pull_rows(
             // made, which the next refresh will name.
             None => {}
         }
+        this.show_pending_conversation(cx);
         cx.notify();
         this.session.as_ref().and_then(|row| row.session.clone())
     })
@@ -19758,6 +20205,7 @@ impl Render for Shell {
         // reveal has walked out so far.
         self.write_a_little_more(window);
         self.sync_question_form(window, cx);
+        self.sync_placeholder(window, cx);
         if let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) {
             // Whether the branch has an open pull request whose checks the
             // Git surface can offer to fix.
@@ -20202,6 +20650,9 @@ fn palette_icon(command: &ginka_ui::palette::Command) -> Icon {
         Command::ToggleAppearance => Icon::new(IconName::Sun),
         Command::OpenHost(_) => Icon::new(IconName::Globe),
         Command::AttachFiles => path(ginka_ui::assets::icon::PAPERCLIP),
+        Command::CopyConversationLink | Command::CopyPromptLink(_) => {
+            Icon::new(IconName::ExternalLink)
+        }
         Command::CopyTerminalOutput | Command::CopyTerminalContext | Command::CopyCliCommand => {
             Icon::new(IconName::Copy)
         }

@@ -1384,6 +1384,41 @@ pub fn pull_requests(repo: &Path) -> Result<Vec<(String, PullRequest)>> {
     parse_pull_requests(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// A pull request's state as `gh` names it; `None` for one this build has not
+/// met.
+pub(crate) fn pull_request_state(state: &str, draft: bool) -> Option<PullRequestState> {
+    Some(match state {
+        "OPEN" if draft => PullRequestState::Draft,
+        "OPEN" => PullRequestState::Open,
+        "MERGED" => PullRequestState::Merged,
+        "CLOSED" => PullRequestState::Closed,
+        _ => return None,
+    })
+}
+
+/// When a pull request was merged or closed: the host dates both as closing.
+pub(crate) fn closed_at(said: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(said?)
+        .ok()
+        .map(|at| at.timestamp())
+}
+
+/// The addresses of a repository's remotes, `origin`'s first.
+pub fn remote_addresses(repo: &Path) -> Vec<String> {
+    let Ok(said) = git(repo, &["config", "--get-regexp", r"^remote\..*\.url$"]) else {
+        return Vec::new();
+    };
+    let mut remotes: Vec<(&str, &str)> = said
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    remotes.sort_by_key(|(name, _)| *name != "remote.origin.url");
+    remotes
+        .into_iter()
+        .map(|(_, address)| address.to_string())
+        .collect()
+}
+
 /// What `gh pr list --json` printed, as branch and pull request pairs.
 pub fn parse_pull_requests(json: &str) -> Result<Vec<(String, PullRequest)>> {
     #[derive(serde::Deserialize)]
@@ -1405,22 +1440,12 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<(String, PullRequest)>> {
         .into_iter()
         .filter(|listed| !listed.is_cross_repository)
         .filter_map(|listed| {
-            let state = match listed.state.as_str() {
-                "OPEN" if listed.is_draft => PullRequestState::Draft,
-                "OPEN" => PullRequestState::Open,
-                "MERGED" => PullRequestState::Merged,
-                "CLOSED" => PullRequestState::Closed,
-                _ => return None,
-            };
+            let state = pull_request_state(&listed.state, listed.is_draft)?;
             let pull_request = PullRequest {
                 number: listed.number,
                 url: listed.url,
                 state,
-                // Merging closes it too, and the host dates both here.
-                closed_at: listed
-                    .closed_at
-                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
-                    .map(|at| at.timestamp()),
+                closed_at: closed_at(listed.closed_at.as_deref()),
             };
             Some((listed.head_ref_name, pull_request))
         })

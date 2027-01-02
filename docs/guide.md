@@ -59,6 +59,11 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Usage limits.** A turn a usage limit refused holds the queue and resumes
   by itself once the window resets; the queue says when. Near a limit, the
   account chip names a login with more room.
+- **Have the next prompt suggested.** With *Suggest the next prompt* on in
+  Settings → Daemon, the empty composer offers what you might say next when a
+  turn ends. Tab puts it in to edit or send, Esc dismisses it. Each one is a
+  small request to a cheap model on your plan, so it is off until you turn it
+  on, and only the conversation you have open asks.
 - **Put a prompt aside** with ⌘S (Ctrl+S on Linux); the same keys in an empty
   composer bring the last one back, in any conversation. ↑ and ↓ in an empty
   composer go through the prompts you sent in this one.
@@ -72,6 +77,16 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Call a skill** with `$` and its name, anywhere in a prompt: `$ship to
   staging`. The list that opens takes ↑, ↓ and Return. It works with every
   agent, whichever one the skill was installed for.
+- **Name a pull request** with `#` and its number, or a word of its title,
+  branch or author: `compare this with #cart`. The list needs the GitHub CLI,
+  signed in. The agent gets `#12`, and reads the rest with `gh` itself.
+- **Share a prompt or a conversation as a link**: *Copy link* in a row's menu,
+  or *Copy the prompt as a link* in the palette. A `ginka://` link opens Ginka
+  with the prompt in the composer; it never sends it, and never replaces what
+  you were writing. A link to a conversation works on the machine that has it,
+  and cites it when pasted into a prompt. Many sites, GitHub among them, do not
+  make `ginka://` links clickable: paste those into the browser's address bar.
+  `ginka link` writes them too (`docs/cli.md`).
 - **Keep the models you use at hand**: the star beside a model in the picker
   puts it in the favorites, which hold every agent's. Searching there looks
   through every agent's models too.

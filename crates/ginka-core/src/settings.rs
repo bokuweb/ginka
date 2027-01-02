@@ -355,6 +355,10 @@ pub struct DaemonSettings {
     /// that stops halfway; one that has finished lets the machine sleep again.
     /// macOS only (`caffeinate -i -w <pid>`); ignored elsewhere.
     pub keep_awake: bool,
+    /// Offer, in an empty composer, what the user might say next once a turn
+    /// has ended. Off until asked for: each suggestion is a small request on
+    /// the user's plan.
+    pub suggest_prompts: bool,
     /// When a turn is refused by a usage limit whose reset time is known,
     /// hold the queue — with a "continue" prompt in it if it was empty — and
     /// let it go once the window resets (MonoCode's auto-resume). The held
@@ -546,6 +550,7 @@ impl Default for DaemonSettings {
             retention_days: 30,
             checkpoint_limit: 200,
             keep_awake: true,
+            suggest_prompts: false,
             resume_after_limit: true,
             archive_idle_days: 0,
             archive_closed_pull_requests: false,

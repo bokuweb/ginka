@@ -1,5 +1,7 @@
 //! Composer action decisions that stay independent of GPUI rendering.
 
+use ginka_protocol::model::SessionState;
+
 /// The one primary action shown at the trailing edge of the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryAction {
@@ -114,6 +116,15 @@ pub fn append_quote(draft: &str, message: &str) -> String {
     format!("{draft}{separator}{quote}\n\n")
 }
 
+/// Whether a turn that left `before` for `now` ended in a way that leaves the
+/// user the next word.
+pub fn turn_ended(before: Option<SessionState>, now: SessionState) -> bool {
+    matches!(
+        before,
+        Some(SessionState::Starting | SessionState::Running | SessionState::AwaitingInput)
+    ) && matches!(now, SessionState::Idle | SessionState::Finished)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +217,21 @@ mod tests {
     #[test]
     fn quote_ignores_a_whitespace_only_message() {
         assert_eq!(append_quote("draft", " \r\n  "), "draft");
+    }
+
+    #[test]
+    fn only_a_turn_that_ended_well_leaves_the_user_the_next_word() {
+        use SessionState::*;
+        assert!(turn_ended(Some(Running), Finished));
+        assert!(turn_ended(Some(AwaitingInput), Idle));
+        for (before, now) in [
+            (Some(Running), Failed),
+            (Some(Running), Cancelled),
+            (Some(Running), AwaitingInput),
+            (Some(Idle), Finished),
+            (None, Finished),
+        ] {
+            assert!(!turn_ended(before, now), "{before:?} to {now:?}");
+        }
     }
 }

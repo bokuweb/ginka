@@ -95,9 +95,23 @@ impl ClaudeDriver {
         // not ours. What it would ask about is asked over the same pipes
         // (`control`) rather than refused, so the reader answers a card.
         args.push("--permission-mode".to_string());
-        args.push(permission_mode(spec.access_mode).to_string());
+        args.push(
+            // Given no tools there is nothing to ask about, and in `plan`
+            // the CLI runs Sonnet where Haiku was asked for.
+            match spec.throwaway {
+                true => "default",
+                false => permission_mode(spec.access_mode),
+            }
+            .to_string(),
+        );
         args.push("--permission-prompt-tool".to_string());
         args.push("stdio".to_string());
+        if spec.throwaway {
+            args.push("--no-session-persistence".to_string());
+            args.push("--tools".to_string());
+            args.push(String::new());
+            args.push("--strict-mcp-config".to_string());
+        }
         for folder in &spec.folders {
             args.push("--add-dir".to_string());
             args.push(folder.display().to_string());
@@ -580,6 +594,25 @@ mod tests {
             events.extend(driver.parse_line(line, &mut state));
         }
         (events, state)
+    }
+
+    #[test]
+    fn a_throwaway_question_has_no_tools_and_is_not_kept() {
+        let question = SessionSpec::new("/tmp/wt", "name this")
+            .with_model(Some("haiku".to_string()))
+            .with_access_mode(AccessMode::ReadOnly);
+        let args = |spec: &SessionSpec| ClaudeDriver::default().start_command(spec).args;
+        let kept = args(&question);
+        assert!(!kept.contains(&"--no-session-persistence".to_string()));
+        assert!(!kept.contains(&"--tools".to_string()));
+
+        let once = args(&question.with_throwaway(true));
+        for flag in ["--no-session-persistence", "--strict-mcp-config"] {
+            assert!(once.contains(&flag.to_string()), "{flag}");
+        }
+        for pair in [["--tools", ""], ["--permission-mode", "default"]] {
+            assert!(once.windows(2).any(|args| args == pair), "{pair:?}");
+        }
     }
 
     #[test]
