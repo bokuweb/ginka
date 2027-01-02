@@ -114,6 +114,8 @@ pub enum SidebarEvent {
         project: ProjectName,
         /// The branch to cut, or to check out when it exists.
         branch: String,
+        /// The workspace it is stacked on, when it is.
+        on: Option<WorkspaceId>,
     },
     /// The reader asked to start a new conversation. Where it runs is whatever
     /// is selected — a project, or the project of the selected workspace, or
@@ -345,6 +347,8 @@ pub struct SessionSidebar {
     /// The project a worktree is being added to, and the field its branch is
     /// typed in.
     branching: Option<(ProjectName, Entity<InputState>)>,
+    /// The workspace that one is to be stacked on, when it is.
+    branching_on: Option<WorkspaceId>,
     /// The conversation being renamed, and the field its title is typed in.
     renaming: Option<(WorkspaceId, SessionId, Entity<InputState>)>,
     /// The workspace whose status note is being written, and its field.
@@ -396,6 +400,7 @@ impl SessionSidebar {
             project_menu_for: None,
             labelling: None,
             branching: None,
+            branching_on: None,
             renaming: None,
             noting: None,
             foldering: None,
@@ -992,7 +997,7 @@ impl SessionSidebar {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.start_branching(branch.clone(), window, cx)
+                        this.start_branching(branch.clone(), None, window, cx)
                     })),
                 );
             }
@@ -1173,7 +1178,7 @@ impl SessionSidebar {
         let branch_field = self
             .branching
             .as_ref()
-            .filter(|(branching, _)| branching == &project)
+            .filter(|(branching, _)| branching == &project && self.branching_on.is_none())
             .map(|(_, field)| field.clone());
         v_flex()
             .w_full()
@@ -1282,7 +1287,7 @@ impl SessionSidebar {
                         .tooltip(rust_i18n::t!("sidebar.worktree.new").to_string())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.start_branching(branch.clone(), window, cx);
+                            this.start_branching(branch.clone(), None, window, cx);
                         })),
                 )
             })
@@ -1360,10 +1365,11 @@ impl SessionSidebar {
     }
 
     /// Ask for the branch of a new worktree, in a focused field under the
-    /// project's heading.
+    /// project's heading, or under the row it is to be stacked on.
     fn start_branching(
         &mut self,
         project: ProjectName,
+        on: Option<WorkspaceId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1378,7 +1384,12 @@ impl SessionSidebar {
                 if let Some((project, _)) = this.branching.take()
                     && let Some(branch) = branch
                 {
-                    cx.emit(SidebarEvent::CreateWorktree { project, branch });
+                    let on = this.branching_on.take();
+                    cx.emit(SidebarEvent::CreateWorktree {
+                        project,
+                        branch,
+                        on,
+                    });
                 }
                 cx.notify();
             }
@@ -1397,6 +1408,7 @@ impl SessionSidebar {
         .detach();
         self.project_menu_for = None;
         self.branching = Some((project, field));
+        self.branching_on = on;
         cx.notify();
     }
 
@@ -1509,6 +1521,12 @@ impl SessionSidebar {
             .noting
             .as_ref()
             .filter(|(noting, _)| noting == &row.workspace)
+            .map(|(_, field)| field.clone());
+
+        let stack_field = self
+            .branching
+            .as_ref()
+            .filter(|_| self.branching_on.as_ref() == Some(&row.workspace))
             .map(|(_, field)| field.clone());
 
         let menu_workspace = row.workspace.clone();
@@ -1808,7 +1826,8 @@ impl SessionSidebar {
                             .truncate()
                             .child(note)
                     })),
-                }),
+                })
+                .children(stack_field.map(|field| ginka_ui::field::input(&field))),
         )
     }
 
@@ -1883,7 +1902,7 @@ impl SessionSidebar {
             return;
         };
         match action {
-            ProjectAction::NewWorktree => self.start_branching(project.name, window, cx),
+            ProjectAction::NewWorktree => self.start_branching(project.name, None, window, cx),
             ProjectAction::Rename => self.start_labelling(project.name, project.label, window, cx),
             ProjectAction::MoveUp if place.index > 0 => cx.emit(SidebarEvent::MoveProject {
                 project: project.name,
@@ -2492,6 +2511,25 @@ impl SessionSidebar {
                 this.start_folder_picker(workspace.clone(), current.clone(), window, cx);
             }))
         };
+        let on_top = row
+            .workspace
+            .parts()
+            .map(|(project, _)| project)
+            .filter(|project| self.has_worktrees(project) && row.branch != "HEAD")
+            .map(|project| {
+                let workspace = row.workspace.clone();
+                menu_item(
+                    &tokens,
+                    format!("stack:{key}"),
+                    Icon::empty().path(ginka_ui::assets::icon::GIT_BRANCH),
+                    rust_i18n::t!("sidebar.action.stack").to_string(),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_row_menu();
+                    this.start_branching(project.clone(), Some(workspace.clone()), window, cx);
+                }))
+            });
         let relocate = ginka_ui::moving::can_move(row).then(|| {
             let row = row.clone();
             menu_item(
@@ -2629,6 +2667,7 @@ impl SessionSidebar {
                 .into_iter()
                 .chain(rename)
                 .chain([note, folder])
+                .chain(on_top)
                 .chain(relocate)
                 .chain(copy_id)
                 .chain(copy_link)

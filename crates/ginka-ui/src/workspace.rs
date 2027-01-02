@@ -565,6 +565,8 @@ pub struct SessionRow {
     pub pull_request_watch: Option<ginka_protocol::PullRequestWatch>,
     /// The project's other repositories, as the workspace has them.
     pub repositories: Vec<ginka_protocol::model::WorkspaceRepository>,
+    /// The branch its own is stacked on, when it is.
+    pub stacked_on: Option<ginka_protocol::model::StackedOn>,
     /// The line of status last written on the workspace, drawn under the
     /// title in the row's quietest colour.
     pub status_note: Option<SharedString>,
@@ -669,6 +671,7 @@ impl SessionRow {
             pull_request: summary.pull_request.clone(),
             pull_request_watch: summary.pull_request_watch.clone(),
             repositories: summary.repositories.clone(),
+            stacked_on: summary.stacked_on.clone(),
             status_note: summary
                 .status_note
                 .as_ref()
@@ -771,6 +774,7 @@ impl SessionRow {
             pull_request: None,
             pull_request_watch: None,
             repositories: Vec::new(),
+            stacked_on: None,
             status_note: None,
             session_state: None,
             updated_at: None,
@@ -1242,6 +1246,7 @@ mod tests {
             queued: 0,
             pull_request: None,
             pull_request_watch: None,
+            stacked_on: None,
             repositories: Vec::new(),
             status_note: None,
         }

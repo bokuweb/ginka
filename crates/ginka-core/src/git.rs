@@ -51,7 +51,7 @@ impl GitWorktree {
 }
 
 /// Run `git` in `repo` and return stdout, trimmed.
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -1282,22 +1282,24 @@ pub fn is_object_name(text: &str) -> bool {
 /// open is not a failure — the reader wanted to get to it, and `gh` says where
 /// it is in its refusal — so that address is the answer too.
 pub fn create_pull_request(worktree: &Path, draft: bool) -> Result<String> {
-    create_pull_request_with(worktree, draft, None)
+    create_pull_request_with(worktree, draft, None, None)
 }
 
 /// [`create_pull_request`] with a title and body written beforehand (an
-/// agent's, `crate::pr_details`) instead of `--fill`.
+/// agent's, `crate::pr_details`) instead of `--fill`, and against `base`
+/// instead of the repository's default branch.
 pub fn create_pull_request_with(
     worktree: &Path,
     draft: bool,
     details: Option<(&str, &str)>,
+    base: Option<&str>,
 ) -> Result<String> {
     push(worktree)?;
     let mut command = Command::new("gh");
     crate::tool_path::apply(&mut command);
     command
         .current_dir(worktree)
-        .args(pr_create_args(draft, details));
+        .args(pr_create_args(draft, details, base));
     let output = command
         .output()
         .context("running gh: the GitHub CLI is what opens a pull request")?;
@@ -1315,7 +1317,11 @@ pub fn create_pull_request_with(
 /// The arguments `gh pr create` runs with. A written title and body go as
 /// the values of `--title` and `--body`, so text that happens to start with
 /// a dash is never read as an option; without them, `--fill`.
-pub fn pr_create_args(draft: bool, details: Option<(&str, &str)>) -> Vec<String> {
+pub fn pr_create_args(
+    draft: bool,
+    details: Option<(&str, &str)>,
+    base: Option<&str>,
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["pr".into(), "create".into()];
     match details {
         Some((title, body)) => {
@@ -1323,6 +1329,9 @@ pub fn pr_create_args(draft: bool, details: Option<(&str, &str)>) -> Vec<String>
             args.extend(["--body".into(), body.to_string()]);
         }
         None => args.push("--fill".into()),
+    }
+    if let Some(base) = base {
+        args.extend(["--base".into(), base.to_string()]);
     }
     if draft {
         args.push("--draft".into());
@@ -1597,8 +1606,25 @@ pub fn merge_into(repo: &Path, branch: &str, into: &str) -> Result<MergeOutcome>
 }
 
 /// Whether `ancestor` is reachable from `descendant`.
-fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+pub(crate) fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
     git(repo, &["merge-base", "--is-ancestor", ancestor, descendant]).is_ok()
+}
+
+/// The commit of `branch`, here or else as last fetched from `origin`.
+pub(crate) fn resolve_branch(repo: &Path, branch: &str) -> Option<String> {
+    ["refs/heads", "refs/remotes/origin"]
+        .iter()
+        .find_map(|place| {
+            let name = format!("{place}/{branch}^{{commit}}");
+            git(repo, &["rev-parse", "--verify", "--quiet", &name]).ok()
+        })
+        .map(|commit| commit.trim().to_string())
+}
+
+/// Whether `origin` had `branch` when it was last asked.
+pub(crate) fn is_published(repo: &Path, branch: &str) -> bool {
+    let name = format!("refs/remotes/origin/{branch}");
+    git(repo, &["rev-parse", "--verify", "--quiet", &name]).is_ok()
 }
 
 /// Drop git's records of worktrees whose directories are gone.
@@ -2450,9 +2476,16 @@ prunable
 
     #[test]
     fn written_details_replace_fill_and_are_passed_as_separate_arguments() {
-        assert_eq!(pr_create_args(false, None), ["pr", "create", "--fill"]);
         assert_eq!(
-            pr_create_args(true, Some(("--title is not an option", "body\n-x"))),
+            pr_create_args(false, None, None),
+            ["pr", "create", "--fill"]
+        );
+        assert_eq!(
+            pr_create_args(
+                true,
+                Some(("--title is not an option", "body\n-x")),
+                Some("feat/a")
+            ),
             [
                 "pr",
                 "create",
@@ -2460,6 +2493,8 @@ prunable
                 "--title is not an option",
                 "--body",
                 "body\n-x",
+                "--base",
+                "feat/a",
                 "--draft"
             ],
             "text that looks like a flag stays the value of the one before it"

@@ -96,7 +96,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Rewind with or without files | **Done.** |
 | Review, guide and merge PRs in the app | **Partial**: behind `--features github`. |
 | Watch a PR and wake the agent | **Done**, *new*: `ginka watch-pr`, `ginka_watch_pr` and *Watch PR*. One per workspace; only comments by people who can push count, and a merge ends it without a wake. |
-| Stacked PRs | **Missing.** |
+| Stacked PRs | **Done**, *new*: `ginka stack`, *New worktree on top…* and *Restack*. Kept by Ginka, not registered as a stack with GitHub; only the project's own repository. |
 | GitLab, Forgejo, Bitbucket, Azure DevOps and others; several `gh` accounts | **Missing.** |
 | Linear and Jira | **Out** (§3.2). |
 | Several repositories in one project | **Done**, *new*: a new workspace has a worktree of every repository in its project; diffs, files, search, commits, pull requests and undo cover each. Only the project's own pull request can be watched. |

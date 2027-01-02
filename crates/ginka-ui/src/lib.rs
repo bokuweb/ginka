@@ -64,6 +64,7 @@ pub mod setup;
 pub mod skills;
 pub mod snooze;
 pub mod split_diff;
+pub mod stack;
 pub mod surface;
 pub mod tabs;
 pub mod terminal;

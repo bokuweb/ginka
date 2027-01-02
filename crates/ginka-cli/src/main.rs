@@ -400,6 +400,10 @@ enum Command {
         #[arg(long, conflicts_with = "off")]
         session: Option<String>,
     },
+    /// Build a change as a stack of branches, each reviewed against the one
+    /// under it.
+    #[command(subcommand)]
+    Stack(StackCommand),
     /// Hand a stopped merge, rebase or cherry-pick's conflicts to an agent
     /// to resolve and finish.
     Resolve {
@@ -616,6 +620,40 @@ enum ProjectCommand {
 
 /// `ginka workspace …`.
 #[derive(Subcommand)]
+enum StackCommand {
+    /// Create a worktree on a new branch cut from another workspace's.
+    New {
+        /// The workspace to build on, as shown by `workspace list`.
+        on: String,
+        /// The branch to create. Also becomes the workspace's immutable name.
+        branch: String,
+    },
+    /// Say that a workspace's branch is stacked on another's. Changes no
+    /// branch.
+    Set {
+        /// The workspace on top.
+        workspace: String,
+        /// The workspace under it.
+        on: String,
+    },
+    /// Take a workspace out of its stack. Changes no branch.
+    Unset {
+        /// The workspace's id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Rebase every branch of a workspace's stack onto the one under it, past
+    /// any whose pull request was merged.
+    Restack {
+        /// Any workspace of the stack.
+        workspace: String,
+        /// Also push the branches `origin` has, replacing their history there,
+        /// and point their pull requests at the branches they are on now.
+        #[arg(long)]
+        push: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum WorkspaceCommand {
     /// List assigned sidebar folders with active and archived member counts.
     Folders {
@@ -2179,10 +2217,19 @@ fn main() -> Result<()> {
                 }
                 (_, response) => response,
             };
+            // A script has to be able to tell a stack left half done.
+            let unfinished = matches!(
+                &response,
+                Response::Restacked { outcome }
+                    if outcome.stopped.is_some() || outcome.problem.is_some()
+            );
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
             } else {
                 print(response, patch);
+            }
+            if unfinished {
+                std::process::exit(1);
             }
             Ok(())
         }
@@ -2842,6 +2889,22 @@ fn request_for(command: Command) -> Result<Request> {
             workspace: WorkspaceId(workspace),
             watch: !off,
             session: session.map(SessionId),
+        },
+        Command::Stack(StackCommand::New { on, branch }) => Request::StackWorkspace {
+            on: WorkspaceId(on),
+            branch,
+        },
+        Command::Stack(StackCommand::Set { workspace, on }) => Request::SetStackedOn {
+            workspace: WorkspaceId(workspace),
+            on: Some(WorkspaceId(on)),
+        },
+        Command::Stack(StackCommand::Unset { workspace }) => Request::SetStackedOn {
+            workspace: WorkspaceId(workspace),
+            on: None,
+        },
+        Command::Stack(StackCommand::Restack { workspace, push }) => Request::Restack {
+            workspace: WorkspaceId(workspace),
+            push,
         },
         Command::Resolve { workspace, agent } => Request::ResolveConflicts {
             workspace: WorkspaceId(workspace),
@@ -3902,6 +3965,40 @@ fn print(response: Response, patch: bool) {
         Response::Accounts { accounts } => print_accounts(&accounts, &[]),
         Response::Connectors { connectors } => print_connectors(&connectors),
         Response::PullRequest { url } | Response::Published { url } => println!("{url}"),
+        Response::Restacked { outcome } => {
+            if outcome == Default::default() {
+                println!("{}", rust_i18n::t!("cli.restacked.level"));
+            }
+            for moved in &outcome.moved {
+                println!(
+                    "{}",
+                    rust_i18n::t!(
+                        "cli.restacked.moved",
+                        workspace = moved.workspace,
+                        onto = moved.onto
+                    )
+                );
+            }
+            for pushed in &outcome.pushed {
+                println!(
+                    "{}",
+                    rust_i18n::t!("cli.restacked.pushed", workspace = pushed)
+                );
+            }
+            if let Some(stopped) = &outcome.stopped {
+                println!(
+                    "{}",
+                    rust_i18n::t!(
+                        "cli.restacked.stopped",
+                        workspace = stopped.workspace,
+                        files = stopped.paths.join(", ")
+                    )
+                );
+            }
+            if let Some(problem) = outcome.problem {
+                println!("{problem}");
+            }
+        }
         Response::Synced { pulled, pushed } => match (pulled, pushed) {
             (false, false) => println!("already in step with the remote"),
             (true, false) => println!("pulled"),
@@ -4456,6 +4553,18 @@ fn print_workspaces(workspaces: &[WorkspaceSummary]) {
                 .map(|folder| format!("  [{folder}]"))
                 .unwrap_or_default()
         );
+        if let Some(on) = &summary.stacked_on {
+            println!(
+                "  {}",
+                if on.merged {
+                    rust_i18n::t!("stack.on.merged", branch = on.branch)
+                } else if on.behind {
+                    rust_i18n::t!("stack.on.behind", branch = on.branch)
+                } else {
+                    rust_i18n::t!("stack.on", branch = on.branch)
+                }
+            );
+        }
         for repository in &summary.repositories {
             println!(
                 "  {:<30} {:<24} {:<10} {}{}",

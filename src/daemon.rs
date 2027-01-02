@@ -164,6 +164,39 @@ impl DaemonLink {
         }
     }
 
+    /// Cut a worktree on `branch` from another workspace's and stack it there.
+    pub async fn stack_workspace(
+        &self,
+        on: WorkspaceId,
+        branch: String,
+    ) -> Result<WorkspaceSummary, String> {
+        match self
+            .ask_result(Request::StackWorkspace { on, branch })
+            .await?
+        {
+            Response::Workspace { workspace } => Ok(workspace),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Put the stack `workspace` is in back in order, and push what of it was
+    /// pushed before.
+    pub async fn restack(
+        &self,
+        workspace: WorkspaceId,
+    ) -> Result<ginka_protocol::model::Restacked, String> {
+        match self
+            .ask_result(Request::Restack {
+                workspace,
+                push: true,
+            })
+            .await?
+        {
+            Response::Restacked { outcome } => Ok(outcome),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
     /// What each agent CLI on this machine says about itself.
     ///
     /// The daemon caches the probe, so asking on every tick costs a request

@@ -188,6 +188,12 @@ pub struct SurfacePanel {
     open_pull_request: bool,
     /// The watch on that pull request, going on or ended.
     pull_request_watch: Option<ginka_protocol::PullRequestWatch>,
+    /// The stack the workspace's branch is in.
+    stack: Option<ginka_ui::stack::StackLine>,
+    /// That stack is being put in order.
+    restacking: bool,
+    /// Why the last restack was refused, or what it left to do.
+    restack_left: Option<SharedString>,
     /// The project has no `origin`, so publishing it is offered — and `true`
     /// once the reader has asked once and must confirm.
     publish: Option<bool>,
@@ -405,6 +411,8 @@ pub enum SurfaceEvent {
         old_path: Option<String>,
         source: ginka_protocol::model::ChangeSource,
     },
+    /// Put the stack the branch is in back in order, and push it.
+    Restack,
     /// Refresh recent commits after the reader expands history.
     RefreshHistory,
     /// Read what one commit did; it comes back through
@@ -658,6 +666,9 @@ impl SurfacePanel {
             commit_refused: false,
             open_pull_request: false,
             pull_request_watch: None,
+            stack: None,
+            restacking: false,
+            restack_left: None,
             publish: None,
             publishing: false,
             repositories: Vec::new(),
@@ -1504,6 +1515,18 @@ impl SurfacePanel {
         self.pull_request_watch = watch;
     }
 
+    /// The stack the workspace's branch is in.
+    pub fn set_stack(&mut self, stack: Option<ginka_ui::stack::StackLine>) {
+        self.stack = stack;
+    }
+
+    /// The restack is over; `left` says why it was refused or stopped.
+    pub fn set_restacked(&mut self, left: Option<String>, cx: &mut Context<Self>) {
+        self.restacking = false;
+        self.restack_left = left.map(SharedString::from);
+        cx.notify();
+    }
+
     /// Whether the workspace's project has no remote to push to.
     pub fn set_unpublished(&mut self, unpublished: bool) {
         if unpublished != self.publish.is_some() {
@@ -1927,6 +1950,8 @@ impl SurfacePanel {
         self.repositories.clear();
         self.forget_repository();
         self.publish = None;
+        self.restacking = false;
+        self.restack_left = None;
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = window;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2411,6 +2436,7 @@ impl SurfacePanel {
                 .child(self.git_remote_actions(cx))
                 .children(self.pull_request_line(cx))
                 .children(self.watch_line(cx))
+                .children(self.stack_line(cx))
                 .children(self.git_checks(cx))
                 .when(self.history_open, |this| this.child(self.git_history(cx)))
                 .when(self.turns_open, |this| this.child(self.git_turns(cx)))
@@ -2446,6 +2472,7 @@ impl SurfacePanel {
             .child(self.git_remote_actions(cx))
             .children(self.pull_request_line(cx))
             .children(self.watch_line(cx))
+            .children(self.stack_line(cx))
             .children(self.git_checks(cx))
             .when(self.history_open, |this| this.child(self.git_history(cx)))
             .when(self.turns_open, |this| this.child(self.git_turns(cx)))
@@ -2838,6 +2865,64 @@ impl SurfacePanel {
                         }),
                 )
             })
+    }
+
+    /// What the branch is stacked on, or what is on it, and the way to put
+    /// the stack back in order.
+    fn stack_line(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let stack = self.stack.clone()?;
+        let tokens = Tokens::global(cx).clone();
+        let line = h_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if stack.due {
+                        tokens.colors().status_attention
+                    } else {
+                        tokens.colors().text_muted
+                    })
+                    .child(stack.text),
+            )
+            .child(
+                Button::new("git-restack")
+                    .ghost()
+                    .compact()
+                    .small()
+                    .label(if self.restacking {
+                        rust_i18n::t!("surface.git.restack.working").to_string()
+                    } else {
+                        rust_i18n::t!("surface.git.restack").to_string()
+                    })
+                    .tooltip(rust_i18n::t!("surface.git.restack_tooltip").to_string())
+                    .disabled(self.restacking)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.restacking = true;
+                        this.restack_left = None;
+                        cx.emit(SurfaceEvent::Restack);
+                        cx.notify();
+                    })),
+            );
+        Some(
+            v_flex()
+                .w_full()
+                .px_3()
+                .py_1()
+                .gap_1()
+                .text_xs()
+                .border_b_1()
+                .border_color(tokens.colors().border_subtle)
+                .child(line)
+                .children(self.restack_left.clone().map(|left| {
+                    div()
+                        .w_full()
+                        .text_color(tokens.colors().status_error)
+                        .child(left)
+                })),
+        )
     }
 
     /// Why the open pull request is no longer being watched.

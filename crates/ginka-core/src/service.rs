@@ -18,6 +18,7 @@ use crate::driver::{AgentDriver, Registry, SessionSpec};
 use crate::registry;
 use crate::repositories::{self, Repository};
 use crate::setup_trust;
+use crate::stack;
 use crate::{Paths, git, project, session};
 use anyhow::{Context as _, Result};
 use ginka_protocol::event::{AgentEvent, DaemonEvent};
@@ -854,7 +855,8 @@ impl Service {
                         for worktree in listed {
                             let others = repositories::list(&self.conn(), project, &worktree)
                                 .map_err(failed)?;
-                            worktrees.push((worktree, others));
+                            let layer = stack::of(&self.conn(), &worktree).map_err(failed)?;
+                            worktrees.push((worktree, others, layer));
                         }
                     }
                     Ok(worktrees)
@@ -869,8 +871,8 @@ impl Service {
                     let mut shared = HashMap::new();
                     let read: Vec<(Worktree, GitState)> = worktrees
                         .into_iter()
-                        .map(|(worktree, others)| {
-                            let state = GitState::read(&worktree, others, &mut shared);
+                        .map(|(worktree, others, layer)| {
+                            let state = GitState::read(&worktree, others, layer, &mut shared);
                             (worktree, state)
                         })
                         .collect();
@@ -1065,33 +1067,47 @@ impl Service {
                     })
                 })
             }
-            Request::CreatePullRequest { workspace, draft } => self.away_in(
-                &workspace,
-                move |path| git::create_pull_request(path, draft),
-                move |service, worktree, url| {
-                    // Known at once rather than on the poller's next beat: the
-                    // reader just asked for it and is looking at the row.
-                    if let Some(number) = git::pull_request_number(&url) {
-                        let state = if draft {
-                            ginka_protocol::model::PullRequestState::Draft
-                        } else {
-                            ginka_protocol::model::PullRequestState::Open
-                        };
-                        let pull_request = ginka_protocol::model::PullRequest {
-                            number,
-                            url: url.clone(),
-                            state,
-                            closed_at: None,
-                        };
-                        service.note_pull_request(worktree.workspace_id(), Some(pull_request));
-                    }
-                    // The push moved the branch's upstream, which the sidebar shows.
-                    service.events.emit(DaemonEvent::WorkspacesChanged {
-                        project: worktree.project.clone(),
-                    });
-                    Ok(Response::PullRequest { url })
-                },
-            ),
+            Request::StackWorkspace { on, branch } => match self.stack_workspace(&on, branch) {
+                Ok(step) => step,
+                Err(error) => Step::Done(Err(error)),
+            },
+            Request::Restack { workspace, push } => match self.restack(&workspace, push) {
+                Ok(step) => step,
+                Err(error) => Step::Done(Err(error)),
+            },
+            Request::CreatePullRequest { workspace, draft } => {
+                let base = match self.pull_request_base(&workspace) {
+                    Ok(base) => base,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                self.away_in(
+                    &workspace,
+                    move |path| git::create_pull_request_with(path, draft, None, base.as_deref()),
+                    move |service, worktree, url| {
+                        // Known at once rather than on the poller's next beat: the
+                        // reader just asked for it and is looking at the row.
+                        if let Some(number) = git::pull_request_number(&url) {
+                            let state = if draft {
+                                ginka_protocol::model::PullRequestState::Draft
+                            } else {
+                                ginka_protocol::model::PullRequestState::Open
+                            };
+                            let pull_request = ginka_protocol::model::PullRequest {
+                                number,
+                                url: url.clone(),
+                                state,
+                                closed_at: None,
+                            };
+                            service.note_pull_request(worktree.workspace_id(), Some(pull_request));
+                        }
+                        // The push moved the branch's upstream, which the sidebar shows.
+                        service.events.emit(DaemonEvent::WorkspacesChanged {
+                            project: worktree.project.clone(),
+                        });
+                        Ok(Response::PullRequest { url })
+                    },
+                )
+            }
             Request::PullRequestChecks { workspace } => {
                 self.away_in(&workspace, crate::checks::read, |_, _, checks| {
                     Ok(Response::Checks { checks })
@@ -1382,6 +1398,8 @@ impl Service {
             | Request::ListRegistryAgents
             | Request::InstallRegistryAgent { .. }
             | Request::CreateWorkspace { .. }
+            | Request::StackWorkspace { .. }
+            | Request::Restack { .. }
             | Request::FanOut { .. }
             | Request::CheckoutBranch { .. }
             | Request::RemoveWorkspace { .. }
@@ -2700,6 +2718,7 @@ impl Service {
                 draft,
                 agent,
             } => self.create_generated_pull_request(workspace, agent.as_deref(), draft),
+            Request::SetStackedOn { workspace, on } => self.set_stacked_on(&workspace, on.as_ref()),
             Request::ListBranches { workspace } => {
                 let worktree = self.checkout_of(&workspace)?;
                 Ok(Response::Branches {
@@ -2868,11 +2887,8 @@ impl Service {
                         between(&stored.commit, None)?
                     }
                     ChangeSource::Branch { base } => {
-                        let base = match base {
-                            Some(base) => base.clone(),
-                            None => self.default_branch_of(&worktree)?,
-                        };
-                        let fork = git::fork_point(&worktree.path, &base).map_err(failed)?;
+                        let base = self.base_of(&worktree, base.as_deref())?;
+                        let fork = base.fork(&worktree.path).map_err(failed)?;
                         between(&fork, None)?
                     }
                     other => crate::image_diff::sides(&worktree.path, other, &path, old_path)
@@ -5442,6 +5458,226 @@ impl Service {
             .remove(id);
     }
 
+    /// The workspace of `project` that has `branch` checked out.
+    fn holder_of(&self, project: &ProjectName, branch: &str) -> Option<WorkspaceId> {
+        project::list_worktrees(&self.conn(), project)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|worktree| worktree.branch == branch)
+            .map(|worktree| worktree.workspace_id())
+    }
+
+    /// Whether the workspace's pull request was merged, when last read.
+    fn is_merged(&self, workspace: &WorkspaceId) -> bool {
+        self.pull_requests
+            .get(workspace)
+            .is_some_and(|known| known.state == ginka_protocol::model::PullRequestState::Merged)
+    }
+
+    /// What a branch's own work is told from: the branch asked for, else the
+    /// one it is stacked on, else the default branch.
+    fn base_of(&self, worktree: &Worktree, asked: Option<&str>) -> Result<Base, RpcError> {
+        if let Some(asked) = asked {
+            return Ok(Base::Branch(asked.to_string()));
+        }
+        if let Some(layer) = stack::of(&self.conn(), worktree).map_err(failed)? {
+            return Ok(Base::Layer(layer));
+        }
+        Ok(Base::Branch(self.default_branch_of(worktree)?))
+    }
+
+    /// The branch a pull request of this one is to be against when that is
+    /// not the default: what it is stacked on, which the host has to have.
+    fn pull_request_base(&self, workspace: &WorkspaceId) -> Result<Option<String>, RpcError> {
+        let worktree = self.checkout_of(workspace)?;
+        let Some(layer) = stack::of(&self.conn(), &worktree).map_err(failed)? else {
+            return Ok(None);
+        };
+        let parent = layer.parent;
+        if self
+            .holder_of(&worktree.project, &parent)
+            .is_some_and(|holder| self.is_merged(&holder))
+        {
+            return Err(RpcError::failed(format!(
+                "{parent}, which {workspace} is stacked on, was merged; restack it first"
+            )));
+        }
+        if !git::is_published(&worktree.path, &parent) {
+            return Err(RpcError::failed(format!(
+                "{parent}, which {workspace} is stacked on, was never pushed; open its pull \
+                 request first"
+            )));
+        }
+        Ok(Some(parent))
+    }
+
+    /// Cut a worktree from another workspace's branch and stack it there.
+    fn stack_workspace(&mut self, on: &WorkspaceId, branch: String) -> Result<Step, RpcError> {
+        let under = self.worktree(on)?;
+        if under.branch == "HEAD" {
+            return Err(RpcError::failed(format!(
+                "{on} is on no branch to build on"
+            )));
+        }
+        if under.branch == branch {
+            return Err(RpcError::failed(format!("{on} has {branch} already")));
+        }
+        let making = self.begin(Request::CreateWorkspace {
+            project: under.project.clone(),
+            branch,
+            base: Some(under.branch.clone()),
+        });
+        let on = on.clone();
+        let stacked = move |service: &mut Service, made: Result<Response, RpcError>| {
+            let Response::Workspace { workspace } = made? else {
+                return Err(RpcError::failed("no workspace was made"));
+            };
+            let id = workspace.id();
+            // Work cut from the default branch is not a stack.
+            if under.branch != service.default_branch_of(&under)? {
+                service.set_stacked_on(&id, Some(&on))?;
+            }
+            Ok(Response::Workspace {
+                workspace: service.summarize(service.worktree(&id)?),
+            })
+        };
+        Ok(match making {
+            Step::Done(made) => Step::Done(stacked(self, made)),
+            Step::Away(work) => Step::Away(Box::new(move || {
+                let finish = work();
+                Box::new(move |service: &mut Service| {
+                    let made = finish(service);
+                    stacked(service, made)
+                })
+            })),
+        })
+    }
+
+    /// Record what a workspace is stacked on, or that it is on nothing.
+    fn set_stacked_on(
+        &mut self,
+        workspace: &WorkspaceId,
+        on: Option<&WorkspaceId>,
+    ) -> Result<Response, RpcError> {
+        let worktree = self.worktree(workspace)?;
+        match on {
+            None => {
+                stack::forget(&self.conn(), &worktree.project, &worktree.name).map_err(failed)?
+            }
+            Some(on) => {
+                let under = self.worktree(on)?;
+                if under.project != worktree.project {
+                    return Err(RpcError::failed(format!(
+                        "{on} and {workspace} are not of one project"
+                    )));
+                }
+                if under.branch == "HEAD" || worktree.branch == "HEAD" {
+                    return Err(RpcError::failed("only a branch can be in a stack"));
+                }
+                let default = self.default_branch_of(&worktree)?;
+                if under.branch == default || worktree.branch == default {
+                    return Err(RpcError::failed(format!(
+                        "{default} is the default branch, which every stack is on"
+                    )));
+                }
+                let layers = self.layers_of(&worktree.project)?;
+                let mut below = Some(under.branch.clone());
+                let mut steps = 0;
+                while let Some(branch) = below {
+                    if branch == worktree.branch || steps > layers.len() {
+                        return Err(RpcError::failed(format!(
+                            "{on} is itself stacked on {workspace}"
+                        )));
+                    }
+                    steps += 1;
+                    below = layers
+                        .iter()
+                        .find(|(_, layer)| layer.branch == branch)
+                        .map(|(_, layer)| layer.parent.clone());
+                }
+                let parent_commit =
+                    git::fork_point(&worktree.path, &under.branch).map_err(failed)?;
+                let layer = stack::Layer {
+                    workspace: worktree.name.clone(),
+                    branch: worktree.branch.clone(),
+                    parent: under.branch,
+                    parent_commit,
+                };
+                stack::record(&self.conn(), &worktree.project, &layer).map_err(failed)?;
+            }
+        }
+        self.events.emit(DaemonEvent::WorkspacesChanged {
+            project: worktree.project,
+        });
+        Ok(Response::Ack)
+    }
+
+    /// The stacked workspaces of a project.
+    fn layers_of(&self, project: &ProjectName) -> Result<Vec<(Worktree, stack::Layer)>, RpcError> {
+        let conn = self.conn();
+        let worktrees = project::list_worktrees(&conn, project).map_err(failed)?;
+        stack::layers(&conn, worktrees).map_err(failed)
+    }
+
+    /// Put a workspace's stack back in order ([`stack::restack`]), with its
+    /// worktrees reserved meanwhile.
+    fn restack(&mut self, workspace: &WorkspaceId, push: bool) -> Result<Step, RpcError> {
+        let worktree = self.worktree(workspace)?;
+        let layers = self.layers_of(&worktree.project)?;
+        // Its record knows the branch a rebase in it has detached from.
+        let branch = layers
+            .iter()
+            .find(|(known, _)| known.name == worktree.name)
+            .map_or(&worktree.branch, |(_, layer)| &layer.branch);
+        let members = stack::around(&layers, branch);
+        if members.is_empty() {
+            return Err(RpcError::failed(format!("{workspace} is not in a stack")));
+        }
+        let reserved: Vec<WorkspaceId> = members
+            .iter()
+            .map(|(worktree, _)| worktree.workspace_id())
+            .collect();
+        for id in &reserved {
+            if let Some(doing) = self.busy.get(id) {
+                return Err(RpcError::failed(format!("{id} is {doing}")));
+            }
+        }
+        self.refuse_while_running(|workspace| reserved.contains(workspace))?;
+        for id in &reserved {
+            self.busy.insert(id.clone(), "being restacked");
+        }
+        let project = self.project(&worktree.project)?;
+        Ok(Step::Away(Box::new(move || {
+            let host = git::has_origin(&project.path).then(|| stack::GitHub(project.path.clone()));
+            let outcome = stack::restack(
+                &project.path,
+                &project.default_branch,
+                &members,
+                host.as_ref().map(|host| host as &dyn stack::Host),
+                push,
+            );
+            Box::new(move |service: &mut Service| {
+                for id in &reserved {
+                    service.busy.remove(id);
+                }
+                let outcome = outcome.map_err(failed_because)?;
+                for (workspace, layer) in &outcome.records {
+                    match layer {
+                        Some(layer) => stack::record(&service.conn(), &project.name, layer),
+                        None => stack::forget(&service.conn(), &project.name, workspace),
+                    }
+                    .map_err(failed)?;
+                }
+                service.events.emit(DaemonEvent::WorkspacesChanged {
+                    project: project.name.clone(),
+                });
+                Ok(Response::Restacked {
+                    outcome: outcome.restacked,
+                })
+            })
+        })))
+    }
+
     /// Write a pull request's details on a cheap model and open it with them,
     /// off the request path; the outcome is pushed as `PullRequestOpened`.
     /// The agent and login are chosen as for a commit message.
@@ -5452,7 +5688,8 @@ impl Service {
         draft: bool,
     ) -> Result<Response, RpcError> {
         let worktree = self.checkout_of(&workspace)?;
-        let base = self.default_branch_of(&worktree)?;
+        let against = self.pull_request_base(&workspace)?;
+        let base = self.base_of(&worktree, None)?;
         let latest =
             session::latest_for_workspace(&self.conn(), &workspace.workspace()).map_err(failed)?;
         let agent = agent
@@ -5470,12 +5707,23 @@ impl Service {
         let events = self.events.clone();
         let project = worktree.project.clone();
         std::thread::spawn(move || {
-            let outcome = crate::pr_details::generate(driver.as_ref(), &worktree.path, &env, &base)
+            let outcome = base
+                .fork(&worktree.path)
+                .and_then(|fork| {
+                    crate::pr_details::generate(
+                        driver.as_ref(),
+                        &worktree.path,
+                        &env,
+                        &fork,
+                        base.branch(),
+                    )
+                })
                 .and_then(|details| {
                     git::create_pull_request_with(
                         &worktree.path,
                         draft,
                         Some((&details.title, &details.body)),
+                        against.as_deref(),
                     )
                 });
             let (url, error) = match outcome {
@@ -5699,10 +5947,9 @@ impl Service {
                     }
                 }
             }
-            ChangeSource::Branch { base } => DiffPlan::ForkOf(match base {
-                Some(base) => base.clone(),
-                None => self.default_branch_of(&worktree)?,
-            }),
+            ChangeSource::Branch { base } => {
+                DiffPlan::ForkOf(self.base_of(&worktree, base.as_deref())?)
+            }
             other => DiffPlan::Worktree(other.clone()),
         };
         // Orca's line attribution, for diffs of the worktree: the turns whose
@@ -6367,7 +6614,8 @@ impl Service {
     /// the whole listing.
     fn summarize(&self, worktree: Worktree) -> WorkspaceSummary {
         let others = self.repositories_of(&worktree).unwrap_or_default();
-        let state = GitState::read(&worktree, others, &mut HashMap::new());
+        let layer = stack::of(&self.conn(), &worktree).unwrap_or_default();
+        let state = GitState::read(&worktree, others, layer, &mut HashMap::new());
         self.summarize_with(worktree, state)
     }
 
@@ -6379,6 +6627,7 @@ impl Service {
             last_commit_at,
             indexed,
             repositories,
+            stacked_on,
         } = state;
         let session = session::latest_for_workspace(&self.conn(), &worktree.workspace_id())
             .unwrap_or_default();
@@ -6396,7 +6645,17 @@ impl Service {
                 crate::pr_watch::shown(&conn, &id).unwrap_or_default(),
             )
         };
+        let stacked_on = stacked_on.map(|(branch, behind)| {
+            let workspace = self.holder_of(&worktree.project, &branch);
+            ginka_protocol::model::StackedOn {
+                merged: workspace.as_ref().is_some_and(|id| self.is_merged(id)),
+                workspace,
+                branch,
+                behind,
+            }
+        });
         WorkspaceSummary {
+            stacked_on,
             indexed,
             worktree,
             status,
@@ -6500,6 +6759,32 @@ fn each_repository<T>(
     Ok(())
 }
 
+/// What a branch's own work is told from.
+enum Base {
+    /// Where it left this branch.
+    Branch(String),
+    /// Where its stack was under it.
+    Layer(stack::Layer),
+}
+
+impl Base {
+    /// The branch's name.
+    fn branch(&self) -> &str {
+        match self {
+            Self::Branch(branch) => branch,
+            Self::Layer(layer) => &layer.parent,
+        }
+    }
+
+    /// The commit the work in `path` starts from.
+    fn fork(&self, path: &std::path::Path) -> Result<String> {
+        match self {
+            Self::Branch(branch) => git::fork_point(path, branch),
+            Self::Layer(layer) => stack::start(path, layer, None),
+        }
+    }
+}
+
 /// Which revisions a diff compares.
 enum DiffPlan {
     /// The worktree against a commit.
@@ -6507,7 +6792,7 @@ enum DiffPlan {
     /// Two snapshots: a turn's start and end.
     Between(String, String),
     /// The worktree against where it forked from this branch.
-    ForkOf(String),
+    ForkOf(Base),
     /// The worktree's own staged, unstaged or uncommitted changes.
     Worktree(ChangeSource),
 }
@@ -6554,7 +6839,8 @@ impl ChangesPlan {
             DiffPlan::Between(start, end) => {
                 git::changes_between_with_context(path, start, end, self.context_lines)
             }
-            DiffPlan::ForkOf(base) => git::fork_point(path, base)
+            DiffPlan::ForkOf(base) => base
+                .fork(path)
                 .and_then(|fork| git::changes_since_with_context(path, &fork, self.context_lines)),
             DiffPlan::Worktree(source) => {
                 git::changes_with_context(path, source, self.context_lines)
@@ -6629,6 +6915,8 @@ struct GitState {
     indexed: bool,
     /// The other repositories, each with its live branch and status.
     repositories: Vec<(Repository, String, ginka_protocol::model::BranchStatus)>,
+    /// The branch this one is stacked on, and whether that has moved on.
+    stacked_on: Option<(String, bool)>,
 }
 
 impl GitState {
@@ -6636,6 +6924,7 @@ impl GitState {
     fn read(
         worktree: &Worktree,
         others: Vec<Repository>,
+        layer: Option<stack::Layer>,
         shared: &mut HashMap<std::path::PathBuf, (String, ginka_protocol::model::BranchStatus)>,
     ) -> Self {
         if worktree.cleaned_at.is_some() {
@@ -6644,6 +6933,7 @@ impl GitState {
                 last_commit_at: None,
                 indexed: false,
                 repositories: Vec::new(),
+                stacked_on: layer.map(|layer| (layer.parent, false)),
             };
         }
         let look = |path: &std::path::Path| {
@@ -6670,6 +6960,10 @@ impl GitState {
             last_commit_at: git::last_commit_time(worktree),
             indexed: crate::tools::is_indexed(worktree),
             repositories,
+            stacked_on: layer.map(|layer| {
+                let behind = stack::is_behind(worktree, &layer);
+                (layer.parent, behind)
+            }),
         }
     }
 }
@@ -7028,10 +7322,20 @@ impl Service {
         if self.pull_requests.get(&workspace) == pull_request.as_ref() {
             return;
         }
+        let was_merged = self.is_merged(&workspace);
         match &pull_request {
             Some(known) => self.pull_requests.insert(workspace.clone(), known.clone()),
             None => self.pull_requests.remove(&workspace),
         };
+        // What is stacked on it says so too, and is told apart by it.
+        if was_merged != self.is_merged(&workspace)
+            && let Some((project, _)) = workspace.parts()
+            && self
+                .layers_of(&project)
+                .is_ok_and(|layers| !layers.is_empty())
+        {
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
+        }
         self.events.emit(DaemonEvent::WorkspacePullRequestChanged {
             workspace,
             pull_request,

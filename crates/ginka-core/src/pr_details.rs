@@ -60,8 +60,13 @@ pub fn build_prompt(commits: &[String], files: &[String], diff: &str) -> String 
 
 /// What the branch at `worktree` did since it left `base`: its commit
 /// subjects (oldest first, at most 100), the files it changed, and the diff.
-pub fn describe(worktree: &Path, base: &str) -> Result<(Vec<String>, Vec<String>, String)> {
-    let fork = crate::git::fork_point(worktree, base)?;
+///
+/// `fork` is the commit where it left.
+pub fn describe(
+    worktree: &Path,
+    fork: &str,
+    base: &str,
+) -> Result<(Vec<String>, Vec<String>, String)> {
     let run = |args: &[&str]| -> Result<String> {
         let output = std::process::Command::new("git")
             .arg("-C")
@@ -100,9 +105,10 @@ pub fn generate(
     driver: &dyn crate::driver::AgentDriver,
     worktree: &Path,
     env: &[(String, String)],
+    fork: &str,
     base: &str,
 ) -> Result<PullRequestDetails> {
-    let (commits, files, diff) = describe(worktree, base)?;
+    let (commits, files, diff) = describe(worktree, fork, base)?;
     let said = crate::commit::ask_cheap(
         driver,
         worktree,
