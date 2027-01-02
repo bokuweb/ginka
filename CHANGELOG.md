@@ -4,6 +4,11 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Window
+- Drag the window from the top of any pane, including empty space in Notes.
+  The sidebar footer now keeps Settings and the theme switch in one row.
+  The composer still shows the agent and its usage.
+
 ### Workspace browser
 - Agents can switch tabs, work inside same-origin frames and open shadow roots,
   and hand control back to you. The window asks before granting access to each site.

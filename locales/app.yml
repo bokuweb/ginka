@@ -77,9 +77,6 @@ sidebar.empty.add:
 sidebar.empty.hint:
   en: ginka project add .
   ja: ginka project add .
-sidebar.footer.device:
-  en: Local
-  ja: ローカル
 
 navigation.back:
   en: Go back

@@ -408,9 +408,7 @@ most left?" — and the answer is no, for three reasons that are each sufficient
 
 What Ginka does instead: puts the gauge next to the choice. A separate composer
 usage chip shows the tightest window even when there is only one login; the
-account picker shows the same for every account of the provider; the sidebar
-footer, which the UI spec already reserves for a plan label, shows the account
-in use and its headroom. The usage chip follows pushed readings after turns and
+account picker shows the same for every account of the provider. The usage chip follows pushed readings after turns and
 refreshes explicitly when clicked, never on a timer. A person
 who sees "5h · 92 % · resets in 40m" beside "Work" and "5h · 12 %" beside
 "Personal" needs no router.
@@ -534,8 +532,6 @@ Additions to `docs/ui.md`, recorded there too:
 - **Settings → Logins** — every Claude and Codex login with who it is, its
   headroom and its directory, and what can be done to it: sign in, share its
   conversations, spend an earned reset, remove it (the directory stays).
-- **Sidebar footer** — the plan label the spec reserves becomes the account in
-  use and its headroom.
 - **Reports surface** — a per-account section: every window with its
   percentage, reset and age, over the account's token and cost totals.
 - Nothing encodes headroom in colour alone (roadmap §6.4): the percentage is

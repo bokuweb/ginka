@@ -182,9 +182,10 @@ that line.
   would be the only thing claiming otherwise.
 - **Right panel** — the surfaces toolbar, at the same height.
 
-Dragging any header moves the window and a double click zooms it. A drag is a
-press that then moved, never the press alone, or every click on a control in
-the strip would carry the window off with it.
+The top 44 px span the entire window, including empty panes in Notes, Inbox,
+Agents and the expanded right panel. A primary press that travels at least
+3 px moves the window. Clicks still reach controls, double clicks follow the
+system title bar setting, and active content drags keep their own gesture.
 
 ### 3.2 Sidebar
 
@@ -280,9 +281,8 @@ the same glance.
   project without recreating the worktree or conversation. `Show N more` is a
   paging affordance once the archived list exceeds the first page.
 - **Archived** is closed until it is opened, in each project that has any.
-- **Footer** — the light/dark switch, **Settings** (`⌘,`), and the account in use with its headroom —
-  the plan label this line used to reserve, now attached to the login it
-  describes (`docs/accounts.md` §11).
+- **Footer** — a labelled **Settings** row (`⌘,`) and a light/dark switch.
+  The composer shows the active provider and usage alongside the prompt.
 - Rows reorder within their pin/folder section on an attention sort (working → needs-attention → recent) with
   the 260 ms curve. A project does not move when its rows do: a heading that
   trades places while being aimed at is worse than one that has to be looked
