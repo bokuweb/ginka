@@ -65,6 +65,19 @@ pub fn update_provider_options(
     )? > 0)
 }
 
+/// Replace what a session's agent may do without asking, for its later turns.
+pub fn update_access_mode(
+    conn: &Connection,
+    id: &SessionId,
+    access_mode: ginka_protocol::AccessMode,
+    now: i64,
+) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE sessions SET access_mode = ?2, updated_at = ?3 WHERE id = ?1",
+        rusqlite::params![id.0, access_mode_str(access_mode), now],
+    )? > 0)
+}
+
 /// Point a session at another login or agent, for its later turns.
 ///
 /// Options a person chose for the old model are replaced with the ones given.

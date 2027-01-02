@@ -93,16 +93,11 @@ impl Shared {
 
     /// What a goal sends next, now that a turn has ended well. A turn that ran
     /// narrower than its conversation — `/plan` — is waiting to be read.
-    fn continue_goal(
-        &self,
-        session: &SessionId,
-        ran: ginka_protocol::AccessMode,
-    ) -> Option<String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let stored = session::get(&conn, session).ok().flatten()?;
-        if ran.is_narrower_than(stored.access_mode) {
+    fn continue_goal(&self, session: &SessionId, narrowed: bool) -> Option<String> {
+        if narrowed {
             return None;
         }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conversation_commands::continue_goal(&conn, session).unwrap_or_else(|error| {
             tracing::warn!(%error, session = %session, "could not carry the goal on");
             None
@@ -1445,7 +1440,7 @@ impl Supervisor {
                 // With nothing of the reader's waiting, a goal goes on.
                 let mut next = take_queued();
                 if next.is_none() && !held {
-                    next = context.continue_goal(&session, spec.access_mode);
+                    next = context.continue_goal(&session, spec.narrowed);
                 }
                 if next.is_none() {
                     // Asked once more as the session stops counting as
@@ -1504,6 +1499,7 @@ impl Supervisor {
                         next_spec.reasoning_effort = stored.reasoning_effort.clone();
                         next_spec.service_tier = stored.service_tier.clone();
                         next_spec.access_mode = stored.access_mode;
+                        next_spec.narrowed = false;
                     }
                     let vendor = stored.and_then(|stored| stored.vendor_session_id);
                     supervisor.run_turn(session, driver, next_spec, vendor);

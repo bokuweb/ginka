@@ -185,6 +185,9 @@ pub struct SessionSpec {
     /// What the agent may do without asking. A launch argument on every
     /// transport this build drives, so it is fixed for the process.
     pub access_mode: AccessMode,
+    /// This turn alone runs narrower than its conversation (`/plan`). Not read
+    /// off the two modes: the conversation's can change while the turn runs.
+    pub narrowed: bool,
     /// Extra environment, used by tests to point a driver at a fake agent.
     pub env: Vec<(String, String)>,
     /// The MCP servers the agent is told about (`crate::tools`). Each driver
@@ -213,6 +216,7 @@ impl SessionSpec {
             reasoning_effort: None,
             service_tier: None,
             access_mode: AccessMode::default(),
+            narrowed: false,
             env: Vec::new(),
             mcp_servers: Vec::new(),
             attachments: None,
@@ -289,6 +293,12 @@ impl SessionSpec {
     /// Fix what the agent may do without asking.
     pub fn with_access_mode(mut self, access_mode: AccessMode) -> Self {
         self.access_mode = access_mode;
+        self
+    }
+
+    /// Say that this turn alone runs narrower than its conversation.
+    pub fn with_narrowed(mut self, narrowed: bool) -> Self {
+        self.narrowed = narrowed;
         self
     }
 

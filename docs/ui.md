@@ -323,7 +323,10 @@ the same glance.
   size, names files from the worktree, and leaves the transcript once given:
   the step it let run says what was done. One refused stays, with the choice
   marked. The access picker is a titled list of modes, each with what it
-  allows; the choice is kept in `app.json` for the next conversation, and full
+  allows; the chip stays while a conversation goes on and changes it from its
+  next turn (a line in the picker says so while one is running), and is absent
+  where a chat channel sets the mode. The choice is kept in `app.json` for the
+  next conversation, and full
   access is set in `status.attention` in the list and on the chip. Structured
   questions (Claude's
   `AskUserQuestion`, Codex's `requestUserInput`) are answered in a form

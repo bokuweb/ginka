@@ -468,6 +468,10 @@ pub struct SessionRow {
     pub reasoning_effort: Option<String>,
     /// Service tier used by later turns of that session.
     pub service_tier: Option<String>,
+    /// What the conversation's agent may do without asking, when that is the
+    /// user's to change here: `None` with no session, and for one whose chat
+    /// channel sets it.
+    pub access_mode: Option<ginka_protocol::AccessMode>,
     /// The login the session runs on, when there is a session. A follow-up
     /// stays on it (`docs/accounts.md` §5).
     pub account: Option<ginka_protocol::AccountId>,
@@ -511,6 +515,11 @@ pub struct SessionRow {
     pub updated_at: Option<i64>,
 }
 
+/// The access mode of `session`, unless the chat channel it came from sets it.
+fn access_to_change(session: &Session) -> Option<ginka_protocol::AccessMode> {
+    session.origin.is_none().then_some(session.access_mode)
+}
+
 /// The mark a pull request in `state` is drawn with: the same shapes GitHub
 /// readers already know, so open, merged and closed read without a label.
 pub fn pull_request_icon(state: PullRequestState) -> &'static str {
@@ -539,6 +548,7 @@ impl SessionRow {
         self.model = session.model.clone();
         self.reasoning_effort = session.reasoning_effort.clone();
         self.service_tier = session.service_tier.clone();
+        self.access_mode = access_to_change(session);
         self.agent = Agent::from_id(&session.agent);
         self.state = AgentState::from_session(session.state);
         self.session_state = Some(session.state);
@@ -568,6 +578,7 @@ impl SessionRow {
             model: session.and_then(|session| session.model.clone()),
             reasoning_effort: session.and_then(|session| session.reasoning_effort.clone()),
             service_tier: session.and_then(|session| session.service_tier.clone()),
+            access_mode: session.and_then(access_to_change),
             agent: session
                 .map(|session| Agent::from_id(&session.agent))
                 .unwrap_or(Agent::Claude),
@@ -680,6 +691,7 @@ impl SessionRow {
             model: None,
             reasoning_effort: None,
             service_tier: None,
+            access_mode: None,
             status: BranchStatus::default(),
             path: PathBuf::new(),
             origin: origin.into(),
@@ -1216,6 +1228,22 @@ mod tests {
         assert_eq!(row.model.as_deref(), Some("gpt-next"));
         assert_eq!(row.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(row.service_tier.as_deref(), Some("priority"));
+    }
+
+    #[test]
+    fn the_access_mode_reaches_the_row_unless_a_chat_channel_sets_it() {
+        let mut active = session("codex", SessionState::Idle);
+        active.access_mode = ginka_protocol::AccessMode::Full;
+        let row = SessionRow::from_summary(&summary(Some(active.clone())), 1_000_000);
+        assert_eq!(row.access_mode, Some(ginka_protocol::AccessMode::Full));
+
+        active.origin = Some(ginka_protocol::model::SessionOrigin {
+            connector: "slack".into(),
+            channel: "C1".into(),
+            thread: "1.0".into(),
+        });
+        let row = SessionRow::from_summary(&summary(Some(active)), 1_000_000);
+        assert_eq!(row.access_mode, None);
     }
 
     #[test]

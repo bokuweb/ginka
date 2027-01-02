@@ -377,6 +377,25 @@ impl DaemonLink {
         }
     }
 
+    /// Change what a conversation's agent may do without asking, from its next
+    /// turn on.
+    pub async fn set_session_access(
+        &self,
+        session: SessionId,
+        access_mode: ginka_protocol::AccessMode,
+    ) -> Option<Session> {
+        match self
+            .ask(Request::SetSessionAccess {
+                session,
+                access_mode,
+            })
+            .await
+        {
+            Some(Response::Session { session }) => Some(session),
+            _ => None,
+        }
+    }
+
     /// What the work cost over `days`, counting only `asked` models unless it
     /// is empty, and where each login stands.
     pub async fn usage(

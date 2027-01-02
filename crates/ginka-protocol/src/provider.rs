@@ -281,7 +281,9 @@ impl SessionOptions {
     /// Model, effort and tier are the driver's call: most transports carry
     /// them on the next turn. Access mode is not — loosening or tightening
     /// what an agent that is *already running* may touch deserves a fresh
-    /// session even where the transport would happily accept the change.
+    /// process even where the transport would happily accept the change.
+    /// (Where every turn is a process of its own, the next turn is one:
+    /// [`crate::rpc::Request::SetSessionAccess`].)
     /// Neither is the account: the vendor's thread lives in the account's
     /// directory, and a resume cannot cross directories (`docs/accounts.md`
     /// §5).

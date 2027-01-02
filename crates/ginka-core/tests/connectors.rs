@@ -198,6 +198,20 @@ fn a_thread_finds_its_session_and_cannot_have_two() {
     assert_eq!(found[0].origin, Some(origin("1.0")));
     assert_eq!(found[0].access_mode, AccessMode::Auto);
 
+    // The channel's mode is the ceiling for whoever writes there.
+    let refused = fixture
+        .service
+        .handle(Request::SetSessionAccess {
+            session: first.clone(),
+            access_mode: AccessMode::Full,
+        })
+        .unwrap_err();
+    assert!(
+        refused.message.contains("chat platform"),
+        "{}",
+        refused.message
+    );
+
     // A second start on the same thread is refused, naming the first.
     let refused = fixture
         .service
