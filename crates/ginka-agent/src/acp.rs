@@ -292,6 +292,7 @@ impl Agent {
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": {"image": true},
+                    "mcpCapabilities": {"http": true, "sse": false},
                     "sessionCapabilities": {"delete": {}},
                 },
                 "authMethods": [],
@@ -515,10 +516,9 @@ impl Agent {
                 Some(Err(_)) => {}
                 Some(Ok((place, Ok(server)))) => started.push((place, Arc::new(server))),
                 Some(Ok((place, Err(reason)))) => {
-                    let name = &described[place].name;
                     let shown = Shown {
                         id: format!("mcp-{}", self.next_id.fetch_add(1, Ordering::Relaxed)),
-                        title: format!("Start the MCP server {name}"),
+                        title: described[place].step(),
                         kind: "other",
                         command: None,
                         change: None,

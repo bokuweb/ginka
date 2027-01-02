@@ -103,8 +103,16 @@ impl Session {
     }
 }
 
-struct Lease(#[allow(dead_code)] File);
+struct Lease(File);
 impl SessionLease for Lease {}
+
+impl Drop for Lease {
+    /// Said rather than left to the file being closed: a program that is
+    /// being started has a copy of it for a moment, and the lock with it.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// The engine is only ever given the one conversation it is running, so the
 /// key it asks by is not looked at; the scope inside the checkpoint is
@@ -179,6 +187,10 @@ mod tests {
     async fn checkpoints_follow_one_another_and_one_turn_runs_at_a_time() {
         let home = tempfile::tempdir().unwrap();
         let session = Session::create(home.path(), &settings()).unwrap();
+        let file = File::create(session.directory.join("lock")).unwrap();
+        file.try_lock().unwrap();
+        let _in_a_child = file.try_clone().unwrap();
+        drop(Lease(file));
         let lease = session.acquire("k").await.unwrap();
         assert!(matches!(session.acquire("k").await, Err(Error::Conflict)));
         drop(lease);

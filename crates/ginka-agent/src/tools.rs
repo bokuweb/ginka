@@ -133,16 +133,23 @@ type Refusal = String;
 
 /// The commands that are running, by the process group each leads.
 #[derive(Debug, Clone, Default)]
-pub struct Running(Arc<Mutex<Vec<u32>>>);
+pub struct Running {
+    processes: Arc<Mutex<Vec<u32>>>,
+    /// What has to be over before this process is.
+    last: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+}
 
 impl Running {
     /// A process that leads a group of its own.
     pub(crate) fn add(&self, pid: u32) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+        self.processes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pid);
     }
 
     fn remove(&self, pid: u32) {
-        let mut running = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut running = self.processes.lock().unwrap_or_else(|e| e.into_inner());
         running.retain(|other| *other != pid);
     }
 
@@ -152,9 +159,25 @@ impl Running {
         signal(pid, "TERM");
     }
 
+    /// Do something short that blocks, and have the end wait for it.
+    pub(crate) fn before_the_end(&self, last: impl FnOnce() + Send + 'static) {
+        let mut threads = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        threads.retain(|thread| !thread.is_finished());
+        threads.push(std::thread::spawn(last));
+    }
+
+    /// Wait for what was begun with [`Running::before_the_end`].
+    pub fn finish(&self) {
+        let last = std::mem::take(&mut *self.last.lock().unwrap_or_else(|e| e.into_inner()));
+        for thread in last {
+            let _ = thread.join();
+        }
+    }
+
     /// Stop every command, with what each started.
     pub fn stop(&self) {
-        let running = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let running =
+            std::mem::take(&mut *self.processes.lock().unwrap_or_else(|e| e.into_inner()));
         for pid in running {
             signal(pid, "TERM");
         }

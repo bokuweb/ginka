@@ -196,7 +196,8 @@ impl AgentDriver for ClaudeDriver {
 
     fn start_command(&self, spec: &SessionSpec) -> CommandSpec {
         let mut command = CommandSpec::new(&self.program).args(self.streaming_args(spec));
-        for (key, value) in self.env.iter().chain(spec.env.iter()) {
+        let headers = crate::tools::header_env(&spec.mcp_servers);
+        for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
             command = command.env(key, value);
         }
         command
@@ -211,7 +212,8 @@ impl AgentDriver for ClaudeDriver {
             // A new session id for the same history: the fork's own thread.
             command = command.arg("--fork-session");
         }
-        for (key, value) in self.env.iter().chain(spec.env.iter()) {
+        let headers = crate::tools::header_env(&spec.mcp_servers);
+        for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
             command = command.env(key, value);
         }
         command
@@ -591,15 +593,36 @@ mod tests {
     }
 
     #[test]
+    fn a_key_for_an_mcp_server_is_in_the_environment_and_no_argument() {
+        let driver = ClaudeDriver::default();
+        let spec = SessionSpec::new("/w", "go").with_mcp_servers(vec![crate::tools::McpServer {
+            name: "far".into(),
+            transport: crate::tools::McpTransport::Http {
+                url: "https://far.example/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer s3cret".into())],
+            },
+        }]);
+        for command in [
+            driver.start_command(&spec),
+            driver.resume_command(&spec, "t"),
+        ] {
+            assert!(command.args.iter().any(|arg| arg.contains("far.example")));
+            assert!(!command.args.iter().any(|arg| arg.contains("s3cret")));
+            assert!(
+                command
+                    .env
+                    .iter()
+                    .any(|(_, value)| value == "Bearer s3cret")
+            );
+        }
+    }
+
+    #[test]
     fn mcp_servers_ride_on_the_command_line_and_are_allowed() {
         let driver = ClaudeDriver::default();
-        let spec =
-            SessionSpec::new("/tmp/wt", "hello").with_mcp_servers(vec![crate::tools::McpServer {
-                name: "ginka".into(),
-                command: "/opt/ginka".into(),
-                args: vec!["mcp".into()],
-                env: vec![],
-            }]);
+        let spec = SessionSpec::new("/tmp/wt", "hello").with_mcp_servers(vec![
+            crate::tools::McpServer::stdio("ginka", "/opt/ginka", ["mcp"], vec![]),
+        ]);
         let command = driver.start_command(&spec);
         let config = command
             .args

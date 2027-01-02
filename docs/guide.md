@@ -245,7 +245,31 @@ MCP server.
 
 **Settings → MCP servers** lists the servers Claude Code and Codex are
 configured with, and adds or removes them through their own CLIs
-(`ginka mcp-servers`). *Check for updates* asks npm whether a newer agent CLI
+(`ginka mcp-servers`). To give a server to every agent Ginka starts, the
+built-in one included, put it in `settings.json` in `~/.ginka`:
+
+```json
+{
+  "tools": {
+    "servers": {
+      "docs": { "command": "npx", "args": ["-y", "docs-mcp"] },
+      "tickets": {
+        "url": "https://tickets.example/mcp",
+        "headers": { "Authorization": "Bearer …" }
+      }
+    }
+  }
+}
+```
+
+A `url` is a server over streamable HTTP. Put a key in `headers`, not in the
+address: an address is on the command line of Claude Code and Codex, where
+other users of the machine can see it, and a header is not. Servers that want
+you to sign in through a browser do not work from here; add those to the
+agent's own configuration. Other agents are given such a server if they say
+that they take one.
+
+*Check for updates* asks npm whether a newer agent CLI
 is out and shows the command that updates it — nothing is installed for you.
 
 ## Making it yours

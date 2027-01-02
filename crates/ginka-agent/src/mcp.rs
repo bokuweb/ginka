@@ -1,9 +1,10 @@
 //! The MCP servers the client hands over, and their tools.
 //!
-//! Only servers on standard input and output, which is all Ginka hands out.
-//! They start with the first prompt, not when a conversation is opened: one
+//! A server is a program that is started here and spoken to on standard input
+//! and output, or one that already runs somewhere ([`crate::http`]). They start with the first prompt, not when a conversation is opened: one
 //! can be opened just to ask which models there are.
 
+use crate::http::{Http, Lost};
 use crate::tools::{Running, fitted};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -34,19 +35,34 @@ const MOST_INSTRUCTIONS: usize = 4 * 1024;
 /// The server that is Ginka's own (`ginka_core::tools`).
 pub const OWN_SERVER: &str = "ginka";
 
-/// A server to start, as the client describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A server to use, as the client describes it.
+#[derive(Clone)]
 pub struct Described {
     /// What the client calls it.
     pub name: String,
-    command: String,
-    args: Vec<String>,
-    env: Vec<(String, String)>,
+    reached: Reached,
+}
+
+/// How a server is reached.
+#[derive(Clone)]
+enum Reached {
+    /// By starting it.
+    Program {
+        command: String,
+        args: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+    /// Over the network.
+    Web {
+        url: String,
+        headers: Vec<(String, String)>,
+    },
 }
 
 impl Described {
-    /// The servers in a request's `mcpServers`. One that is reached over the
-    /// network has no command, and the client was told none is taken.
+    /// The servers in a request's `mcpServers`. One over the older transport
+    /// with a stream of its own is left out: the client was told that none is
+    /// taken.
     pub fn all(servers: &Value) -> Vec<Self> {
         let string = |value: &Value| value.as_str().map(str::to_string);
         servers
@@ -54,26 +70,45 @@ impl Described {
             .into_iter()
             .flatten()
             .filter_map(|server| {
-                Some(Self {
-                    name: string(&server["name"])?,
-                    command: string(&server["command"])?,
-                    args: server["args"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(string)
-                        .collect(),
-                    env: server["env"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                let named = |entries: &Value| {
+                    let entries = entries.as_array().into_iter().flatten();
+                    entries
                         .filter_map(|entry| {
                             Some((string(&entry["name"])?, string(&entry["value"])?))
                         })
-                        .collect(),
+                        .collect()
+                };
+                let reached = match server["type"].as_str() {
+                    None | Some("stdio") => Reached::Program {
+                        command: string(&server["command"])?,
+                        args: server["args"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(string)
+                            .collect(),
+                        env: named(&server["env"]),
+                    },
+                    Some("http") => Reached::Web {
+                        url: string(&server["url"])?,
+                        headers: named(&server["headers"]),
+                    },
+                    Some(_) => return None,
+                };
+                Some(Self {
+                    name: string(&server["name"])?,
+                    reached,
                 })
             })
             .collect()
+    }
+
+    /// What getting to it is called, for the user.
+    pub fn step(&self) -> String {
+        match self.reached {
+            Reached::Program { .. } => format!("Start the MCP server {}", self.name),
+            Reached::Web { .. } => format!("Connect to the MCP server {}", self.name),
+        }
     }
 }
 
@@ -89,7 +124,8 @@ pub struct Answered {
 
 type Waiting = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
 
-/// One running server. Stopped, with what it started, when this is dropped.
+/// One server in use. A program is stopped, with what it started, when this
+/// is dropped, and one on the network is told goodbye.
 pub struct Server {
     name: String,
     /// What it says about itself.
@@ -99,8 +135,44 @@ pub struct Server {
     /// The calls waiting for an answer; `None` once the server is gone.
     waiting: Arc<Mutex<Option<Waiting>>>,
     next_id: AtomicU64,
-    pid: u32,
+    /// The process, where it is one that was started here.
+    program: Option<u32>,
+    /// The way to it, where it is on the network.
+    web: Option<Arc<Http>>,
     running: Running,
+}
+
+/// A call that has no answer yet. The server is told when it is given up on,
+/// which can be by dropping the call: the engine does that on a cancel.
+struct UnderWay<'a> {
+    server: &'a Server,
+    id: u64,
+    why: &'static str,
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        let unanswered = lock(&self.server.waiting)
+            .as_mut()
+            .is_some_and(|waiting| waiting.remove(&self.id).is_some());
+        if unanswered {
+            self.server.tell(
+                "notifications/cancelled",
+                json!({"requestId": self.id, "reason": self.why}),
+            );
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(pid) = self.program {
+            self.running.stop_one(pid);
+        }
+        if let Some(web) = self.web.take() {
+            self.running.before_the_end(move || web.leave());
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -108,16 +180,55 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Server {
-    /// Start a server and learn its tools.
+    /// Start a server, or reach one, and learn its tools.
     pub async fn start(
         described: &Described,
         cwd: &Path,
         running: &Running,
     ) -> Result<Self, String> {
-        let mut command = tokio::process::Command::new(&described.command);
+        let (lines, queued) = mpsc::unbounded_channel::<String>();
+        // From here on, leaving early stops it.
+        let mut server = Self {
+            name: described.name.clone(),
+            instructions: None,
+            tools: Vec::new(),
+            lines,
+            waiting: Arc::new(Mutex::new(Some(Waiting::new()))),
+            next_id: AtomicU64::new(1),
+            program: None,
+            web: None,
+            running: running.clone(),
+        };
+        match &described.reached {
+            Reached::Program { command, args, env } => {
+                server.run(command, args, env, cwd, queued)?;
+            }
+            Reached::Web { url, headers } => {
+                let http = Arc::new(Http::new(url, headers.clone())?);
+                server.web = Some(http.clone());
+                let replies = server.lines.downgrade();
+                tokio::spawn(converse(http, queued, server.waiting.clone(), replies));
+            }
+        }
+        tokio::time::timeout(START_WITHIN, server.introduce())
+            .await
+            .map_err(|_| format!("it did not answer in {} seconds", START_WITHIN.as_secs()))??;
+        Ok(server)
+    }
+
+    /// Start the program, and carry the lines both ways.
+    fn run(
+        &mut self,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: &Path,
+        mut queued: mpsc::UnboundedReceiver<String>,
+    ) -> Result<(), String> {
+        let mut command = tokio::process::Command::new(program);
         command
-            .args(&described.args)
-            .envs(described.env.iter().map(|(name, value)| (name, value)))
+            .args(args)
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -126,22 +237,10 @@ impl Server {
         command.process_group(0);
         let mut child = command
             .spawn()
-            .map_err(|error| format!("could not start {}: {error}", described.command))?;
+            .map_err(|error| format!("could not start {program}: {error}"))?;
         let pid = child.id().ok_or("it ended at once")?;
-        running.add(pid);
-        let (lines, mut queued) = mpsc::unbounded_channel::<String>();
-        let waiting = Arc::new(Mutex::new(Some(Waiting::new())));
-        // From here on, leaving early stops it.
-        let mut server = Self {
-            name: described.name.clone(),
-            instructions: None,
-            tools: Vec::new(),
-            lines,
-            waiting: waiting.clone(),
-            next_id: AtomicU64::new(1),
-            pid,
-            running: running.clone(),
-        };
+        self.running.add(pid);
+        self.program = Some(pid);
         let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err("it has no input or output".to_string());
         };
@@ -152,7 +251,7 @@ impl Server {
                 }
             }
         });
-        let replies = server.lines.downgrade();
+        let (waiting, replies) = (self.waiting.clone(), self.lines.downgrade());
         tokio::spawn(async move {
             let mut said = BufReader::new(stdout).split(b'\n');
             while let Ok(Some(line)) = said.next_segment().await {
@@ -164,10 +263,7 @@ impl Server {
             lock(&waiting).take();
             let _ = child.wait().await;
         });
-        tokio::time::timeout(START_WITHIN, server.introduce())
-            .await
-            .map_err(|_| format!("it did not answer in {} seconds", START_WITHIN.as_secs()))??;
-        Ok(server)
+        Ok(())
     }
 
     async fn introduce(&mut self) -> Result<(), String> {
@@ -246,26 +342,67 @@ impl Server {
         cancel: &CancellationToken,
     ) -> Result<Answered, String> {
         let (id, answer) = self.ask("tools/call", json!({"name": tool, "arguments": arguments}));
-        let why = tokio::select! {
+        let mut call = UnderWay {
+            server: self,
+            id,
+            why: "the turn was cancelled",
+        };
+        tokio::select! {
             biased;
             answer = answer => return answer.map(|result| answered(&result)),
-            () = cancel.cancelled() => "the turn was cancelled",
-            () = tokio::time::sleep(CALL_WITHIN) => "it took too long",
-        };
-        if let Some(waiting) = &mut *lock(&self.waiting) {
-            waiting.remove(&id);
+            () = cancel.cancelled() => {}
+            () = tokio::time::sleep(CALL_WITHIN) => call.why = "it took too long",
         }
-        self.tell(
-            "notifications/cancelled",
-            json!({"requestId": id, "reason": why}),
-        );
-        Err(format!("given up: {why}"))
+        Err(format!("given up: {}", call.why))
     }
 }
 
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.running.stop_one(self.pid);
+/// Carry the lines to a server on the network, and what it says back.
+///
+/// Requests go side by side. What wants no answer is waited for, so that the
+/// server knows it before the next request: that the client is ready, first.
+async fn converse(
+    http: Arc<Http>,
+    mut queued: mpsc::UnboundedReceiver<String>,
+    waiting: Arc<Mutex<Option<Waiting>>>,
+    replies: mpsc::WeakUnboundedSender<String>,
+) {
+    while let Some(line) = queued.recv().await {
+        let message: Value = serde_json::from_str(&line).unwrap_or_default();
+        let asked = message["method"].as_str().and(message["id"].as_u64());
+        let (http, waiting, replies) = (http.clone(), waiting.clone(), replies.clone());
+        let (over, done) = oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            let sent = match asked {
+                Some(id) => http.exchange(&line, CALL_WITHIN, |said| {
+                    if message["method"] == "initialize"
+                        && let Some(version) = said.pointer("/result/protocolVersion")
+                    {
+                        http.speak(version.as_str().unwrap_or(PROTOCOL_VERSION));
+                    }
+                    heard(said, &waiting, &replies);
+                    // Answered, or given up on.
+                    !matches!(&*lock(&waiting), Some(waiting) if waiting.contains_key(&id))
+                }),
+                None => http.tell(&line),
+            };
+            let failed = match sent {
+                Ok(()) => "it ended the exchange without an answer".to_string(),
+                Err(Lost::Failed(reason)) => reason,
+                Err(Lost::Forgotten) => {
+                    lock(&waiting).take();
+                    return;
+                }
+            };
+            let sender = asked.and_then(|id| lock(&waiting).as_mut()?.remove(&id));
+            if let Some(sender) = sender {
+                let _ = sender.send(Err(failed));
+            }
+            drop(over);
+        });
+        if asked.is_none() {
+            let _ = done.await;
+        }
     }
 }
 

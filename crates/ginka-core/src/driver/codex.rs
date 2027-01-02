@@ -275,7 +275,8 @@ impl AgentDriver for CodexDriver {
             let mut command = CommandSpec::new(&self.program)
                 .arg("app-server")
                 .args(Self::mcp_args(spec));
-            for (key, value) in self.env.iter().chain(spec.env.iter()) {
+            let headers = crate::tools::header_env(&spec.mcp_servers);
+            for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
                 command = command.env(key, value);
             }
             return command;
@@ -286,7 +287,8 @@ impl AgentDriver for CodexDriver {
             .args(Self::model_args(spec))
             .args(Self::mcp_args(spec));
         command.args.push(spec.agent_prompt());
-        for (key, value) in self.env.iter().chain(spec.env.iter()) {
+        let headers = crate::tools::header_env(&spec.mcp_servers);
+        for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
             command = command.env(key, value);
         }
         command
@@ -305,7 +307,8 @@ impl AgentDriver for CodexDriver {
             .args(Self::model_args(spec))
             .args(Self::mcp_args(spec));
         command.args.push(spec.agent_prompt());
-        for (key, value) in self.env.iter().chain(spec.env.iter()) {
+        let headers = crate::tools::header_env(&spec.mcp_servers);
+        for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
             command = command.env(key, value);
         }
         command
@@ -963,12 +966,12 @@ mod tests {
     fn a_turn_runs_over_the_app_server_unless_exec_is_asked_for() {
         let driver = CodexDriver::default();
         let spec =
-            SessionSpec::new("/w", "hello").with_mcp_servers(vec![crate::tools::McpServer {
-                name: "ginka".into(),
-                command: "ginka".into(),
-                args: vec!["mcp".into()],
-                env: Vec::new(),
-            }]);
+            SessionSpec::new("/w", "hello").with_mcp_servers(vec![crate::tools::McpServer::stdio(
+                "ginka",
+                "ginka",
+                ["mcp"],
+                Vec::new(),
+            )]);
         let command = driver.start_command(&spec);
         assert_eq!(command.args[0], "app-server");
         assert!(
@@ -1106,15 +1109,42 @@ mod tests {
     }
 
     #[test]
+    fn a_key_for_an_mcp_server_is_in_the_environment_and_no_argument() {
+        let spec = SessionSpec::new("/w", "go").with_mcp_servers(vec![crate::tools::McpServer {
+            name: "far".into(),
+            transport: crate::tools::McpTransport::Http {
+                url: "https://far.example/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer s3cret".into())],
+            },
+        }]);
+        for driver in [CodexDriver::default(), CodexDriver::default().with_exec()] {
+            for command in [
+                driver.start_command(&spec),
+                driver.resume_command(&spec, "t"),
+            ] {
+                assert!(command.args.iter().any(|arg| arg.contains("far.example")));
+                assert!(!command.args.iter().any(|arg| arg.contains("s3cret")));
+                assert!(
+                    command
+                        .env
+                        .iter()
+                        .any(|(_, value)| value == "Bearer s3cret")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mcp_servers_become_config_overrides_before_the_prompt() {
         let driver = CodexDriver::default().with_exec();
-        let spec =
-            SessionSpec::new("/tmp/wt", "hello").with_mcp_servers(vec![crate::tools::McpServer {
-                name: "ginka".into(),
-                command: "/opt/ginka".into(),
-                args: vec!["mcp".into()],
-                env: vec![("GINKA_HOME".into(), "/h".into())],
-            }]);
+        let spec = SessionSpec::new("/tmp/wt", "hello").with_mcp_servers(vec![
+            crate::tools::McpServer::stdio(
+                "ginka",
+                "/opt/ginka",
+                ["mcp"],
+                vec![("GINKA_HOME".into(), "/h".into())],
+            ),
+        ]);
         let command = driver.start_command(&spec);
         let overrides: Vec<&str> = command
             .args

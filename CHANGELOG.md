@@ -13,6 +13,11 @@ Notable changes, newest first.
   worktree, and reads what you send while it works.
 - What you send while Codex works goes into the running turn instead of waiting
   for the next one. It is read after the current step.
+- MCP servers over HTTP can be given to every agent, the built-in one included:
+  a `url`, and `headers` for a key, in `settings.json` → `tools.servers`.
+- A message sent to the built-in agent right after its turn ended could be
+  refused with "another turn of this conversation is running"; and an MCP server
+  was not always told that a call was cancelled.
 - A message sent into a running turn no longer makes the turn look shorter than it
   was.
 - Ginka's MCP tools that return an image return it as one, so Claude Code and

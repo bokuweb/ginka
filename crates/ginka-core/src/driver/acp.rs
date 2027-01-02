@@ -23,6 +23,7 @@ use super::{
     SeenModels, SessionSpec,
 };
 use crate::account::share::{SharedRest, SharedState};
+use crate::tools::McpTransport;
 use ginka_protocol::AgentEvent;
 use ginka_protocol::event::{TaskItem, TaskStatus, Usage};
 use ginka_protocol::model::SessionState;
@@ -195,6 +196,8 @@ pub struct AcpState {
     cwd: String,
     /// The `mcpServers` array, already in ACP's shape.
     mcp_servers: String,
+    /// Whether the agent takes MCP servers over HTTP.
+    takes_http: bool,
     /// The conversation to reload, when this turn continues one.
     resume: Option<String>,
     /// Answer permission requests without asking: the session was started in
@@ -373,8 +376,19 @@ impl AcpState {
         (id, line.to_string())
     }
 
+    /// The servers this agent can be handed. One over HTTP is only for an
+    /// agent that said it takes them: another refuses the conversation.
     fn mcp_servers(&self) -> Value {
-        serde_json::from_str(&self.mcp_servers).unwrap_or_else(|_| json!([]))
+        let mut servers: Vec<Value> = serde_json::from_str(&self.mcp_servers).unwrap_or_default();
+        servers.retain(|server| {
+            let handed = self.takes_http || server["type"] != "http";
+            if !handed {
+                tracing::warn!(agent = self.name, server = %server["name"],
+                    "this agent takes no MCP servers over HTTP");
+            }
+            handed
+        });
+        Value::Array(servers)
     }
 
     /// Open the conversation: reload it when the agent can, start one when
@@ -637,16 +651,20 @@ impl AgentDriver for AcpDriver {
             .mcp_servers
             .iter()
             .map(|server| {
-                json!({
-                    "name": server.name,
-                    "command": server.command,
-                    "args": server.args,
-                    "env": server
-                        .env
+                let named = |entries: &[(String, String)]| -> Value {
+                    entries
                         .iter()
                         .map(|(name, value)| json!({"name": name, "value": value}))
-                        .collect::<Vec<_>>(),
-                })
+                        .collect()
+                };
+                match &server.transport {
+                    McpTransport::Stdio { command, args, env } => json!({
+                        "name": server.name, "command": command, "args": args, "env": named(env),
+                    }),
+                    McpTransport::Http { url, headers } => json!({
+                        "type": "http", "name": server.name, "url": url, "headers": named(headers),
+                    }),
+                }
             })
             .collect();
         let acp = &mut state.acp;
@@ -802,6 +820,8 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
             .pointer("/agentCapabilities/loadSession")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        state.acp.takes_http =
+            result.pointer("/agentCapabilities/mcpCapabilities/http") == Some(&json!(true));
         state.acp.can_delete = result
             .pointer("/agentCapabilities/sessionCapabilities/delete")
             .is_some_and(|delete| !delete.is_null());
@@ -1323,6 +1343,49 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn a_server_over_http_is_for_an_agent_that_takes_them() {
+        let servers = vec![
+            crate::tools::McpServer::stdio("near", "near", ["mcp"], vec![("A".into(), "b".into())]),
+            crate::tools::McpServer {
+                name: "far".into(),
+                transport: McpTransport::Http {
+                    url: "https://far.example/mcp".into(),
+                    headers: vec![("Authorization".into(), "Bearer key".into())],
+                },
+            },
+        ];
+        let near = json!({"name": "near", "command": "near", "args": ["mcp"],
+            "env": [{"name": "A", "value": "b"}]});
+        let far = json!({"type": "http", "name": "far", "url": "https://far.example/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer key"}]});
+        for (capabilities, handed) in [
+            (json!({}), json!([near])),
+            (
+                json!({"mcpCapabilities": {"http": true}}),
+                json!([near, far]),
+            ),
+        ] {
+            let driver = AcpDriver::gemini();
+            let mut state = ParseState::default();
+            let spec = SessionSpec::new("/w", "go").with_mcp_servers(servers.clone());
+            assert!(
+                driver
+                    .start_command(&spec)
+                    .args
+                    .iter()
+                    .all(|arg| !arg.contains("key"))
+            );
+            driver.begin(&spec, None, &mut state);
+            feed(
+                &driver,
+                &mut state,
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": capabilities}}),
+            );
+            assert_eq!(sent(&mut state)[0]["params"]["mcpServers"], handed);
+        }
     }
 
     #[test]

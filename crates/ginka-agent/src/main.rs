@@ -99,6 +99,7 @@ fn acp(access: Access) -> Result<()> {
             }
         }
     });
+    running.finish();
     // A read of standard input cannot be interrupted; do not wait for one.
     runtime.shutdown_background();
     let _ = writer.join();

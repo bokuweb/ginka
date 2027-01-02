@@ -729,7 +729,10 @@ async fn cancelling_does_not_wait_for_the_model_or_for_an_answer() {
             )
             .await;
         if wait_for.is_empty() {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Cancelled sooner, and the model's silence is left for the next.
+            while server.seen().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         } else {
             while client.read().await["method"] != wait_for {}
         }
@@ -928,7 +931,6 @@ async fn the_clients_mcp_servers_are_used_and_asked_about() {
     let servers = json!([
         place.mcp_server("gap"),
         {"name": "missing", "command": "/nowhere/at-all", "args": [], "env": []},
-        {"type": "http", "name": "far", "url": "https://example.com", "headers": []},
     ]);
     let session = client.open_with(&place.worktree, servers).await;
     assert_eq!(place.heard(), "", "nothing starts before a prompt");
@@ -1038,6 +1040,305 @@ async fn an_mcp_server_that_hangs_or_ends_does_not_take_the_turn_with_it() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the server was not told: {}", place.heard());
+}
+
+/// What an MCP server over HTTP was sent: the method, the message, and the
+/// headers that matter.
+#[derive(Clone, Debug)]
+struct Posted {
+    method: String,
+    message: Value,
+    key: String,
+    session: String,
+    version: String,
+}
+
+/// A stand-in MCP server over streamable HTTP, which wants a key. It answers
+/// as JSON and as events, asks for a ping in the middle of one, forgets its
+/// session, redirects, and keeps a caller waiting.
+struct Far {
+    url: String,
+    posted: Arc<Mutex<Vec<Posted>>>,
+}
+
+impl Far {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let heard = posted.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (stream, heard) = (stream.unwrap(), heard.clone());
+                std::thread::spawn(move || Self::answer(stream, &heard));
+            }
+        });
+        Self { url, posted }
+    }
+
+    fn answer(mut stream: std::net::TcpStream, heard: &Mutex<Vec<Posted>>) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let mut headers = std::collections::HashMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let Some((name, value)) = line.trim().split_once(':') else {
+                break;
+            };
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
+        }
+        let header = |name: &str| headers.get(name).cloned().unwrap_or_default();
+        let mut body = vec![0; header("content-length").parse().unwrap_or(0)];
+        reader.read_exact(&mut body).unwrap();
+        let message: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        heard.lock().unwrap().push(Posted {
+            method: first.split(' ').next().unwrap().to_string(),
+            message: message.clone(),
+            key: header("authorization"),
+            session: header("mcp-session-id"),
+            version: header("mcp-protocol-version"),
+        });
+        let mut reply = |status: &str, more: &str, body: &str| {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\n{more}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        };
+        if first.contains(" /moved ") {
+            return reply("308 X", "location: /mcp?key=s3cret\r\n", "");
+        }
+        if header("authorization") != "Bearer far-key" {
+            return reply("401 X", "", "");
+        }
+        let (id, name) = (&message["id"], message["params"]["name"].as_str());
+        let result = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
+        let text = |text: &str| result(json!({"content": [{"type": "text", "text": text}]}));
+        let event = |message: Value| format!("event: message\ndata: {message}\n\n");
+        let (events, json) = (
+            "content-type: text/event-stream\r\n",
+            "content-type: application/json\r\n",
+        );
+        match (message["method"].as_str(), name) {
+            (Some("initialize"), _) => {
+                let hello = result(json!({"protocolVersion": "2025-03-26",
+                    "capabilities": {"tools": {}}, "instructions": "Mind the distance."}));
+                let more = format!("{events}Mcp-Session-Id: s-1\r\n");
+                reply("200 OK", &more, &event(hello));
+            }
+            (Some("tools/list"), _) => {
+                let tool = |name: &str| {
+                    json!({"name": name, "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": name != "do"}})
+                };
+                let tools = ["look", "do", "hang", "forget", "broken"].map(tool);
+                reply("200 OK", json, &result(json!({"tools": tools})).to_string());
+            }
+            (_, Some("look")) => {
+                let ping = json!({"jsonrpc": "2.0", "id": "p", "method": "ping"});
+                reply("200 OK", events, &(event(ping) + &event(text("far off"))));
+            }
+            (_, Some("do")) => reply("200 OK", json, &text("did it there").to_string()),
+            (_, Some("broken")) => reply("200 OK", events, ": nothing\n\n"),
+            (_, Some("forget")) => reply("404 X", "", ""),
+            (_, Some("hang")) => std::thread::sleep(Duration::from_secs(60)),
+            _ => reply("202 X", "", ""),
+        }
+    }
+
+    fn described(&self, name: &str, key: &str) -> Value {
+        json!({"type": "http", "name": name, "url": self.url,
+            "headers": [{"name": "Authorization", "value": format!("Bearer {key}")}]})
+    }
+
+    fn posted(&self, method: &str) -> Vec<Posted> {
+        let posted = self.posted.lock().unwrap();
+        let named = |posted: &&Posted| {
+            posted.method == method || posted.message["method"].as_str() == Some(method)
+        };
+        posted.iter().filter(named).cloned().collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_over_http_is_used_like_any_other() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![call("c1", "mcp__far__look", json!({}))]),
+            Reply::Items(vec![call("c2", "mcp__far__do", json!({}))]),
+            Reply::Items(vec![call("c3", "mcp__far__broken", json!({}))]),
+            Reply::Items(vec![call("c4", "mcp__near__look", json!({}))]),
+            Reply::Items(vec![said("Done.")]),
+        ],
+    );
+    let (place, far) = (Place::new(), Far::start());
+    let mut client = place.client(&server, Access::Ask);
+    let mut moved = far.described("moved", "far-key");
+    moved["url"] = json!(far.url.replace("/mcp", "/moved"));
+    let servers = json!([
+        far.described("far", "far-key"),
+        place.mcp_server("near"),
+        far.described("locked", "another-key"),
+        moved,
+        {"type": "http", "name": "gone", "url": "http://127.0.0.1:1/mcp", "headers": []},
+        {"type": "sse", "name": "old", "url": far.url, "headers": []},
+    ]);
+    let session = client.open_with(&place.worktree, servers).await;
+    assert!(far.posted("POST").is_empty(), "nothing before a prompt");
+
+    let ended = client.prompt(&session, "Look").await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert_eq!(client.ended("c1"), ("completed", "far off"));
+    assert_eq!(client.ended("c2"), ("completed", "did it there"));
+    assert_eq!(
+        client.ended("c3"),
+        ("failed", "it ended the exchange without an answer")
+    );
+    assert_eq!(client.ended("c4"), ("completed", "a gap"));
+    assert_eq!(
+        client.asked.len(),
+        1,
+        "only about the one that changes things"
+    );
+    let instructions = server.seen()[0]["instructions"].to_string();
+    assert!(instructions.contains("Mind the distance."));
+
+    let mut failed: Vec<(String, String)> = client
+        .updates
+        .iter()
+        .filter_map(|update| {
+            let title = update["title"]
+                .as_str()?
+                .strip_prefix("Connect to the MCP server ")?;
+            let id = update["toolCallId"].as_str()?;
+            Some((title.to_string(), client.ended(id).1.to_string()))
+        })
+        .collect();
+    failed.sort();
+    let names: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["gone", "locked", "moved"]);
+    assert!(failed[0].1.contains("could not be reached"), "{failed:?}");
+    assert!(failed[1].1.contains("refused the key"), "{failed:?}");
+    assert!(failed[2].1.contains("has moved to http://"), "{failed:?}");
+    assert!(!failed[2].1.contains("s3cret"), "{failed:?}");
+
+    // The ready comes before the first question, in the session and the
+    // version that were agreed on.
+    let posted = far.posted("POST");
+    let ours: Vec<&Posted> = posted.iter().filter(|sent| sent.session == "s-1").collect();
+    assert_eq!(ours[0].message["method"], "notifications/initialized");
+    assert_eq!(ours[1].message["method"], "tools/list");
+    assert!(ours.iter().all(|sent| sent.version == "2025-03-26"));
+    assert!(ours.iter().all(|sent| sent.key == "Bearer far-key"));
+    assert!(
+        ours.iter().any(|sent| sent.message["id"] == "p"),
+        "a ping is answered"
+    );
+
+    // Told that the session is over.
+    drop(client.input);
+    for _ in 0..200 {
+        if let [left] = &far.posted("DELETE")[..] {
+            assert_eq!(left.session, "s-1");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no goodbye: {:#?}", far.posted("DELETE"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_is_told_of_a_call_that_is_dropped() {
+    use ginka_agent::mcp::{Described, Server, Servers};
+    let (place, far) = (Place::new(), Far::start());
+    // Where the stand-in writes what it hears.
+    std::fs::create_dir(&place.home).unwrap();
+    let described = Described::all(&json!([
+        far.described("far", "far-key"),
+        place.mcp_server("near")
+    ]));
+    let mut started = Vec::new();
+    for described in &described {
+        let server = Server::start(described, &place.worktree, &Running::default()).await;
+        started.push(Arc::new(server.unwrap_or_else(|reason| panic!("{reason}"))));
+    }
+    let servers = Servers::new(started, |_| true);
+    for name in ["mcp__far__hang", "mcp__near__hang"] {
+        let tool = servers.tool(name).unwrap();
+        let never = tokio_util::sync::CancellationToken::new();
+        let (arguments, soon) = (json!({}), Duration::from_millis(200));
+        let call = servers.call(tool, &arguments, &never);
+        assert!(tokio::time::timeout(soon, call).await.is_err());
+    }
+    for _ in 0..500 {
+        let near = place.heard().contains("notifications/cancelled");
+        if near && !far.posted("notifications/cancelled").is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("not told: {}", place.heard());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_over_http_that_forgets_or_hangs_does_not_take_the_turn_with_it() {
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![call("c1", "mcp__far__forget", json!({}))]),
+            Reply::Items(vec![said("It forgot me.")]),
+            Reply::Items(vec![call("c2", "mcp__far__hang", json!({}))]),
+        ],
+    );
+    let (place, far) = (Place::new(), Far::start());
+    let mut client = place.client(&server, Access::Auto);
+    let servers = json!([far.described("far", "far-key")]);
+    let session = client.open_with(&place.worktree, servers).await;
+    let ended = client.prompt(&session, "Forget").await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+    assert_eq!(
+        client.ended("c1"),
+        ("failed", "the MCP server far has stopped")
+    );
+
+    // A session of its own for the next prompt.
+    let id = client
+        .ask(
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": "Hang"}]}),
+        )
+        .await;
+    let wait = async |what: &dyn Fn() -> bool| {
+        for _ in 0..500 {
+            if what() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    };
+    let hanging = || {
+        let calls = far.posted("tools/call");
+        calls
+            .iter()
+            .any(|call| call.message["params"]["name"] == "hang")
+    };
+    assert!(wait(&hanging).await);
+    assert_eq!(far.posted("initialize").len(), 2);
+    client
+        .write(
+            json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}}),
+        )
+        .await;
+    let ended = client.answer(id).await;
+    assert_eq!(ended["result"]["stopReason"], "cancelled", "{ended}");
+    assert!(
+        wait(&|| !far.posted("notifications/cancelled").is_empty()).await,
+        "the server is told"
+    );
 }
 
 /// A red dot, as a PNG.
