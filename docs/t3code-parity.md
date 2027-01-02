@@ -60,7 +60,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | `/clear` | **Done**, *new*. |
 | Edit an earlier prompt | **Done.** |
 | Attach files; paste images; `@` paths | **Done.** |
-| `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: conversations and single messages, in any project, *new*; quoting a selection; `#` for a pull request, *new*, which puts its number in the prompt where T3 Code sends its title and description along. No `@` for a model. |
+| `@` a thread or a model; `#` a pull request; cite a reply | **Done**: conversations and single messages, in any project, *new*; a model, *new*, which the agent asked can start a conversation on; quoting a selection; `#` for a pull request, *new*, which puts its number in the prompt where T3 Code sends its title and description along. |
 | Prompt stash; recall sent prompts with Up | **Done**, *new*. |
 | Suggested next prompt | **Done**, *new*, for every agent: `suggest_prompts`, off by default, and `session suggest`. Only for the conversation that is open. |
 | Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |

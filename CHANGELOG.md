@@ -14,6 +14,9 @@ Notable changes, newest first.
 - `#` in the composer finds a pull request by number, title, branch or author
   and puts its number in the prompt. `ginka prs` and the MCP tool
   `ginka_pull_requests` search the same way. Needs the GitHub CLI.
+- `@` in the composer offers the models your agents run, and `@model:` only
+  them. Naming one leaves the conversation on its own model; the agent is told
+  how to start one there, for "have that one review it".
 - `ginka://` links open a conversation, or a new one with a prompt, repository,
   agent and model filled in. Nothing is sent until you send it. Copy one from a
   row's menu, the palette or `ginka link`; agents have `ginka_link`.

@@ -14355,6 +14355,9 @@ impl Shell {
                                 rust_i18n::t!("mention.conversation", workspace = workspace)
                                     .to_string(),
                             ),
+                            ginka_ui::mentions::Mention::Model { agent_name, .. } => {
+                                Some(rust_i18n::t!("mention.model", agent = agent_name).to_string())
+                            }
                             file => file.place(),
                         },
                         at == self.picker_at,
@@ -15783,6 +15786,7 @@ impl Shell {
                 let query = query.to_string();
                 let asked = query.clone();
                 let link = self.link.clone();
+                let (models, only_models) = ginka_ui::mentions::models_named(&self.agents, &query);
                 let current = self.session.as_ref().and_then(|row| row.session.clone());
                 let others: Vec<(WorkspaceId, String)> = self
                     .session
@@ -15803,12 +15807,13 @@ impl Shell {
                                 found.push((Some(name), named, files));
                             }
                             let (title, wanted) = ginka_ui::mentions::conversation_query(&query);
-                            ginka_ui::mentions::with_conversations(
+                            let offered = ginka_ui::mentions::with_conversations(
                                 ginka_ui::mentions::ranked(found),
                                 link.find_sessions(title).await,
                                 wanted,
                                 current.as_ref(),
-                            )
+                            );
+                            ginka_ui::mentions::with_models(offered, models, only_models)
                         })
                         .await;
                     this.update(cx, |this, cx| {

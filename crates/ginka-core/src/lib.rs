@@ -54,6 +54,7 @@ pub mod lsp;
 pub mod machine;
 pub mod mcp;
 pub mod mcp_inventory;
+pub mod model_mentions;
 pub mod notes;
 pub mod paths;
 pub mod pr_details;
