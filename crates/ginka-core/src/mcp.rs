@@ -77,7 +77,7 @@ const READ_ONLY: &[&str] = &[
 pub fn tools() -> Vec<Tool> {
     let workspace = json!({
         "type": "string",
-        "description": "The workspace id, as ginka_workspaces lists them",
+        "description": "The workspace id, as ginka_workspaces lists them. The Git and file tools also take the id of one of its `repositories`",
     });
     vec![
         Tool {

@@ -151,6 +151,12 @@ pub struct SurfacePanel {
     publish: Option<bool>,
     /// The project is being published.
     publishing: bool,
+    /// The project's other repositories in the workspace on screen.
+    repositories: Vec<ginka_protocol::model::WorkspaceRepository>,
+    /// Whether the project's own has uncommitted work.
+    own_dirty: bool,
+    /// The one of them the Git surface shows, or the project's own.
+    repository: Option<WorkspaceId>,
     /// The pull request's checks are listed under the remote actions.
     checks_open: bool,
     /// Its checks, failures first, or why they could not be read; `None`
@@ -332,6 +338,9 @@ pub enum SurfaceEvent {
     /// Hand a refused commit — what git and its hooks said, and the message
     /// it was going to use — to the workspace's agent to fix.
     FixCommit { message: String, output: String },
+    /// The Git surface turned to another repository or workspace, whose
+    /// changes are still to be read.
+    RepositoryChanged,
     /// Hand the failing checks of the branch's pull request to the agent.
     FixChecks,
     /// Start telling the workspace's conversation what happens on the
@@ -562,6 +571,9 @@ impl SurfacePanel {
             pull_request_watch: None,
             publish: None,
             publishing: false,
+            repositories: Vec::new(),
+            own_dirty: false,
+            repository: None,
             checks_open: false,
             checks: None,
             preview_next: false,
@@ -1437,7 +1449,8 @@ impl SurfacePanel {
         checks: Result<Vec<ginka_protocol::model::CheckRun>, String>,
         cx: &mut Context<Self>,
     ) {
-        if self.browser_workspace.as_ref() != Some(workspace) {
+        let shown = self.repository.as_ref().or(self.browser_workspace.as_ref());
+        if shown != Some(workspace) {
             return;
         }
         self.checks = Some(
@@ -1819,11 +1832,9 @@ impl SurfacePanel {
             return;
         }
         // Another workspace, another pull request.
-        self.generation.clear();
-        self.generated = None;
-        self.commit_selection.clear();
-        self.checks_open = false;
-        self.checks = None;
+        self.repository = None;
+        self.repositories.clear();
+        self.forget_repository();
         self.publish = None;
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = window;
@@ -1849,7 +1860,148 @@ impl SurfacePanel {
         }
         self.browser_workspace = Some(workspace);
         self.browser_capture = None;
+        if self.shows(Surface::Git) {
+            cx.emit(SurfaceEvent::RepositoryChanged);
+        }
         cx.notify();
+    }
+
+    /// Forget what belongs to the repository that was shown: nothing of it
+    /// may be staged, reverted or committed in the next.
+    fn forget_repository(&mut self) {
+        self.generation.clear();
+        self.generated = None;
+        self.commit_selection.clear();
+        self.checks_open = false;
+        self.checks = None;
+        self.changes = None;
+        self.staged_changes = None;
+        self.image_diffs.clear();
+        self.staged.clear();
+        self.comments.clear();
+        self.commenting = None;
+        self.reverting = None;
+        self.reverting_hunk = None;
+        self.expanded = None;
+        self.history.clear();
+        self.checkpoints.clear();
+        self.commit_view = None;
+        self.turn_view = None;
+        self.pull_request = None;
+        self.opening_pull_request = false;
+        self.lease_push = None;
+    }
+
+    /// The repositories beside the project's own in the workspace on screen,
+    /// and whether its own has uncommitted work.
+    pub fn set_repositories(
+        &mut self,
+        repositories: Vec<ginka_protocol::model::WorkspaceRepository>,
+        own_dirty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.own_dirty != own_dirty {
+            self.own_dirty = own_dirty;
+            cx.notify();
+        }
+        if self.repositories == repositories {
+            return;
+        }
+        self.repositories = repositories;
+        if self.shown_repository().is_none() && self.repository.is_some() {
+            self.show_repository(None, cx);
+        }
+        cx.notify();
+    }
+
+    /// The repository the Git surface shows, unless it is the project's own.
+    pub fn shown_repository(&self) -> Option<&ginka_protocol::model::WorkspaceRepository> {
+        let shown = self.repository.as_ref()?;
+        self.repositories.iter().find(|known| known.id == *shown)
+    }
+
+    /// Turn the Git surface to another repository, and have it read.
+    fn show_repository(&mut self, repository: Option<WorkspaceId>, cx: &mut Context<Self>) {
+        if self.repository == repository {
+            return;
+        }
+        self.repository = repository;
+        self.forget_repository();
+        cx.emit(SurfaceEvent::RepositoryChanged);
+        cx.notify();
+    }
+
+    /// Which of the workspace's repositories the surface shows. Nothing in a
+    /// workspace that has only the one.
+    fn repository_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.repositories.is_empty() {
+            return None;
+        }
+        let tokens = Tokens::global(cx).clone();
+        let own = self
+            .browser_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.parts())
+            .map(|(project, _)| project.0)
+            .unwrap_or_default();
+        let choices = std::iter::once((None, own, self.own_dirty)).chain(
+            self.repositories.iter().map(|known| {
+                (
+                    Some(known.id.clone()),
+                    known.name.clone(),
+                    known.status.dirty,
+                )
+            }),
+        );
+        let mut picker = chrome::segmented(cx);
+        for (id, name, dirty) in choices {
+            let on = self.repository == id;
+            picker = picker.child(
+                chrome::segment(
+                    SharedString::from(format!("git-repository:{name}")),
+                    name,
+                    on,
+                    cx,
+                )
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(dirty, |this| {
+                    this.child(
+                        div()
+                            .size(px(5.))
+                            .rounded_full()
+                            .bg(tokens.colors().text_muted),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.show_repository(id.clone(), cx))),
+            );
+        }
+        let shared = self.shown_repository().is_some_and(|known| !known.own);
+        Some(
+            v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .border_b_1()
+                .border_color(tokens.colors().border_subtle)
+                .child(
+                    h_flex()
+                        .id("git-repositories")
+                        .w_full()
+                        .overflow_x_scroll()
+                        .child(picker),
+                )
+                .when(shared, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(rust_i18n::t!("surface.git.repository.shared").to_string()),
+                    )
+                }),
+        )
     }
 
     /// Offer these pages under a workspace's address bar.
@@ -2060,6 +2212,16 @@ impl SurfacePanel {
         if let Some(view) = self.read_only_diff_view(cx) {
             return view;
         }
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .children(self.repository_picker(cx))
+            .child(self.git_changes(cx))
+            .into_any_element()
+    }
+
+    /// The changes, actions and commit box of the repository that is shown.
+    fn git_changes(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let Some(changes) = self.changes.clone() else {
             return v_flex()
@@ -2434,7 +2596,8 @@ impl SurfacePanel {
                         .tooltip(rust_i18n::t!("surface.git.fix_checks_tooltip").to_string())
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::FixChecks))),
                 )
-                .child(
+                // Only the workspace's own can be watched.
+                .children(self.repository.is_none().then(|| {
                     Button::new("git-watch-pr")
                         .ghost()
                         .compact()
@@ -2448,8 +2611,8 @@ impl SurfacePanel {
                         .tooltip(rust_i18n::t!("surface.git.watch_tooltip").to_string())
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(SurfaceEvent::WatchPullRequest(!watching))
-                        })),
-                )
+                        }))
+                }))
                 .child(
                     Button::new("git-checks")
                         .ghost()

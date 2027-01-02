@@ -6303,3 +6303,170 @@ fn a_watch_gives_up_on_endless_comments_and_on_endless_failures() {
     );
     assert_eq!(prompts(&mut fixture, &session).len(), 1);
 }
+
+/// The fixture's project with a second repository, and a workspace with a
+/// worktree of both; answers where the second one is.
+fn in_two_repositories(fixture: &mut Fixture) -> (ginka_protocol::WorkspaceId, std::path::PathBuf) {
+    let api = fixture.paths.root().parent().unwrap().join("api");
+    support::repository(&api);
+    fixture
+        .service
+        .handle(Request::EditProjectFolders {
+            project: ProjectName("comet".into()),
+            add: vec![api],
+            remove: Vec::new(),
+        })
+        .unwrap();
+    let workspace = match fixture
+        .service
+        .handle(Request::CreateWorkspace {
+            project: ProjectName("comet".into()),
+            branch: "both".into(),
+            base: None,
+        })
+        .unwrap()
+    {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected workspace, got {other:?}"),
+    };
+    fixture.workspace = workspace.id();
+    let there = &workspace.repositories[0];
+    (there.id.clone(), there.path.clone())
+}
+
+/// One turn, during which `work` is done as if by the agent.
+fn turn_doing(
+    fixture: &mut Fixture,
+    work: impl FnOnce(),
+) -> Vec<ginka_protocol::model::Checkpoint> {
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"both"}"#,
+            "#read",
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"both"}"#,
+        ]
+        .join("\n"),
+        "change both",
+    );
+    work();
+    fixture.wait_for_state(&session, SessionState::Running);
+    fixture
+        .service
+        .handle(Request::SendMessage {
+            session: session.clone(),
+            text: "finish".into(),
+        })
+        .unwrap();
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    fixture
+        .checkpoints()
+        .into_iter()
+        .filter(|point| point.session == session)
+        .collect()
+}
+
+#[test]
+fn a_turn_is_undone_in_every_repository_or_in_none() {
+    let mut fixture = Fixture::new();
+    let (id, there) = in_two_repositories(&mut fixture);
+    let here = fixture.workspace_path();
+    std::fs::write(there.join("mine.txt"), "before the turn\n").unwrap();
+    let points = turn_doing(&mut fixture, || {
+        std::fs::write(here.join("README.md"), "agent\n").unwrap();
+        std::fs::write(there.join("README.md"), "agent\n").unwrap();
+        std::fs::write(there.join("new.txt"), "agent\n").unwrap();
+    });
+    let whole = points.iter().find(|point| point.turn == 1).unwrap();
+    assert!(whole.can_undo);
+    // The other repository lists its own part, with its own turn diff.
+    let parts = match fixture
+        .service
+        .handle(Request::ListCheckpoints {
+            workspace: id.clone(),
+        })
+        .unwrap()
+    {
+        Response::Checkpoints { checkpoints } => checkpoints,
+        other => panic!("expected checkpoints, got {other:?}"),
+    };
+    let part = parts.iter().find(|point| point.turn == 1).unwrap();
+    match fixture
+        .service
+        .handle(Request::WorkspaceChanges {
+            workspace: id,
+            source: ginka_protocol::model::ChangeSource::Turn {
+                checkpoint: part.id.clone(),
+            },
+            context_lines: None,
+        })
+        .unwrap()
+    {
+        Response::Changes { changes } => assert_eq!(changes.files.len(), 2),
+        other => panic!("expected changes, got {other:?}"),
+    }
+
+    // A later edit in one of them refuses it in both.
+    std::fs::write(there.join("new.txt"), "edited since\n").unwrap();
+    let undo = Request::UndoTurn {
+        checkpoint: whole.id.clone(),
+    };
+    let refused = fixture.service.handle(undo.clone()).unwrap_err();
+    assert!(refused.message.contains("files changed"), "{refused:?}");
+    assert_eq!(
+        std::fs::read_to_string(here.join("README.md")).unwrap(),
+        "agent\n"
+    );
+
+    std::fs::write(there.join("new.txt"), "agent\n").unwrap();
+    fixture.service.handle(undo.clone()).unwrap();
+    for place in [&here, &there] {
+        assert_ne!(
+            std::fs::read_to_string(place.join("README.md")).unwrap(),
+            "agent\n"
+        );
+    }
+    assert!(!there.join("new.txt").exists());
+    assert!(there.join("mine.txt").exists());
+    fixture.service.handle(undo).unwrap_err();
+
+    // What was undone was kept, in both, and restoring brings both back.
+    let kept = fixture
+        .checkpoints()
+        .into_iter()
+        .find(|point| point.label.starts_with("before undoing:"))
+        .unwrap();
+    fixture
+        .service
+        .handle(Request::RestoreCheckpoint {
+            checkpoint: kept.id,
+        })
+        .unwrap();
+    for file in [here.join("README.md"), there.join("new.txt")] {
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "agent\n");
+    }
+}
+
+#[test]
+fn a_repository_the_turn_cannot_be_undone_in_keeps_the_whole_from_it() {
+    let mut fixture = Fixture::new();
+    let (_, there) = in_two_repositories(&mut fixture);
+    let here = fixture.workspace_path();
+    // An index Git cannot give back exactly.
+    support::git(&there, &["update-index", "--assume-unchanged", "README.md"]);
+    let points = turn_doing(&mut fixture, || {
+        std::fs::write(here.join("README.md"), "agent\n").unwrap();
+        std::fs::write(there.join("new.txt"), "agent\n").unwrap();
+    });
+    assert!(points.iter().all(|point| !point.can_undo));
+    // One it left alone holds nothing up.
+    let points = turn_doing(&mut fixture, || {
+        std::fs::write(here.join("README.md"), "agent again\n").unwrap();
+    });
+    assert!(
+        points
+            .iter()
+            .find(|point| point.turn == 1)
+            .unwrap()
+            .can_undo
+    );
+}

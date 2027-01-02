@@ -215,13 +215,13 @@ impl Shared {
         workspace_path: &Path,
         turn: u32,
         label: &str,
-        start: Option<&checkpoint::TurnStart>,
+        starts: &checkpoint::TurnStarts,
     ) {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(Some(stored)) = session::get(&conn, session) else {
             return;
         };
-        if let Err(error) = checkpoint::take(
+        if let Err(error) = checkpoint::take_all(
             &conn,
             workspace_path,
             checkpoint::TurnRef {
@@ -230,7 +230,7 @@ impl Shared {
                 turn,
             },
             label,
-            start,
+            starts,
             now(),
         ) {
             tracing::warn!(%error, session = %session, turn, "could not take a checkpoint");
@@ -238,11 +238,17 @@ impl Shared {
         }
         // Here rather than on a timer: a workspace only gains checkpoints by
         // taking one, and this is the moment it just did.
+        let repositories: Vec<_> = starts
+            .others
+            .iter()
+            .map(|(place, _)| place.path.clone())
+            .collect();
         match checkpoint::prune(
             &conn,
             workspace_path,
             &stored.workspace,
             self.checkpoint_limit,
+            &repositories,
         ) {
             Ok(dropped) if dropped > 0 => {
                 tracing::debug!(
@@ -254,6 +260,30 @@ impl Shared {
             Err(error) => tracing::warn!(%error, "could not prune old checkpoints"),
             _ => {}
         }
+    }
+
+    /// The worktrees the session's workspace has of other repositories.
+    fn repositories(&self, session: &SessionId) -> Vec<checkpoint::Place> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let found = session::get(&conn, session).and_then(|stored| {
+            let Some(stored) = stored else {
+                return Ok(Vec::new());
+            };
+            let Some(worktree) = crate::project::find_worktree(&conn, &stored.workspace)? else {
+                return Ok(Vec::new());
+            };
+            Ok(crate::repositories::own(&conn, &worktree)?
+                .into_iter()
+                .map(|repository| checkpoint::Place {
+                    workspace: stored.workspace.in_repository(&repository.name),
+                    path: repository.path,
+                })
+                .collect())
+        });
+        found.unwrap_or_else(|error| {
+            tracing::warn!(%error, %session, "could not look up a workspace's repositories");
+            Vec::new()
+        })
     }
 
     /// Keep the models an agent was just seen to offer, for the picker.
@@ -936,7 +966,15 @@ impl Supervisor {
             &format!("before: {}", spec.prompt),
             // Turn zero *is* the starting state; there is nothing earlier to
             // have been handed.
-            None,
+            &checkpoint::TurnStarts {
+                own: None,
+                others: self
+                    .context
+                    .repositories(&session)
+                    .into_iter()
+                    .map(|place| (place, None))
+                    .collect(),
+            },
         );
         self.run_turn(session, driver, spec, None);
         Ok(())
@@ -1229,13 +1267,12 @@ impl Supervisor {
         // Capture before spawning, so even those first edits belong to the
         // turn rather than becoming part of the state Undo must preserve.
         let turns_so_far = context.turns_completed(&session);
-        let turn_start = match checkpoint::begin(&spec.workspace_path, &session, turns_so_far + 1) {
-            Ok(start) => Some(start),
-            Err(error) => {
-                tracing::warn!(%error, session = %session, "could not capture the turn's starting state");
-                None
-            }
-        };
+        let turn_start = checkpoint::begin_all(
+            &spec.workspace_path,
+            context.repositories(&session),
+            &session,
+            turns_so_far + 1,
+        );
 
         let mut child = match spawn(
             &command,
@@ -1582,7 +1619,7 @@ struct Turn<'a> {
     /// on rather than restarting at one.
     turns_so_far: u32,
     /// Captured before spawning, including edits made before vendor output.
-    turn_start: Option<checkpoint::TurnStart>,
+    turn_start: checkpoint::TurnStarts,
     /// Effective options recorded before vendor output so provenance exists
     /// for every driver and survives later option changes.
     provider: &'a str,
@@ -1766,13 +1803,7 @@ async fn pump(
                         } else {
                             last_text.clone()
                         };
-                        context.checkpoint(
-                            session,
-                            workspace_path,
-                            *turn,
-                            &label,
-                            turn_start.as_ref(),
-                        );
+                        context.checkpoint(session, workspace_path, *turn, &label, &turn_start);
                         last_text.clear();
                     }
                     _ => {}

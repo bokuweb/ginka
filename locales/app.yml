@@ -134,8 +134,8 @@ project.add.folders.hint:
   en: "Agents can read and change every folder here. You can add more later."
   ja: "エージェントは、ここにあるすべてのフォルダーを読み書きできます。あとから追加もできます。"
 project.add.folders.hint.several:
-  en: "Worktrees, Git and undo cover the main folder. Agents change the others in place."
-  ja: "ワークツリー・Git・取り消しはメインだけが対象で、ほかは直接変更されます。"
+  en: "New worktrees get their own copy of every Git repository here. Other folders are changed in place."
+  ja: "新しいワークツリーには、全 Git リポジトリーの作業コピーが入ります。ほかのフォルダーは直接変更されます。"
 project.add.source.required:
   en: "Choose a folder"
   ja: "フォルダーを選択してください"
@@ -1295,6 +1295,9 @@ surface.git.turn_row:
 surface.git.summary:
   en: "%{files} changed"
   ja: "%{files} ファイルが変更"
+surface.git.repository.shared:
+  en: "Changed in the folder itself, which other workspaces may share. Undo leaves it alone."
+  ja: "フォルダー自体を直接変更します。ほかのワークスペースと共有されることがあり、取り消しの対象外です。"
 surface.git.context:
   en: Context lines
   ja: 前後の行数
@@ -3105,6 +3108,9 @@ palette.row.snooze:
 palette.row.wake:
   en: Wake this workspace
   ja: このワークスペースのスヌーズを解除
+cli.workspace.shared_folder:
+  en: in place
+  ja: 直接変更
 cli.workspace.snoozed:
   en: snoozed until it is woken
   ja: スヌーズ中（解除するまで）

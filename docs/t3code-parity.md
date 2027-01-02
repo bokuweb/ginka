@@ -99,7 +99,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Stacked PRs | **Missing.** |
 | GitLab, Forgejo, Bitbucket, Azure DevOps and others; several `gh` accounts | **Missing.** |
 | Linear and Jira | **Out** (§3.2). |
-| Several repositories in one project | **Partial**, *new*: a project has other folders its agents read and change in place, as in the Codex app. Worktrees, diffs, Git actions and undo cover the main one only. |
+| Several repositories in one project | **Done**, *new*: a new workspace has a worktree of every repository in its project; diffs, commits, pull requests and undo cover each. Not in the Files surface yet, and only the project's own pull request can be watched. |
 | Submodules; sparse checkout; custom layout scripts | **Missing.** |
 | Setup scripts on a new worktree | **Done** per project; not read from a file in the repository. |
 | Worktree cleanup rules | **Done**, *new*: `cleanup_archived_days`, off by default; only what loses nothing, and restoring makes the folder again. |

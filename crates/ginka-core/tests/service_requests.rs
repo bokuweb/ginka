@@ -4454,3 +4454,177 @@ fn a_projects_other_folders_are_kept_and_overlapping_ones_refused() {
     assert!(folders(fixture.ask(edit(&[], &[&web]))).is_empty());
     assert!(fixture.service.handle(edit(&[], &[&web])).is_err());
 }
+
+/// A project `comet` with a second repository, `api`, and a plain folder.
+fn with_another_repository(fixture: &mut Fixture) -> (ProjectName, std::path::PathBuf) {
+    let project = fixture.with_project();
+    let work = fixture.work.path().canonicalize().unwrap();
+    let (api, notes) = (work.join("api"), work.join("notes"));
+    support::repository(&api);
+    support::git(&api, &["branch", "-m", "trunk"]);
+    std::fs::create_dir_all(&notes).unwrap();
+    fixture.ask(Request::EditProjectFolders {
+        project: project.clone(),
+        add: vec![api.clone(), notes],
+        remove: Vec::new(),
+    });
+    (project, api)
+}
+
+#[test]
+fn a_new_workspace_has_a_worktree_of_every_repository_and_git_works_in_each() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    // The other repository is a project too, and the worktree is not its own.
+    fixture.ask(Request::AddProject {
+        path: api.clone(),
+        label: None,
+    });
+    let workspace = new_workspace(&mut fixture, &project, "feat/cart").unwrap();
+    let [repository] = workspace.repositories.as_slice() else {
+        panic!(
+            "one other repository, not the plain folder: {:?}",
+            workspace.repositories
+        );
+    };
+    assert!(repository.own);
+    assert_eq!(repository.branch, "feat/cart");
+    assert_eq!(repository.id, workspace.id().in_repository("api"));
+    assert!(repository.path.ends_with("feat-cart.folders/api"));
+    assert!(repository.path.join("README.md").exists());
+
+    let listed = |fixture: &mut Fixture, project: &str| match fixture.ask(Request::ListWorkspaces {
+        project: Some(ProjectName(project.into())),
+    }) {
+        Response::Workspaces { workspaces } => workspaces,
+        other => panic!("expected workspaces, got {other:?}"),
+    };
+    assert_eq!(listed(&mut fixture, "api").len(), 1, "only its checkout");
+    // The project's own checkout works on the folder where it is.
+    let main = listed(&mut fixture, "comet")
+        .into_iter()
+        .find(|known| known.worktree.branch == "main")
+        .unwrap();
+    assert!(!main.repositories[0].own);
+    assert_eq!(main.repositories[0].path, api);
+    assert_eq!(main.repositories[0].branch, "trunk");
+
+    // Diff, read, write and commit there, and nowhere else.
+    std::fs::write(repository.path.join("cart.rs"), "fn cart() {}\n").unwrap();
+    let changed = |fixture: &mut Fixture, workspace: &WorkspaceId| match fixture.ask(
+        Request::WorkspaceChanges {
+            workspace: workspace.clone(),
+            source: ChangeSource::Branch { base: None },
+            context_lines: None,
+        },
+    ) {
+        Response::Changes { changes } => changes.files.len(),
+        other => panic!("expected changes, got {other:?}"),
+    };
+    assert_eq!(changed(&mut fixture, &repository.id), 1);
+    assert_eq!(changed(&mut fixture, &workspace.id()), 0);
+    assert!(matches!(
+        fixture.ask(Request::ReadFile {
+            workspace: repository.id.clone(),
+            path: "cart.rs".into(),
+        }),
+        Response::FileContent { file } if file.text.contains("cart")
+    ));
+    fixture.ask(Request::Commit {
+        workspace: repository.id.clone(),
+        message: "Add the cart".into(),
+        all: true,
+        amend: false,
+        paths: Vec::new(),
+    });
+    assert_eq!(
+        support::git(&repository.path, &["log", "-1", "--format=%s"]),
+        "Add the cart"
+    );
+    // Merged into that repository's own branch.
+    fixture.ask(Request::MergeWorkspace {
+        workspace: repository.id.clone(),
+        into: None,
+        message: None,
+    });
+    assert!(api.join("cart.rs").exists());
+
+    // A conversation is the workspace's, never a repository's.
+    let refused = fixture
+        .service
+        .handle(Request::StartSession {
+            workspace: repository.id.clone(),
+            agent: "claude".into(),
+            prompt: "hello".into(),
+            model: None,
+            reasoning_effort: None,
+            service_tier: None,
+            account: None,
+            access_mode: None,
+            origin: None,
+        })
+        .unwrap_err();
+    assert_eq!(refused.code, "not_found", "{refused}");
+}
+
+#[test]
+fn removing_a_workspace_takes_its_other_worktrees_unless_one_has_work() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    let workspace = new_workspace(&mut fixture, &project, "topic").unwrap();
+    let there = workspace.repositories[0].path.clone();
+    std::fs::write(there.join("draft.txt"), "draft\n").unwrap();
+    let remove = |force| Request::RemoveWorkspace {
+        workspace: workspace.id(),
+        force,
+    };
+    let refused = fixture.service.handle(remove(false)).unwrap_err();
+    assert!(refused.message.contains("draft.txt"), "{refused}");
+    assert!(workspace.worktree.path.exists() && there.exists());
+
+    fixture.ask(remove(true));
+    assert!(!workspace.worktree.path.exists());
+    assert!(!there.parent().unwrap().exists());
+    assert!(
+        support::git(&api, &["branch", "--list", "topic"]).contains("topic"),
+        "the branch stays, as the workspace's own does"
+    );
+}
+
+#[test]
+fn a_workspace_is_made_in_every_repository_or_in_none() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    // The user has the branch checked out there: it is worked on beside it.
+    support::git(&api, &["switch", "-q", "-c", "busy"]);
+    let busy = new_workspace(&mut fixture, &project, "busy").unwrap();
+    assert_eq!(busy.repositories[0].branch, "busy-2");
+
+    // The project's own worktree cannot be made, so the other one goes again.
+    let state = busy.worktree.path.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(state.join("blocked")).unwrap();
+    std::fs::write(state.join("blocked/file"), "in the way").unwrap();
+    new_workspace(&mut fixture, &project, "blocked").unwrap_err();
+    assert!(!state.join("blocked.folders").exists());
+    assert_eq!(support::git(&api, &["branch", "--list", "blocked"]), "");
+
+    // A folder that is gone holds nothing up.
+    std::fs::rename(&api, api.with_extension("away")).unwrap();
+    let without = new_workspace(&mut fixture, &project, "without").unwrap();
+    assert!(without.repositories.is_empty());
+}
+
+#[test]
+fn work_left_in_another_repository_is_found_again() {
+    let mut fixture = Fixture::new();
+    let (project, _) = with_another_repository(&mut fixture);
+    let workspace = new_workspace(&mut fixture, &project, "topic").unwrap();
+    let there = workspace.repositories[0].path.clone();
+    std::fs::write(there.join("draft.txt"), "draft\n").unwrap();
+    // Its own worktree is removed behind Ginka's back.
+    std::fs::remove_dir_all(&workspace.worktree.path).unwrap();
+    fixture.service.sync();
+    let again = new_workspace(&mut fixture, &project, "topic").unwrap();
+    assert_eq!(again.repositories[0].path, there);
+    assert!(there.join("draft.txt").exists());
+}

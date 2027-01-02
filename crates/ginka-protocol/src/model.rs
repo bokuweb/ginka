@@ -46,7 +46,9 @@ pub struct Project {
     /// `None` means "not probed yet", and is treated as `true` so the first CI
     /// poll after a cold boot still runs.
     pub has_origin: Option<bool>,
-    /// The other folders its agents may read and change, where they are.
+    /// The other folders its agents may read and change. A new worktree
+    /// workspace has a worktree of each that is a repository
+    /// ([`WorkspaceSummary::repositories`]); any other is worked in where it is.
     /// Worktrees, git and checkpoints stay with `path`.
     #[serde(default)]
     pub folders: Vec<PathBuf>,
@@ -169,6 +171,10 @@ pub struct WorkspaceFolder {
 impl Worktree {
     /// The id everything else in the system hangs off.
     pub fn workspace_id(&self) -> WorkspaceId {
+        // One standing in for a repository beside the workspace's own.
+        if let Some((workspace, repository)) = self.name.split_once('@') {
+            return WorkspaceId::new(&self.project, workspace).in_repository(repository);
+        }
         WorkspaceId::new(&self.project, &self.name)
     }
 }
@@ -1461,6 +1467,32 @@ pub struct WorkspaceSummary {
     /// was ever asked for, or it was turned off.
     #[serde(default)]
     pub pull_request_watch: Option<PullRequestWatch>,
+    /// The project's other repositories, as this workspace has them.
+    #[serde(default)]
+    pub repositories: Vec<WorkspaceRepository>,
+}
+
+/// One of the project's other repositories in a workspace.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRepository {
+    /// What the Git and file requests take to work in it; see
+    /// [`WorkspaceId::in_repository`].
+    pub id: WorkspaceId,
+    /// Its name within the workspace.
+    pub name: String,
+    /// Where the workspace's agents work on it. A daemon-host path.
+    pub path: PathBuf,
+    /// The live branch; `HEAD` when detached.
+    pub branch: String,
+    /// Whether `path` is a worktree of the workspace's own. When not, it is
+    /// the project's folder itself, changed in place and left out of undo.
+    pub own: bool,
+    /// How it stands against its upstream.
+    pub status: BranchStatus,
+    /// The pull request opened from its branch, when the daemon has seen one.
+    #[serde(default)]
+    pub pull_request: Option<PullRequest>,
 }
 
 /// The provider word for the MCP servers Ginka hands to every agent it
@@ -1747,6 +1779,7 @@ mod tests {
             pull_request: None,
             status_note: None,
             pull_request_watch: None,
+            repositories: Vec::new(),
         };
         assert!(summary.needs_attention());
         assert_eq!(summary.id().0, "comet/bright-harbor");
@@ -1796,6 +1829,7 @@ mod tests {
             pull_request: None,
             status_note: None,
             pull_request_watch: None,
+            repositories: Vec::new(),
         })
         .unwrap();
         let mut object = json.as_object().unwrap().clone();

@@ -166,6 +166,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0039_project_folders",
         include_str!("../../../db/migrations/0039_project_folders.sql"),
     ),
+    (
+        "0040_workspace_repositories",
+        include_str!("../../../db/migrations/0040_workspace_repositories.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

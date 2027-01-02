@@ -521,8 +521,9 @@ enum ProjectCommand {
         /// The new label.
         label: String,
     },
-    /// The other folders a project's agents may read and change, where they
-    /// are. Worktrees and git stay with the project's own folder.
+    /// The other folders a project's agents may read and change, and have in
+    /// each new worktree. A new workspace gets a worktree of every one that
+    /// is a repository; any other folder is changed where it is.
     Folders {
         /// The project's name, as shown by `project list`.
         project: String,
@@ -4012,6 +4013,20 @@ fn print_workspaces(workspaces: &[WorkspaceSummary]) {
                 .map(|folder| format!("  [{folder}]"))
                 .unwrap_or_default()
         );
+        for repository in &summary.repositories {
+            println!(
+                "  {:<30} {:<24} {:<10} {}{}",
+                format!("@{}", repository.name),
+                repository.branch,
+                ginka_cli_format::status_label(&repository.status),
+                repository.path.display(),
+                if repository.own {
+                    String::new()
+                } else {
+                    format!("  ({})", rust_i18n::t!("cli.workspace.shared_folder"))
+                }
+            );
+        }
         if let Some(until) = summary.worktree.snoozed_until {
             use chrono::TimeZone as _;
             let until = (until != ginka_protocol::model::SNOOZED_INDEFINITELY)

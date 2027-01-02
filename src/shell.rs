@@ -1172,6 +1172,14 @@ impl Shell {
             window,
             |this, _, event, window, cx| match event {
                 crate::surfaces::SurfaceEvent::UsageModelsChanged => this.refresh_usage(cx),
+                crate::surfaces::SurfaceEvent::RepositoryChanged => {
+                    this.refresh_changes(cx);
+                    let link = this.link.clone();
+                    cx.spawn(async move |this, cx| {
+                        pull_rows(&this, &link, cx).await.ok();
+                    })
+                    .detach();
+                }
                 crate::surfaces::SurfaceEvent::DiffContextChanged { commit, turn } => {
                     this.refresh_changes(cx);
                     if let Some(commit) = commit {
@@ -1279,8 +1287,7 @@ impl Shell {
                     old_path,
                     source,
                 } => {
-                    if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
-                    {
+                    if let Some(workspace) = this.git_target(cx) {
                         let (link, surfaces) = (this.link.clone(), this.surfaces.clone());
                         let (path, old_path, source) =
                             (path.clone(), old_path.clone(), source.clone());
@@ -1300,8 +1307,7 @@ impl Shell {
                     }
                 }
                 crate::surfaces::SurfaceEvent::LoadChecks => {
-                    if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
-                    {
+                    if let Some(workspace) = this.git_target(cx) {
                         let link = this.link.clone();
                         let surfaces = this.surfaces.clone();
                         cx.spawn(async move |_, cx| {
@@ -1320,8 +1326,7 @@ impl Shell {
                     }
                 }
                 crate::surfaces::SurfaceEvent::FixChecks => {
-                    if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
-                    {
+                    if let Some(workspace) = this.git_target(cx) {
                         let link = this.link.clone();
                         let surfaces = this.surfaces.clone();
                         cx.spawn(async move |this, cx| {
@@ -1359,8 +1364,7 @@ impl Shell {
                 }
                 crate::surfaces::SurfaceEvent::Publish => this.publish_project(cx),
                 crate::surfaces::SurfaceEvent::FixCommit { message, output } => {
-                    if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
-                    {
+                    if let Some(workspace) = this.git_target(cx) {
                         let (link, message, output) =
                             (this.link.clone(), message.clone(), output.clone());
                         this.after_row_change(
@@ -2083,9 +2087,7 @@ impl Shell {
                             error,
                         } => this
                             .update(cx, |this, cx| {
-                                if this.session.as_ref().map(|row| &row.workspace)
-                                    == Some(&workspace)
-                                {
+                                if this.git_target(cx) == Some(workspace) {
                                     let result = url.ok_or_else(|| error.unwrap_or_default());
                                     this.surfaces.update(cx, |surfaces, cx| {
                                         surfaces.set_pull_request(result, cx)
@@ -2107,9 +2109,7 @@ impl Shell {
                             error,
                         } => this
                             .update(cx, |this, cx| {
-                                if this.session.as_ref().map(|row| &row.workspace)
-                                    == Some(&workspace)
-                                {
+                                if this.git_target(cx) == Some(workspace) {
                                     this.surfaces.update(cx, |surfaces, cx| {
                                         surfaces.set_generated(
                                             generation_id.as_deref(),
@@ -3928,6 +3928,21 @@ impl Shell {
         .detach();
     }
 
+    /// What the Git surface works on: the workspace on screen, or the one of
+    /// its other repositories chosen there.
+    fn git_target(&self, cx: &App) -> Option<WorkspaceId> {
+        let workspace = &self.session.as_ref()?.workspace;
+        let chosen = self.surfaces.read(cx).shown_repository();
+        Some(
+            chosen
+                .map(|known| &known.id)
+                // The surface hears of another workspace when it is drawn.
+                .filter(|id| id.workspace() == *workspace)
+                .unwrap_or(workspace)
+                .clone(),
+        )
+    }
+
     /// Commit the workspace's work, and say so if git would not.
     fn commit(
         &mut self,
@@ -3939,7 +3954,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use crate::surfaces::CommitThen;
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -3982,7 +3997,7 @@ impl Shell {
 
     /// Synchronize the selected branch through the daemon-owned git path.
     fn sync_git(&mut self, action: RemoteAction, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4020,7 +4035,7 @@ impl Shell {
         paths: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4044,7 +4059,7 @@ impl Shell {
 
     /// Put a file into the next commit, or take it back out.
     fn stage(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4059,7 +4074,7 @@ impl Shell {
 
     /// Move one exact hunk across the index boundary and surface stale views.
     fn stage_hunk(&mut self, path: String, header: String, staged: bool, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4080,7 +4095,7 @@ impl Shell {
 
     /// Permanently discard one exact unstaged hunk and surface stale views.
     fn revert_hunk(&mut self, path: String, header: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4099,7 +4114,7 @@ impl Shell {
 
     /// Throw away a file's uncommitted work.
     fn revert(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4114,7 +4129,7 @@ impl Shell {
     /// Re-read the diff, the staged set and the comments for the workspace on
     /// screen, without waiting for the next tick.
     fn refresh_changes(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4143,9 +4158,7 @@ impl Shell {
                 })
                 .await;
             let still_shown = this
-                .read_with(cx, |this, _| {
-                    this.session.as_ref().map(|row| &row.workspace) == Some(&asked)
-                })
+                .read_with(cx, |this, cx| this.git_target(cx) == Some(asked))
                 .unwrap_or(false);
             if !still_shown {
                 return;
@@ -4170,7 +4183,7 @@ impl Shell {
     /// Refresh bounded history only while the reader has expanded it.
     /// Read what one commit did, for the Git surface's commit view.
     fn open_commit(&mut self, commit: ginka_protocol::model::GitCommit, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4208,9 +4221,7 @@ impl Shell {
 
     /// Read one checkpoint's saved turn snapshots for the Git surface.
     fn open_turn(&mut self, checkpoint: ginka_protocol::model::Checkpoint, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
-            return;
-        };
+        let workspace = checkpoint.workspace.clone();
         let link = self.link.clone();
         let surfaces = self.surfaces.clone();
         let context_lines = surfaces.read(cx).diff_context();
@@ -4239,7 +4250,7 @@ impl Shell {
     /// Only a refusal to start comes back here; the outcome is the
     /// `PullRequestOpened` event.
     fn create_generated_pull_request(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_pull_request(
                     Err(rust_i18n::t!("surface.git.create_pr.no_workspace").to_string()),
@@ -4264,7 +4275,7 @@ impl Shell {
     }
 
     fn create_pull_request(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_pull_request(
                     Err(rust_i18n::t!("surface.git.create_pr.no_workspace").to_string()),
@@ -4301,7 +4312,7 @@ impl Shell {
     }
 
     fn refresh_history(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -5546,7 +5557,7 @@ impl Shell {
         text: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -5566,7 +5577,7 @@ impl Shell {
 
     /// Take a waiting comment back.
     fn remove_comment(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.git_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -5586,7 +5597,7 @@ impl Shell {
     /// Send the waiting comments to the agent as one message.
     fn send_review(&mut self, cx: &mut Context<Self>) {
         let (Some(workspace), Some(session)) = (
-            self.session.as_ref().map(|row| row.workspace.clone()),
+            self.git_target(cx),
             self.session.as_ref().and_then(|row| row.session.clone()),
         ) else {
             return;
@@ -18302,12 +18313,13 @@ async fn pull_rows(
     let listing = link.clone();
     // A request to the daemon, which does the storage and one `git status` per
     // worktree: off the main thread, or the window stalls on every refresh.
-    let (showing, wants_changes, wants_usage, usage_models, wants_history, context_lines) = this
-        .update(cx, |this, cx| {
+    let (showing, target, wants_changes, wants_usage, usage_models, wants_history, context_lines) =
+        this.update(cx, |this, cx| {
             let surfaces = this.surfaces.read(cx);
             let git = surfaces.shows(ginka_ui::surface::Surface::Git);
             (
                 this.session.as_ref().map(|row| row.workspace.clone()),
+                this.git_target(cx),
                 // Only while the surface that shows them is on screen: reading
                 // a diff runs git over the whole worktree, and a panel nobody
                 // is looking at is not worth that on every tick.
@@ -18320,6 +18332,7 @@ async fn pull_rows(
         })
         .map_err(|_| ())?;
     let requested_workspace = showing.clone();
+    let requested_target = target.clone();
     let (
         rows,
         projects,
@@ -18329,6 +18342,7 @@ async fn pull_rows(
         plans,
         usage,
         checkpoints,
+        target_checkpoints,
         workspace_sessions,
         changes,
         staged_changes,
@@ -18357,11 +18371,15 @@ async fn pull_rows(
                 Some(workspace) => listing.checkpoints(workspace).await,
                 None => Vec::new(),
             };
+            let target_checkpoints = match &target {
+                Some(target) if target.repository().is_some() => listing.checkpoints(target).await,
+                _ => checkpoints.clone(),
+            };
             let workspace_sessions = match &showing {
                 Some(workspace) => listing.sessions(workspace.clone()).await,
                 None => Vec::new(),
             };
-            let (changes, staged_changes, comments) = match (&showing, wants_changes) {
+            let (changes, staged_changes, comments) = match (&target, wants_changes) {
                 (Some(workspace), true) => (
                     listing
                         .changes_with_context(
@@ -18381,7 +18399,7 @@ async fn pull_rows(
                 ),
                 _ => (None, None, Vec::new()),
             };
-            let history = match (&showing, wants_history) {
+            let history = match (&target, wants_history) {
                 (Some(workspace), true) => listing.history(workspace, 50).await,
                 _ => Vec::new(),
             };
@@ -18394,6 +18412,7 @@ async fn pull_rows(
                 plans,
                 usage,
                 checkpoints,
+                target_checkpoints,
                 workspace_sessions,
                 changes,
                 staged_changes,
@@ -18416,9 +18435,13 @@ async fn pull_rows(
         if this.session.as_ref().map(|row| &row.workspace) == requested_workspace.as_ref() {
             this.workspace_sessions = workspace_sessions;
         }
-        this.surfaces.update(cx, |surfaces, cx| {
-            surfaces.set_checkpoints(this.checkpoints.clone(), cx)
-        });
+        // Turned to another repository since, it has been read for already.
+        let still_shown = this.git_target(cx) == requested_target;
+        if still_shown {
+            this.surfaces.update(cx, |surfaces, cx| {
+                surfaces.set_checkpoints(target_checkpoints, cx)
+            });
+        }
         if let Some(usage) = usage {
             this.surfaces
                 .update(cx, |surfaces, cx| surfaces.set_usage(usage, cx));
@@ -18428,7 +18451,7 @@ async fn pull_rows(
         let listed = this.projects.clone();
         this.sidebar
             .update(cx, |sidebar, cx| sidebar.set_projects(listed, cx));
-        if wants_changes {
+        if wants_changes && still_shown {
             this.surfaces.update(cx, |surfaces, cx| {
                 if surfaces.diff_context() != context_lines {
                     return;
@@ -18627,8 +18650,23 @@ impl Render for Shell {
         if let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) {
             // Whether the branch has an open pull request whose checks the
             // Git surface can offer to fix.
+            let repositories = self
+                .session
+                .as_ref()
+                .map(|row| row.repositories.clone())
+                .unwrap_or_default();
+            let own_dirty = self.session.as_ref().is_some_and(|row| row.status.dirty);
+            let target = self.git_target(cx);
+            let other = repositories
+                .iter()
+                .find(|known| Some(&known.id) == target.as_ref())
+                .cloned();
             let open_pull_request = self.session.as_ref().is_some_and(|row| {
-                row.pull_request.as_ref().is_some_and(|pull_request| {
+                let pull_request = match &other {
+                    Some(other) => &other.pull_request,
+                    None => &row.pull_request,
+                };
+                pull_request.as_ref().is_some_and(|pull_request| {
                     matches!(
                         pull_request.state,
                         ginka_protocol::model::PullRequestState::Open
@@ -18639,14 +18677,17 @@ impl Render for Shell {
             let watch = self
                 .session
                 .as_ref()
+                .filter(|_| other.is_none())
                 .and_then(|row| row.pull_request_watch.clone());
-            let unpublished = workspace.parts().is_some_and(|(name, _)| {
-                self.projects
-                    .iter()
-                    .any(|project| project.name == name && project.unpublished)
-            });
+            let unpublished = other.is_none()
+                && workspace.parts().is_some_and(|(name, _)| {
+                    self.projects
+                        .iter()
+                        .any(|project| project.name == name && project.unpublished)
+                });
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_workspace(workspace, window, cx);
+                surfaces.set_repositories(repositories, own_dirty, cx);
                 surfaces.set_open_pull_request(open_pull_request);
                 surfaces.set_pull_request_watch(watch);
                 surfaces.set_unpublished(unpublished);

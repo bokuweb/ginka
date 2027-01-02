@@ -34,14 +34,14 @@ Manage registered projects
 - `ginka project search` — Find literal source lines across every active workspace (`ginka project search <PROJECT> <QUERY>`)
 - `ginka project remove` — Forget a project. Its files are left alone (`ginka project remove <PROJECT>`)
 - `ginka project label` — Name a project the way you group it; an empty label clears it (`ginka project label <PROJECT> <LABEL>`)
-- `ginka project folders` — The other folders a project's agents may read and change, where they are (`ginka project folders <PROJECT> [--add <FOLDER>]... [--remove <FOLDER>]...`). Worktrees and git stay with the project's own folder
+- `ginka project folders` — The other folders a project's agents may read and change, and have in each new worktree (`ginka project folders <PROJECT> [--add <FOLDER>]... [--remove <FOLDER>]...`). A new workspace gets a worktree of every one that is a repository; any other folder is changed where it is
 - `ginka project move` — Put a project at a position in the order, 0 first (`ginka project move <PROJECT> <INDEX>`)
 
 ## `ginka workspace`
 
 Manage workspaces, which are git worktrees
 
-- `ginka workspace list` — List workspaces, reconciling against git first
+- `ginka workspace list` — List workspaces, reconciling against git first. A workspace's other repositories stand under it as `@<name>`; `<workspace>@<name>` names one to `changes`, `commit`, `push` and the other Git commands
 - `ginka workspace new` — Create a worktree on a new branch (`ginka workspace new <PROJECT> <BRANCH>`)
 - `ginka workspace scratch` — Make somewhere to work with no project at all
 - `ginka workspace remove` — Remove a workspace's worktree (`ginka workspace remove <PROJECT> <NAME>`)

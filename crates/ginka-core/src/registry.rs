@@ -193,6 +193,16 @@ pub fn sync_worktrees(conn: &Connection, project: &Project) -> Result<SyncReport
     let known = list_worktrees(conn, &project.name)?;
     let mut report = SyncReport::default();
 
+    // What a workspace of another project has of this repository is part of
+    // that workspace, not one here.
+    let mut listed = Vec::new();
+    for worktree in live {
+        if !crate::repositories::holds(conn, &worktree.path)? {
+            listed.push(worktree);
+        }
+    }
+    let live = listed;
+
     for worktree in &live {
         // A worktree git has forgotten the directory for is not a workspace.
         if worktree.prunable {

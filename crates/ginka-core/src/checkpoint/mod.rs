@@ -18,7 +18,7 @@ use anyhow::Result;
 use ginka_protocol::model::Checkpoint;
 use ginka_protocol::{CheckpointId, SessionId, WorkspaceId};
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 pub use turns::{Checkpoints, TurnId, TurnStart};
 
 /// The longest label kept for the rewind menu.
@@ -43,6 +43,128 @@ pub fn reference(id: &CheckpointId) -> String {
 /// is not a reason to stop an agent.
 pub fn begin(workspace_path: &Path, session: &SessionId, turn: u32) -> Result<TurnStart> {
     Checkpoints::new(workspace_path).capture_turn_start(&turn_id(session, turn))
+}
+
+/// A worktree a workspace has of another repository, for its checkpoints.
+#[derive(Debug, Clone)]
+pub struct Place {
+    /// The id its checkpoints are listed under.
+    pub workspace: WorkspaceId,
+    /// Where it is checked out.
+    pub path: PathBuf,
+}
+
+/// What a turn was handed in every repository of its workspace.
+#[derive(Debug, Default)]
+pub struct TurnStarts {
+    /// The workspace's own worktree; `None` when it could not be captured.
+    pub own: Option<TurnStart>,
+    /// Its worktrees of other repositories.
+    pub others: Vec<(Place, Option<TurnStart>)>,
+}
+
+/// [`begin`] in every repository of a workspace. One that cannot be captured
+/// is logged and left without a start.
+pub fn begin_all(
+    workspace_path: &Path,
+    others: Vec<Place>,
+    session: &SessionId,
+    turn: u32,
+) -> TurnStarts {
+    let capture = |path: &Path| match begin(path, session, turn) {
+        Ok(start) => Some(start),
+        Err(error) => {
+            tracing::warn!(%error, %session, path = %path.display(),
+                "could not capture the turn's starting state");
+            None
+        }
+    };
+    TurnStarts {
+        own: capture(workspace_path),
+        others: others
+            .into_iter()
+            .map(|place| {
+                let start = capture(&place.path);
+                (place, start)
+            })
+            .collect(),
+    }
+}
+
+/// [`take`] in every repository of a workspace, as one checkpoint in parts.
+///
+/// The turn can be undone only where that would undo all of it: one
+/// repository that changed and has no evidence takes it from the rest.
+pub fn take_all(
+    conn: &Connection,
+    workspace_path: &Path,
+    at: TurnRef<'_>,
+    label: &str,
+    starts: &TurnStarts,
+    now: i64,
+) -> Result<Checkpoint> {
+    let mut whole = take(conn, workspace_path, at, label, starts.own.as_ref(), now)?;
+    let mut can_undo = whole.can_undo;
+    for (place, start) in &starts.others {
+        let at = TurnRef {
+            workspace: &place.workspace,
+            ..at
+        };
+        let taken = take(conn, &place.path, at, label, start.as_ref(), now).and_then(|part| {
+            join(conn, &part, &whole)?;
+            Ok(part)
+        });
+        can_undo &= match taken {
+            Ok(part) => {
+                part.can_undo
+                    || start.as_ref().is_some_and(|start| {
+                        Checkpoints::new(&place.path)
+                            .same_tree(&start.commit, &part.commit)
+                            .unwrap_or(false)
+                    })
+            }
+            Err(error) => {
+                tracing::warn!(%error, workspace = %place.workspace,
+                    "could not take a checkpoint");
+                false
+            }
+        };
+    }
+    if !can_undo {
+        forget_undo(conn, &whole.id)?;
+        whole.can_undo = false;
+    }
+    Ok(whole)
+}
+
+/// Make `part` a part of the checkpoint `whole`.
+pub fn join(conn: &Connection, part: &Checkpoint, whole: &Checkpoint) -> Result<()> {
+    conn.execute(
+        "UPDATE checkpoints SET part_of = ?2 WHERE id = ?1",
+        [&part.id.0, &whole.id.0],
+    )?;
+    Ok(())
+}
+
+/// The turn cannot be undone, or not again.
+pub fn forget_undo(conn: &Connection, whole: &CheckpointId) -> Result<()> {
+    conn.execute(
+        "UPDATE checkpoints SET undo_state = NULL WHERE id = ?1 OR part_of = ?1",
+        [&whole.0],
+    )?;
+    Ok(())
+}
+
+/// The checkpoint `id` names or is a part of, then its parts.
+pub fn together(conn: &Connection, id: &CheckpointId) -> Result<Vec<Checkpoint>> {
+    let mut statement = conn.prepare(&format!(
+        "{SELECT} WHERE ?1 IN (id, part_of)
+            OR id = (SELECT part_of FROM checkpoints WHERE id = ?1)
+            OR part_of = (SELECT part_of FROM checkpoints WHERE id = ?1)
+         ORDER BY part_of IS NOT NULL, rowid"
+    ))?;
+    let rows = statement.query_map([&id.0], read)?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The turn a checkpoint belongs to, in the ref namespace's own terms.
@@ -216,12 +338,14 @@ pub fn turn_commits(conn: &Connection, id: &CheckpointId) -> Result<Option<(Stri
 ///
 /// The ref goes first and the row second: a row with no ref is a rewind that
 /// fails, and a ref with no row is an object nothing will ever collect. Both
-/// are bad, and only the second is invisible.
+/// are bad, and only the second is invisible. `repositories` are where the
+/// parts of the workspace's checkpoints are, which go with them.
 pub fn prune(
     conn: &Connection,
     workspace_path: &Path,
     workspace: &WorkspaceId,
     keep: u32,
+    repositories: &[PathBuf],
 ) -> Result<usize> {
     let all = list(conn, workspace)?;
     let stale = all.into_iter().skip(keep as usize);
@@ -233,6 +357,13 @@ pub fn prune(
             tracing::debug!(%error, id = checkpoint.id.0, "no ref to drop for this checkpoint");
         }
         let _ = git::drop_snapshot(workspace_path, &undo_reference(&checkpoint.id));
+        for part in together(conn, &checkpoint.id)?.iter().skip(1) {
+            // Which of them it is in costs more to find out than to try.
+            for path in repositories {
+                let _ = git::drop_snapshot(path, &reference(&part.id));
+                let _ = git::drop_snapshot(path, &undo_reference(&part.id));
+            }
+        }
         conn.execute("DELETE FROM checkpoints WHERE id = ?1", [&checkpoint.id.0])?;
         dropped += 1;
     }
@@ -424,7 +555,7 @@ mod tests {
             assert_ne!(taken.commit, "");
         }
 
-        assert_eq!(prune(&conn, &root, &workspace, 2).unwrap(), 1);
+        assert_eq!(prune(&conn, &root, &workspace, 2, &[]).unwrap(), 1);
         let left = list(&conn, &workspace).unwrap();
         assert_eq!(left.len(), 2, "the newest two are what a rewind reaches");
         assert_eq!(left[0].label, "c");
@@ -439,7 +570,7 @@ mod tests {
         insert(&conn, &checkpoint("a", 1, 100)).unwrap();
 
         let workspace = WorkspaceId("comet/harbor".into());
-        assert_eq!(prune(&conn, dir.path(), &workspace, 10).unwrap(), 0);
+        assert_eq!(prune(&conn, dir.path(), &workspace, 10, &[]).unwrap(), 0);
         assert_eq!(list(&conn, &workspace).unwrap().len(), 1);
     }
 }

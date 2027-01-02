@@ -188,6 +188,20 @@ pub fn current_branch(repo: &Path) -> Option<String> {
     (!branch.is_empty()).then_some(branch)
 }
 
+/// The directory every worktree of `repo` shares, which tells whether two
+/// folders are of one repository.
+pub fn common_dir(repo: &Path) -> Result<PathBuf> {
+    let dir = git(repo, &["rev-parse", "--git-common-dir"])?;
+    let dir = repo.join(dir);
+    Ok(dir.canonicalize().unwrap_or(dir))
+}
+
+/// Delete a branch whose commits are all merged; git refuses any other.
+pub fn delete_merged_branch(repo: &Path, branch: &str) -> Result<()> {
+    git(repo, &["branch", "-d", branch])?;
+    Ok(())
+}
+
 /// Every worktree git knows about, the main one included.
 pub fn list_worktrees(repo: &Path) -> Result<Vec<GitWorktree>> {
     Ok(parse_worktree_list(&git(
