@@ -2,7 +2,7 @@
   "name": "Ginka Light",
   "appearance": "light",
   "colors": {
-    "bg.window": "#F6F6F8F2",
+    "bg.window": "#F6F6F8A3",
     "bg.sidebar": "#0000000A",
     "bg.surface": "#FFFFFFCC",
     "bg.raised": "#ECECEFF7",
