@@ -29,6 +29,8 @@ pub(super) struct Home {
 /// What was to be shown once a workspace is on screen.
 struct Pending {
     conversation: Option<SessionId>,
+    /// The entry of `conversation` to scroll to.
+    entry: Option<u64>,
     file: Option<String>,
     query: Option<String>,
 }
@@ -197,6 +199,7 @@ impl Shell {
             main.take_back(&workspace, layout, cx);
             let pending = Pending {
                 conversation,
+                entry: None,
                 file: None,
                 query: None,
             };
@@ -240,8 +243,14 @@ impl Shell {
     /// Show `workspace` in the window that holds it, with whatever was about
     /// to be shown of it here.
     pub(super) fn show_elsewhere(&mut self, workspace: &WorkspaceId, cx: &mut Context<Self>) {
+        let conversation = taken_for(&mut self.pending_conversation, workspace);
+        let entry = self
+            .pending_entry
+            .take_if(|(of, _)| conversation.as_ref() == Some(of))
+            .map(|(_, entry)| entry);
         let pending = Pending {
-            conversation: taken_for(&mut self.pending_conversation, workspace),
+            conversation,
+            entry,
             file: taken_for(&mut self.pending_file_open, workspace),
             query: taken_for(&mut self.pending_transcript_query, workspace),
         };
@@ -267,6 +276,7 @@ impl Shell {
             && self.sidebar.read(cx).place() == crate::sidebar::Place::Workspace;
         let of = |value| (workspace.clone(), value);
         if let Some(session) = pending.conversation {
+            self.pending_entry = pending.entry.map(|entry| (session.clone(), entry));
             self.pending_conversation = Some((workspace.clone(), session));
         }
         if !on_screen {
@@ -278,6 +288,7 @@ impl Shell {
                 .update(cx, |sidebar, cx| sidebar.select_workspace(workspace, cx));
         }
         self.show_pending_conversation(cx);
+        self.show_pending_entry(cx);
         if let Some(path) = pending.file {
             let workspace = workspace.clone();
             let place = ginka_ui::editor::FilePlace { workspace, path };

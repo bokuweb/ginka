@@ -805,6 +805,8 @@ pub struct Shell {
     pending_transcript_query: Option<(WorkspaceId, String)>,
     /// The conversation to show once its workspace's are listed.
     pending_conversation: Option<(WorkspaceId, SessionId)>,
+    /// The transcript entry to scroll to once its conversation is on screen.
+    pending_entry: Option<(SessionId, u64)>,
     /// Searching conversations and files at once, while its dialog is open.
     everywhere: Option<Everywhere>,
     /// Choosing a CLI conversation to bring in, while its dialog is open.
@@ -2568,6 +2570,7 @@ impl Shell {
             pending_file_open: None,
             pending_transcript_query: None,
             pending_conversation: None,
+            pending_entry: None,
             everywhere: None,
             resume: None,
             import: None,
@@ -4179,7 +4182,8 @@ impl Shell {
         if self.start_fresh {
             return;
         }
-        let opening = self.transcript_of.as_ref() != Some(session);
+        // One that was just turned to is empty until its page is here.
+        let opening = self.transcript_of.as_ref() != Some(session) || self.transcript.cursor() == 0;
         if opening {
             // The latest page, when the session is longer than one.
             self.transcript = Transcript::starting_at(entries.first().map_or(1, |entry| entry.seq));
@@ -4203,7 +4207,26 @@ impl Shell {
             );
         }
         self.scroll_to_search_hit();
+        self.show_pending_entry(cx);
         cx.notify();
+    }
+
+    /// Scroll to the entry a result was opened at, once its conversation is
+    /// on screen, reading the pages it is on first.
+    fn show_pending_entry(&mut self, cx: &mut Context<Self>) {
+        let Some((session, seq)) = self.pending_entry.take() else {
+            return;
+        };
+        if self.transcript_of.as_ref() != Some(&session) || self.transcript.cursor() == 0 {
+            // Unless the reader went elsewhere, it is still on its way.
+            if self.pending_conversation.is_some() || self.shown_session() == Some(&session) {
+                self.pending_entry = Some((session, seq));
+            }
+        } else if let Some(index) = self.transcript.block_index_for_seq(seq) {
+            self.show_transcript_block(index);
+        } else if seq < self.transcript.first_seq() {
+            self.show_earlier(Some(seq), cx);
+        }
     }
 
     /// Fold one pushed event straight in.
@@ -4286,8 +4309,9 @@ impl Shell {
     }
 
     /// Read the page before the one the transcript starts at, and fold the
-    /// conversation again from there, keeping the reader where they were.
-    fn show_earlier(&mut self, cx: &mut Context<Self>) {
+    /// conversation again from there, keeping the reader where they were; or
+    /// every page back to the one with entry `to`, and scroll there.
+    fn show_earlier(&mut self, to: Option<u64>, cx: &mut Context<Self>) {
         let Some(session) = self.transcript_of.clone() else {
             return;
         };
@@ -4299,7 +4323,11 @@ impl Shell {
             let (start, entries) = cx
                 .background_spawn(async move {
                     let page = reading
-                        .transcript_tail(&asked, Some(first), TRANSCRIPT_PAGE)
+                        .transcript_tail(
+                            &asked,
+                            Some(to.map_or(first, |to| to + 1)),
+                            TRANSCRIPT_PAGE,
+                        )
                         .await;
                     let start = page.first().map_or(first, |entry| entry.seq);
                     let entries = reading.transcript(&asked, start.saturating_sub(1)).await;
@@ -4314,7 +4342,7 @@ impl Shell {
                 if matches!(transcript.extend(&entries), Applied::Gap { .. }) {
                     return;
                 }
-                let keep = transcript.block_index_for_seq(first);
+                let keep = transcript.block_index_for_seq(to.unwrap_or(first));
                 this.transcript = transcript;
                 this.transcript_list.reset(0);
                 this.sync_transcript_list();
@@ -10054,7 +10082,7 @@ impl Shell {
                             .ghost()
                             .compact()
                             .label(rust_i18n::t!("transcript.earlier").to_string())
-                            .on_click(cx.listener(|this, _, _, cx| this.show_earlier(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.show_earlier(None, cx))),
                     )
                     .into_any_element();
             }
@@ -16708,8 +16736,10 @@ impl Shell {
             return;
         };
         if self.session.as_ref().map(|row| &row.workspace) != Some(&workspace) {
-            // The reader went elsewhere, unless it is still on its way.
-            if self.sidebar.read(cx).selection() != Some(&workspace) {
+            // The reader went elsewhere, unless it is still on its way, or
+            // about to be handed to the window that has it.
+            let sidebar = self.sidebar.read(cx);
+            if sidebar.selection() != Some(&workspace) && sidebar.holds().here(&workspace) {
                 self.pending_conversation = None;
             }
             return;
@@ -21499,6 +21529,8 @@ struct Everywhere {
     loading: bool,
     /// Counts searches, so a slow answer to an older query is dropped.
     asked: u64,
+    /// What there is to say about similarity search, such as that it is off.
+    similar: Option<String>,
 }
 
 impl Shell {
@@ -21531,12 +21563,14 @@ impl Shell {
             chosen: 0,
             loading: false,
             asked: 0,
+            similar: None,
         });
         cx.notify();
     }
 
     /// Ask for conversation lines everywhere and for files in the project on
     /// screen, together; an answer to a query already typed past is dropped.
+    /// What only means something like it follows, once the typing pauses.
     fn search_everywhere(&mut self, typed: String, cx: &mut Context<Self>) {
         let project = self
             .session
@@ -21560,14 +21594,15 @@ impl Shell {
         cx.notify();
         let link = self.link.clone();
         cx.spawn(async move |this, cx| {
+            let (reading, query) = (link.clone(), typed.clone());
             let (conversations, (files, lines)) = cx
                 .background_spawn(async move {
-                    let conversations = link
-                        .search_all_sessions(typed.clone())
+                    let conversations = reading
+                        .search_all_sessions(query.clone())
                         .await
                         .unwrap_or_default();
                     let files = match project {
-                        Some(project) => link.search_project(&project, &typed).await,
+                        Some(project) => reading.search_project(&project, &query).await,
                         None => (Vec::new(), Vec::new()),
                     };
                     (conversations, files)
@@ -21584,6 +21619,37 @@ impl Shell {
                         ginka_ui::search::PER_GROUP,
                     );
                     everywhere.loading = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+            // Each takes the model some tens of milliseconds.
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let still = |this: &Self| {
+                let everywhere = this.everywhere.as_ref();
+                everywhere.is_some_and(|everywhere| everywhere.asked == asked)
+            };
+            if !this.update(cx, |this, _| still(this)).unwrap_or_default() {
+                return;
+            }
+            let Some((state, conversations, files)) = cx
+                .background_spawn(async move { link.search_similar(typed).await })
+                .await
+            else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if let Some(everywhere) = this.everywhere.as_mut()
+                    && everywhere.asked == asked
+                {
+                    everywhere.found = ginka_ui::search::with_similar(
+                        std::mem::take(&mut everywhere.found),
+                        conversations,
+                        files,
+                    );
+                    everywhere.similar = ginka_ui::search::similar_notice(&state);
                     cx.notify();
                 }
             })
@@ -21624,8 +21690,8 @@ impl Shell {
         }
     }
 
-    /// Go to a result: a conversation opens searched for the same words, a
-    /// file opens in the Files editor.
+    /// Go to a result: a conversation opens searched for the same words, or
+    /// where it says something like them; a file opens in the Files editor.
     fn open_found(
         &mut self,
         found: ginka_ui::search::Found,
@@ -21649,8 +21715,19 @@ impl Shell {
                     });
                 }
             }
+            Found::SimilarConversation(hit) => {
+                self.pending_conversation = Some((hit.workspace.clone(), hit.session.clone()));
+                self.pending_entry = Some((hit.session, hit.seq));
+                self.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.select_workspace(&hit.workspace, cx)
+                });
+                self.show_pending_conversation(cx);
+                self.show_pending_entry(cx);
+            }
             Found::File(file) => self.open_workspace_file(file.workspace, file.path, window, cx),
-            Found::Line(line) => self.open_workspace_file(line.workspace, line.path, window, cx),
+            Found::Line(line) | Found::SimilarFile(line) => {
+                self.open_workspace_file(line.workspace, line.path, window, cx)
+            }
         }
         cx.notify();
     }
@@ -21702,6 +21779,19 @@ impl Shell {
                     line.text.trim().to_string(),
                     format!("{}:{} · {}", line.path, line.line, line.workspace.0),
                 ),
+                Found::SimilarConversation(hit) => (
+                    "everywhere.similar.conversations",
+                    Icon::new(IconName::Inbox),
+                    hit.excerpt.clone(),
+                    hit.title.clone().unwrap_or_else(|| hit.workspace.0.clone()),
+                ),
+                // The file leads: no word in its line says why it is here.
+                Found::SimilarFile(line) => (
+                    "everywhere.similar.files",
+                    Icon::new(IconName::File),
+                    format!("{}:{}  {}", line.path, line.line, line.text.trim()),
+                    line.workspace.0.clone(),
+                ),
             };
             if kind != last_kind {
                 rows.push(heading(kind).into_any_element());
@@ -21747,6 +21837,10 @@ impl Shell {
                     .into_any_element(),
             );
         }
+        let similar = everywhere
+            .similar
+            .clone()
+            .filter(|_| everywhere.typed.trim().chars().count() >= 2);
         let status = if everywhere.loading {
             Some(rust_i18n::t!("everywhere.searching").to_string())
         } else if everywhere.found.is_empty() && everywhere.typed.trim().chars().count() >= 2 {
@@ -21805,7 +21899,7 @@ impl Shell {
                                 .overflow_y_scroll()
                                 .p_1()
                                 .children(rows)
-                                .children(status.map(|status| {
+                                .children(status.into_iter().chain(similar).map(|status| {
                                     div()
                                         .px_3()
                                         .py_2()

@@ -203,6 +203,15 @@ Find lines in a workspace's files
 
 `ginka search <WORKSPACE> <QUERY>`
 
+## `ginka similar`
+
+Find conversations and files that mean something like a query, in every project, whatever words they use: `ginka similar "why do we keep the lock short"`. Japanese and English both work, and each finds the other.
+
+- `ginka similar <QUERY> [--project <PROJECT>] [--limit <LIMIT>]` — nearest first: conversations as `ginka session search` prints them, then files as `workspace:path:line: text`
+- `ginka similar` — How far it has come: downloading, indexing, ready or failed
+
+Off until `ginka settings set similar_search true`. The daemon then downloads a model of some 150 MB once ([ruri-v3-30m](https://huggingface.co/cl-nagoya/ruri-v3-30m), Apache-2.0) and reads every conversation and the committed or staged files of each project's own checkout, on up to half the cores; what changes later is read within minutes. Nothing is sent anywhere. It keeps its data in `~/.ginka/similar`, which can be deleted once the setting is off.
+
 ## `ginka show`
 
 Print one of a workspace's files

@@ -1159,6 +1159,27 @@ everywhere.searching:
 everywhere.nothing:
   en: Nothing found
   ja: 見つかりませんでした
+everywhere.similar.conversations:
+  en: Similar conversations
+  ja: 似ている会話
+everywhere.similar.files:
+  en: Similar files
+  ja: 似ているファイル
+everywhere.similar.off:
+  en: To also find what means the same in other words, turn on Search by meaning in Settings → Daemon.
+  ja: 言葉が違っても意味の近いものを探すには、設定 → デーモンで「意味で検索する」をオンにします。
+everywhere.similar.starting:
+  en: Similarity search is starting…
+  ja: 類似検索を準備中…
+everywhere.similar.downloading:
+  en: "Downloading the similarity search model… %{part}%"
+  ja: "類似検索のモデルをダウンロード中… %{part}%"
+everywhere.similar.indexing:
+  en: "Similarity search is still reading… %{part}%"
+  ja: "類似検索が読み込み中… %{part}%"
+everywhere.similar.failed:
+  en: "Similarity search is not working: %{error}"
+  ja: "類似検索が動いていません: %{error}"
 transcript.note_selection:
   en: Save as note
   ja: ノートに保存
@@ -1755,6 +1776,12 @@ cli.merged.fast_forward:
 cli.session.cli.empty:
   en: no conversations from the agents' CLIs here
   ja: エージェントの CLI で始めた会話はありません
+cli.similar.state:
+  en: "similarity search: %{phase}"
+  ja: "類似検索: %{phase}"
+cli.similar.known:
+  en: "%{conversations} conversations and %{files} files read"
+  ja: "会話 %{conversations} 件、ファイル %{files} 件を読み込み済み"
 cli.search.empty:
   en: nothing said that
   ja: 一致するものはありません
@@ -3213,6 +3240,12 @@ settings.daemon.suggest_prompts:
 settings.daemon.suggest_prompts.help:
   en: When a turn ends in the conversation you have open, a cheap model is asked what you might say next. Uses your plan.
   ja: 開いている会話でエージェントの作業が終わるたびに、次に言いそうなことを安価なモデルに聞きます。プランの利用枠を使います。
+settings.daemon.similar_search:
+  en: Search by meaning
+  ja: 意味で検索する
+settings.daemon.similar_search.help:
+  en: Search everywhere also finds conversations and files that mean the same in other words. Downloads a 150 MB model and uses the CPU for a few minutes at first. Everything stays on this machine.
+  ja: 「すべてを検索」で、言葉が違っても意味の近い会話とファイルが見つかります。初回に約150 MBのモデルを取得し、数分間CPUを使います。内容はこのマシンの外に出ません。
 settings.daemon.resume_after_limit:
   en: Resume after a usage limit resets
   ja: 利用上限がリセットされたら再開する

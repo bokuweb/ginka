@@ -21,6 +21,16 @@ Notable changes, newest first.
 - Fixed: installing an agent from the registry could fail on Linux with "Text
   file busy" when something else was started at the same moment.
 
+### Search
+- *Search everywhere* (⌘⇧F) can also find conversations and files that mean the
+  same in other words, in every project, in Japanese and English. Turn it on
+  under Settings → Daemon or with `ginka settings set similar_search true`. It
+  downloads a 150 MB model once and runs on this machine; nothing is sent
+  anywhere. `ginka similar <query>` and the MCP tool `ginka_similar` search the
+  same way.
+- Fixed: turning to another conversation of the same workspace showed nothing
+  when it was longer than 400 entries.
+
 ### Composer
 - The next prompt can be suggested: when a turn ends in the conversation you
   have open, the empty composer offers what you might say next. Tab or Right

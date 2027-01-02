@@ -6,11 +6,12 @@
 //! is expected to flip; the rest stay a CLI concern.
 
 /// The switches the settings page offers, in the order it lists them.
-pub const TOGGLES: [&str; 6] = [
+pub const TOGGLES: [&str; 7] = [
     "archive_closed_pull_requests",
     "keep_awake",
     "resume_after_limit",
     "suggest_prompts",
+    "similar_search",
     "fetch_rates",
     "scan_vendor_logs",
 ];

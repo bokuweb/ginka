@@ -4984,3 +4984,49 @@ fn a_restack_stopped_on_a_conflict_keeps_its_place_in_the_stack() {
         other => panic!("expected a restack, got {other:?}"),
     }
 }
+
+#[test]
+fn similarity_search_is_off_until_it_is_asked_for_and_reads_each_projects_checkout() {
+    use ginka_protocol::model::SimilarPhase;
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let phase = |fixture: &mut Fixture| match fixture.ask(Request::SimilarState) {
+        Response::SimilarState { state } => state.phase,
+        other => panic!("expected a state, got {other:?}"),
+    };
+    let search = |project: Option<&str>| Request::SearchSimilar {
+        query: "how is it packed".into(),
+        project: project.map(|name| ProjectName(name.into())),
+        limit: None,
+    };
+    assert_eq!(phase(&mut fixture), SimilarPhase::Off);
+    let refused = fixture.service.handle(search(None)).unwrap_err();
+    assert!(refused.to_string().contains("similar_search"), "{refused}");
+
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "similar_search".into(),
+        value: "true".into(),
+    });
+    assert_eq!(phase(&mut fixture), SimilarPhase::Starting);
+    // Nothing is downloaded by asking: only the daemon's own beat does that.
+    let refused = fixture.service.handle(search(None)).unwrap_err();
+    assert!(refused.to_string().contains("downloaded"), "{refused}");
+    assert!(fixture.service.handle(search(Some("nowhere"))).is_err());
+
+    // A second worktree holds the same files, so only the project's own
+    // checkout is read.
+    fixture.ask(Request::CreateWorkspace {
+        project: project.clone(),
+        branch: "second".into(),
+        base: None,
+    });
+    let roots = fixture.service.similar_roots();
+    assert_eq!(roots.len(), 1, "{roots:?}");
+    assert_eq!(roots[0].workspace, WorkspaceId::new(&project, "main"));
+
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "similar_search".into(),
+        value: "false".into(),
+    });
+    assert_eq!(phase(&mut fixture), SimilarPhase::Off);
+}

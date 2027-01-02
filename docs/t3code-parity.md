@@ -62,6 +62,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Attach files; paste images; `@` paths | **Done.** |
 | `@` a thread or a model; `#` a pull request; cite a reply | **Done**: conversations and single messages, in any project, *new*; a model, *new*, which the agent asked can start a conversation on; quoting a selection; `#` for a pull request, *new*, which puts its number in the prompt where T3 Code sends its title and description along. |
 | Prompt stash; recall sent prompts with Up | **Done**, *new*. |
+| Search by meaning | **Done**, *new*: `similar_search`, off by default, and `ginka similar`. Conversations and files of every project, with a model on this machine. |
 | Suggested next prompt | **Done**, *new*, for every agent: `suggest_prompts`, off by default, and `session suggest`. Only for the conversation that is open. |
 | Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |
 | An approval remembered for the project, and taken back | **Done** for Claude and Codex, *new*, and wider: an exact command as well as Ginka's own tools. |
