@@ -46,12 +46,13 @@ pub fn open(
         ..Default::default()
     };
     let window = cx.open_window(options, |window, cx| {
+        let shell = build(window, cx);
+        // After the shell, which puts the theme there that it reads.
         #[cfg(target_os = "macos")]
-        if crate::backdrop::install(window).is_none() {
+        if crate::backdrop::install(window, cx).is_none() {
             tracing::warn!("AppKit backdrop unavailable, using an opaque window");
             window.set_background_appearance(WindowBackgroundAppearance::Opaque);
         }
-        let shell = build(window, cx);
         cx.new(|cx| Root::new(shell, window, cx))
     })?;
     Ok(window.into())

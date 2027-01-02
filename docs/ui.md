@@ -46,7 +46,7 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 15 % of those opacities |
+| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. On macOS the app paints 8 % dark or 61 % light over the native material |
 | `bg.sidebar` | `#FFFFFF` @ 4 % | sidebar tint base |
 | `bg.surface` | `#17171A` @ 69 % | cards, composer, fields |
 | `bg.raised` | `#222225` @ 78 % | raised surfaces |
@@ -70,12 +70,14 @@ keeps its own tint under the pointer. Rows are otherwise transparent — they ar
 the space between them, and a grey fill over a translucent window is what turns
 glass into cardboard.
 
-On macOS an active `NSVisualEffectView` with the sidebar material blends
-behind the window, underneath GPUI's transparent renderer. The renderer
-and backdrop share a layer-backed parent and resize together. Because the native material
-already has a tint, the window paint is reduced to 8 % dark and 10 % light.
-At least 86 % of the native material shows through the two app tints. This
-measures the app layers only. AppKit controls the blur and material opacity.
+On macOS an active `NSVisualEffectView` blends behind the window. Light mode
+uses AppKit's HUD window material to retain more background colour and darkens
+labels on the rail. Dark mode uses Sidebar. The material follows
+theme changes without reopening the window. The renderer
+and backdrop share a layer-backed parent and resize together. In light mode, the 61 % app tint and
+gradient over the measured 48 % HUD tint target about 80 % combined opacity.
+AppKit controls the actual blur and material opacity. In dark mode at least
+86 % of the native material shows through the app tints.
 The sidebar highlight is cool in dark mode and neutral white in light mode.
 If AppKit cannot install the effect, macOS falls back to an opaque window.
 Other platforms request GPUI's blurred background.
