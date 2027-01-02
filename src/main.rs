@@ -118,7 +118,7 @@ fn main() -> Result<()> {
                 app_owns_titlebar_drag: true,
                 ..Default::default()
             };
-            options.window_min_size = Some(size(px(880.), px(560.)));
+            options.window_min_size = Some(size(ginka_ui::layout::WINDOW_MIN_WIDTH, px(560.)));
             // What a Linux desktop matches against `ginka.desktop`, and so how
             // the running window gets the installed icon.
             options.app_id = Some("ginka".into());

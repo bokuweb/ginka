@@ -2239,6 +2239,9 @@ impl SurfacePanel {
             .px_3()
             .py_1p5()
             .gap_2()
+            // Wrapped, or the last actions run out under the window's edge in
+            // all but a wide panel.
+            .flex_wrap()
             .border_b_1()
             .border_color(tokens.colors().border_subtle)
             .child(
@@ -3142,6 +3145,7 @@ impl SurfacePanel {
                         h_flex()
                             .w_full()
                             .gap_2()
+                            .flex_wrap()
                             .child(
                                 Button::new("commit")
                                     .primary()

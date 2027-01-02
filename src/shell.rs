@@ -18,7 +18,10 @@ use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::{ProjectName, SessionId, SubagentStepStatus, TaskStatus, WorkspaceId};
 use ginka_ui::Tokens;
 use ginka_ui::home;
-use ginka_ui::layout::{HEADER_HEIGHT, Layout, Panel, SIDEBAR_RANGE, TRAFFIC_LIGHT_INSET};
+use ginka_ui::layout::{
+    CENTRE_MIN_WIDTH, HEADER_HEIGHT, Layout, Panel, RIGHT_PANEL_RANGE, SIDEBAR_RANGE,
+    TRAFFIC_LIGHT_INSET,
+};
 use ginka_ui::navigation::NavigationHistory;
 use ginka_ui::transcript::{
     Activity, Applied, Block as TranscriptBlock, Reveal, Transcript, head_of,
@@ -421,10 +424,6 @@ struct Step<'a> {
     /// Whether it reported an error.
     failed: bool,
 }
-
-/// How narrow the centre column may get before the panels beside it give
-/// way.
-const CENTRE_MIN_WIDTH: f32 = 380.;
 
 /// How much of a terminal area the tab strip above the grid takes.
 const TERMINAL_CHROME: f32 = 40.;
@@ -12489,7 +12488,6 @@ impl Shell {
         let account_chip = self.account_chip_button(cx);
         let usage_chip = self.usage_chip_button(cx);
         let compact_chip = self.compact_context_button(cx);
-        let new_session = self.new_session_button(cx);
         let queue_panel = self.queue_panel(cx);
         let ticket_panel = self.ticket_panel(cx);
         let fan_out_panel = self.fan_out_panel(cx);
@@ -12811,15 +12809,7 @@ impl Shell {
                             ),
                     ),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .flex_wrap()
-                    .items_center()
-                    .child(div().flex_1().min_w_0().child(self.context_bar(cx)))
-                    .children(new_session),
-            )
+            .child(self.context_bar(cx))
     }
 
     /// The list the composer is offering, above the card.
@@ -16142,6 +16132,7 @@ impl Shell {
     /// already is.
     fn context_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::global(cx).clone();
+        let new_session = self.new_session_button(cx);
         let label = self
             .project_label(cx)
             .unwrap_or_else(|| rust_i18n::t!("composer.context.project").to_string().into());
@@ -16228,8 +16219,11 @@ impl Shell {
                         cx.listener(|this, _, _, cx| this.toggle_picker(Picker::Conversation, cx)),
                     )
             }))
+            // One unit, so it moves to a second line whole; there the branch
+            // name is what gives way, rather than running under its neighbour.
             .child(
                 h_flex()
+                    .min_w_0()
                     .gap_1()
                     .items_center()
                     .children(indexed.map(|ready| {
@@ -16263,6 +16257,7 @@ impl Shell {
                     .child(
                         h_flex()
                             .id("branch-chip")
+                            .min_w_0()
                             .h(px(22.))
                             .px(px(6.))
                             .gap(px(5.))
@@ -16286,8 +16281,10 @@ impl Shell {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .text_size(px(11.))
                                     .text_color(tokens.colors().text_muted)
+                                    .truncate()
                                     .child(branch.unwrap_or_else(|| "—".into())),
                             )
                             .when(branch_picker, |this| {
@@ -16297,7 +16294,8 @@ impl Shell {
                                         .text_color(tokens.colors().text_muted),
                                 )
                             }),
-                    ),
+                    )
+                    .children(new_session),
             )
     }
 
@@ -17354,7 +17352,12 @@ impl Render for Shell {
                 v_flex()
                     .size_full()
                     .child(column_header)
-                    .child(centre)
+                    // What the header leaves, and free to shrink to it. The
+                    // resizable rows inside remember their last height, so as
+                    // a plain full-height child the centre would refuse to
+                    // get shorter than that, and a window made shorter would
+                    // push the composer out by the header's height.
+                    .child(div().flex_1().min_h_0().w_full().child(centre))
                     .into_any_element()
             }
             crate::sidebar::Place::Notes => self.notes.clone().into_any_element(),
@@ -17456,7 +17459,7 @@ impl Render for Shell {
                             // under them.
                             .child(
                                 resizable_panel()
-                                    .size_range(px(CENTRE_MIN_WIDTH)..Pixels::MAX)
+                                    .size_range(CENTRE_MIN_WIDTH..Pixels::MAX)
                                     .child(
                                         div()
                                             .size_full()
@@ -17473,7 +17476,7 @@ impl Render for Shell {
                                 this.child(
                                     resizable_panel()
                                         .size(right_width)
-                                        .size_range(px(280.)..px(720.))
+                                        .size_range(RIGHT_PANEL_RANGE)
                                         .child(panel_entrance(
                                             div().size_full().child(self.surfaces.clone()),
                                             right_motion,
