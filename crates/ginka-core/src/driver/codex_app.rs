@@ -990,7 +990,9 @@ mod tests {
     #[test]
     fn the_prompt_goes_once_the_thread_has_an_id_and_the_id_is_the_vendors() {
         let mut state = ParseState::default();
-        begin(&spec(AccessMode::Ask), None, &mut state);
+        let mut request = spec(AccessMode::Ask);
+        request.reasoning_effort = Some("persistent".into());
+        begin(&request, None, &mut state);
         let events = feed(
             &mut state,
             r#"{"id":2,"result":{"thread":{"id":"th-1"},"model":"gpt-5.6-luna"}}"#,
@@ -1001,6 +1003,7 @@ mod tests {
         assert_eq!(state.vendor_session_id.as_deref(), Some("th-1"));
         let turn = sent(&state.outbox.remove(0));
         assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["effort"], "persistent");
         assert_eq!(turn["params"]["threadId"], "th-1");
         assert_eq!(turn["params"]["input"][0]["text"], "run the tests");
     }

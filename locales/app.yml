@@ -218,8 +218,29 @@ composer.option.provider_default:
   en: Provider default
   ja: プロバイダー既定
 composer.effort.default:
-  en: Effort
-  ja: 推論
+  en: Auto
+  ja: 自動
+composer.effort.low:
+  en: Low
+  ja: 低
+composer.effort.medium:
+  en: Medium
+  ja: 中
+composer.effort.high:
+  en: High
+  ja: 高
+composer.effort.xhigh:
+  en: Extra high
+  ja: 非常に高い
+composer.effort.max:
+  en: Max
+  ja: 最大
+composer.effort.ultra:
+  en: Ultra
+  ja: ウルトラ
+composer.effort.persistent:
+  en: Persistent
+  ja: Persistent
 composer.tier.default:
   en: Tier
   ja: ティア
