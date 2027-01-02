@@ -22,11 +22,14 @@ Notable changes, newest first.
   was.
 - Ginka's MCP tools that return an image return it as one, so Claude Code and
   Codex can look at it too.
-- Codex no longer asks about every step: in *Edit* it works freely inside the
+- Codex no longer asks about every step: in *Ask for approval*,
+  which was *Edit*, it works freely inside the
   worktree's sandbox and asks only to leave it. *Allow for this session* now
   holds for the whole conversation rather than one turn.
 - A *Full access* mode (`--access full`) never asks and has no sandbox. What
   was called *Full* is now *Auto*, and keeps Codex in its sandbox.
+- The access mode picked is kept for the next conversation and the next
+  launch; full access is coloured while it is on.
 - A permission that was given leaves the transcript, and the card asking for
   one is smaller and names files from the worktree.
 - GitHub Copilot, Grok, Kimi Code and Qwen Code can be used, over the Agent
@@ -125,6 +128,20 @@ Notable changes, newest first.
 - The Archived section no longer ends in a *Show 25 more* that did nothing.
 
 ### Window
+- Making the window shorter no longer pushes the foot of the composer out of
+  it, and at the smallest window with both side panels open nothing runs off
+  the right edge.
+- Groups are drawn one way everywhere: a soft tray with a raised card in it,
+  in the composer, transcript, home screen, agents board, settings and sidebar.
+  Corners are rounder and follow one another.
+- What waits, works or failed is a word on a tint of its own colour, and
+  choices such as theme, on/off or diff layout are segmented controls.
+- A finished turn's line shows which kinds of steps it took and how many
+  failed. An opened step has a button that copies its output.
+- The Tasks card has a progress bar, and the palette shows its shortcuts as
+  keys.
+- The Git surface's actions wrap in a narrow panel; the last ones used to be
+  cut off at its edge.
 - An agent's steps are single lines instead of a card each, and a finished
   turn folds them into one (*Worked for 4m 48s · 9 steps*) above its answer.
 - The end of a turn lists the files it changed, with *Review changes*, and its
@@ -140,7 +157,7 @@ Notable changes, newest first.
 - Agents board cards, settings and tabs show a project's own name and the
   agent's logo, and only one sidebar row is lit at a time.
 - One sidebar holds every project and its conversations, replacing the project
-  rail and the separate session list. The selected project is outlined,
+  rail and the separate session list. The selected project is set apart,
   projects close to a count, and the filter and search span all of them.
 - A neutral palette: surfaces, rows and primary buttons have no hue, so colour
   means a status, a link, a project or an agent. Answers are set larger, in

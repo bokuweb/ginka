@@ -11,6 +11,7 @@ use ginka_protocol::model::{
 };
 use ginka_protocol::{ProjectName, WorkspaceId};
 use ginka_ui::Tokens;
+use ginka_ui::chrome;
 use ginka_ui::commit_selection::{CommitMessageGeneration, CommitSelection};
 use ginka_ui::diff_filter::DiffFilter;
 use ginka_ui::dock::{DockNode, SurfaceDock};
@@ -1968,19 +1969,14 @@ impl SurfacePanel {
         h_flex()
             .id(surface.label())
             .w_full()
-            .px_3()
-            .h(px(36.))
+            .px_2()
+            .h(px(38.))
             .gap_3()
             .items_center()
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
             .hover(|this| this.bg(tokens.colors().row_hover()))
-            .child(
-                surface
-                    .icon()
-                    .size_4()
-                    .text_color(tokens.colors().text_secondary),
-            )
+            .child(chrome::icon_tile(surface.icon(), cx))
             .child(
                 div()
                     .text_sm()
@@ -2196,30 +2192,30 @@ impl SurfacePanel {
                     .text_color(tokens.colors().text_muted)
                     .child(rust_i18n::t!("surface.git.context").to_string()),
             )
-            .children([3_u8, 10, 25].map(|lines| {
-                Button::new(format!("diff-context-{lines}"))
-                    .ghost()
-                    .compact()
-                    .small()
-                    .label(if self.diff_context == lines {
-                        format!("{lines} ✓")
-                    } else {
-                        lines.to_string()
-                    })
-                    .tooltip(rust_i18n::t!("surface.git.context_tooltip").to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.diff_context == lines {
-                            return;
-                        }
-                        this.diff_context = lines;
-                        this.reverting_hunk = None;
-                        cx.emit(SurfaceEvent::DiffContextChanged {
-                            commit: this.commit_view.as_ref().map(|(commit, _)| commit.clone()),
-                            turn: this.turn_view.as_ref().map(|(turn, _)| turn.clone()),
-                        });
-                        cx.notify();
-                    }))
-            }))
+            .child(chrome::segmented(cx).children([3_u8, 10, 25].map(|lines| {
+                chrome::segment(
+                    SharedString::from(format!("diff-context-{lines}")),
+                    lines.to_string(),
+                    self.diff_context == lines,
+                    cx,
+                )
+                .tooltip(|window, cx| {
+                    Tooltip::new(rust_i18n::t!("surface.git.context_tooltip").to_string())
+                        .build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.diff_context == lines {
+                        return;
+                    }
+                    this.diff_context = lines;
+                    this.reverting_hunk = None;
+                    cx.emit(SurfaceEvent::DiffContextChanged {
+                        commit: this.commit_view.as_ref().map(|(commit, _)| commit.clone()),
+                        turn: this.turn_view.as_ref().map(|(turn, _)| turn.clone()),
+                    });
+                    cx.notify();
+                }))
+            })))
     }
 
     /// One side of the index boundary and the files on that side.
@@ -2247,28 +2243,24 @@ impl SurfacePanel {
                     } else {
                         rust_i18n::t!("surface.git.section.unstaged").to_string()
                     }))
-                    .children(
+                    .child(chrome::segmented(cx).children(
                         [(false, "surface.git.unified"), (true, "surface.git.split")].map(
                             |(split, key)| {
-                                let on = self.split == split;
-                                div()
-                                    .id(SharedString::from(format!("diff-layout:{staged}:{split}")))
-                                    .px_1p5()
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .when(on, |this| {
-                                        this.bg(tokens.colors().row_active())
-                                            .text_color(tokens.colors().text_primary)
-                                    })
-                                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                chrome::segment(
+                                    SharedString::from(format!("diff-layout:{staged}:{split}")),
+                                    rust_i18n::t!(key).to_string(),
+                                    self.split == split,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.split = split;
                                         cx.notify();
-                                    }))
-                                    .child(rust_i18n::t!(key).to_string())
+                                    },
+                                ))
                             },
                         ),
-                    ),
+                    )),
             )
             .children(
                 changes
@@ -2289,7 +2281,10 @@ impl SurfacePanel {
             .w_full()
             .px_3()
             .py_1p5()
-            .gap_2()
+            .gap_1()
+            // A narrow panel puts the last of them on a second line: cut off
+            // at the edge they could not be reached.
+            .flex_wrap()
             .border_b_1()
             .border_color(tokens.colors().border_subtle)
             .child(
@@ -4734,7 +4729,7 @@ impl SurfacePanel {
                 } else {
                     label
                 };
-                ginka_ui::chrome::tab(SharedString::from(format!("file-tab:{path}")), showing, cx)
+                chrome::tab(SharedString::from(format!("file-tab:{path}")), showing, cx)
                     .gap_0p5()
                     .child(
                         Button::new(SharedString::from(format!("focus-file-tab:{path}")))
@@ -5505,8 +5500,8 @@ impl Panel for SurfaceTab {
         h_flex()
             .gap(px(6.))
             .items_center()
-            .child(ginka_ui::chrome::tab_icon(self.surface.icon(), active, cx))
-            .child(ginka_ui::chrome::tab_label(self.surface.title()))
+            .child(chrome::tab_icon(self.surface.icon(), active, cx))
+            .child(chrome::tab_label(self.surface.title()))
     }
 
     fn tab_name(&self, _: &App) -> Option<SharedString> {

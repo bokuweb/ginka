@@ -111,6 +111,26 @@ impl DaemonLink {
         }
     }
 
+    /// Cut a worktree on `branch` in a project; the refusal is the daemon's
+    /// own words.
+    pub async fn create_workspace(
+        &self,
+        project: &ProjectName,
+        branch: String,
+    ) -> Result<WorkspaceSummary, String> {
+        match self
+            .ask_result(Request::CreateWorkspace {
+                project: project.clone(),
+                branch,
+                base: None,
+            })
+            .await?
+        {
+            Response::Workspace { workspace } => Ok(workspace),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
     /// What each agent CLI on this machine says about itself.
     ///
     /// The daemon caches the probe, so asking on every tick costs a request
