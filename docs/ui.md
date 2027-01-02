@@ -46,7 +46,7 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 52 % of those opacities |
+| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 36 % of the dark opacity and 24 % of the light opacity |
 | `bg.sidebar` | `#FFFFFF` @ 4 % | sidebar tint base |
 | `bg.surface` | `#17171A` @ 69 % | cards, composer, fields |
 | `bg.raised` | `#222225` @ 78 % | raised surfaces |
@@ -70,10 +70,10 @@ keeps its own tint under the pointer. Rows are otherwise transparent — they ar
 the space between them, and a grey fill over a translucent window is what turns
 glass into cardboard.
 
-On macOS an active `NSVisualEffectView` with the menu material blends
+On macOS an active `NSVisualEffectView` with the sidebar material blends
 behind the window, underneath GPUI's transparent renderer. The renderer
 and backdrop share a layer-backed parent and resize together. Because the native material
-already has a tint, the window paint is reduced to 27 % dark and 33 % light.
+already has a tint, the window paint is reduced to 19 % dark and 15 % light.
 The sidebar highlight is cool in dark mode and neutral white in light mode.
 Other platforms use
 GPUI's blurred background, also the fallback if the native view is unavailable.
@@ -713,6 +713,16 @@ to the workspace, where the vendor's command runs in the terminal dock. Use API
 key opens a dialog with one masked field; on a login that is signed in it says
 that the key takes the place of the sign-in, and its button says *Replace the
 sign-in*. What the CLI said when it refused stays in the dialog.
+The Machines section lists the other computers with Ginka on them
+([`hosts.md`](hosts.md)): name and ssh destination, whether agents may use it,
+*Check*, which says on a second line what the machine has or why it did not
+answer, *Open window* and *Remove*, which acts on the second press. Under it, a
+name, a destination and optionally the path of `ginka` there. A window on
+another machine is a window like any other, except that the sidebar begins with
+the machine's name, in the window title too. When the connection is lost the
+rows stay and the reason stands under the name. Adding a project there takes a
+typed path, since the folder picker sees only this machine. The palette offers
+*Open a window on …* for each.
 The Daemon section offers the daemon's own switches — keep the Mac awake while
 an agent works, resume after a usage limit resets, fetch the public rate table,
 count agents run outside Ginka — each an on/off control with a line saying what

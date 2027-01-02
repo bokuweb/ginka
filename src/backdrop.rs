@@ -31,7 +31,7 @@ pub(super) fn install(window: &gpui::Window) -> Option<()> {
     parent.setWantsLayer(true);
     let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), parent.bounds());
     effect.setWantsLayer(true);
-    effect.setMaterial(NSVisualEffectMaterial::Menu);
+    effect.setMaterial(NSVisualEffectMaterial::Sidebar);
     effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     effect.setState(NSVisualEffectState::Active);
     effect.setAutoresizingMask(
@@ -43,6 +43,6 @@ pub(super) fn install(window: &gpui::Window) -> Option<()> {
         effect.removeFromSuperview();
         return None;
     }
-    tracing::debug!(frame = ?effect.frame(), "installed AppKit behind-window menu blur");
+    tracing::debug!(frame = ?effect.frame(), "installed AppKit behind-window sidebar blur");
     Some(())
 }

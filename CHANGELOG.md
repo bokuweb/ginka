@@ -5,6 +5,7 @@ Notable changes, newest first.
 ## Unreleased
 
 ### Window
+- The macOS sidebar uses a more transparent native sidebar material.
 - Drag the window from the top of any pane, including empty space in Notes.
   The sidebar footer now keeps Settings and the theme switch in one row.
   The composer still shows the agent and its usage.
@@ -28,7 +29,9 @@ Notable changes, newest first.
 
 ### Workspace browser
 - On macOS, record and preview a browser bug. Add the silent clip, last frame,
-  action log and Playwright test draft to a message for the agent.
+  action log and Playwright test draft to a message for the agent. Check the
+  action count and replay at full panel size before sending. Unchanged frames
+  share storage while retaining their original timing.
 - On macOS, choose Annotate to mark up a screenshot and attach the PNG to the current draft.
 - Agents can switch tabs, work inside same-origin frames and open shadow roots,
   and hand control back to you. The window asks before granting access to each site.

@@ -108,9 +108,13 @@ impl BrowserPane {
                             return false;
                         }
                         let ms = start.elapsed().as_millis() as u32;
+                        let view = this.webview.read(cx);
+                        if !s.clip.ready() {
+                            s.clip.set_viewport(view.viewport_size());
+                        }
                         if !this.visible
                             || ms >= MAX_MS
-                            || origin(&this.webview.read(cx).url()).as_ref() != Some(&s.origin)
+                            || origin(&view.url()).as_ref() != Some(&s.origin)
                             || !s.tools.sample(&mut s.clip, ms).unwrap_or(false)
                             || (!s.clip.ready() && ms > 5000)
                         {
@@ -202,6 +206,28 @@ impl BrowserPane {
         .detach();
     }
 
+    // Cover the live browser without resizing it or forwarding clicks during playback.
+    pub(super) fn recording_preview(&self, cx: &App) -> Option<AnyElement> {
+        let Recorder::Playing(clip, _, start) = &self.recorder else {
+            return None;
+        };
+        let bytes = clip.preview(start.elapsed().as_millis() as u32)?;
+        let image = Image::from_bytes(ImageFormat::Jpeg, bytes.to_vec());
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(Tokens::global(cx).colors().bg_window_opaque())
+                .child(
+                    img(std::sync::Arc::new(image))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn recording_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let discard = Button::new("discard-recording")
             .compact()
@@ -236,41 +262,24 @@ impl BrowserPane {
                             .label(rust_i18n::t!("surface.browser.stop_recording").to_string())
                             .on_click(cx.listener(|this, _, _, cx| this.stop_recording(cx))),
                     ),
-                Recorder::Playing(clip, ms, start) => {
-                    let image = Image::from_bytes(
-                        ImageFormat::Jpeg,
-                        clip.preview(start.elapsed().as_millis() as u32)?.to_vec(),
-                    );
-                    v_flex()
-                        .w_full()
-                        .child(
-                            img(std::sync::Arc::new(image))
-                                .w_full()
-                                .h(px(210.))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                        .child(
-                            row.child(label(format!(
-                                "{:.1} / {:.1}s",
-                                start.elapsed().as_secs_f32(),
-                                *ms as f32 / 1000.
-                            )))
-                            .child(
-                                Button::new("stop-preview")
-                                    .compact()
-                                    .label(
-                                        rust_i18n::t!("surface.browser.stop_recording").to_string(),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Recorder::Playing(clip, ms, _) = &this.recorder {
-                                            this.recorder = Recorder::Review(clip.clone(), *ms);
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                        )
-                }
-                Recorder::Review(_, ms) => row
+                Recorder::Playing(_, ms, start) => row
+                    .child(label(format!(
+                        "{:.1} / {:.1}s",
+                        start.elapsed().as_secs_f32(),
+                        *ms as f32 / 1000.
+                    )))
+                    .child(
+                        Button::new("stop-preview")
+                            .compact()
+                            .label(rust_i18n::t!("surface.browser.stop_recording").to_string())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Recorder::Playing(clip, ms, _) = &this.recorder {
+                                    this.recorder = Recorder::Review(clip.clone(), *ms);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+                Recorder::Review(clip, ms) => row
                     .child(
                         Button::new("preview-recording")
                             .compact()
@@ -278,7 +287,11 @@ impl BrowserPane {
                             .label(rust_i18n::t!("surface.browser.preview_recording").to_string())
                             .on_click(cx.listener(|this, _, _, cx| this.preview_recording(cx))),
                     )
-                    .child(label(format!("{:.1}s", *ms as f32 / 1000.)))
+                    .child(label(format!(
+                        "{:.1}s · {}",
+                        *ms as f32 / 1000.,
+                        rust_i18n::t!("surface.browser.record_steps", count = clip.steps())
+                    )))
                     .child(discard)
                     .child(
                         Button::new("attach-recording")

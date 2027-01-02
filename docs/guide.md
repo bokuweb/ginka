@@ -150,7 +150,9 @@ into the branch your project is on first.
   data. The silent video includes everything visible in the page, including
   private information. Stop within 60 seconds. Capture also ends on tab or
   origin changes, hiding the browser, a frame size change or 20 MiB of JPEGs.
-  **Preview** plays the clip locally. **Discard** drops the in-memory copy.
+  Check the action count after stopping. **Preview** plays the clip over
+  the visible page. Still frames hold their original duration without
+  storing duplicate images. **Discard** drops the in-memory copy.
   **Add to draft** attaches a MOV, the last frame, a timestamped JSON log and
   a Playwright test draft. Describe the expected result before sending.
   The agent can use the log and JPEG even without video support.
@@ -329,6 +331,21 @@ is out and shows the command that updates it — nothing is installed for you.
 - `.worktreeinclude` lists ignored files (`.env`) copied into each new
   worktree; `.worktreeshare` lists heavy ignored directories (`node_modules`)
   linked into each instead of copied.
+
+## On another machine
+
+With Ginka on a second computer you can log in to over ssh, link it:
+
+```bash
+ginka host add gaming-pc me@192.168.1.20
+```
+
+**Settings → Machines** opens a window on it, where the projects, agents and
+terminals are that machine's. Agents here are told about it too, so asking for
+something that needs its GPU lets them start an agent there and bring the
+result back by way of git. `ginka --host gaming-pc …` runs any command there.
+[`hosts.md`](hosts.md) has the details, including how to keep a machine from
+agents.
 
 ## Where things are
 

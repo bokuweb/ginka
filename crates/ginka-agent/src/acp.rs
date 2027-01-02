@@ -523,6 +523,7 @@ impl Agent {
                         command: None,
                         change: None,
                         tool: None,
+                        host: None,
                     };
                     turn.started(&shown);
                     turn.finished(&shown, &reason, true);
@@ -909,6 +910,9 @@ fn call_update(call: &Shown) -> Value {
     }
     if let Some((server, tool)) = &call.tool {
         update["_meta"] = json!({"ginka": {"server": server, "tool": tool}});
+        if let Some(host) = &call.host {
+            update["_meta"]["ginka"]["host"] = host.clone();
+        }
     }
     if let Some(change) = &call.change {
         update["content"] = content(change);
