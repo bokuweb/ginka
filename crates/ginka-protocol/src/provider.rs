@@ -34,11 +34,13 @@ pub enum ProviderKind {
     Kimi,
     /// Alibaba's Qwen Code CLI.
     Qwen,
+    /// Ginka's own agent, which ships with it and runs on an API key.
+    Ginka,
 }
 
 impl ProviderKind {
     /// Every provider, in the order pickers and settings list them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Claude,
         Self::Codex,
         Self::Amp,
@@ -49,6 +51,7 @@ impl ProviderKind {
         Self::Grok,
         Self::Kimi,
         Self::Qwen,
+        Self::Ginka,
     ];
 
     /// The stable lowercase id, as serialized and as a flag takes it.
@@ -64,6 +67,7 @@ impl ProviderKind {
             Self::Grok => "grok",
             Self::Kimi => "kimi",
             Self::Qwen => "qwen",
+            Self::Ginka => "ginka",
         }
     }
 
@@ -178,6 +182,9 @@ pub struct ProviderModel {
     /// Added by the user; the provider does not list it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub added: bool,
+    /// One the user marked, to find it before the rest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
 }
 
 /// Whether `id` can name a model: something, without blanks, that no command
@@ -199,6 +206,7 @@ impl ProviderModel {
             reasoning_efforts: Vec::new(),
             service_tiers: Vec::new(),
             added: false,
+            favorite: false,
         }
     }
 

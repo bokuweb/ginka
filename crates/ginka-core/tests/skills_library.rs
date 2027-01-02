@@ -273,3 +273,22 @@ fn the_scope_of_each_install_is_kept() {
     .unwrap();
     assert_eq!(catalog.skills[0].installs[0].scope, SkillScope::Project);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_linked_skill_is_found_and_toggled_with_the_copy_it_links_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join(".agents/skills/ship");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("SKILL.md"), "Ship it").unwrap();
+    std::fs::create_dir_all(dir.path().join(".claude/skills")).unwrap();
+    std::os::unix::fs::symlink(&shared, dir.path().join(".claude/skills/ship")).unwrap();
+
+    let roots = ginka_core::skills::default_roots(Some(dir.path()), &[]);
+    let read = || ginka_core::skills::discover(&roots).unwrap().skills;
+    assert_eq!(read()[0].installs.len(), 2);
+    ginka_core::skills::set_enabled(&read()[0], false).unwrap();
+    assert!(!read()[0].enabled);
+    ginka_core::skills::set_enabled(&read()[0], true).unwrap();
+    assert!(read()[0].enabled);
+}

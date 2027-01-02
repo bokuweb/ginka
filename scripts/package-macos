@@ -8,8 +8,9 @@
 #
 # The window (built as `ginka`) is the bundle's executable, `ginka-app`; the
 # command line (`ginka-cli`) ships as `ginka` and the daemon as
-# `ginka-daemon`, all three in Contents/MacOS, where each finds the others
-# (roadmap N16: the daemon is bundled and signed with the app).
+# `ginka-daemon`, with the built-in agent `ginka-agent`, all in
+# Contents/MacOS, where each finds the others (roadmap N16: the daemon is
+# bundled and signed with the app).
 #
 # The workspace browser is Chromium: its framework goes in
 # Contents/Frameworks, and `ginka-helper` goes beside it as the five
@@ -46,8 +47,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-packages="-p ginka -p ginka-cli -p ginka-daemon"
-binaries="ginka ginka-helper ginka-cli ginka-daemon"
+packages="-p ginka -p ginka-cli -p ginka-daemon -p ginka-agent"
+binaries="ginka ginka-helper ginka-cli ginka-daemon ginka-agent"
 if [ -z "$bin_dir" ]; then
     if $universal; then
         for target in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -93,6 +94,7 @@ mkdir -p "$app/Contents/Resources"
 cp "$root/packaging/macos/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 cp "$bin_dir/ginka-cli" "$app/Contents/MacOS/ginka"
 cp "$bin_dir/ginka-daemon" "$app/Contents/MacOS/ginka-daemon"
+cp "$bin_dir/ginka-agent" "$app/Contents/MacOS/ginka-agent"
 chmod 0755 "$app/Contents/MacOS/"*
 sed -e "s|@BUNDLE_ID@|$bundle_id|" -e "s|@VERSION@|$version|" \
     "$root/packaging/macos/Info.plist.in" >"$app/Contents/Info.plist"
@@ -122,7 +124,7 @@ sign "$app/Contents/Frameworks/Chromium Embedded Framework.framework"
 for helper in "$app/Contents/Frameworks/"*Helper*.app; do
     sign "$helper"
 done
-for tool in ginka ginka-daemon; do
+for tool in ginka ginka-daemon ginka-agent; do
     sign "$app/Contents/MacOS/$tool"
 done
 sign "$app"

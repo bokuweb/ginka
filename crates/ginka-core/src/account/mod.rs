@@ -12,6 +12,7 @@
 //! reasons the per-agent settings do: a person edits it by hand, `doctor` has
 //! to read it when the daemon will not start, and nothing in it is indexed.
 
+pub mod key;
 pub mod share;
 
 use crate::driver::{AgentDriver, Registry};
@@ -418,6 +419,7 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
         };
         let active =
             resolve(settings, driver_id, None).unwrap_or_else(|_| AccountId(driver_id.to_string()));
+        let takes_api_key = driver.key_handover().is_some();
         let login = |env: Vec<(String, String)>| {
             driver.login_command().map(|command| LoginCommand {
                 program: command.program,
@@ -437,6 +439,7 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
             signed_in: None,
             login: login(Vec::new()),
             identity: None,
+            takes_api_key,
         });
         for (id, account) in &settings.accounts {
             if account.provider != provider {
@@ -461,6 +464,7 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
                 signed_in: None,
                 login: login(env),
                 identity: None,
+                takes_api_key,
             });
         }
     }
@@ -482,6 +486,7 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
             signed_in: None,
             login: None,
             identity: None,
+            takes_api_key: false,
         });
     }
     accounts
@@ -823,7 +828,8 @@ mod tests {
                 "copilot",
                 "grok",
                 "kimi",
-                "qwen"
+                "qwen",
+                "ginka"
             ]
         );
 

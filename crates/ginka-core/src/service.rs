@@ -258,6 +258,8 @@ pub struct Service {
     /// The home whose skills directories are read and written, when a test
     /// says; otherwise the daemon user's.
     skills_home: Option<std::path::PathBuf>,
+    /// What was asked of the browsers and not answered yet.
+    browser_calls: crate::browser_calls::BrowserCalls,
     /// Set when a sign-in terminal closed: whatever the vendor said before,
     /// the next `Accounts` asks again.
     accounts_stale: Arc<std::sync::atomic::AtomicBool>,
@@ -332,6 +334,7 @@ impl Service {
             drivers_follow_settings: false,
             vendor_logs: None,
             skills_home: None,
+            browser_calls: Default::default(),
             accounts_stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connectors: Vec::new(),
             cli_roots: None,
@@ -766,6 +769,29 @@ impl Service {
                     })
                 }))
             }
+            Request::SetAccountKey { id, key, replace } => self.set_account_key(&id, &key, replace),
+            // The window does it, and a user may be asked first.
+            Request::UseBrowser { workspace, action } => {
+                if let Err(error) = self.worktree(&workspace) {
+                    return Step::Done(Err(error));
+                }
+                let call = self.browser_calls.open();
+                self.events.emit(DaemonEvent::BrowserAsked {
+                    ask: call.id.clone(),
+                    workspace,
+                    action,
+                });
+                Step::Away(Box::new(move || {
+                    let page = call.wait(
+                        crate::browser_calls::TAKE_WITHIN,
+                        crate::browser_calls::ANSWER_WITHIN,
+                    );
+                    Box::new(move |_: &mut Service| {
+                        page.map(|page| Response::BrowserPage { page })
+                            .map_err(RpcError::failed)
+                    })
+                }))
+            }
             // Searching walks and reads the whole worktree, which in a large
             // repository is long enough to stall every other client — and the
             // reader is typing, so it is asked again on every keystroke.
@@ -1112,6 +1138,8 @@ impl Service {
             // Waiting on a remote or the project's hooks: [`Service::begin`]
             // splits these.
             Request::Commit { .. }
+            | Request::UseBrowser { .. }
+            | Request::SetAccountKey { .. }
             | Request::MergeWorkspace { .. }
             | Request::Push { .. }
             | Request::Pull { .. }
@@ -1375,6 +1403,37 @@ impl Service {
                 self.events.emit(DaemonEvent::AgentsChanged);
                 Ok(Response::Ack)
             }
+            Request::SetFavoriteModel {
+                agent,
+                model,
+                favorite,
+            } => {
+                let mut settings = self.settings.clone();
+                let of_agent = settings.favorite_models.entry(agent.clone()).or_default();
+                if favorite {
+                    let listed = self.agents().into_iter().any(|status| {
+                        status.id == agent && status.models.iter().any(|m| m.id == model)
+                    });
+                    if !listed {
+                        return Err(RpcError::not_found(format!(
+                            "{agent} does not offer a model {model}"
+                        )));
+                    }
+                    of_agent.insert(model);
+                } else if !of_agent.remove(&model) {
+                    return Err(RpcError::not_found(format!(
+                        "{model} is not a favorite of {agent}"
+                    )));
+                }
+                settings
+                    .favorite_models
+                    .retain(|_, models| !models.is_empty());
+                crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+                // Nothing an agent was probed for changed.
+                self.settings = settings;
+                self.events.emit(DaemonEvent::AgentsChanged);
+                Ok(Response::Ack)
+            }
             Request::PinWorkspace { workspace, pinned } => {
                 if !project::set_pinned(&self.conn(), &workspace, pinned).map_err(failed)? {
                     return Err(RpcError::not_found(format!(
@@ -1497,6 +1556,19 @@ impl Service {
                 Ok(Response::Account { account })
             }
             Request::RemoveAccount { id, delete_home } => {
+                // Only with a directory Ginka made, which is the only kind
+                // that goes too.
+                let made_here = self
+                    .settings
+                    .accounts
+                    .get(&id.0)
+                    .is_some_and(|account| account.home.is_none());
+                if delete_home && made_here {
+                    let (driver, env) = self.account_env(&id)?;
+                    if let Some(command) = driver.logout_command() {
+                        crate::account::key::sign_out(&command, &env).map_err(RpcError::failed)?;
+                    }
+                }
                 crate::account::remove(&mut self.settings, &self.paths, &id, delete_home)
                     .map_err(account_error)?;
                 self.save_settings()?;
@@ -2029,6 +2101,23 @@ impl Service {
                 .map_err(failed)?;
                 Ok(Response::Ack)
             }
+            Request::TakeBrowserAsk { ask } => {
+                if self.browser_calls.take(&ask) {
+                    Ok(Response::Ack)
+                } else {
+                    Err(RpcError::failed("that ask is taken or over"))
+                }
+            }
+            Request::AnswerBrowserAsk { ask, page, error } => {
+                // An asker who gave up is not the window's problem.
+                self.browser_calls.answer(
+                    &ask,
+                    page.ok_or_else(|| {
+                        error.unwrap_or_else(|| "the browser could not do that".into())
+                    }),
+                );
+                Ok(Response::Ack)
+            }
             Request::BrowserSuggestions {
                 workspace,
                 query,
@@ -2259,10 +2348,23 @@ impl Service {
                     branches: git::list_branches(&worktree.path).map_err(failed)?,
                 })
             }
-            Request::ListSkills { project } => {
-                let catalog = self.skills(project.as_ref())?;
+            Request::ListSkills {
+                project,
+                workspace,
+                query,
+            } => {
+                let catalog = match &workspace {
+                    Some(workspace) => {
+                        let worktree = self.worktree(workspace)?;
+                        crate::skills::discover(&self.skill_roots(&worktree)).map_err(failed)?
+                    }
+                    None => self.skills(project.as_ref())?,
+                };
                 Ok(Response::Skills {
-                    skills: catalog.skills,
+                    skills: match &query {
+                        Some(query) => crate::skill_calls::callable(&catalog.skills, query),
+                        None => catalog.skills,
+                    },
                     truncated: catalog.truncated,
                 })
             }
@@ -2692,6 +2794,11 @@ impl Service {
                     .is_some_and(|driver| driver.learns_models());
                 crate::agent_models::add(&mut status.models, added, !learns);
             }
+            if let Some(favorites) = self.settings.favorite_models.get(&status.id) {
+                for model in &mut status.models {
+                    model.favorite = favorites.contains(&model.id);
+                }
+            }
         }
         agents
     }
@@ -2809,6 +2916,9 @@ impl Service {
     /// logins can share: the one its settings name, else the vendor's own.
     fn default_home(&self, driver: &dyn crate::driver::AgentDriver) -> Option<std::path::PathBuf> {
         let shape = driver.shared_state()?;
+        // Ginka's own agent is kept with Ginka's own state, wherever that is.
+        let ours = (driver.id() == ginka_protocol::ProviderKind::Ginka.as_str())
+            .then(|| self.paths.root().join("agent"));
         let configured = driver.home_variable().and_then(|variable| {
             self.settings
                 .agents
@@ -2818,6 +2928,7 @@ impl Service {
                 .map(std::path::PathBuf::from)
         });
         configured
+            .or(ours)
             .or_else(|| self.cli_roots().of(driver.id()).cloned())
             .or_else(|| dirs::home_dir().map(|home| home.join(shape.default_dir)))
     }
@@ -2899,6 +3010,54 @@ impl Service {
             }
         }
         stores
+    }
+
+    /// Pass an API key on to an account's CLI, which is started for it and
+    /// keeps it. Both the question whether it is signed in and the handing
+    /// over wait for the CLI, so they are done with the service unlocked.
+    fn set_account_key(
+        &mut self,
+        id: &ginka_protocol::AccountId,
+        key: &ginka_protocol::model::ApiKey,
+        replace: bool,
+    ) -> Step {
+        let prepared = (|| {
+            let key = crate::account::key::checked(key).map_err(RpcError::failed)?;
+            let (driver, env) = self.account_env(id)?;
+            let handover = driver.key_handover().ok_or_else(|| {
+                RpcError::failed(format!(
+                    "{} takes no API key from another program; sign in with the CLI itself",
+                    driver.display_name()
+                ))
+            })?;
+            // The directories alone, as for a sign-in.
+            let env = crate::account::without_own_variables(&self.settings, id, env);
+            Ok((key, driver, handover, env))
+        })();
+        let (key, driver, handover, env) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Step::Done(Err(error)),
+        };
+        let id = id.clone();
+        Step::Away(Box::new(move || {
+            let signed_in = !replace
+                && crate::driver::probe::probe_signed_in(driver.as_ref(), &env) == Some(true);
+            let taken = if signed_in {
+                Err(format!(
+                    "{id} is signed in already, and the key would take the place of that sign-in; say `replace` to go ahead"
+                ))
+            } else {
+                crate::account::key::hand_over(&handover, &env, &key)
+            };
+            Box::new(move |service: &mut Service| {
+                taken.map_err(RpcError::failed)?;
+                service.accounts = None;
+                service.agents = None;
+                service.events.emit(DaemonEvent::AccountsChanged);
+                service.events.emit(DaemonEvent::AgentsChanged);
+                Ok(Response::Ack)
+            })
+        }))
     }
 
     /// Run the vendor's own sign-in for an account, in a terminal in the
@@ -3149,7 +3308,9 @@ impl Service {
         // reaches it as a path on this host (§3.3 N6). The transcript keeps
         // the reference, so the window can still draw the attachment.
         let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&prompt))
+            .with_attachments(self.paths.attachments())
             .with_preamble(preamble)
+            .with_skills(self.skill_calls(&worktree, &account))
             .with_model_added(self.is_added_model(agent, model.as_deref()))
             .with_model(model)
             .with_reasoning_effort(reasoning_effort)
@@ -4199,6 +4360,7 @@ impl Service {
         };
         let place = self.session_dir(id, &worktree.path)?;
         let mut spec = SessionSpec::new(place, self.expand_attachments(&text))
+            .with_attachments(self.paths.attachments())
             .with_model(stored.model.clone())
             .with_model_added(self.is_added_model(&stored.agent, stored.model.as_deref()))
             .with_reasoning_effort(stored.reasoning_effort.clone())
@@ -4208,6 +4370,7 @@ impl Service {
             // reserves for a new session.
             .with_access_mode(mode)
             .with_preamble(preamble)
+            .with_skills(self.skill_calls(&worktree, &stored.account))
             .with_mcp_servers(self.mcp_servers(&worktree.path, id))
             // A fork's first turn branches the thread it shares with the
             // original instead of continuing it.
@@ -4656,6 +4819,27 @@ impl Service {
             });
         });
         Ok(Response::Ack)
+    }
+
+    /// Where an agent in `worktree` finds skills.
+    fn skill_roots(&self, worktree: &Worktree) -> Vec<crate::skills::SkillRoot> {
+        crate::skills::default_roots(
+            self.home().as_deref(),
+            &[(worktree.project.0.clone(), worktree.path.clone())],
+        )
+    }
+
+    /// The skills a prompt to `driver` in `worktree` can call.
+    fn skill_calls(
+        &self,
+        worktree: &Worktree,
+        account: &ginka_protocol::AccountId,
+    ) -> crate::skill_calls::SkillCalls {
+        crate::skill_calls::SkillCalls {
+            roots: self.skill_roots(worktree),
+            login_home: (!account.is_default())
+                .then(|| crate::account::home(&self.settings, &self.paths, account)),
+        }
     }
 
     /// The skill library: the user's roots and every project's, or one

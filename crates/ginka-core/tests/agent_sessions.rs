@@ -313,6 +313,9 @@ impl Fixture {
         drivers.insert(Arc::new(
             ginka_core::driver::acp::AcpDriver::gemini().with_program(FAKE_AGENT),
         ));
+        drivers.insert(Arc::new(
+            ginka_core::driver::acp::AcpDriver::built_in().with_program(FAKE_AGENT),
+        ));
         drivers
     }
 
@@ -3292,6 +3295,53 @@ fn a_steered_message_is_in_the_transcript_like_any_other() {
     assert_eq!(users, ["first", "and the changelog"]);
 }
 
+#[test]
+fn a_called_skill_reaches_the_agent_and_the_transcript_keeps_what_was_typed() {
+    let mut fixture = Fixture::new();
+    let home = fixture._home.path().join("person");
+    let skill = home.join(".claude/skills/ship");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: ship\n---\nTag the release.",
+    )
+    .unwrap();
+    fixture.restart_with(|service| service.with_skills_home(home));
+
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"vendor-3"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"[first:{prompt}]"}]}}"#,
+            "#read",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{stdin_json}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"vendor-3"}"#,
+        ]
+        .join("\n"),
+        "$ship to staging",
+    );
+    fixture
+        .service
+        .handle(Request::SendMessage {
+            session: session.clone(),
+            text: "now $ship for $5".into(),
+        })
+        .unwrap();
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+
+    let transcript = fixture.transcript(&session);
+    let spoken = format!("{transcript:?}");
+    assert!(spoken.contains("[first:/ship to staging]"), "{spoken}");
+    assert!(spoken.contains("Tag the release."), "{spoken}");
+    let typed: Vec<&str> = transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptPayload::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed, ["$ship to staging", "now $ship for $5"]);
+}
+
 // ---------------------------------------------------------------------------
 // Accounts: several logins per provider (`docs/accounts.md`).
 
@@ -3508,7 +3558,7 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
     assert_eq!(
         ids(&accounts_of(&mut fixture)),
         vec![
-            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
         ]
     );
 
@@ -3531,7 +3581,8 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
             "copilot",
             "grok",
             "kimi",
-            "qwen"
+            "qwen",
+            "ginka"
         ]
     );
     let work = &accounts[2];
@@ -3581,7 +3632,7 @@ fn the_defaults_are_always_listed_and_a_named_account_can_be_forgotten() {
     assert_eq!(
         ids(&accounts_of(&mut fixture)),
         vec![
-            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+            "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
         ]
     );
     assert!(
@@ -3941,6 +3992,260 @@ fn an_acp_agent_is_prompted_once_it_has_opened_a_session_and_reloaded_after() {
         !spoken(&transcript).contains("[replayed]"),
         "a reloaded conversation is not recorded twice"
     );
+}
+
+/// The queue as it stands: each message, and whether it is with the agent.
+fn waiting(fixture: &mut Fixture, session: &SessionId) -> Vec<(u64, String, bool)> {
+    match fixture.ask(Request::QueuedMessages {
+        session: session.clone(),
+    }) {
+        Response::QueuedMessages { messages, .. } => messages
+            .into_iter()
+            .map(|message| (message.id, message.text, message.sent))
+            .collect(),
+        other => panic!("expected queued messages, got {other:?}"),
+    }
+}
+
+/// Wait for the agent to say `text` in a turn that goes on.
+fn wait_while_running(fixture: &mut Fixture, session: &SessionId, text: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !spoken(&fixture.transcript(session)).contains(text) {
+        assert!(Instant::now() < deadline, "the agent never said {text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The user's messages and what the agent said, in the transcript's order.
+fn exchange(transcript: &[TranscriptPayload]) -> Vec<String> {
+    transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptPayload::User { text } => Some(format!("you: {text}")),
+            TranscriptPayload::Agent {
+                event: AgentEvent::TextDelta { text },
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_message_the_model_was_given_joins_the_turn_where_it_read_it() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with("ginka", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[acp:acp-1:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "unanswered".into(),
+    });
+    let rows = waiting(&mut fixture, &session);
+    assert_eq!(rows[0].1, "unanswered");
+    assert!(rows[0].2, "it is with the agent");
+    for request in [
+        Request::EditQueuedMessage {
+            session: session.clone(),
+            id: rows[0].0,
+            text: "other".into(),
+        },
+        Request::RemoveQueuedMessage {
+            session: session.clone(),
+            id: rows[0].0,
+        },
+        Request::SendQueuedMessageNow {
+            session: session.clone(),
+            id: rows[0].0,
+        },
+    ] {
+        assert!(fixture.service.handle(request).is_err(), "already sent");
+    }
+    fixture.ask(Request::ClearQueue {
+        session: session.clone(),
+    });
+    assert_eq!(waiting(&mut fixture, &session).len(), 1);
+
+    // One that was queued can be sent along too.
+    fixture.ask(Request::QueueMessage {
+        session: session.clone(),
+        text: "go on".into(),
+    });
+    let rows = waiting(&mut fixture, &session);
+    assert!(!rows[1].2, "only queued");
+    fixture.ask(Request::SendQueuedMessageNow {
+        session: session.clone(),
+        id: rows[1].0,
+    });
+    // The turn ended with the first message unread, so that is the next turn.
+    let transcript = fixture.wait_for_said(&session, "[acp:acp-1:unanswered]");
+    assert_eq!(
+        exchange(&transcript),
+        [
+            "you: wait for more",
+            "[acp:acp-1:wait for more]",
+            "you: go on",
+            "[steered:go on]",
+            "you: unanswered",
+            "[acp:acp-1:unanswered]",
+        ]
+    );
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    assert!(waiting(&mut fixture, &session).is_empty());
+}
+
+#[test]
+fn a_message_that_came_too_late_for_the_turn_is_the_next_one() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with("ginka", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[acp:acp-1:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "too late".into(),
+    });
+    let transcript = fixture.wait_for_said(&session, "[acp:acp-1:too late]");
+    assert_eq!(
+        exchange(&transcript)[2..],
+        ["you: too late", "[acp:acp-1:too late]"],
+        "said once"
+    );
+}
+
+#[test]
+fn stopping_the_turn_keeps_a_message_the_model_has_not_read() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with("ginka", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[acp:acp-1:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "unanswered".into(),
+    });
+    fixture.ask(Request::CancelSession {
+        session: session.clone(),
+    });
+    assert_eq!(fixture.settle(&session), SessionState::Cancelled);
+    let rows = waiting(&mut fixture, &session);
+    assert_eq!((rows[0].1.as_str(), rows[0].2), ("unanswered", false));
+    let id = rows[0].0;
+    fixture.ask(Request::RemoveQueuedMessage { session, id });
+}
+
+#[test]
+fn codex_reads_a_message_in_the_turn_that_is_running() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[codex:wait for more]");
+    for text in ["unanswered", "go on"] {
+        fixture.ask(Request::SendMessage {
+            session: session.clone(),
+            text: text.into(),
+        });
+    }
+    // Codex took both and gave its model the second; the first is next.
+    let transcript = fixture.wait_for_said(&session, "[codex:unanswered]");
+    assert_eq!(
+        exchange(&transcript),
+        [
+            "you: wait for more",
+            "[codex:wait for more]",
+            "you: go on",
+            "[steered:go on]",
+            "you: unanswered",
+            "[codex:unanswered]",
+        ]
+    );
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    assert!(waiting(&mut fixture, &session).is_empty());
+}
+
+#[test]
+fn a_message_codex_took_but_did_not_read_survives_a_stop() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[codex:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "unanswered".into(),
+    });
+    assert!(waiting(&mut fixture, &session)[0].2, "it is with Codex");
+    fixture.ask(Request::CancelSession {
+        session: session.clone(),
+    });
+    assert_eq!(fixture.settle(&session), SessionState::Cancelled);
+    let rows = waiting(&mut fixture, &session);
+    assert_eq!((rows[0].1.as_str(), rows[0].2), ("unanswered", false));
+    let id = rows[0].0;
+    fixture.ask(Request::RemoveQueuedMessage { session, id });
+}
+
+#[test]
+fn a_message_codex_refuses_is_the_next_turn() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "wait for more");
+    wait_while_running(&mut fixture, &session, "[codex:wait for more]");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "too late".into(),
+    });
+    let transcript = fixture.wait_for_said(&session, "[codex:too late]");
+    assert_eq!(
+        exchange(&transcript)[2..],
+        ["you: too late", "[codex:too late]"],
+        "said once"
+    );
+}
+
+#[test]
+fn a_message_sent_before_codex_opened_the_turn_still_goes_into_it() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let session = fixture.start_with("codex", "", "slowly wait for more");
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "go on".into(),
+    });
+    let transcript = fixture.wait_for_said(&session, "[steered:go on]");
+    assert_eq!(
+        exchange(&transcript)[1..],
+        [
+            "[codex:slowly wait for more]",
+            "you: go on",
+            "[steered:go on]"
+        ]
+    );
+}
+
+#[test]
+fn a_favorite_is_marked_on_the_model_until_it_is_taken_back() {
+    let mut fixture = Fixture::new();
+    let set = |model: &str, favorite| Request::SetFavoriteModel {
+        agent: "claude".into(),
+        model: model.into(),
+        favorite,
+    };
+    let marked = |fixture: &mut Fixture| match fixture.service.handle(Request::ListAgents) {
+        Ok(Response::Agents { agents }) => agents
+            .into_iter()
+            .flat_map(|agent| agent.models)
+            .filter(|model| model.favorite)
+            .map(|model| model.id)
+            .collect::<Vec<_>>(),
+        other => panic!("expected agents, got {other:?}"),
+    };
+    let model = match fixture.service.handle(Request::ListAgents).unwrap() {
+        Response::Agents { agents } => {
+            let claude = agents.into_iter().find(|agent| agent.id == "claude");
+            claude.unwrap().models[1].id.clone()
+        }
+        other => panic!("expected agents, got {other:?}"),
+    };
+    assert!(fixture.service.handle(set("no-such-model", true)).is_err());
+    fixture.service.handle(set(&model, true)).unwrap();
+    assert_eq!(marked(&mut fixture), std::slice::from_ref(&model));
+    fixture.service.handle(set(&model, false)).unwrap();
+    assert!(marked(&mut fixture).is_empty());
+    assert!(fixture.service.handle(set(&model, false)).is_err());
 }
 
 #[test]

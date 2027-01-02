@@ -416,7 +416,14 @@ impl DaemonLink {
 
     /// The agents' own reusable skills, narrowed to one project when asked.
     pub async fn skills(&self, project: Option<ProjectName>) -> Result<(Vec<Skill>, bool), String> {
-        match self.ask_result(Request::ListSkills { project }).await? {
+        match self
+            .ask_result(Request::ListSkills {
+                project,
+                workspace: None,
+                query: None,
+            })
+            .await?
+        {
             Response::Skills { skills, truncated } => Ok((skills, truncated)),
             other => Err(format!("unexpected answer {other:?}")),
         }
@@ -565,6 +572,22 @@ impl DaemonLink {
     pub async fn share_account(&self, account: &AccountId) -> Result<(), String> {
         self.ask_result(Request::ShareAccount {
             id: account.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Have a login's own CLI keep an API key and run on it.
+    pub async fn set_account_key(
+        &self,
+        account: &AccountId,
+        key: ginka_protocol::model::ApiKey,
+        replace: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetAccountKey {
+            id: account.clone(),
+            key,
+            replace,
         })
         .await
         .map(|_| ())
@@ -1098,6 +1121,27 @@ impl DaemonLink {
             .await
         {
             Some(Response::Commands { commands }) => commands,
+            _ => Vec::new(),
+        }
+    }
+
+    /// The skills matching `query` that a prompt can call: in a workspace
+    /// where there is one, else in a project.
+    pub async fn callable_skills(
+        &self,
+        workspace: Option<WorkspaceId>,
+        project: Option<ProjectName>,
+        query: &str,
+    ) -> Vec<Skill> {
+        match self
+            .ask(Request::ListSkills {
+                project,
+                workspace,
+                query: Some(query.to_string()),
+            })
+            .await
+        {
+            Some(Response::Skills { skills, .. }) => skills,
             _ => Vec::new(),
         }
     }
@@ -1914,6 +1958,22 @@ impl DaemonLink {
         .map(|_| ())
     }
 
+    /// Mark a model as a favorite, or take the mark away.
+    pub async fn set_favorite_model(
+        &self,
+        agent: String,
+        model: String,
+        favorite: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetFavoriteModel {
+            agent,
+            model,
+            favorite,
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// Say what a model costs; no price forgets what was said.
     pub async fn set_model_price(
         &self,
@@ -2116,6 +2176,28 @@ impl DaemonLink {
             title,
         })
         .await;
+    }
+
+    /// Claim something asked of a browser for this window. False when another
+    /// has it, or the asker is gone.
+    pub async fn take_browser_ask(&self, ask: &str) -> bool {
+        self.ask_result(Request::TakeBrowserAsk { ask: ask.into() })
+            .await
+            .is_ok()
+    }
+
+    /// Say what came of it.
+    pub async fn answer_browser_ask(
+        &self,
+        ask: String,
+        outcome: Result<ginka_protocol::model::BrowserPage, String>,
+    ) {
+        let (page, error) = match outcome {
+            Ok(page) => (Some(page), None),
+            Err(error) => (None, Some(error)),
+        };
+        self.ask(Request::AnswerBrowserAsk { ask, page, error })
+            .await;
     }
 
     /// Pages from a workspace's history for what is typed in its address

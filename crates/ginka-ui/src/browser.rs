@@ -48,8 +48,193 @@ pub fn find_script(query: &str, backwards: bool) -> Option<String> {
     Some(format!("window.find({literal}, false, {backwards}, true)"))
 }
 
+/// The address an agent may open for what it gave: a web page. Files on this
+/// computer and the schemes that run code are not pages to browse to.
+pub fn agent_address(input: &str) -> Result<String, String> {
+    let refused = || format!("{input} is not a web address");
+    let input = input.trim();
+    // Without a scheme spelled out, `localhost:3000` would parse as one.
+    let url = if input.contains("://") {
+        input.to_string()
+    } else {
+        format!("http://{input}")
+    };
+    let url = url::Url::parse(&url).map_err(|_| refused())?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err(refused());
+    }
+    Ok(url.to_string())
+}
+
+/// The sizes a page can be shown at besides the panel's own: a name's locale
+/// key, and width and height in CSS pixels.
+pub const VIEWPORTS: [(&str, (u32, u32)); 5] = [
+    ("surface.browser.viewport.small_phone", (360, 780)),
+    ("surface.browser.viewport.phone", (390, 844)),
+    ("surface.browser.viewport.tablet", (820, 1180)),
+    ("surface.browser.viewport.laptop", (1280, 800)),
+    ("surface.browser.viewport.desktop", (1920, 1080)),
+];
+
+/// A size asked for, kept within what a page can sensibly be shown at.
+pub fn viewport(size: (u32, u32)) -> (u32, u32) {
+    (size.0.clamp(200, 3840), size.1.clamp(200, 3840))
+}
+
+const AGENT_SCRIPT: &str = include_str!("browser_agent.js");
+
+/// The script that does `action` in the page and answers as `call`, with what
+/// is on the page afterwards if `reads`. `post` is the statement that sends
+/// the page's `reply` to the window.
+pub fn agent_script(
+    action: &ginka_protocol::model::BrowserAction,
+    call: &str,
+    reads: bool,
+    post: &str,
+) -> String {
+    use ginka_protocol::model::BrowserAction;
+    // The expression goes into the script as it is, not through `eval`,
+    // which many pages forbid.
+    let (action, expression) = match action {
+        BrowserAction::Evaluate { script } => (
+            serde_json::json!({"action": "evaluate"}),
+            script.trim().trim_end_matches(';'),
+        ),
+        other => (serde_json::to_value(other).unwrap_or_default(), "null"),
+    };
+    // One pass, so nothing in an action is taken for a name to fill in.
+    let mut script = String::with_capacity(AGENT_SCRIPT.len() + 256);
+    let mut rest = AGENT_SCRIPT;
+    while let Some(at) = rest.find("__") {
+        script.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (name, value) = [
+            ("__ACTION__", action.to_string()),
+            ("__CALL__", serde_json::Value::from(call).to_string()),
+            ("__READS__", reads.to_string()),
+            // On lines of its own, so a trailing comment ends there.
+            ("__SCRIPT__", format!("\n{expression}\n")),
+            ("__POST__", post.to_string()),
+        ]
+        .into_iter()
+        .find(|(name, _)| rest.starts_with(name))
+        .unwrap_or(("__", "__".to_string()));
+        script.push_str(&value);
+        rest = &rest[name.len()..];
+    }
+    script + rest
+}
+
+/// What the page answered an [`agent_script`] with.
+#[derive(Debug, serde::Deserialize)]
+pub struct AgentReply {
+    kind: String,
+    /// The call it answers.
+    pub call: String,
+    #[serde(default)]
+    page: Option<ginka_protocol::model::BrowserPage>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+impl AgentReply {
+    /// The reply in a message from the page, if it is one. The page is
+    /// untrusted and can post what it likes, so its size is held here too.
+    pub fn read(message: &str) -> Option<Self> {
+        let reply: Self = serde_json::from_str(message).ok()?;
+        (reply.kind == "ginka-agent").then_some(reply)
+    }
+
+    /// The page, or why it could not be done.
+    pub fn outcome(self) -> Result<ginka_protocol::model::BrowserPage, String> {
+        let cut = |text: String, most: usize| text.chars().take(most).collect::<String>();
+        if let Some(error) = self.error {
+            return Err(cut(error, 2_000));
+        }
+        let page = self.page.ok_or("the page gave no answer")?;
+        Ok(ginka_protocol::model::BrowserPage {
+            url: cut(page.url, 4_096),
+            title: cut(page.title, 512),
+            text: cut(page.text, 32_000),
+            value: page.value.map(|value| cut(value, 20_000)),
+            ..page
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use ginka_protocol::model::BrowserAction;
+
+    #[test]
+    fn an_agent_opens_web_pages_and_nothing_else() {
+        let open = |input: &str| super::agent_address(input);
+        assert_eq!(
+            open("localhost:3000/a?b").unwrap(),
+            "http://localhost:3000/a?b"
+        );
+        assert_eq!(open("127.0.0.1:8080").unwrap(), "http://127.0.0.1:8080/");
+        assert_eq!(
+            open(" https://example.com ").unwrap(),
+            "https://example.com/"
+        );
+        for input in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "",
+            "two words",
+        ] {
+            assert!(open(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn the_page_script_carries_the_action_and_answers_the_call() {
+        let script = super::agent_script(
+            &BrowserAction::Type {
+                target: "1".into(),
+                text: "__POST__\"; alert(1)".into(),
+                submit: true,
+            },
+            "c-1",
+            false,
+            "send(reply)",
+        );
+        assert!(
+            script.contains(r#""text":"__POST__\"; alert(1)""#),
+            "{script}"
+        );
+        assert!(script.contains(r#"call: "c-1""#));
+        assert!(script.contains("  send(reply);"));
+        assert!(script.contains("window.__ginkaRefs = refs"));
+        assert!(!script.contains("__SCRIPT__") && !script.contains("__READS__"));
+
+        let script = super::agent_script(
+            &BrowserAction::Evaluate {
+                script: "1 + 1; // two".into(),
+            },
+            "c-2",
+            false,
+            "",
+        );
+        assert!(script.contains("await (\n1 + 1; // two\n)"), "{script}");
+    }
+
+    #[test]
+    fn a_page_can_neither_pass_for_a_reply_nor_flood_with_one() {
+        assert!(super::AgentReply::read("hello").is_none());
+        assert!(super::AgentReply::read(r#"{"kind":"other","call":"1"}"#).is_none());
+        let long = "x".repeat(100_000);
+        let reply = super::AgentReply::read(&format!(
+            r#"{{"kind":"ginka-agent","call":"1","page":{{"url":"u","text":"{long}"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(reply.outcome().unwrap().text.len(), 32_000);
+        let reply = super::AgentReply::read(r#"{"kind":"ginka-agent","call":"1","error":"no"}"#);
+        assert_eq!(reply.unwrap().outcome(), Err("no".to_string()));
+    }
+
     #[test]
     fn a_search_is_a_find_call_nothing_typed_can_break_out_of() {
         assert_eq!(

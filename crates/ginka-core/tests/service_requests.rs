@@ -1698,6 +1698,8 @@ fn skill_requests_reach_names_beyond_the_previous_limit_and_toggle_all_copies() 
     std::fs::write(copy.join("SKILL.md.disabled"), "Instructions").unwrap();
     match fixture.ask(Request::ListSkills {
         project: Some(project.clone()),
+        workspace: None,
+        query: None,
     }) {
         Response::Skills { skills, truncated } => {
             assert!(!truncated);
@@ -1742,6 +1744,8 @@ fn a_projects_skills_are_listed_and_switched_off_without_being_deleted() {
 
     let listed = match fixture.ask(Request::ListSkills {
         project: Some(project.clone()),
+        workspace: None,
+        query: None,
     }) {
         Response::Skills { skills, truncated } => {
             assert!(!truncated);
@@ -1780,6 +1784,8 @@ fn a_projects_skills_are_listed_and_switched_off_without_being_deleted() {
     );
     match fixture.ask(Request::ListSkills {
         project: Some(project.clone()),
+        workspace: None,
+        query: None,
     }) {
         Response::Skills { skills, .. } => {
             let found = skills
@@ -1824,6 +1830,8 @@ fn creates_a_project_skill_and_rejects_a_duplicate() {
     assert!(path.is_file());
     let listed = fixture.ask(Request::ListSkills {
         project: Some(project),
+        workspace: None,
+        query: None,
     });
     let Response::Skills { skills, .. } = listed else {
         panic!("expected skills");
@@ -1855,7 +1863,11 @@ fn creates_a_user_skill_without_a_registered_project() {
             .join(".agents/skills/daily-review/SKILL.md")
             .is_file()
     );
-    let Response::Skills { skills, .. } = fixture.ask(Request::ListSkills { project: None }) else {
+    let Response::Skills { skills, .. } = fixture.ask(Request::ListSkills {
+        project: None,
+        workspace: None,
+        query: None,
+    }) else {
         panic!("expected skills");
     };
     assert!(skills.iter().any(|skill| skill.name == "daily-review"));
@@ -2801,8 +2813,8 @@ fn ginkas_own_skills_are_installed_where_the_agents_read_them() {
         Response::BundledSkillsInstalled { results } => results,
         other => panic!("expected results, got {other:?}"),
     };
-    // Four skills into Claude Code's directory and Codex's.
-    assert_eq!(installed.len(), 8, "{installed:?}");
+    // Five skills into Claude Code's directory and Codex's.
+    assert_eq!(installed.len(), 10, "{installed:?}");
     assert!(installed.iter().all(|result| result.outcome == "written"));
     assert!(
         home.path()
@@ -2815,7 +2827,11 @@ fn ginkas_own_skills_are_installed_where_the_agents_read_them() {
             .is_file()
     );
 
-    let listed = match fixture.ask(Request::ListSkills { project: None }) {
+    let listed = match fixture.ask(Request::ListSkills {
+        project: None,
+        workspace: None,
+        query: None,
+    }) {
         Response::Skills { skills, .. } => skills,
         other => panic!("expected skills, got {other:?}"),
     };
@@ -4083,4 +4099,170 @@ fn a_models_price_is_kept_until_it_is_forgotten() {
     };
     assert!(fixture.service.handle(set(Some(negative), None)).is_err());
     assert!(fixture.service.handle(set(None, Some("orbit-2"))).is_err());
+}
+
+#[test]
+fn a_window_does_what_is_asked_of_a_workspaces_browser() {
+    use ginka_core::service::handle_shared;
+    use ginka_protocol::model::{BrowserAction, BrowserPage};
+
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let workspace = WorkspaceId(format!("{}/main", project.0));
+    let recorder = fixture.recorder.clone();
+    recorder.taken();
+    let service = Arc::new(Mutex::new(fixture.service));
+
+    let stranger = handle_shared(
+        &service,
+        Request::UseBrowser {
+            workspace: WorkspaceId("comet/nowhere".into()),
+            action: BrowserAction::Read,
+        },
+    );
+    assert!(stranger.is_err());
+    assert!(recorder.taken().is_empty(), "no window is bothered with it");
+
+    let asker = {
+        let (service, workspace) = (service.clone(), workspace.clone());
+        std::thread::spawn(move || {
+            handle_shared(
+                &service,
+                Request::UseBrowser {
+                    workspace,
+                    action: BrowserAction::Click { target: "3".into() },
+                },
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let ask = loop {
+        let asked = recorder.taken().into_iter().find_map(|event| match event {
+            DaemonEvent::BrowserAsked {
+                ask,
+                workspace: whose,
+                action,
+            } => {
+                assert_eq!(whose, workspace);
+                assert_eq!(action, BrowserAction::Click { target: "3".into() });
+                Some(ask)
+            }
+            _ => None,
+        });
+        if let Some(ask) = asked {
+            break ask;
+        }
+        assert!(std::time::Instant::now() < deadline, "no window was asked");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+
+    // The daemon still answers while the browser is busy.
+    let take = || handle_shared(&service, Request::TakeBrowserAsk { ask: ask.clone() });
+    assert_eq!(take().unwrap(), Response::Ack);
+    assert!(take().is_err(), "a second window leaves it alone");
+    let page = BrowserPage {
+        url: "http://localhost:3000/".into(),
+        ..BrowserPage::default()
+    };
+    handle_shared(
+        &service,
+        Request::AnswerBrowserAsk {
+            ask: ask.clone(),
+            page: Some(page.clone()),
+            error: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        Response::BrowserPage { page }
+    );
+}
+
+/// A stand-in for the `codex` CLI: signed in once it has a key, which it
+/// keeps in the directory it is pointed at.
+#[cfg(unix)]
+fn a_codex_that_takes_keys(at: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = at.join("codex");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+         --version) echo codex-cli 0.180.0;;\n\
+         'login status') if [ -f \"$CODEX_HOME/key\" ]; \
+           then echo 'API key configured - sk-***'; else echo 'Not logged in'; fi;;\n\
+         'login --with-api-key') read key; echo \"$key\" > \"$CODEX_HOME/key\";;\n\
+         *) exit 1;;\n\
+         esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+#[cfg(unix)]
+#[test]
+fn a_login_is_given_an_api_key_and_its_sign_in_is_not_replaced_unasked() {
+    let home = tempfile::tempdir().unwrap();
+    let program = a_codex_that_takes_keys(home.path());
+    let paths = Paths::with_root(home.path().join("state"));
+    paths.ensure().unwrap();
+    let mut drivers = ginka_core::driver::Registry::empty();
+    drivers.insert(Arc::new(
+        ginka_core::driver::codex::CodexDriver::with_program(program.display().to_string()),
+    ));
+    drivers.insert(Arc::new(ginka_core::driver::claude::ClaudeDriver::default()));
+    let events = Arc::new(Recorder::default());
+    let mut service =
+        Service::new(paths, db::open_in_memory().unwrap(), events.clone()).with_drivers(drivers);
+    let id = ginka_protocol::AccountId("codex-api".into());
+    service
+        .handle(Request::AddAccount {
+            id: id.clone(),
+            provider: ginka_protocol::ProviderKind::Codex,
+            label: "API".into(),
+            home: None,
+            isolated: true,
+        })
+        .unwrap();
+    let account = |service: &mut Service| match service.handle(Request::Accounts).unwrap() {
+        Response::Accounts { accounts } => accounts
+            .into_iter()
+            .find(|account| account.id == id)
+            .unwrap(),
+        other => panic!("expected accounts, got {other:?}"),
+    };
+    let give = |service: &mut Service, id: &str, key: &str, replace: bool| {
+        service.handle(Request::SetAccountKey {
+            id: ginka_protocol::AccountId(id.into()),
+            key: ginka_protocol::model::ApiKey::new(key),
+            replace,
+        })
+    };
+    let before = account(&mut service);
+    assert!(before.takes_api_key);
+    assert_eq!(before.signed_in, Some(false));
+    let kept = before.home.unwrap().join("key");
+
+    assert!(give(&mut service, "codex-api", "two words", false).is_err());
+    assert!(!kept.exists());
+    assert_eq!(
+        give(&mut service, "codex-api", " sk-first\n", false).unwrap(),
+        Response::Ack
+    );
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "sk-first\n");
+    assert_eq!(account(&mut service).signed_in, Some(true));
+
+    let refused = give(&mut service, "codex-api", "sk-second", false).unwrap_err();
+    assert!(refused.message.contains("signed in already"), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "sk-first\n");
+    give(&mut service, "codex-api", "sk-second", true).unwrap();
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "sk-second\n");
+
+    // One whose CLI has no such way says so, and nothing Ginka keeps has a
+    // key in it.
+    assert!(give(&mut service, "claude", "sk-first", false).is_err());
+    let settings = std::fs::read_to_string(home.path().join("state/settings.json")).unwrap();
+    assert!(!settings.contains("sk-"), "{settings}");
 }

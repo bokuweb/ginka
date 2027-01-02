@@ -27,7 +27,7 @@ target_dir="${CARGO_TARGET_DIR:-$root/target}"
 out="${GINKA_DEV_BUNDLE:-$HOME/Library/Caches/ginka-dev}"
 
 # shellcheck disable=SC2086
-(cd "$root" && cargo build $cargo_profile -p ginka -p ginka-cli -p ginka-daemon -p ginka-bundle)
+(cd "$root" && cargo build $cargo_profile -p ginka -p ginka-cli -p ginka-daemon -p ginka-agent -p ginka-bundle)
 bin="$target_dir/$profile"
 
 stage=$(mktemp -d)
@@ -37,4 +37,5 @@ cp "$bin/ginka-helper" "$stage/ginka-helper"
 app=$("$bin/ginka-bundle" --binaries "$stage" --out "$out" --executable ginka-app --helper ginka-helper)
 cp "$bin/ginka-cli" "$app/Contents/MacOS/ginka"
 cp "$bin/ginka-daemon" "$app/Contents/MacOS/ginka-daemon"
+cp "$bin/ginka-agent" "$app/Contents/MacOS/ginka-agent"
 exec "$app/Contents/MacOS/ginka-app" "$@"

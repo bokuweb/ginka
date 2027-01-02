@@ -5,6 +5,23 @@ Notable changes, newest first.
 ## Unreleased
 
 ### Agents
+- Ginka comes with an agent of its own, for an OpenAI API key and no other CLI.
+  Enter the key on the home screen or with `ginka account api-key ginka`. It
+  reads, edits and searches the worktree and runs commands, with the same
+  permission questions as the rest. Ginka's own tools, the browser and your MCP
+  servers work in it. It sees attached images and pictures in the
+  worktree, and reads what you send while it works.
+- What you send while Codex works goes into the running turn instead of waiting
+  for the next one. It is read after the current step.
+- MCP servers over HTTP can be given to every agent, the built-in one included:
+  a `url`, and `headers` for a key, in `settings.json` → `tools.servers`.
+- A message sent to the built-in agent right after its turn ended could be
+  refused with "another turn of this conversation is running"; and an MCP server
+  was not always told that a call was cancelled.
+- A message sent into a running turn no longer makes the turn look shorter than it
+  was.
+- Ginka's MCP tools that return an image return it as one, so Claude Code and
+  Codex can look at it too.
 - Codex no longer asks about every step: in *Ask for approval*,
   which was *Edit*, it works freely inside the
   worktree's sandbox and asks only to leave it. *Allow for this session* now
@@ -24,10 +41,25 @@ Notable changes, newest first.
 - A model Claude, Codex or Gemini takes but does not list can be added: type
   its name in the model picker's search, or `ginka settings model <agent>
   <model>`. Settings → Added models forgets it.
+- `$name` in a prompt calls a skill, with a list to pick from in the composer.
+  A skill installed for one agent works with every other. Skills that are
+  links to a shared copy are found too.
+- Models can be marked as favorites, across agents (the star in the model
+  picker, or `ginka settings favorite`). The picker's search covers every
+  agent, and its rows take the arrow keys and Return, as do those of `/` and
+  `@`. A new conversation starts with the agent used last.
 - A permission question from an ACP agent always shows the command, also when
   the agent titles it only *Bash*.
 - An ACP agent that fails says why instead of *Internal error*, and one that
   is signed out says which command signs it in.
+
+### Browser
+- Agents can use a workspace's browser: open a page, read it, click, type,
+  wait and run JavaScript, with `ginka browser …` or the `ginka_browser` tool.
+  You are asked the first time and can take it back from the toolbar.
+- A page can be shown at phone, tablet, laptop and desktop sizes, as far as
+  the panel has room.
+- The toolbar stops a page that is loading, and opens it in your own browser.
 
 ### Logins
 - A second login shares conversations with the first, so a conversation can
@@ -37,6 +69,10 @@ Notable changes, newest first.
   added before this stay apart until then.
 - `ginka account add --home` uses a directory that already holds a login.
 - Claude's rate-limit windows show a percentage, asked of Claude Code itself.
+- Codex and OpenCode can run on an OpenAI API key, entered in Settings → Logins
+  or with `ginka account api-key`. Their own CLI keeps the key; Ginka does not.
+- With no agent installed, the home screen offers the commands that install
+  one.
 - Settings has a Logins section: add, sign in, share conversations, remove.
 - Codex's earned limit resets are counted, and one can be spent from Settings
   or with `ginka account reset`.

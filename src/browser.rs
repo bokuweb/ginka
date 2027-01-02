@@ -3,14 +3,16 @@
 #![cfg(any(target_os = "macos", target_os = "windows"))]
 
 use ginka_core::browser::{BrowserCapture, sanitize_capture};
+use ginka_protocol::model::{BrowserAction, BrowserPage};
 use ginka_ui::Tokens;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::{IconName, h_flex, v_flex};
+use gpui_component::{IconName, Sizable as _, h_flex, v_flex};
 use serde::Deserialize;
+use std::time::{Duration, Instant};
 
 /// A browser selection ready to be reviewed or sent to the active agent.
 pub enum BrowserEvent {
@@ -46,6 +48,10 @@ impl Global for BrowserEngine {}
 pub struct BrowserPane {
     webview: Entity<Webview>,
     address: Entity<InputState>,
+    /// The page's address as the address bar last took it over.
+    shown_url: String,
+    /// The address bar has the keyboard, so what is in it is the user's.
+    typing: bool,
     inspecting: bool,
     visible: bool,
     /// A page was loading when the view last changed; its finishing is when
@@ -58,7 +64,39 @@ pub struct BrowserPane {
     finding: Option<Entity<InputState>>,
     /// Bringing Chrome's cookies over, while that is under way.
     import: CookieImport,
+    /// The size the page is shown at, when it is not the panel's.
+    viewport: Option<(u32, u32)>,
+    /// The sizes are offered under the toolbar.
+    choosing_viewport: bool,
+    /// Whether agents may use this browser.
+    agents: AgentUse,
+    /// An agent's action is under way; the next one waits for it.
+    acting: bool,
+    /// How many scripts were run for agents, which tells their answers apart.
+    calls: u64,
+    /// The answer to the last of them, once the page gave it.
+    reply: Option<ginka_ui::browser::AgentReply>,
 }
+
+/// Whether agents may use a browser. It holds the user's sign-ins, so they
+/// are asked, once for each workspace and window.
+#[derive(Clone, Copy, PartialEq)]
+enum AgentUse {
+    /// Nobody has asked, or the user took it back.
+    Off,
+    /// An agent waits for the user to say.
+    Asked,
+    Allowed,
+    /// The user said no to the one that waits.
+    Refused,
+}
+
+/// How long an agent waits for the user to allow it.
+const ALLOW_WITHIN: Duration = Duration::from_secs(60);
+/// How long a page has to answer a script, or to show what is waited for.
+const PAGE_WITHIN: Duration = Duration::from_secs(15);
+/// How often an action under way looks again at what it waits for.
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
 /// Where bringing Chrome's cookies over has got to.
 #[derive(Clone, PartialEq)]
@@ -96,15 +134,17 @@ impl BrowserPane {
                         let value = input.read(cx).value().to_string();
                         this.navigate(&value, cx);
                     }
+                    InputEvent::Change if !this.typing => {}
                     InputEvent::Change => {
                         let value = input.read(cx).value().to_string();
                         cx.emit(BrowserEvent::Typed(value));
                     }
+                    InputEvent::Focus => this.typing = true,
                     InputEvent::Blur => {
+                        this.typing = false;
                         this.suggestions.clear();
                         cx.notify();
                     }
-                    _ => {}
                 },
             )
             .detach();
@@ -125,6 +165,8 @@ impl BrowserPane {
             Self {
                 webview,
                 address,
+                shown_url: String::new(),
+                typing: false,
                 inspecting: false,
                 visible: true,
                 loading: false,
@@ -132,6 +174,12 @@ impl BrowserPane {
                 suggestions: Vec::new(),
                 finding: None,
                 import: CookieImport::Idle,
+                viewport: None,
+                choosing_viewport: false,
+                agents: AgentUse::Off,
+                acting: false,
+                calls: 0,
+                reply: None,
             }
         });
         Ok(pane)
@@ -157,8 +205,15 @@ impl BrowserPane {
         }
     }
 
-    /// Something the page posted: an inspection, if it is one.
+    /// Something the page posted: an agent's answer or an inspection, if it is
+    /// one.
     fn receive(&mut self, body: &str, cx: &mut Context<Self>) {
+        if let Some(reply) = ginka_ui::browser::AgentReply::read(body) {
+            if self.acting && reply.call == self.calls.to_string() {
+                self.reply = Some(reply);
+            }
+            return;
+        }
         match serde_json::from_str::<InspectEnvelope>(body) {
             Ok(envelope) if envelope.kind == "ginka-inspect" => {
                 self.inspecting = false;
@@ -212,6 +267,25 @@ impl BrowserPane {
         cx.notify();
     }
 
+    /// Put the page's address in the address bar when it went somewhere,
+    /// unless the user is writing there.
+    fn follow_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.webview.read(cx).url();
+        if self.typing || url == self.shown_url {
+            return;
+        }
+        self.shown_url = url.clone();
+        let text = if url == "about:blank" {
+            String::new()
+        } else {
+            url
+        };
+        let address = self.address.clone();
+        window.defer(cx, move |window, cx| {
+            address.update(cx, |address, cx| address.set_value(text, window, cx));
+        });
+    }
+
     fn back(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.webview.read(cx).go_back();
     }
@@ -220,8 +294,22 @@ impl BrowserPane {
         self.webview.read(cx).go_forward();
     }
 
+    /// Load the page again, or stop while it is still loading.
     fn reload(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.webview.read(cx).reload();
+        let view = self.webview.read(cx);
+        if view.is_loading() {
+            view.stop();
+        } else {
+            view.reload();
+        }
+    }
+
+    /// The page in the user's own browser.
+    fn open_outside(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let url = self.webview.read(cx).url();
+        if url.starts_with("http://") || url.starts_with("https://") {
+            cx.open_url(&url);
+        }
     }
 
     /// Open the find field, or close it.
@@ -345,20 +433,7 @@ impl BrowserPane {
 
     /// The strip under the toolbar while cookies are being brought over.
     fn import_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let tokens = Tokens::global(cx).clone();
-        let row = || {
-            h_flex()
-                .w_full()
-                .flex_shrink_0()
-                .px_3()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(tokens.colors().border_subtle)
-                .text_sm()
-                .text_color(tokens.colors().text_secondary)
-        };
+        let row = strip(cx);
         let dismiss = Button::new("import-dismiss")
             .ghost()
             .compact()
@@ -369,7 +444,7 @@ impl BrowserPane {
             }));
         Some(match &self.import {
             CookieImport::Idle => return None,
-            CookieImport::Choosing(profiles) => row()
+            CookieImport::Choosing(profiles) => row
                 .child(div().child(rust_i18n::t!("surface.browser.import.choose").to_string()))
                 .children(profiles.iter().enumerate().map(|(index, profile)| {
                     let chosen = profile.clone();
@@ -386,32 +461,306 @@ impl BrowserPane {
                 .into_any_element(),
             CookieImport::Confirming(profile) => {
                 let chosen = profile.clone();
-                row()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            rust_i18n::t!("surface.browser.import.confirm", profile = profile.name)
-                                .to_string(),
+                row.child(
+                    div().flex_1().min_w_0().child(
+                        rust_i18n::t!("surface.browser.import.confirm", profile = profile.name)
+                            .to_string(),
+                    ),
+                )
+                .child(
+                    Button::new("import-go")
+                        .compact()
+                        .label(rust_i18n::t!("surface.browser.import.go").to_string())
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.run_import(chosen.clone(), cx)),
                         ),
-                    )
-                    .child(
-                        Button::new("import-go")
-                            .compact()
-                            .label(rust_i18n::t!("surface.browser.import.go").to_string())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.run_import(chosen.clone(), cx)
-                            })),
-                    )
-                    .child(dismiss)
-                    .into_any_element()
+                )
+                .child(dismiss)
+                .into_any_element()
             }
-            CookieImport::Running => row()
+            CookieImport::Running => row
                 .child(rust_i18n::t!("surface.browser.import.running").to_string())
                 .into_any_element(),
-            CookieImport::Done(message) => row()
+            CookieImport::Done(message) => row
                 .child(div().flex_1().min_w_0().child(message.clone()))
                 .child(dismiss)
                 .into_any_element(),
         })
+    }
+}
+
+/// What agents do here.
+impl BrowserPane {
+    /// Whether the user has still to say if agents may use this browser.
+    pub fn agents_need_leave(&self) -> bool {
+        self.agents != AgentUse::Allowed
+    }
+
+    /// Do `action` for an agent, once the user allows it and what was asked
+    /// before is done. Answers with the page as it is then.
+    pub fn act(
+        &mut self,
+        action: BrowserAction,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<BrowserPage, String>> {
+        if self.agents != AgentUse::Allowed {
+            self.agents = AgentUse::Asked;
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let asked = Instant::now();
+            loop {
+                let agents = this.update(cx, |this, _| this.agents).map_err(gone)?;
+                match agents {
+                    AgentUse::Allowed => break,
+                    AgentUse::Asked if asked.elapsed() < ALLOW_WITHIN => {}
+                    AgentUse::Asked => {
+                        return Err("the user has not allowed agents to use this browser yet; the Browser panel asks them, so try again once they have".into());
+                    }
+                    AgentUse::Off | AgentUse::Refused => {
+                        return Err("the user does not want agents to use this browser".into());
+                    }
+                }
+                cx.background_executor().timer(LOOK_AGAIN).await;
+            }
+            while this
+                .update(cx, |this, _| std::mem::replace(&mut this.acting, true))
+                .map_err(gone)?
+            {
+                cx.background_executor().timer(LOOK_AGAIN).await;
+            }
+            let outcome = perform(&this, action, cx).await;
+            this.update(cx, |this, _| this.acting = false).ok();
+            outcome
+        })
+    }
+
+    /// Say whether agents may use this browser.
+    fn let_agents(&mut self, agents: AgentUse, cx: &mut Context<Self>) {
+        self.agents = agents;
+        cx.notify();
+    }
+
+    fn set_viewport(&mut self, size: Option<(u32, u32)>, cx: &mut Context<Self>) {
+        self.viewport = size.map(ginka_ui::browser::viewport);
+        cx.notify();
+    }
+
+    /// The strip that asks the user to let agents in.
+    fn agent_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.agents != AgentUse::Asked {
+            return None;
+        }
+        Some(
+            strip(cx)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(rust_i18n::t!("surface.browser.agent.ask").to_string()),
+                )
+                .child(
+                    Button::new("browser-agent-allow")
+                        .compact()
+                        .primary()
+                        .label(rust_i18n::t!("surface.browser.agent.allow").to_string())
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.let_agents(AgentUse::Allowed, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("browser-agent-refuse")
+                        .compact()
+                        .ghost()
+                        .label(rust_i18n::t!("surface.browser.agent.refuse").to_string())
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.let_agents(AgentUse::Refused, cx)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The strip that offers sizes to show the page at.
+    fn viewport_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.choosing_viewport {
+            return None;
+        }
+        let choice =
+            |id: usize, label: String, size: Option<(u32, u32)>, cx: &mut Context<Self>| {
+                Button::new(("browser-viewport", id))
+                    .compact()
+                    .small()
+                    .when(self.viewport != size, |button| button.ghost())
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_viewport(size, cx)))
+            };
+        let mut choices = vec![choice(
+            0,
+            rust_i18n::t!("surface.browser.viewport.fit").to_string(),
+            None,
+            cx,
+        )];
+        for (index, (name, size)) in ginka_ui::browser::VIEWPORTS.into_iter().enumerate() {
+            let label = format!("{} {}×{}", rust_i18n::t!(name), size.0, size.1);
+            choices.push(choice(index + 1, label, Some(size), cx));
+        }
+        Some(
+            strip(cx)
+                .flex_wrap()
+                .children(choices)
+                .when_some(self.viewport, |this, (width, height)| {
+                    this.child(
+                        Button::new("browser-viewport-turn")
+                            .compact()
+                            .small()
+                            .ghost()
+                            .label(rust_i18n::t!("surface.browser.viewport.turn").to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_viewport(Some((height, width)), cx)
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+/// A row under the toolbar.
+fn strip(cx: &App) -> Div {
+    let tokens = Tokens::global(cx);
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .px_3()
+        .py_1p5()
+        .gap_2()
+        .items_center()
+        .border_b_1()
+        .border_color(tokens.colors().border_subtle)
+        .text_sm()
+        .text_color(tokens.colors().text_secondary)
+}
+
+fn gone(_: anyhow::Error) -> String {
+    "the browser was closed".into()
+}
+
+/// Carry out one action and read the page afterwards.
+async fn perform(
+    pane: &WeakEntity<BrowserPane>,
+    action: BrowserAction,
+    cx: &mut AsyncApp,
+) -> Result<BrowserPage, String> {
+    match &action {
+        BrowserAction::Open { url } => {
+            let url = ginka_ui::browser::agent_address(url)?;
+            pane.update(cx, |this, cx| this.navigate(&url, cx))
+                .map_err(gone)?;
+            settle(pane, true, cx).await?;
+        }
+        BrowserAction::Back | BrowserAction::Forward | BrowserAction::Reload => {
+            pane.update(cx, |this, cx| {
+                let view = this.webview.read(cx);
+                match action {
+                    BrowserAction::Back => view.go_back(),
+                    BrowserAction::Forward => view.go_forward(),
+                    _ => view.reload(),
+                }
+            })
+            .map_err(gone)?;
+            settle(pane, true, cx).await?;
+        }
+        BrowserAction::Resize { size } => {
+            pane.update(cx, |this, cx| this.set_viewport(*size, cx))
+                .map_err(gone)?;
+            settle(pane, false, cx).await?;
+        }
+        BrowserAction::Read => {}
+        BrowserAction::Evaluate { .. } => return ask_page(pane, &action, false, cx).await,
+        BrowserAction::Wait { .. } => {
+            let until = Instant::now() + PAGE_WITHIN;
+            loop {
+                match ask_page(pane, &action, false, cx).await {
+                    Ok(_) => break,
+                    Err(error) if Instant::now() > until => return Err(error),
+                    Err(_) => cx.background_executor().timer(LOOK_AGAIN * 4).await,
+                }
+            }
+        }
+        BrowserAction::Click { .. }
+        | BrowserAction::Type { .. }
+        | BrowserAction::Press { .. }
+        | BrowserAction::Scroll { .. } => {
+            ask_page(pane, &action, false, cx).await?;
+            settle(pane, false, cx).await?;
+        }
+    }
+    ask_page(pane, &BrowserAction::Read, true, cx).await
+}
+
+/// Let what was done take effect: a moment for the page to react, and its
+/// loading when it went somewhere. A page that takes too long is read as far
+/// as it got.
+async fn settle(
+    pane: &WeakEntity<BrowserPane>,
+    going_somewhere: bool,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let moment = Duration::from_millis(if going_somewhere { 1_500 } else { 300 });
+    let mut loaded = false;
+    loop {
+        cx.background_executor().timer(LOOK_AGAIN).await;
+        let loading = pane
+            .update(cx, |this, cx| this.webview.read(cx).is_loading())
+            .map_err(gone)?;
+        loaded |= loading;
+        let waited = started.elapsed();
+        if waited > PAGE_WITHIN || (!loading && (waited > moment || (going_somewhere && loaded))) {
+            return Ok(());
+        }
+    }
+}
+
+/// Run an action's script in the page and take its answer.
+async fn ask_page(
+    pane: &WeakEntity<BrowserPane>,
+    action: &BrowserAction,
+    reads: bool,
+    cx: &mut AsyncApp,
+) -> Result<BrowserPage, String> {
+    pane.update(cx, |this, cx| {
+        if this.agents != AgentUse::Allowed {
+            return Err("the user took the browser back".to_string());
+        }
+        this.calls += 1;
+        this.reply = None;
+        let script = ginka_ui::browser::agent_script(
+            action,
+            &this.calls.to_string(),
+            reads,
+            &gpui_cef::post_message_script("reply"),
+        );
+        this.webview.read(cx).eval(&script);
+        Ok(())
+    })
+    .map_err(gone)??;
+    let started = Instant::now();
+    loop {
+        cx.background_executor().timer(LOOK_AGAIN).await;
+        let reply = pane.update(cx, |this, _| this.reply.take()).map_err(gone)?;
+        if let Some(reply) = reply {
+            return reply.outcome();
+        }
+        if started.elapsed() > PAGE_WITHIN {
+            return Err(match action {
+                BrowserAction::Evaluate { .. } => {
+                    "the page did not answer: the script may not be a valid JavaScript expression, or it takes too long".into()
+                }
+                _ => "the page did not answer".into(),
+            });
+        }
     }
 }
 
@@ -470,8 +819,32 @@ fn inspect_script() -> String {
 }
 
 impl Render for BrowserPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::global(cx).clone();
+        self.follow_address(window, cx);
+        let loading = self.webview.read(cx).is_loading();
+        let page = match self.viewport {
+            None => div().flex_1().min_h_0().child(self.webview.clone()),
+            // Never larger than the panel: the page is a native view on
+            // Windows, which nothing would clip.
+            Some((width, height)) => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .justify_center()
+                .bg(tokens.colors().bg_surface)
+                .child(
+                    div()
+                        .w(px(width as f32))
+                        .h(px(height as f32))
+                        .max_w_full()
+                        .max_h_full()
+                        .flex_shrink_0()
+                        .border_x_1()
+                        .border_color(tokens.colors().border_subtle)
+                        .child(self.webview.clone()),
+                ),
+        };
         v_flex()
             .size_full()
             .child(
@@ -502,8 +875,16 @@ impl Render for BrowserPane {
                         Button::new("browser-reload")
                             .ghost()
                             .compact()
-                            .icon(IconName::RotateCw)
-                            .tooltip(rust_i18n::t!("surface.browser.reload").to_string())
+                            .icon(if loading {
+                                IconName::Close
+                            } else {
+                                IconName::RotateCw
+                            })
+                            .tooltip(if loading {
+                                rust_i18n::t!("surface.browser.stop").to_string()
+                            } else {
+                                rust_i18n::t!("surface.browser.reload").to_string()
+                            })
                             .on_click(cx.listener(Self::reload)),
                     )
                     .child(div().flex_1().child(ginka_ui::field::input(&self.address)))
@@ -520,6 +901,41 @@ impl Render for BrowserPane {
                             .tooltip(rust_i18n::t!("surface.browser.find").to_string())
                             .on_click(cx.listener(Self::toggle_find)),
                     )
+                    .child(
+                        Button::new("browser-viewport-sizes")
+                            .compact()
+                            .when(
+                                self.viewport.is_none() && !self.choosing_viewport,
+                                |button| button.ghost(),
+                            )
+                            .icon(IconName::Frame)
+                            .tooltip(rust_i18n::t!("surface.browser.viewport").to_string())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.choosing_viewport = !this.choosing_viewport;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("browser-outside")
+                            .ghost()
+                            .compact()
+                            .icon(IconName::ExternalLink)
+                            .tooltip(rust_i18n::t!("surface.browser.outside").to_string())
+                            .on_click(cx.listener(Self::open_outside)),
+                    )
+                    .when(self.agents == AgentUse::Allowed, |this| {
+                        this.child(
+                            Button::new("browser-agent-off")
+                                .compact()
+                                .icon(IconName::Bot)
+                                .tooltip(rust_i18n::t!("surface.browser.agent.off").to_string())
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.let_agents(AgentUse::Off, cx)
+                                    }),
+                                ),
+                        )
+                    })
                     .when(cfg!(target_os = "macos"), |this| {
                         this.child(
                             Button::new("browser-import")
@@ -538,6 +954,8 @@ impl Render for BrowserPane {
                             .on_click(cx.listener(Self::toggle_inspect)),
                     ),
             )
+            .children(self.agent_strip(cx))
+            .children(self.viewport_strip(cx))
             .children(self.import_strip(cx))
             // Between the toolbar and the page rather than over it: on
             // Windows the page is a native view drawn above everything GPUI
@@ -593,7 +1011,7 @@ impl Render for BrowserPane {
                     .text_color(tokens.colors().status_error)
                     .child(complaint)
             }))
-            .child(div().flex_1().min_h_0().child(self.webview.clone()))
+            .child(page)
     }
 }
 

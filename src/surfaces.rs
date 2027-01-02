@@ -1692,6 +1692,89 @@ impl SurfacePanel {
         }
     }
 
+    /// Make a workspace's browser, if it has none yet.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn ensure_browser(
+        &mut self,
+        workspace: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.browser_tabs.contains_key(workspace) {
+            let created =
+                crate::browser::BrowserPane::create(window, cx).map_err(SharedString::from);
+            if let Ok(browser) = &created {
+                let expected = workspace.clone();
+                cx.subscribe(browser, move |this, _, event, cx| {
+                    if this.browser_workspace.as_ref() != Some(&expected) {
+                        return;
+                    }
+                    match event {
+                        crate::browser::BrowserEvent::Inspected(capture) => {
+                            this.browser_capture = Some((**capture).clone());
+                            cx.notify();
+                        }
+                        crate::browser::BrowserEvent::Visited { url, title } => {
+                            cx.emit(SurfaceEvent::BrowserVisited {
+                                workspace: expected.clone(),
+                                url: url.clone(),
+                                title: title.clone(),
+                            });
+                        }
+                        crate::browser::BrowserEvent::Typed(query) => {
+                            cx.emit(SurfaceEvent::BrowserTyped {
+                                workspace: expected.clone(),
+                                query: query.clone(),
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+            self.browser_tabs.insert(workspace.clone(), created);
+        }
+    }
+
+    /// A workspace's browser for an agent to use, made if need be, and whether
+    /// the user has still to allow it. `None` where there is no browser.
+    pub fn browser_for_agent(
+        &mut self,
+        workspace: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            self.ensure_browser(workspace, window, cx);
+            let browser = self.browser_tabs.get(workspace)?.as_ref().ok()?;
+            if self.browser_workspace.as_ref() != Some(workspace) {
+                browser.update(cx, |browser, cx| browser.set_visible(false, cx));
+            }
+            Some(browser.read(cx).agents_need_leave())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (workspace, window, cx);
+            None
+        }
+    }
+
+    /// Do something in a workspace's browser for an agent.
+    pub fn use_browser(
+        &mut self,
+        workspace: &WorkspaceId,
+        action: ginka_protocol::model::BrowserAction,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ginka_protocol::model::BrowserPage, String>> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(Ok(browser)) = self.browser_tabs.get(workspace) {
+            return browser.update(cx, |browser, cx| browser.act(action, cx));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (workspace, action, cx);
+        Task::ready(Err("the browser was closed".into()))
+    }
+
     /// Select the browser tab owned by a workspace, creating it lazily.
     pub fn set_workspace(
         &mut self,
@@ -1720,39 +1803,7 @@ impl SurfacePanel {
             {
                 previous.update(cx, |browser, cx| browser.set_visible(false, cx));
             }
-            if !self.browser_tabs.contains_key(&workspace) {
-                let created =
-                    crate::browser::BrowserPane::create(window, cx).map_err(SharedString::from);
-                if let Ok(browser) = &created {
-                    let expected = workspace.clone();
-                    cx.subscribe(browser, move |this, _, event, cx| {
-                        if this.browser_workspace.as_ref() != Some(&expected) {
-                            return;
-                        }
-                        match event {
-                            crate::browser::BrowserEvent::Inspected(capture) => {
-                                this.browser_capture = Some((**capture).clone());
-                                cx.notify();
-                            }
-                            crate::browser::BrowserEvent::Visited { url, title } => {
-                                cx.emit(SurfaceEvent::BrowserVisited {
-                                    workspace: expected.clone(),
-                                    url: url.clone(),
-                                    title: title.clone(),
-                                });
-                            }
-                            crate::browser::BrowserEvent::Typed(query) => {
-                                cx.emit(SurfaceEvent::BrowserTyped {
-                                    workspace: expected.clone(),
-                                    query: query.clone(),
-                                });
-                            }
-                        }
-                    })
-                    .detach();
-                }
-                self.browser_tabs.insert(workspace.clone(), created);
-            }
+            self.ensure_browser(&workspace, window, cx);
             if let Some(browser) = self
                 .browser_tabs
                 .get(&workspace)

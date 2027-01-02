@@ -8,7 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 mkdir -p "$work/built"
-for binary in ginka ginka-helper ginka-cli ginka-daemon; do
+for binary in ginka ginka-helper ginka-cli ginka-daemon ginka-agent; do
     printf '#!/bin/sh\necho %s\n' "$binary" >"$work/built/$binary"
     chmod +x "$work/built/$binary"
 done
@@ -28,6 +28,7 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 [ "$("$app/Contents/MacOS/ginka-app")" = "ginka" ] || fail "the bundle's executable is the window"
 [ "$("$app/Contents/MacOS/ginka")" = "ginka-cli" ] || fail "ginka is the command line"
 [ "$("$app/Contents/MacOS/ginka-daemon")" = "ginka-daemon" ] || fail "the daemon is bundled beside them"
+[ "$("$app/Contents/MacOS/ginka-agent")" = "ginka-agent" ] || fail "and the built-in agent"
 # Chromium's framework, and its helper processes as apps of their own named
 # after the executable, which is how it finds them.
 [ -d "$app/Contents/Frameworks/Chromium Embedded Framework.framework" ] || fail "the browser's framework is bundled"

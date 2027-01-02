@@ -78,6 +78,7 @@ Manage logins: several per provider, each in a directory of its own
 - `ginka account remove` — Forget a login. Its directory — the vendor's sign-in — is kept unless asked otherwise (`ginka account remove <ID>`)
 - `ginka account select` — Select the login future sessions of its provider use (`ginka account select <ID>`)
 - `ginka account login` — Run the vendor's own sign-in for a login, here in this terminal (`ginka account login <ID>`)
+- `ginka account api-key` — Run a login on an OpenAI API key, which its own CLI keeps: Ginka's own agent (`ginka`), Codex and OpenCode. The key is asked for, or read from a pipe (`ginka account api-key <ID> [--replace]`)
 - `ginka account refresh` — Ask the provider how much of a login's rate-limit windows is left (`ginka account refresh <ID>`)
 
 ## `ginka session`
@@ -180,7 +181,19 @@ Save an existing UTF-8 workspace file without overwriting a newer edit
 
 The skills the agents can load, and whether each is on
 
-- `ginka skills list` — List every skill, grouped across the places it was installed
+- `ginka browser open` — Open a web page in a workspace's browser, in the Ginka window (macOS and Windows). Every `browser` command prints the page as it is afterwards, with a number before everything that can be used. The user is asked to allow it the first time
+- `ginka browser read` — Read the page that is open
+- `ginka browser click` — Click something, by its number or a CSS selector
+- `ginka browser type` — Put text in a field, or choose an option by its label. `--submit` presses Enter afterwards
+- `ginka browser press` — Press a key, such as `Enter` or `Escape`
+- `ginka browser scroll` — Scroll most of a screen (`--up` the other way), or to something
+- `ginka browser wait` — Wait until the page shows some text
+- `ginka browser evaluate` — Run a JavaScript expression in the page and print what it gives
+- `ginka browser back` — Go back one page
+- `ginka browser forward` — Go forward one page
+- `ginka browser reload` — Load the page again
+- `ginka browser resize` — Show the page at a width and height, or at the panel's own size when none is given
+- `ginka skills list` — List every skill, grouped across the places it was installed. `--workspace <id>` lists what an agent there finds
 - `ginka skills create` — Create a shared skill in the user root, or a registered project's root with `--project` (`ginka skills create <NAME> --description <TEXT> --body <MARKDOWN> [--project <PROJECT>]`)
 - `ginka skills enable` — Turn every copy of a skill on (`ginka skills enable <NAME>`)
 - `ginka skills disable` — Hide a skill from every agent by renaming its SKILL.md. Nothing is deleted (`ginka skills disable <NAME>`)
@@ -355,6 +368,7 @@ The daemon's settings: show them, or change one
 - `ginka approval list` — What agents may always do without asking, by project (`ginka approval list [PROJECT]`)
 - `ginka approval forget` — Take one back; the agent asks again next time (`ginka approval forget <ID>`)
 - `ginka settings price` — Say what a model costs, in US dollars per million tokens, for the turns its vendor does not price (`ginka settings price <MODEL> --input 3 --output 15 [--cache-read 0.3] [--cache-write 3.75]`). `--as <MODEL>` counts it as another model instead; `--clear` forgets what was said
+- `ginka settings favorite` — Mark a model as a favorite, which the window offers first whichever agent runs it (`ginka settings favorite <AGENT> <MODEL>`). `--remove` takes the mark away; `ginka agents --models` shows it
 - `ginka settings model` — Add a model Claude, Codex or Gemini takes but does not list, to choose it like any other (`ginka settings model <AGENT> <MODEL>`). The other agents refuse what they do not list. `--remove` forgets it; `ginka agents --models` marks the ones added
 - `ginka settings set` — Change one top-level setting. The value is JSON — `false`, `7`, `["codex"]` — and anything that is not is taken as a string (`ginka settings set <KEY> <VALUE>`)
 

@@ -2,15 +2,15 @@
 # Install Ginka from this unpacked archive into ~/.local (or $PREFIX), or
 # remove it again with `./install.sh uninstall`.
 #
-# Three binaries go into $PREFIX/bin — `ginka` (the command line), `ginka-app`
-# (the window) and `ginka-daemon`, which the other two start and find beside
-# themselves — a desktop entry into $PREFIX/share/applications, and its icon
+# Four binaries go into $PREFIX/bin — `ginka` (the command line), `ginka-app`
+# (the window), `ginka-daemon`, which the other two start and find beside
+# themselves, and `ginka-agent`, which the daemon finds the same way — a desktop entry into $PREFIX/share/applications, and its icon
 # into $PREFIX/share/icons/hicolor. Nothing needs root. Uninstalling leaves ~/.ginka, the state, where it is.
 set -eu
 
 PREFIX="${PREFIX:-$HOME/.local}"
 here=$(cd "$(dirname "$0")" && pwd)
-binaries="ginka ginka-app ginka-daemon"
+binaries="ginka ginka-app ginka-daemon ginka-agent"
 desktop="$PREFIX/share/applications/ginka.desktop"
 icons="share/icons/hicolor"
 icon_files="scalable/apps/ginka.svg 256x256/apps/ginka.png"

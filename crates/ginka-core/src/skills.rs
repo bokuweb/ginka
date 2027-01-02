@@ -405,8 +405,10 @@ fn skill_directories(root: &Path, cap: usize) -> Result<(Vec<PathBuf>, bool)> {
     let mut truncated = false;
     for path in entries
         .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
         .map(|entry| entry.path())
+        // Through links: installers keep one copy and link every agent's
+        // directory to it.
+        .filter(|path| path.is_dir())
     {
         if cap == 0 {
             return Ok((Vec::new(), true));
@@ -507,8 +509,9 @@ pub struct Bundled {
 }
 
 /// The skills that teach an agent to drive `ginka`: start another agent,
-/// follow a session, use a workspace terminal, and run a review loop.
-pub fn bundled() -> [Bundled; 4] {
+/// follow a session, use a workspace terminal or browser, and run a review
+/// loop.
+pub fn bundled() -> [Bundled; 5] {
     [
         Bundled {
             name: "ginka-start",
@@ -521,6 +524,10 @@ pub fn bundled() -> [Bundled; 4] {
         Bundled {
             name: "ginka-terminal",
             text: include_str!("../../../skills/ginka-terminal/SKILL.md"),
+        },
+        Bundled {
+            name: "ginka-browser",
+            text: include_str!("../../../skills/ginka-browser/SKILL.md"),
         },
         Bundled {
             name: "ginka-loop",

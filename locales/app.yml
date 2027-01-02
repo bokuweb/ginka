@@ -170,8 +170,8 @@ status.attention:
   ja: 要対応
 
 composer.placeholder:
-  en: Describe a task — / for commands, @ for files
-  ja: 作業内容を入力 — / でコマンド、@ でファイル
+  en: Describe a task — / for commands, $ for skills, @ for files
+  ja: 作業内容を入力 — / でコマンド、$ でスキル、@ でファイル
 composer.send:
   en: Send
   ja: 送信
@@ -190,6 +190,15 @@ composer.model.default:
 composer.model.search:
   en: Search models…
   ja: モデルを検索…
+composer.model.favorites:
+  en: Favorites
+  ja: お気に入り
+composer.model.favorite:
+  en: Add to favorites
+  ja: お気に入りに追加
+composer.model.unfavorite:
+  en: Remove from favorites
+  ja: お気に入りから外す
 composer.model.empty:
   en: No models match this search.
   ja: 一致するモデルはありません。
@@ -427,6 +436,51 @@ surface.browser.find:
 surface.browser.reload:
   en: Reload
   ja: 再読み込み
+surface.browser.stop:
+  en: Stop
+  ja: 読み込みを中止
+surface.browser.outside:
+  en: Open in your browser
+  ja: 普段のブラウザで開く
+surface.browser.viewport:
+  en: Page size
+  ja: 表示サイズ
+surface.browser.viewport.fit:
+  en: Panel
+  ja: パネルに合わせる
+surface.browser.viewport.small_phone:
+  en: Small phone
+  ja: 小型スマホ
+surface.browser.viewport.phone:
+  en: Phone
+  ja: スマホ
+surface.browser.viewport.tablet:
+  en: Tablet
+  ja: タブレット
+surface.browser.viewport.laptop:
+  en: Laptop
+  ja: ノートPC
+surface.browser.viewport.desktop:
+  en: Desktop
+  ja: デスクトップ
+surface.browser.viewport.turn:
+  en: Turn
+  ja: 縦横を入れ替え
+surface.browser.agent.ask:
+  en: "An agent wants to use this browser: read its pages, click and type, with the sign-ins you have here."
+  ja: "エージェントがこのブラウザを使おうとしています。ページの閲覧、クリック、入力を、ここでのログイン状態のまま行えます。"
+surface.browser.agent.allow:
+  en: Allow
+  ja: 許可
+surface.browser.agent.refuse:
+  en: Not now
+  ja: 今はしない
+surface.browser.agent.off:
+  en: Agents can use this browser. Click to take it back.
+  ja: エージェントがこのブラウザを使えます。クリックすると取り消します。
+surface.browser.agent.elsewhere:
+  en: "An agent wants to use the browser of %{workspace}. Open that workspace to allow it."
+  ja: "エージェントが %{workspace} のブラウザを使おうとしています。そのワークスペースを開くと許可できます。"
 surface.browser.inspect:
   en: Inspect
   ja: 要素を選択
@@ -771,6 +825,27 @@ settings.logins:
 settings.logins.sign_in:
   en: Sign in
   ja: サインイン
+settings.logins.key:
+  en: Use API key
+  ja: APIキーを使う
+settings.logins.key.title:
+  en: "OpenAI API key for %{login}"
+  ja: "%{login} で使う OpenAI API キー"
+settings.logins.key.hint:
+  en: "The key is kept with %{agent}'s own sign-in, never in Ginka's settings, database or logs. OpenAI bills its use to your API account."
+  ja: "キーは %{agent} のサインイン情報として保管され、Ginka の設定・データベース・ログには残りません。料金は OpenAI の API 利用分として請求されます。"
+settings.logins.key.replaces:
+  en: This login is signed in already. The key takes the place of that sign-in.
+  ja: このログインはサインイン済みです。APIキーを使うと、今のサインインは置き換わります。
+settings.logins.key.submit:
+  en: Use this key
+  ja: このキーを使う
+settings.logins.key.submit_replace:
+  en: Replace the sign-in
+  ja: サインインを置き換える
+settings.logins.key.done:
+  en: "%{login} can use the API key now"
+  ja: "%{login} で API キーを使えるようになりました"
 settings.logins.no_workspace:
   en: "Open a workspace first: the sign-in runs in its terminal"
   ja: サインインはワークスペースのターミナルで行います。先にワークスペースを開いてください
@@ -1389,9 +1464,24 @@ surface.reports.no_rates:
 home.setup.title:
   en: Finish setting up
   ja: セットアップを完了する
+home.setup.key:
+  en: "Use an OpenAI API key…"
+  ja: "OpenAI の API キーを使う…"
 home.setup.install:
-  en: "Install a coding agent — none of %{agents} is on this machine's PATH. Ginka starts whichever one is there."
-  ja: "コーディングエージェントをインストールしてください。%{agents} のどれも PATH にありません。入っているものを Ginka が起動します。"
+  en: "Choose an agent. With an OpenAI API key, Ginka's own agent works as it is. Or install one Ginka can start: %{agents}."
+  ja: "エージェントを用意してください。OpenAI の API キーがあれば、Ginka 内蔵のエージェントをそのまま使えます。または、Ginka から使えるものをインストールします: %{agents}。"
+home.setup.install.only:
+  en: "Install an agent Ginka can start: %{agents}."
+  ja: "Ginka から使えるエージェントをインストールしてください: %{agents}。"
+home.setup.install.with:
+  en: "For example: `%{command}` in a terminal."
+  ja: "例: ターミナルで `%{command}` を実行します。"
+home.setup.install.copy:
+  en: "Copy for %{agent}"
+  ja: "%{agent} 用をコピー"
+home.setup.install.copied:
+  en: "Copied. Run it in a terminal, then come back."
+  ja: "コピーしました。ターミナルで実行してから戻ってきてください。"
 home.setup.sign_in:
   en: "Sign in to %{agent}: run `ginka account login %{id}` in a terminal."
   ja: "%{agent} にサインインしてください: ターミナルで `ginka account login %{id}` を実行します。"
@@ -1476,6 +1566,12 @@ cli.account.login.still_out:
 cli.account.login.unknown:
   en: "the sign-in ended; the CLI cannot say whether it worked"
   ja: "サインインは終了しました。成否は CLI からは分かりません"
+cli.account.key.ask:
+  en: "OpenAI API key for %{login} (not shown): "
+  ja: "%{login} で使う OpenAI API キー（表示されません）: "
+cli.account.key.done:
+  en: "%{login} can use the API key now. OpenAI checks it with the first message, and bills by use."
+  ja: "%{login} で API キーを使えるようになりました。キーの確認は最初のメッセージのときに OpenAI が行い、料金は従量制です。"
 cli.checkpoints.empty:
   en: "no checkpoints yet; they are taken as an agent works"
   ja: "チェックポイントはまだありません。エージェントの作業中に取得されます"
@@ -1698,6 +1794,12 @@ composer.queue.interrupt:
 composer.queue.interrupt_tooltip:
   en: Stop the running turn and send this next; the rest keeps its order
   ja: 実行中のターンを止めてこれを次に送ります。残りは順番どおり続きます
+composer.queue.sent:
+  en: Sent — read after the current step
+  ja: 送信済み — 今の処理のあとに読まれます
+cli.queue.sent:
+  en: "(sent, not read yet)"
+  ja: "（送信済み・未読）"
 composer.queue.held:
   en: Held
   ja: 保留中
@@ -2514,6 +2616,9 @@ cli.agents.no_models:
 cli.agents.added_model:
   en: added
   ja: 追加
+cli.agents.favorite_model:
+  en: favorite
+  ja: お気に入り
 cli.agents.default_model:
   en: default
   ja: 既定

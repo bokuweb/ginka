@@ -41,7 +41,9 @@ fn main() {
 
 /// Minimal Codex app server: one thread, one turn per process. A prompt that
 /// mentions "permission" asks to run a command first and says which
-/// decision came back; any other prompt is echoed.
+/// decision came back; one that says "wait for more" goes on until a message
+/// is sent into the turn, and opens only after a moment if it says "slowly";
+/// any other prompt is echoed.
 fn codex_app_server() {
     use serde_json::{Value, json};
     let mut output = std::io::stdout().lock();
@@ -51,6 +53,10 @@ fn codex_app_server() {
     };
     let said = |text: String| json!({"method": "item/completed", "params": {"item": {"type": "agentMessage", "id": "m1", "text": text}}});
     let done = json!({"method": "turn/completed", "params": {"threadId": "th-fake", "turn": {"id": "tu-1", "status": "completed"}}});
+    let given = |id: &Value| {
+        json!({"method": "item/completed", "params": {"turnId": "tu-1",
+        "item": {"type": "userMessage", "id": "u1", "clientId": id}}})
+    };
     let mut lines = std::io::stdin().lock().lines();
     while let Some(Ok(line)) = lines.next() {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -72,6 +78,16 @@ fn codex_app_server() {
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                if prompt.contains("slowly") {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                }
+                send(json!({"method": "turn/started", "params": {
+                    "threadId": message["params"]["threadId"], "turn": {"id": "tu-1"}}}));
+                send(given(&Value::Null));
+                if prompt.contains("wait for more") {
+                    send(said(format!("[codex:{prompt}]")));
+                    continue;
+                }
                 if !prompt.contains("permission") {
                     send(said(format!("[codex:{prompt}]")));
                     send(done.clone());
@@ -98,6 +114,27 @@ fn codex_app_server() {
                         send(done.clone());
                         break;
                     }
+                }
+            }
+            // Taken at once; given to the model only if it reads on, and
+            // refused once the turn is over.
+            Some("turn/steer") => {
+                let params = &message["params"];
+                let text = params["input"][0]["text"].as_str().unwrap_or_default();
+                let late = text.contains("late");
+                if late {
+                    send(done.clone());
+                }
+                if late || params["expectedTurnId"] != "tu-1" {
+                    send(json!({"id": id, "error": {"code": -32600,
+                        "message": "no active turn to steer"}}));
+                    continue;
+                }
+                send(json!({"id": id, "result": {"turnId": "tu-1"}}));
+                if !text.contains("unanswered") {
+                    send(given(&params["clientUserMessageId"]));
+                    send(said(format!("[steered:{text}]")));
+                    send(done.clone());
                 }
             }
             _ => {}
@@ -182,10 +219,36 @@ fn acp_agent() {
                     continue;
                 }
                 send(chunk(&session, &format!("[acp:{session}:{text}]")));
+                if text.contains("wait for more") {
+                    pending_prompt = Some((id, session, text));
+                    continue;
+                }
                 if text.contains("model") {
                     send(chunk(&session, &format!("[on:{model}:{effort}]")));
                 }
                 send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}));
+            }
+            // The built-in agent's: taken, never answered, or too late.
+            Some("_ginka/steer") => {
+                let text = message["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                if text.contains("unanswered") {
+                    continue;
+                }
+                let Some((prompt, session, _)) = pending_prompt.take() else {
+                    continue;
+                };
+                let late = text.contains("late");
+                if !late {
+                    send(json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+                    send(chunk(&session, &format!("[steered:{text}]")));
+                }
+                send(json!({"jsonrpc": "2.0", "id": prompt, "result": {"stopReason": "end_turn"}}));
+                if late {
+                    send(json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32602, "message": "no turn is running"}}));
+                }
             }
             None => {
                 if let Some((prompt, session, _)) = pending_prompt.take() {

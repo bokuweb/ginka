@@ -22,6 +22,7 @@ use ginka_ui::home;
 use ginka_ui::layout::{
     CENTRE_MIN_WIDTH, HEADER_HEIGHT, Layout, Panel, RIGHT_PANEL_RANGE, SIDEBAR_RANGE, leading_inset,
 };
+use ginka_ui::models::Pick;
 use ginka_ui::navigation::NavigationHistory;
 use ginka_ui::transcript::{
     Activity, Applied, Block as TranscriptBlock, Reveal, Transcript, head_of,
@@ -124,6 +125,8 @@ enum Picker {
     Mention,
     /// Which command the `/` being typed means.
     Command,
+    /// Which skill the `$` being typed means.
+    Skill,
 }
 
 /// The settings page's form for a new quick command.
@@ -808,6 +811,12 @@ pub struct Shell {
     dragging: bool,
     /// Which picker is open above the composer, if any.
     picker: Option<Picker>,
+    /// The skills offered for the `$` being typed, if one is.
+    skills: Vec<ginka_protocol::model::Skill>,
+    /// The row of a typed-into picker that Return takes.
+    picker_at: usize,
+    /// Keeps that row in view.
+    picker_scroll: ScrollHandle,
     /// The files offered for the mention being typed, if one is.
     mentions: Vec<ginka_protocol::model::FileEntry>,
     /// The commands offered for the `/` being typed, if one is.
@@ -869,6 +878,8 @@ pub struct Shell {
     chosen_account: Option<ginka_protocol::AccountId>,
     /// The add-login dialog, while it is open.
     add_account: Option<AddAccount>,
+    /// The dialog that gives a login an API key, while it is open.
+    login_key: Option<LoginKey>,
     /// The add-project dialog, while it is open.
     add_project: Option<AddProject>,
     /// Set when the next prompt should open a new conversation rather than
@@ -941,6 +952,8 @@ pub struct Shell {
     model_query: Entity<InputState>,
     /// A copied query keeps filtering in the testable `ginka-ui` layer.
     model_filter: String,
+    /// The model picker shows the favorites rather than one agent's list.
+    model_favorites: bool,
     /// The pointer is over a chip whose picker floats from it, so a press
     /// there is the chip's to toggle rather than a press outside the picker.
     picker_chip_hovered: bool,
@@ -1787,14 +1800,21 @@ impl Shell {
         let model_query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("composer.model.search").to_string())
+                .submit_on_enter(true)
         });
-        let model_query_changed =
-            cx.subscribe(&model_query, |this, query, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
+        let model_query_changed = cx.subscribe_in(
+            &model_query,
+            window,
+            |this, query, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
                     this.model_filter = query.read(cx).value().to_string();
+                    this.highlight(0);
                     cx.notify();
                 }
-            });
+                InputEvent::PressEnter { .. } => this.take_highlighted(window, cx),
+                _ => {}
+            },
+        );
         let branch_query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("composer.branch.search").to_string())
@@ -1828,8 +1848,9 @@ impl Shell {
                     // A mention being chosen is not a message being sent.
                     // Something being chosen is not a message being sent.
                     match this.picker {
-                        Some(Picker::Mention) => this.take_first_mention(window, cx),
-                        Some(Picker::Command) => this.take_first_command(window, cx),
+                        Some(Picker::Mention | Picker::Command | Picker::Skill) => {
+                            this.take_highlighted(window, cx)
+                        }
                         _ => this.submit(window, cx),
                     }
                 }
@@ -1874,6 +1895,7 @@ impl Shell {
         })
         .detach();
 
+        let window_handle = window.window_handle();
         // The tick is the backstop. What makes the window feel live is the
         // daemon's own stream: an agent's text arrives as it is produced,
         // rather than up to a tick later.
@@ -2105,6 +2127,20 @@ impl Shell {
                                 cx.notify();
                             })
                             .map_err(|_| ()),
+                        DaemonEvent::BrowserAsked {
+                            ask,
+                            workspace,
+                            action,
+                        } => {
+                            // A browser is made in a window, so this needs it.
+                            cx.update_window(window_handle, |_, window, cx| {
+                                this.update(cx, |this, cx| {
+                                    this.browser_asked(ask, workspace, action, window, cx)
+                                })
+                            })
+                            .map_err(|_| ())
+                            .and_then(|followed| followed.map_err(|_| ()))
+                        }
                         // A chat connector came or went. Nothing in the
                         // window draws one yet; `ginka slack status` does.
                         DaemonEvent::ConnectorStateChanged { .. } => Ok(()),
@@ -2169,6 +2205,9 @@ impl Shell {
             composer_focused: false,
             dragging: false,
             picker: None,
+            skills: Vec::new(),
+            picker_at: 0,
+            picker_scroll: ScrollHandle::new(),
             mentions: Vec::new(),
             commands: Vec::new(),
             queued_messages: Vec::new(),
@@ -2196,6 +2235,7 @@ impl Shell {
             chosen_service_tier: None,
             chosen_account: None,
             add_account: None,
+            login_key: None,
             add_project: None,
             projects: Vec::new(),
             target_project: None,
@@ -2229,6 +2269,7 @@ impl Shell {
             composer,
             model_query,
             model_filter: String::new(),
+            model_favorites: false,
             picker_chip_hovered: false,
             branch_query,
             branch_filter: String::new(),
@@ -3433,11 +3474,22 @@ impl Shell {
     /// with one — and a chat that has no workspace yet takes what the reader
     /// picked, or the first agent on this machine that is actually usable.
     fn agent_to_start(&self) -> Option<String> {
+        // The one used last, while it can still be used.
+        let recent = || {
+            let recent = self.settings.recent_agent.as_deref()?;
+            let agent = self.agents.iter().find(|agent| agent.id == recent)?;
+            agent.is_ready().then_some(recent)
+        };
         if let Some(row) = self.session.as_ref() {
-            return Some(row.agent_to_start(&self.agents, self.chosen_agent.as_deref()));
+            let chosen = match &self.chosen_agent {
+                Some(chosen) => Some(chosen.as_str()),
+                None if row.session.is_none() => recent(),
+                None => None,
+            };
+            return Some(row.agent_to_start(&self.agents, chosen));
         }
-        if let Some(chosen) = self.chosen_agent.clone() {
-            return Some(chosen);
+        if let Some(chosen) = self.chosen_agent.as_deref().or_else(recent) {
+            return Some(chosen.to_string());
         }
         self.agents
             .iter()
@@ -5900,6 +5952,10 @@ impl Shell {
         let access = Some(self.settings.recent_access());
         let account = self.account_to_start().map(|account| account.id.clone());
         let fresh = self.start_fresh;
+        if self.starting_new_session() && self.settings.recent_agent.as_ref() != Some(&agent) {
+            self.settings.recent_agent = Some(agent.clone());
+            self.persist();
+        }
         self.start_fresh = false;
         let queue = std::mem::take(&mut self.queue_next);
         cx.spawn(async move |this, cx| {
@@ -9116,6 +9172,19 @@ impl Shell {
         )
     }
 
+    /// The way in that needs nothing else installed: an API key for the agent
+    /// Ginka ships with.
+    fn setup_key_button(cx: &Context<Self>) -> Button {
+        Button::new("setup-api-key")
+            .primary()
+            .compact()
+            .small()
+            .label(rust_i18n::t!("home.setup.key").to_string())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_login_key(ginka_protocol::AccountId("ginka".into()), window, cx)
+            }))
+    }
+
     /// What still stands between this machine and a first prompt
     /// (`ginka_ui::home::setup_steps`): an agent that can run, and a project
     /// to run it in. Nothing once both are there.
@@ -9130,11 +9199,55 @@ impl Shell {
             .enumerate()
             .map(|(number, step)| {
                 let (text, action) = match step {
-                    home::SetupStep::InstallAgent { agents } => (
-                        rust_i18n::t!("home.setup.install", agents = agents.join(", ")).to_string(),
-                        None,
-                    ),
-                    home::SetupStep::SignIn { agents } => (
+                    home::SetupStep::InstallAgent {
+                        agents,
+                        commands,
+                        built_in,
+                    } => {
+                        let agents = agents.join(", ");
+                        let mut text = if built_in {
+                            rust_i18n::t!("home.setup.install", agents = agents)
+                        } else {
+                            rust_i18n::t!("home.setup.install.only", agents = agents)
+                        }
+                        .to_string();
+                        if let Some((_, command)) = commands.first() {
+                            text.push('\n');
+                            text.push_str(&rust_i18n::t!(
+                                "home.setup.install.with",
+                                command = command
+                            ));
+                        }
+                        let copies = commands.into_iter().map(|(agent, command)| {
+                            Button::new(SharedString::from(format!("setup-install:{agent}")))
+                                .compact()
+                                .small()
+                                .label(
+                                    rust_i18n::t!("home.setup.install.copy", agent = agent)
+                                        .to_string(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        command.clone(),
+                                    ));
+                                    this.show_notice(
+                                        rust_i18n::t!("home.setup.install.copied").to_string(),
+                                        cx,
+                                    );
+                                }))
+                        });
+                        (
+                            text,
+                            Some(
+                                v_flex()
+                                    .gap_1()
+                                    .children(built_in.then(|| Self::setup_key_button(cx)))
+                                    .children(copies)
+                                    .into_any_element(),
+                            ),
+                        )
+                    }
+                    home::SetupStep::SignIn { agents, built_in } => (
                         agents
                             .into_iter()
                             .map(|(id, name)| {
@@ -9143,7 +9256,7 @@ impl Shell {
                             })
                             .collect::<Vec<_>>()
                             .join("\n"),
-                        None,
+                        built_in.then(|| Self::setup_key_button(cx).into_any_element()),
                     ),
                     home::SetupStep::AddProject => (
                         rust_i18n::t!("home.setup.project").to_string(),
@@ -9154,7 +9267,8 @@ impl Shell {
                                 .label(rust_i18n::t!("home.setup.project.add").to_string())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_add_project(window, cx)
-                                })),
+                                }))
+                                .into_any_element(),
                         ),
                     ),
                 };
@@ -9165,6 +9279,7 @@ impl Shell {
                     .child(
                         div()
                             .w(px(20.))
+                            .flex_shrink_0()
                             .text_sm()
                             .text_color(tokens.colors().text_muted)
                             .child(format!("{}.", number + 1)),
@@ -9172,11 +9287,12 @@ impl Shell {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_sm()
                             .text_color(tokens.colors().text_secondary)
                             .child(text),
                     )
-                    .children(action)
+                    .children(action.map(|action| div().flex_shrink_0().child(action)))
                     .into_any_element()
             })
             .collect();
@@ -12295,7 +12411,8 @@ impl Shell {
                 let remove_id = message.id;
                 let earlier_id = message.id;
                 let later_id = message.id;
-                h_flex()
+                let sent = message.sent;
+                let row = h_flex()
                     .w_full()
                     .min_h(px(42.))
                     .gap_2()
@@ -12328,61 +12445,66 @@ impl Shell {
                                     cx,
                                 )
                             })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-now-{send_id}")))
-                            .ghost()
-                            .compact()
-                            .disabled(!self.queue_can_send_now)
-                            .label(rust_i18n::t!("composer.queue.send_now").to_string())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send_queued_message_now(send_id, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-earlier-{earlier_id}")))
-                            .ghost()
-                            .compact()
-                            .disabled(index == 0)
-                            .tooltip(rust_i18n::t!("composer.queue.earlier").to_string())
-                            .child(Icon::new(IconName::ArrowUp).size_3())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.move_queued_message(
-                                    earlier_id,
-                                    index.saturating_sub(1) as u32,
-                                    cx,
-                                )
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-later-{later_id}")))
-                            .ghost()
-                            .compact()
-                            .disabled(index + 1 >= count)
-                            .tooltip(rust_i18n::t!("composer.queue.later").to_string())
-                            .child(Icon::new(IconName::ArrowDown).size_3())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.move_queued_message(later_id, (index + 1) as u32, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-edit-{edit_id}")))
-                            .ghost()
-                            .compact()
-                            .label(rust_i18n::t!("composer.queue.edit").to_string())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.edit_queued_message(edit_id, edit_text.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("queue-remove-{remove_id}")))
-                            .ghost()
-                            .compact()
-                            .label(rust_i18n::t!("composer.queue.remove").to_string())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_queued_message(remove_id, cx)
-                            })),
-                    )
+                    );
+                // With the agent: it cannot be changed any more, only forced.
+                if sent {
+                    return row.child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(rust_i18n::t!("composer.queue.sent").to_string()),
+                    );
+                }
+                row.child(
+                    Button::new(SharedString::from(format!("queue-now-{send_id}")))
+                        .ghost()
+                        .compact()
+                        .disabled(!self.queue_can_send_now)
+                        .label(rust_i18n::t!("composer.queue.send_now").to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send_queued_message_now(send_id, cx)
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("queue-earlier-{earlier_id}")))
+                        .ghost()
+                        .compact()
+                        .disabled(index == 0)
+                        .tooltip(rust_i18n::t!("composer.queue.earlier").to_string())
+                        .child(Icon::new(IconName::ArrowUp).size_3())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.move_queued_message(earlier_id, index.saturating_sub(1) as u32, cx)
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("queue-later-{later_id}")))
+                        .ghost()
+                        .compact()
+                        .disabled(index + 1 >= count)
+                        .tooltip(rust_i18n::t!("composer.queue.later").to_string())
+                        .child(Icon::new(IconName::ArrowDown).size_3())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.move_queued_message(later_id, (index + 1) as u32, cx)
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("queue-edit-{edit_id}")))
+                        .ghost()
+                        .compact()
+                        .label(rust_i18n::t!("composer.queue.edit").to_string())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_queued_message(edit_id, edit_text.clone(), window, cx)
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("queue-remove-{remove_id}")))
+                        .ghost()
+                        .compact()
+                        .label(rust_i18n::t!("composer.queue.remove").to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_queued_message(remove_id, cx)
+                        })),
+                )
             })
             .collect::<Vec<_>>();
         Some(
@@ -12666,12 +12788,26 @@ impl Shell {
                             .on_action(cx.listener(Self::on_stash_prompt))
                             .capture_action(cx.listener(
                                 |this, _: &gpui_component::input::MoveUp, window, cx| {
-                                    this.recall_prompt(true, window, cx);
+                                    if !this.move_highlight(true, cx) {
+                                        this.recall_prompt(true, window, cx);
+                                    }
                                 },
                             ))
                             .capture_action(cx.listener(
                                 |this, _: &gpui_component::input::MoveDown, window, cx| {
-                                    this.recall_prompt(false, window, cx);
+                                    if !this.move_highlight(false, cx) {
+                                        this.recall_prompt(false, window, cx);
+                                    }
+                                },
+                            ))
+                            .capture_action(cx.listener(
+                                |this, _: &gpui_component::input::Escape, window, cx| {
+                                    if this.picker.is_some() {
+                                        this.picker = None;
+                                        this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
                                 },
                             ))
                             .children((!attachment_chips.is_empty()).then(|| {
@@ -12964,7 +13100,8 @@ impl Shell {
             Picker::Command => self
                 .commands
                 .iter()
-                .map(|command| {
+                .enumerate()
+                .map(|(at, command)| {
                     let name = command.name.clone();
                     let description = match command.name.as_str() {
                         "goal" if command.scope == ginka_protocol::model::CommandScope::BuiltIn => {
@@ -12996,9 +13133,27 @@ impl Shell {
                             Some(hint) => format!("{hint} · {description}"),
                             None => description,
                         }),
-                        false,
+                        at == self.picker_at,
                         cx.listener(move |this, _, window, cx| {
                             this.choose_command(&name.clone(), window, cx)
+                        }),
+                        cx,
+                    )
+                })
+                .collect(),
+            Picker::Skill => self
+                .skills
+                .iter()
+                .enumerate()
+                .map(|(at, skill)| {
+                    let name = skill.name.clone();
+                    self.picker_row(
+                        SharedString::from(format!("skill:{}", skill.name)),
+                        format!("${}", skill.name),
+                        skill.description.clone(),
+                        at == self.picker_at,
+                        cx.listener(move |this, _, window, cx| {
+                            this.choose_skill(&name.clone(), window, cx)
                         }),
                         cx,
                     )
@@ -13007,7 +13162,8 @@ impl Shell {
             Picker::Mention => self
                 .mentions
                 .iter()
-                .map(|file| {
+                .enumerate()
+                .map(|(at, file)| {
                     let path = file.path.clone();
                     self.picker_row(
                         SharedString::from(format!("mention:{}", file.path)),
@@ -13017,7 +13173,7 @@ impl Shell {
                         file.path
                             .rsplit_once('/')
                             .map(|(directory, _)| directory.to_string()),
-                        false,
+                        at == self.picker_at,
                         cx.listener(move |this, _, window, cx| {
                             this.choose_mention(&path.clone(), window, cx)
                         }),
@@ -13165,6 +13321,10 @@ impl Shell {
                 .bg(tokens.colors().bg_surface)
                 .border_1()
                 .border_color(tokens.colors().border_subtle)
+                .id("composer-picker")
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .track_scroll(&self.picker_scroll)
                 .children(rows)
                 .into_any_element(),
         )
@@ -13178,83 +13338,109 @@ impl Shell {
     /// handoff flow rather than a surprising side effect of this popover.
     fn model_picker_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let tokens = Tokens::global(cx).clone();
-        let mut providers: Vec<AgentStatus> = ginka_ui::models::available_providers(&self.agents)
-            .into_iter()
-            .cloned()
-            .collect();
-        if !self.starting_new_session() {
-            let current = self.agent_to_start()?;
-            providers.retain(|provider| provider.id == current);
-        }
-        let active_id = self
-            .agent_to_start()
-            .filter(|id| providers.iter().any(|provider| provider.id == *id))
-            .or_else(|| providers.first().map(|provider| provider.id.clone()))?;
-        let active = providers.iter().find(|provider| provider.id == active_id)?;
-        let models = ginka_ui::models::matching_models(active, &self.model_filter);
-        let to_add = ginka_ui::models::new_model_candidate(active, &self.model_filter);
-        let active_display_name = active.display_name.clone();
-
-        let active_signed_out = ginka_ui::models::signed_out(active);
-        let active_program = active.program.clone();
-
-        let provider_tabs = providers.into_iter().map(|provider| {
-            let id = provider.id.clone();
-            let signed_out = ginka_ui::models::signed_out(&provider);
-            let label = if signed_out {
-                format!(
-                    "{} — {}",
-                    provider.display_name,
-                    rust_i18n::t!("composer.agent.signed_out")
-                )
-            } else {
-                provider.display_name.clone()
-            };
-            let selected = id == active_id;
-            let agent = ginka_ui::workspace::Agent::from_id(&provider.id);
+        let (providers, tab) = self.model_picker_scope()?;
+        let choices = ginka_ui::models::choices(&providers, &tab, &self.model_filter);
+        let searching = !self.model_filter.trim().is_empty();
+        let has_favorites = providers
+            .iter()
+            .any(|provider| provider.models.iter().any(|model| model.favorite));
+        let on_favorites = tab == ginka_ui::models::Tab::Favorites;
+        // An existing conversation keeps its agent, so its favorites are
+        // already at the top of the one list there is.
+        let favorites_tab = (has_favorites && self.starting_new_session()).then(|| {
             div()
-                .id(SharedString::from(format!("model-provider:{id}")))
+                .id("model-provider:favorites")
                 .size(px(32.))
                 .rounded(px(tokens.radius.control()))
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(selected, |this| this.bg(tokens.colors().row_active()))
+                .when(on_favorites, |this| this.bg(tokens.colors().row_active()))
                 .hover(|this| this.bg(tokens.colors().row_hover()))
-                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                .tooltip(|window, cx| {
+                    Tooltip::new(rust_i18n::t!("composer.model.favorites").to_string())
+                        .build(window, cx)
+                })
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.chosen_agent = Some(id.clone());
-                    this.chosen_model = None;
-                    this.chosen_reasoning_effort = None;
-                    this.chosen_service_tier = None;
-                    this.chosen_account = None;
-                    this.model_filter.clear();
-                    this.model_query
-                        .update(cx, |query, cx| query.set_value("", window, cx));
-                    this.sync_footer(cx);
-                    cx.notify();
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.show_model_tab(None, window, cx);
                 }))
                 .child(
-                    // The vendor's mark in its own colour; the rail is where
-                    // a reader picks a vendor, and a mark is read at a glance.
-                    // Unchosen marks recede, and a signed-out one further.
-                    agent.logo().size_4().text_color(
-                        agent
-                            .brand_color()
-                            .unwrap_or(tokens.colors().text_primary)
-                            .opacity(match (selected, signed_out) {
-                                (_, true) => 0.35,
-                                (true, false) => 1.0,
-                                (false, false) => 0.6,
-                            }),
-                    ),
+                    Icon::new(IconName::Star)
+                        .size_4()
+                        .text_color(if on_favorites {
+                            tokens.colors().text_primary
+                        } else {
+                            tokens.colors().text_muted
+                        }),
                 )
         });
+        let active_id = match &tab {
+            ginka_ui::models::Tab::Agent(id) => Some(id.clone()),
+            ginka_ui::models::Tab::Favorites => None,
+        };
+        let active = providers
+            .iter()
+            .find(|provider| Some(&provider.id) == active_id.as_ref());
+        let signed_out_agent = active
+            .filter(|agent| ginka_ui::models::signed_out(agent))
+            .map(|agent| (agent.display_name.clone(), agent.program.clone()));
+        let names: std::collections::HashMap<String, String> = providers
+            .iter()
+            .map(|provider| (provider.id.clone(), provider.display_name.clone()))
+            .collect();
+
+        let provider_tabs: Vec<_> = providers
+            .into_iter()
+            .map(|provider| {
+                let id = provider.id.clone();
+                let signed_out = ginka_ui::models::signed_out(&provider);
+                let label = if signed_out {
+                    format!(
+                        "{} — {}",
+                        provider.display_name,
+                        rust_i18n::t!("composer.agent.signed_out")
+                    )
+                } else {
+                    provider.display_name.clone()
+                };
+                let selected = Some(&id) == active_id.as_ref();
+                let agent = ginka_ui::workspace::Agent::from_id(&provider.id);
+                div()
+                    .id(SharedString::from(format!("model-provider:{id}")))
+                    .size(px(32.))
+                    .rounded(px(tokens.radius.control()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(selected, |this| this.bg(tokens.colors().row_active()))
+                    .hover(|this| this.bg(tokens.colors().row_hover()))
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_model_tab(Some(id.clone()), window, cx);
+                    }))
+                    .child(
+                        // The vendor's mark in its own colour; the rail is where
+                        // a reader picks a vendor, and a mark is read at a glance.
+                        // Unchosen marks recede, and a signed-out one further.
+                        agent.logo().size_4().text_color(
+                            agent
+                                .brand_color()
+                                .unwrap_or(tokens.colors().text_primary)
+                                .opacity(match (selected, signed_out) {
+                                    (_, true) => 0.35,
+                                    (true, false) => 1.0,
+                                    (false, false) => 0.6,
+                                }),
+                        ),
+                    )
+            })
+            .collect();
 
         // Said above the list rather than by hiding the provider: its models
         // are still the ones it will run once signed in.
-        let signed_out_notice = active_signed_out.then(|| {
+        let signed_out_notice = signed_out_agent.map(|(agent, program)| {
             h_flex()
                 .mx_1()
                 .mt_1()
@@ -13279,73 +13465,84 @@ impl Shell {
                         .child(
                             rust_i18n::t!(
                                 "composer.model.signed_out",
-                                agent = active_display_name.clone(),
-                                program = active_program.clone()
+                                agent = agent,
+                                program = program
                             )
                             .to_string(),
                         ),
                 )
         });
 
-        let default_provider = active_id.clone();
-        let mut rows = vec![self.model_row(
-            "model-option:default",
-            rust_i18n::t!("composer.option.provider_default").to_string(),
-            Some(active_display_name),
-            self.model_to_start().is_none(),
-            cx.listener(move |this, _, _, cx| {
-                if this.starting_new_session() {
-                    this.chosen_agent = Some(default_provider.clone());
-                }
-                this.choose_model(None, cx);
-            }),
-            cx,
-        )];
-        rows.extend(models.into_iter().map(|model| {
-            let provider = active_id.clone();
-            let picked = model.id.clone();
-            let chosen = self.model_to_start().as_deref() == Some(model.id.as_str());
-            let note = if model.added {
-                Some(rust_i18n::t!("composer.model.added").to_string())
-            } else {
-                (!model.reasoning_efforts.is_empty()).then(|| {
-                    model
-                        .reasoning_efforts
-                        .iter()
-                        .map(|option| option.label.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                })
-            };
-            self.model_row(
-                SharedString::from(format!("model-option:{}:{}", provider, model.id)),
-                model.label,
-                note,
-                chosen,
-                cx.listener(move |this, _, _, cx| {
-                    if this.starting_new_session() {
-                        this.chosen_agent = Some(provider.clone());
-                        this.chosen_account = None;
+        let current = self.model_to_start();
+        let current_agent = self.agent_to_start();
+        let mut rows: Vec<AnyElement> = choices
+            .into_iter()
+            .enumerate()
+            .map(|(at, choice)| {
+                let highlighted = at == self.picker_at;
+                let ours = current_agent.as_deref() == Some(choice.agent.as_str());
+                let agent_name = names.get(&choice.agent).cloned().unwrap_or_default();
+                let taken = choice.clone();
+                let take = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                    this.take_model(taken.clone(), window, cx);
+                });
+                match choice.pick {
+                    Pick::Default => self.model_row(
+                        "model-option:default",
+                        rust_i18n::t!("composer.option.provider_default").to_string(),
+                        Some(agent_name),
+                        ours && current.is_none(),
+                        highlighted,
+                        None,
+                        take,
+                        cx,
+                    ),
+                    Pick::Add(id) => self.model_row(
+                        "model-option:add",
+                        rust_i18n::t!("composer.model.add", model = id).to_string(),
+                        Some(rust_i18n::t!("composer.model.add.note").to_string()),
+                        false,
+                        highlighted,
+                        None,
+                        take,
+                        cx,
+                    ),
+                    Pick::Model(model) => {
+                        // Among several agents' models whose it is comes
+                        // first; in one agent's list, what it can be set to.
+                        let note = if searching || on_favorites {
+                            Some(agent_name)
+                        } else if model.added {
+                            Some(rust_i18n::t!("composer.model.added").to_string())
+                        } else {
+                            (!model.reasoning_efforts.is_empty()).then(|| {
+                                model
+                                    .reasoning_efforts
+                                    .iter()
+                                    .map(|option| option.label.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            })
+                        };
+                        let star = self.favorite_button(&choice.agent, &model, cx);
+                        self.model_row(
+                            SharedString::from(format!(
+                                "model-option:{}:{}",
+                                choice.agent, model.id
+                            )),
+                            model.label,
+                            note,
+                            ours && current.as_deref() == Some(model.id.as_str()),
+                            highlighted,
+                            Some(star),
+                            take,
+                            cx,
+                        )
                     }
-                    this.choose_model(Some(picked.clone()), cx);
-                }),
-                cx,
-            )
-        }));
-        if let Some(model) = to_add {
-            let provider = active_id.clone();
-            rows.push(self.model_row(
-                "model-option:add",
-                rust_i18n::t!("composer.model.add", model = model).to_string(),
-                Some(rust_i18n::t!("composer.model.add.note").to_string()),
-                false,
-                cx.listener(move |this, _, _, cx| {
-                    this.add_model(provider.clone(), model.clone(), cx);
-                }),
-                cx,
-            ));
-        }
-        if rows.len() == 1 && !self.model_filter.trim().is_empty() {
+                }
+            })
+            .collect();
+        if rows.is_empty() {
             rows.push(
                 div()
                     .px_3()
@@ -13386,6 +13583,7 @@ impl Shell {
                         .items_center()
                         .border_r_1()
                         .border_color(tokens.colors().border_subtle)
+                        .children(favorites_tab)
                         .children(provider_tabs),
                 )
                 .child(
@@ -13424,6 +13622,7 @@ impl Shell {
                                 .p_1()
                                 .gap_0p5()
                                 .overflow_y_scroll()
+                                .track_scroll(&self.picker_scroll)
                                 .children(rows),
                         ),
                 )
@@ -13431,14 +13630,196 @@ impl Shell {
         )
     }
 
+    /// The agents whose models can be chosen now, and the list on screen.
+    fn model_picker_scope(&self) -> Option<(Vec<AgentStatus>, ginka_ui::models::Tab)> {
+        use ginka_ui::models::Tab;
+        let mut providers: Vec<AgentStatus> = ginka_ui::models::available_providers(&self.agents)
+            .into_iter()
+            .cloned()
+            .collect();
+        if !self.starting_new_session() {
+            let current = self.agent_to_start()?;
+            providers.retain(|provider| provider.id == current);
+        } else if self.model_favorites {
+            return Some((providers, Tab::Favorites));
+        }
+        let active = self
+            .agent_to_start()
+            .filter(|id| providers.iter().any(|provider| provider.id == *id))
+            .or_else(|| providers.first().map(|provider| provider.id.clone()))?;
+        Some((providers, Tab::Agent(active)))
+    }
+
+    /// The rows of the model picker as it stands.
+    fn model_choices(&self) -> Vec<ginka_ui::models::Choice> {
+        self.model_picker_scope()
+            .map(|(providers, tab)| ginka_ui::models::choices(&providers, &tab, &self.model_filter))
+            .unwrap_or_default()
+    }
+
+    /// Open the model picker: on the favorites when the next conversation can
+    /// take any of them, with the model in use highlighted.
+    fn open_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = Some(Picker::Model);
+        self.model_favorites = self.starting_new_session()
+            && ginka_ui::models::available_providers(&self.agents)
+                .iter()
+                .any(|agent| agent.models.iter().any(|model| model.favorite));
+        self.model_filter.clear();
+        self.model_query
+            .update(cx, |query, cx| query.set_value("", window, cx));
+        self.model_query.read(cx).focus_handle(cx).focus(window, cx);
+        self.highlight_current_model();
+        cx.notify();
+    }
+
+    /// Start the highlight of the model list on the model in use.
+    fn highlight_current_model(&mut self) {
+        let (agent, model) = (self.agent_to_start(), self.model_to_start());
+        let at = self.model_choices().iter().position(|choice| {
+            Some(&choice.agent) == agent.as_ref()
+                && match &choice.pick {
+                    Pick::Model(listed) => Some(&listed.id) == model.as_ref(),
+                    Pick::Default => model.is_none(),
+                    Pick::Add(_) => false,
+                }
+        });
+        self.highlight(at.unwrap_or_default());
+    }
+
+    /// Show one agent's models, which makes it the one to start, or the
+    /// favorites.
+    fn show_model_tab(
+        &mut self,
+        agent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model_favorites = agent.is_none();
+        if let Some(agent) = agent {
+            self.choose_agent(agent, cx);
+        }
+        self.model_filter.clear();
+        self.model_query
+            .update(cx, |query, cx| query.set_value("", window, cx));
+        self.highlight_current_model();
+        cx.notify();
+    }
+
+    /// Start the next conversation with `agent`. The model and the login
+    /// belonged to the one before; they mean nothing to the new one.
+    fn choose_agent(&mut self, agent: String, cx: &mut Context<Self>) {
+        self.chosen_agent = Some(agent);
+        self.chosen_model = None;
+        self.chosen_reasoning_effort = None;
+        self.chosen_service_tier = None;
+        self.chosen_account = None;
+        self.sync_footer(cx);
+    }
+
+    /// Do what a row of the model picker stands for.
+    fn take_model(
+        &mut self,
+        choice: ginka_ui::models::Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // What comes next is the prompt.
+        self.composer.read(cx).focus_handle(cx).focus(window, cx);
+        if let Pick::Add(id) = choice.pick {
+            return self.add_model(choice.agent, id, cx);
+        }
+        if self.starting_new_session() && self.agent_to_start().as_ref() != Some(&choice.agent) {
+            self.choose_agent(choice.agent, cx);
+        }
+        let model = match choice.pick {
+            Pick::Model(model) => Some(model.id),
+            _ => None,
+        };
+        self.choose_model(model, cx);
+    }
+
+    /// The star that marks a model to be found first.
+    fn favorite_button(
+        &self,
+        agent: &str,
+        model: &ProviderModel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = Tokens::global(cx).clone();
+        let favorite = model.favorite;
+        let (agent, id) = (agent.to_string(), model.id.clone());
+        let tip = if favorite {
+            rust_i18n::t!("composer.model.unfavorite")
+        } else {
+            rust_i18n::t!("composer.model.favorite")
+        };
+        div()
+            .id(SharedString::from(format!("model-favorite:{agent}:{id}")))
+            .p(px(3.))
+            .rounded(px(tokens.radius.row))
+            .hover(|this| this.bg(tokens.colors().row_hover()))
+            .tooltip(move |window, cx| Tooltip::new(tip.to_string()).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // The row under it would choose the model.
+                cx.stop_propagation();
+                this.set_favorite_model(agent.clone(), id.clone(), !favorite, cx);
+            }))
+            .child(
+                Icon::new(if favorite {
+                    IconName::StarFill
+                } else {
+                    IconName::Star
+                })
+                .size_3p5()
+                .text_color(if favorite {
+                    tokens.colors().text_secondary
+                } else {
+                    tokens.colors().text_muted.opacity(0.6)
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// Mark a model, or take the mark away.
+    fn set_favorite_model(
+        &mut self,
+        agent: String,
+        model: String,
+        favorite: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let (set, agents) = cx
+                .background_spawn(async move {
+                    let set = link.set_favorite_model(agent, model, favorite).await;
+                    (set, link.agents().await)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match set {
+                    Ok(()) => this.agents = agents,
+                    Err(error) => this.show_notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// One model in the picker: its name, what it can be tuned by, and a
     /// check on the one the next turn will use.
+    #[allow(clippy::too_many_arguments)]
     fn model_row(
         &self,
         id: impl Into<ElementId>,
         label: String,
         note: Option<String>,
         chosen: bool,
+        highlighted: bool,
+        star: Option<AnyElement>,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
         cx: &App,
     ) -> AnyElement {
@@ -13454,7 +13835,7 @@ impl Shell {
             .items_center()
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
-            .when(chosen, |this| this.bg(tokens.colors().row_hover()))
+            .when(highlighted, |this| this.bg(tokens.colors().row_hover()))
             .hover(|this| this.bg(tokens.colors().row_active()))
             .on_click(on_click)
             .child(
@@ -13487,6 +13868,7 @@ impl Shell {
                     .size_3p5()
                     .text_color(tokens.colors().text_secondary)
             }))
+            .children(star)
             .into_any_element()
     }
 
@@ -14060,6 +14442,60 @@ impl Shell {
         .detach();
     }
 
+    /// Keep what is being typed in the workspace on screen.
+    ///
+    /// Written through the daemon rather than held here: a second window on
+    /// the same workspace is looking at the same draft.
+    fn save_composer_draft(&self, text: String, cx: &mut Context<Self>) {
+        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+            return;
+        };
+        if self.editing_queued_message.is_some() {
+            return;
+        }
+        let link = self.link.clone();
+        cx.background_spawn(async move { link.save_draft(&workspace, text).await })
+            .detach();
+    }
+
+    /// Offer the skills the `$` being typed may mean. Answers whether one is
+    /// being typed.
+    fn offer_skills(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(query) = ginka_ui::transcript::skill_being_typed(text) else {
+            if self.picker == Some(Picker::Skill) {
+                self.picker = None;
+                self.skills.clear();
+            }
+            return false;
+        };
+        let query = query.to_string();
+        let workspace = self.session.as_ref().map(|row| row.workspace.clone());
+        let project = self.target_project.clone();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = query.clone();
+            let found = cx
+                .background_spawn(
+                    async move { link.callable_skills(workspace, project, &asked).await },
+                )
+                .await;
+            this.update(cx, |this, cx| {
+                let text = this.composer.read(cx).value();
+                // The answer to an earlier keystroke, or to a finished word.
+                if ginka_ui::transcript::skill_being_typed(&text) != Some(query.as_str()) {
+                    return;
+                }
+                this.skills = found;
+                this.highlight(0);
+                this.picker = (!this.skills.is_empty()).then_some(Picker::Skill);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
     /// What the composer does on every keystroke.
     ///
     /// Two things, both of which have to be cheap: keep the draft, so leaving
@@ -14068,20 +14504,13 @@ impl Shell {
         // Send is lit by what is in the draft, with a workspace or without.
         cx.notify();
         let text = self.composer.read(cx).value().to_string();
+        if self.offer_skills(&text, cx) {
+            return self.save_composer_draft(text, cx);
+        }
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
             return;
         };
-
-        // Written through the daemon rather than held here: a second window on
-        // the same workspace is looking at the same draft.
-        if self.editing_queued_message.is_none() {
-            let link = self.link.clone();
-            let saving = text.clone();
-            let for_draft = workspace.clone();
-            cx.background_spawn(async move { link.save_draft(&for_draft, saving).await })
-                .detach();
-        }
-
+        self.save_composer_draft(text.clone(), cx);
         // A command takes the whole prompt, so it is asked about first.
         if let Some(query) = ginka_ui::transcript::command_being_typed(&text) {
             let query = query.to_string();
@@ -14096,6 +14525,7 @@ impl Shell {
                         ginka_ui::transcript::command_being_typed(&this.composer.read(cx).value())
                             .is_some();
                     this.commands = found;
+                    this.highlight(0);
                     this.picker = (still && !this.commands.is_empty()).then_some(Picker::Command);
                     cx.notify();
                 })
@@ -14125,6 +14555,7 @@ impl Shell {
                         )
                         .is_some();
                         this.mentions = found;
+                        this.highlight(0);
                         this.picker = (still && !this.mentions.is_empty())
                             .then_some(Picker::Mention)
                             .or(match this.picker {
@@ -14540,12 +14971,64 @@ impl Shell {
         cx.notify();
     }
 
-    /// Enter with the command picker open takes the best match.
-    fn take_first_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(best) = self.commands.first().map(|command| command.name.clone()) else {
-            return;
+    /// Put a chosen skill into the prompt in place of what was typed.
+    fn choose_skill(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        let completed = ginka_ui::transcript::complete_skill(&text, name);
+        self.composer
+            .update(cx, |state, cx| state.set_value(completed, window, cx));
+        self.picker = None;
+        self.skills.clear();
+        cx.notify();
+    }
+
+    /// Make row `at` of the open picker the one Return takes.
+    fn highlight(&mut self, at: usize) {
+        self.picker_at = at;
+        self.picker_scroll.scroll_to_item(at);
+    }
+
+    /// Move the highlighted row, if a picker with one is open.
+    fn move_highlight(&mut self, up: bool, cx: &mut Context<Self>) -> bool {
+        let rows = match self.picker {
+            Some(Picker::Command) => self.commands.len(),
+            Some(Picker::Mention) => self.mentions.len(),
+            Some(Picker::Skill) => self.skills.len(),
+            Some(Picker::Model) => self.model_choices().len(),
+            _ => return false,
         };
-        self.choose_command(&best, window, cx);
+        self.highlight(ginka_ui::composer::step(self.picker_at, rows, up));
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    /// Return with a picker open takes the highlighted row.
+    fn take_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.picker_at;
+        match self.picker {
+            Some(Picker::Command) => {
+                if let Some(name) = self.commands.get(at).map(|command| command.name.clone()) {
+                    self.choose_command(&name, window, cx);
+                }
+            }
+            Some(Picker::Mention) => {
+                if let Some(path) = self.mentions.get(at).map(|entry| entry.path.clone()) {
+                    self.choose_mention(&path, window, cx);
+                }
+            }
+            Some(Picker::Skill) => {
+                if let Some(name) = self.skills.get(at).map(|skill| skill.name.clone()) {
+                    self.choose_skill(&name, window, cx);
+                }
+            }
+            Some(Picker::Model) => {
+                if let Some(choice) = self.model_choices().into_iter().nth(at) {
+                    self.take_model(choice, window, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Put a chosen file into the prompt in place of what was typed.
@@ -14557,14 +15040,6 @@ impl Shell {
         self.picker = None;
         self.mentions.clear();
         cx.notify();
-    }
-
-    /// Enter with the mention picker open takes the best match.
-    fn take_first_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(best) = self.mentions.first().map(|entry| entry.path.clone()) else {
-            return;
-        };
-        self.choose_mention(&best, window, cx);
     }
 
     /// Aim the chat at a project — or at none — from the composer.
@@ -15071,16 +15546,8 @@ impl Shell {
                     note,
                     chosen,
                     cx.listener(move |this, _, _, cx| {
-                        this.chosen_agent = Some(id.clone());
-                        // The model and the login belonged to the agent that
-                        // was chosen before; they mean nothing to the new
-                        // one.
-                        this.chosen_model = None;
-                        this.chosen_reasoning_effort = None;
-                        this.chosen_service_tier = None;
-                        this.chosen_account = None;
+                        this.choose_agent(id.clone(), cx);
                         this.picker = None;
-                        this.sync_footer(cx);
                         cx.notify();
                     }),
                     cx,
@@ -15758,6 +16225,201 @@ impl Shell {
         )
     }
 
+    /// Ask for the API key a login is to run on.
+    fn open_login_key(
+        &mut self,
+        account: ginka_protocol::AccountId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("sk-…"));
+        key.read(cx).focus_handle(cx).focus(window, cx);
+        self.login_key = Some(LoginKey {
+            replaces: self
+                .accounts
+                .iter()
+                .any(|known| known.id == account && known.signed_in == Some(true)),
+            account,
+            key,
+            error: None,
+            busy: false,
+        });
+        cx.notify();
+    }
+
+    fn submit_login_key(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.login_key.as_mut().filter(|dialog| !dialog.busy) else {
+            return;
+        };
+        dialog.busy = true;
+        dialog.error = None;
+        let key = ginka_protocol::model::ApiKey::new(dialog.key.read(cx).value().to_string());
+        let account = dialog.account.clone();
+        let replace = dialog.replaces;
+        cx.notify();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = account.clone();
+            let taken = cx
+                .background_spawn(async move { link.set_account_key(&asked, key, replace).await })
+                .await;
+            this.update(cx, |this, cx| {
+                // Closed in the meantime, or open for another login.
+                let open = this
+                    .login_key
+                    .as_mut()
+                    .filter(|dialog| dialog.account == account);
+                match taken {
+                    Ok(()) => {
+                        if open.is_some() {
+                            this.login_key = None;
+                        }
+                        let login = this.login_label(&account);
+                        this.show_notice(
+                            rust_i18n::t!("settings.logins.key.done", login = login).to_string(),
+                            cx,
+                        );
+                    }
+                    Err(message) => match open {
+                        Some(dialog) => {
+                            dialog.busy = false;
+                            dialog.error = Some(message);
+                        }
+                        None => this.show_notice(message, cx),
+                    },
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What a login is called, or its id when it is not known here.
+    fn login_label(&self, account: &ginka_protocol::AccountId) -> String {
+        self.accounts
+            .iter()
+            .find(|known| &known.id == account)
+            .map_or_else(|| account.0.clone(), |known| known.label.clone())
+    }
+
+    /// The API key dialog, drawn over the window like the palette.
+    fn login_key_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.login_key.as_ref()?;
+        let tokens = Tokens::global(cx).clone();
+        let agent = self
+            .accounts
+            .iter()
+            .find(|known| known.id == dialog.account)
+            .and_then(|known| {
+                let provider = known.provider.as_str();
+                self.agents.iter().find(|agent| agent.id == provider)
+            })
+            .map_or_else(
+                || dialog.account.0.clone(),
+                |agent| agent.display_name.clone(),
+            );
+        let note = |text: String, color| div().text_xs().text_color(color).child(text);
+        let login = self.login_label(&dialog.account);
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_start()
+                .child(
+                    v_flex()
+                        .id("login-key")
+                        .mt(px(120.))
+                        .w(px(460.))
+                        .p_4()
+                        .gap_3()
+                        .rounded(px(tokens.radius.card))
+                        .bg(tokens.colors().popover())
+                        .border_1()
+                        .border_color(tokens.colors().border_strong)
+                        .shadow_lg()
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            match event.keystroke.key.as_str() {
+                                "escape" => {
+                                    this.login_key = None;
+                                    cx.notify();
+                                }
+                                "enter" => this.submit_login_key(cx),
+                                _ => {}
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(tokens.colors().text_primary)
+                                .child(
+                                    rust_i18n::t!("settings.logins.key.title", login = login)
+                                        .to_string(),
+                                ),
+                        )
+                        .child(ginka_ui::field::input(&dialog.key).disabled(dialog.busy))
+                        .child(note(
+                            rust_i18n::t!("settings.logins.key.hint", agent = agent).to_string(),
+                            tokens.colors().text_muted,
+                        ))
+                        .when(dialog.replaces, |this| {
+                            this.child(note(
+                                rust_i18n::t!("settings.logins.key.replaces").to_string(),
+                                tokens.colors().text_primary,
+                            ))
+                        })
+                        .children(
+                            dialog
+                                .error
+                                .clone()
+                                .map(|error| note(error, tokens.colors().status_error)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("login-key-cancel")
+                                        .ghost()
+                                        .compact()
+                                        .label(
+                                            rust_i18n::t!("composer.account.add.cancel")
+                                                .to_string(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.login_key = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("login-key-submit")
+                                        .primary()
+                                        .compact()
+                                        .disabled(dialog.busy)
+                                        .label(
+                                            if dialog.replaces {
+                                                rust_i18n::t!("settings.logins.key.submit_replace")
+                                            } else {
+                                                rust_i18n::t!("settings.logins.key.submit")
+                                            }
+                                            .to_string(),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.submit_login_key(cx)),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The add-login dialog, drawn over the window like the palette.
     fn add_account_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.add_account.as_ref()?;
@@ -15941,11 +16603,7 @@ impl Shell {
                         if this.picker == Some(Picker::Model) {
                             this.picker = None;
                         } else {
-                            this.picker = Some(Picker::Model);
-                            this.model_filter.clear();
-                            this.model_query
-                                .update(cx, |query, cx| query.set_value("", window, cx));
-                            this.model_query.read(cx).focus_handle(cx).focus(window, cx);
+                            this.open_model_picker(window, cx);
                         }
                         cx.notify();
                     }))
@@ -17579,6 +18237,10 @@ impl Render for Shell {
                 self.add_account_view(cx)
                     .map(|view| overlay_fade("add-account", view)),
             )
+            .children(
+                self.login_key_view(cx)
+                    .map(|view| overlay_fade("login-key", view)),
+            )
     }
 }
 
@@ -17717,6 +18379,19 @@ struct AddAccount {
     /// What the daemon said when it refused, shown until the next attempt.
     error: Option<String>,
     /// Set while the daemon is being asked, so Return twice is one request.
+    busy: bool,
+}
+
+/// The dialog that gives a login an API key, while it is open. The key is in
+/// its field and nowhere else, and goes with it.
+struct LoginKey {
+    account: ginka_protocol::AccountId,
+    key: Entity<InputState>,
+    /// The login is signed in, which the key takes the place of.
+    replaces: bool,
+    /// What the daemon said when it refused, shown until the next attempt.
+    error: Option<String>,
+    /// Set while the daemon is being asked.
     busy: bool,
 }
 
@@ -17948,6 +18623,71 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// An agent asked for something to be done in a workspace's browser: do it
+    /// here if this window has one, and ask the user the first time.
+    fn browser_asked(
+        &mut self,
+        ask: String,
+        workspace: WorkspaceId,
+        action: ginka_protocol::model::BrowserAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(needs_leave) = self.surfaces.update(cx, |surfaces, cx| {
+            surfaces.browser_for_agent(&workspace, window, cx)
+        }) else {
+            return;
+        };
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let (claim, asked) = (link.clone(), ask.clone());
+            if !cx
+                .background_spawn(async move { claim.take_browser_ask(&asked).await })
+                .await
+            {
+                return;
+            }
+            let Ok(acting) = this.update(cx, |this, cx| {
+                if needs_leave {
+                    this.show_browser_request(&workspace, cx);
+                }
+                this.surfaces.update(cx, |surfaces, cx| {
+                    surfaces.use_browser(&workspace, action, cx)
+                })
+            }) else {
+                return;
+            };
+            let outcome = acting.await;
+            cx.background_spawn(async move { link.answer_browser_ask(ask, outcome).await })
+                .await;
+        })
+        .detach();
+    }
+
+    /// Put the question whether an agent may use the browser where the user
+    /// will see it: in the browser when its workspace is on screen, and
+    /// otherwise as a word about which workspace asks.
+    fn show_browser_request(&mut self, workspace: &WorkspaceId, cx: &mut Context<Self>) {
+        let here = self
+            .session
+            .as_ref()
+            .is_some_and(|row| row.workspace == *workspace);
+        if here {
+            if !self.layout.is_open(Panel::RightPanel) {
+                self.toggle(Panel::RightPanel, cx);
+            }
+            self.surfaces.update(cx, |surfaces, cx| {
+                surfaces.show(ginka_ui::surface::Surface::Browser, cx)
+            });
+        } else {
+            let text = rust_i18n::t!(
+                "surface.browser.agent.elsewhere",
+                workspace = workspace.0.as_str()
+            );
+            self.show_notice(text.to_string(), cx);
+        }
     }
 
     /// Say something short at the foot of the window, for a moment.
@@ -18695,11 +19435,18 @@ impl Shell {
     fn logins_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let now = crate::daemon::now();
-        let mut accounts: Vec<&ginka_protocol::model::Account> = self
-            .accounts
-            .iter()
-            .filter(|account| PROVIDERS_WITH_LOGINS.contains(&account.provider.as_str()))
-            .collect();
+        let mut accounts: Vec<&ginka_protocol::model::Account> =
+            self.accounts
+                .iter()
+                .filter(|account| {
+                    // One that can only be given a key is a row once it is here.
+                    PROVIDERS_WITH_LOGINS.contains(&account.provider.as_str())
+                        || (account.takes_api_key
+                            && self.agents.iter().any(|agent| {
+                                agent.installed && agent.id == account.provider.as_str()
+                            }))
+                })
+                .collect();
         accounts.sort_by_key(|account| (account.provider.to_string(), !account.is_default));
         let rows: Vec<AnyElement> =
             accounts
@@ -18728,6 +19475,19 @@ impl Shell {
                                 .label(rust_i18n::t!("settings.logins.sign_in").to_string())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.sign_in_from_settings(id.clone(), window, cx);
+                                })),
+                        );
+                    }
+                    if account.takes_api_key {
+                        let id = account.id.clone();
+                        actions.push(
+                            Button::new(SharedString::from(format!("login-key:{}", id.0)))
+                                .ghost()
+                                .compact()
+                                .small()
+                                .label(rust_i18n::t!("settings.logins.key").to_string())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_login_key(id.clone(), window, cx);
                                 })),
                         );
                     }

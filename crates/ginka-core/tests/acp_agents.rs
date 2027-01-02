@@ -390,3 +390,115 @@ fn the_prompt_waits_until_the_model_is_set() {
     assert_eq!(chosen["params"]["modelId"], "gemini-9");
     assert!(prompted(&turn));
 }
+
+/// Ginka's own agent is the one whose every detail is known here, so it is
+/// told the access mode, can be allowed a command for good, and is believed
+/// about what it used.
+#[test]
+fn the_built_in_agent_is_driven_as_one_of_ours() {
+    let driver = AcpDriver::built_in().with_program("ginka-agent");
+    let spec = SessionSpec::new("/work", "Make a file").with_access_mode(AccessMode::ReadOnly);
+    assert_eq!(
+        driver.start_command(&spec).args,
+        ["acp", "--access", "read-only"]
+    );
+    assert_eq!(driver.home_variable(), Some("GINKA_AGENT_HOME"));
+    assert_eq!(driver.parse_auth("Not signed in\n"), Some((false, None)));
+    assert!(matches!(
+        driver.parse_auth("Signed in with an API key\n"),
+        Some((true, Some(_)))
+    ));
+    assert_eq!(driver.parse_auth("something else"), None);
+
+    let mut state = ParseState::default();
+    driver.begin(&spec, None, &mut state);
+    let mut events = Vec::new();
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"gpt-5.5","options":[{"value":"gpt-5.5","name":"gpt-5.5"}]}]}}"#,
+        r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c1","title":"cargo test","kind":"execute","rawInput":{"command":"cargo test"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c2","title":"Write a.txt","kind":"edit"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c3","title":"ginka_push","kind":"other","_meta":{"ginka":{"server":"ginka","tool":"ginka_push"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c4","title":"ginka_session_respond","kind":"other","_meta":{"ginka":{"server":"ginka","tool":"ginka_session_respond"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c5","title":"other: ginka_push","kind":"other","_meta":{"ginka":{"server":"other","tool":"ginka_push"}}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":300,"outputTokens":30,"cachedReadTokens":120,"thoughtTokens":12}}}"#,
+    ] {
+        events.extend(driver.parse_line(line, &mut state));
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Connected { model: Some(model), .. } if model == "gpt-5.5"
+    )));
+    let asked: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::AskUser { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let standing = driver.standing_request(asked[0]).unwrap();
+    assert_eq!(standing.text, "cargo test");
+    assert!(
+        driver
+            .encode_response(asked[0], ginka_core::driver::ALLOW)
+            .unwrap()
+            .contains(r#""optionId":"allow""#)
+    );
+    assert_eq!(driver.standing_request(asked[1]), None, "not a file");
+    assert_eq!(
+        driver.standing_request(asked[2]).unwrap().text,
+        "ginka_push"
+    );
+    assert_eq!(
+        driver.standing_request(asked[3]),
+        None,
+        "it answers for others"
+    );
+    assert_eq!(driver.standing_request(asked[4]), None, "another server's");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AgentEvent::Usage { usage } if usage.input_tokens == 300 && usage.reasoning_tokens == 12
+    )));
+}
+
+/// The built-in agent is handed the attachments a prompt mentions, and only
+/// those; every other agent is sent the words alone, as before.
+#[test]
+fn attachments_are_handed_to_the_built_in_agent() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ginka_core::attachment::AttachmentStore::new(directory.path().join("attach ments"));
+    let shot = store.put("shot.png", b"png").unwrap();
+    store.put("another.png", b"png").unwrap();
+    let text = ginka_core::attachment::expand_references(
+        &format!("Like {0}. Again: {0}", shot.reference),
+        &store,
+    );
+    let spec = SessionSpec::new("/work", &text).with_attachments(store.root());
+    let sent = |driver: &AcpDriver| {
+        let mut state = ParseState::default();
+        driver.begin(&spec, None, &mut state);
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}"#,
+        ] {
+            driver.parse_line(line, &mut state);
+        }
+        let prompt = state
+            .outbox
+            .iter()
+            .find(|line| line.contains("session/prompt"))
+            .expect("a prompt");
+        serde_json::from_str::<serde_json::Value>(prompt).unwrap()["params"]["prompt"].clone()
+    };
+    let blocks = sent(&AcpDriver::built_in());
+    assert_eq!(blocks[0]["text"], text);
+    assert_eq!(blocks[1]["type"], "resource_link");
+    let uri = url::Url::parse(blocks[1]["uri"].as_str().unwrap()).unwrap();
+    assert_eq!(uri.to_file_path().unwrap(), shot.path);
+    assert_eq!(blocks.as_array().unwrap().len(), 2, "{blocks}");
+    assert_eq!(
+        sent(&AcpDriver::opencode()).as_array().unwrap().len(),
+        1,
+        "its own tools open the path"
+    );
+}

@@ -51,7 +51,11 @@ pub fn resolve_binary_in(
         return Some(override_path.to_path_buf());
     }
 
-    let name = provider.as_str();
+    // `ginka` on PATH is the command line, not the agent.
+    let name = match provider {
+        ProviderKind::Ginka => super::acp::BUILT_IN,
+        provider => provider.as_str(),
+    };
     search_path
         .iter()
         .map(|directory| directory.join(name))
@@ -185,6 +189,7 @@ pub fn probe_driver_with_env(driver: &dyn AgentDriver, env: &[(String, String)])
             .or_else(|| (!installed).then(|| format!("{} is not on PATH", driver.program()))),
         models,
         takes_unlisted_models: driver.takes_unlisted_models(),
+        install: crate::agent_updates::install_command(driver.id()).map(str::to_string),
     }
 }
 

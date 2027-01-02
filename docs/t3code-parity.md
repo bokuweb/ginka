@@ -28,6 +28,7 @@ written here, on its own architecture.
 | Import Claude Code and Codex conversations, per project or all | **Done**, *new*: `ginka import` and a dialog, over every login. Pi is not a Ginka provider. |
 | — | *New*, beyond it: a session continued in the vendor's CLI, and what is said there read back. |
 | Sign in from the app, with a pasted code on a remote host | **Done** as the vendor's own sign-in in a terminal. |
+| Run Codex on an OpenAI API key, entered in the app | **Done**, *new*, for OpenCode too: *Use API key*, `ginka account api-key`. With neither installed, the built-in agent runs on the key itself. |
 | Subscription windows per login, with percentages | **Done**; Claude's percentage is *new*. |
 | See and spend banked reset credits | **Done** for Codex, *new*: `account reset`, and Settings. |
 | CLIProxyAPI hub and HTTP quota sources | **Missing.** |
@@ -46,12 +47,14 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Cursor, Antigravity, Kiro, Pi, Muse Code, fx | **Missing.** Those that speak ACP need a tested entry in `driver::acp`. |
 | Any agent from the ACP registry | **Missing.** |
 | Custom models; provider enable/disable; command override | **Done.** Models are added, for Claude, Codex and Gemini, from the picker's search or with `settings model`, *new*. |
+| Favorite models, search across providers, the last choice kept | **Done**, *new*. |
 | Newer-CLI checks | **Done.** |
 
 ## Conversations
 
 | T3 Code | Ginka |
 | --- | --- |
+| `$` for a skill, anywhere in a prompt | **Done**, *new*, and for every agent: one that does not find the skill itself is sent its instructions. |
 | Queue or steer, edit, remove, send now, resume after a restart | **Done.** |
 | `/compact`, `/fork`, `/goal`, side chats (`/side`, `/btw`) | **Done**; compaction is Codex only. `/goal` keeps working until it is met, with pause and resume, *new*. |
 | `/clear` | **Done**, *new*. |
@@ -106,10 +109,11 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | T3 Code | Ginka |
 | --- | --- |
 | Terminals that outlive the window | **Done.** |
-| Browser with element picking | **Done** on macOS; no recording, profiles or cookie import, and agents do not drive it. |
+| Browser with element picking | **Done** on macOS and Windows, with page sizes and Chrome's cookies (macOS). No recording or profiles. |
+| Agents use the browser | **Done**, *new*: open, read, click, type, wait, evaluate, once the user allows it. No screenshots. |
 | Files, editing, previews | **Done.** |
 | MCP servers, per environment and project | **Partial**: lists and edits the vendors' own. |
-| Skills, enabled and disabled | **Done.** |
+| Skills, enabled and disabled | **Done.** Those inside Claude Code's plugins are not listed. |
 | iOS and Android devices | **Missing.** |
 | Window captures (SnapShots) | **Missing.** |
 | 1Password references; secrets kept out of a prompt | **Missing.** |

@@ -332,6 +332,8 @@ struct Running {
     approvals: Option<approval::Scope>,
     /// The live transport owns the response encoding contract.
     driver: Arc<dyn AgentDriver>,
+    /// What a message sent into the turn goes with.
+    steering: Steering,
     /// Set when the user cancelled, so the exit is not reported as a failure.
     cancelled: Arc<AtomicBool>,
     /// Dropping this would detach the turn; it is kept so the supervisor owns
@@ -353,6 +355,9 @@ struct PendingQueue {
     /// The prompt an interrupt is making room for: when the turn it stopped
     /// has exited, this goes next and the queue keeps going.
     interrupt_with: Option<u64>,
+    /// Messages for the turn that is running, whose transport has not opened
+    /// it yet. They go as soon as it has.
+    early: Vec<u64>,
     /// Unix seconds at which a queue held by a usage limit lets itself go.
     /// Any hand on the hold — holding, resuming, clearing — takes it away.
     resume_at: Option<i64>,
@@ -365,20 +370,39 @@ impl PendingQueue {
         let message = QueuedMessage {
             id: self.next_id,
             text,
+            sent: false,
         };
         self.items.push_back(message.clone());
         message
     }
 
-    /// Edit one queued prompt without moving it.
-    fn edit(&mut self, id: u64, text: String) -> Result<()> {
-        let message = self
-            .items
+    fn find(&mut self, id: u64) -> Result<&mut QueuedMessage> {
+        self.items
             .iter_mut()
             .find(|message| message.id == id)
-            .with_context(|| format!("queued message {id} does not exist"))?;
-        message.text = text;
+            .with_context(|| format!("queued message {id} does not exist"))
+    }
+
+    /// The same, for a message that is to be changed or sent: one that is
+    /// with the agent cannot be taken back.
+    fn find_unsent(&mut self, id: u64) -> Result<&mut QueuedMessage> {
+        let message = self.find(id)?;
+        anyhow::ensure!(!message.sent, "queued message {id} is already sent");
+        Ok(message)
+    }
+
+    /// Edit one queued prompt without moving it.
+    fn edit(&mut self, id: u64, text: String) -> Result<()> {
+        self.find_unsent(id)?.text = text;
         Ok(())
+    }
+
+    /// The turn is over, so nothing is with the agent any more. Whether
+    /// anything was.
+    fn take_back(&mut self) -> bool {
+        self.early.clear();
+        let sent = self.items.iter_mut().filter(|message| message.sent);
+        sent.map(|message| message.sent = false).count() > 0
     }
 
     /// Remove one prompt, returning what was removed.
@@ -510,7 +534,11 @@ fn load_queues(conn: &Connection) -> Result<HashMap<SessionId, PendingQueue>> {
         let queue = queues.entry(SessionId(session)).or_default();
         let id = id.max(0) as u64;
         queue.next_id = queue.next_id.max(id);
-        queue.items.push_back(QueuedMessage { id, text });
+        queue.items.push_back(QueuedMessage {
+            id,
+            text,
+            sent: false,
+        });
     }
     for queue in queues.values_mut() {
         queue.paused = !queue.items.is_empty();
@@ -659,7 +687,7 @@ impl Supervisor {
             .unwrap_or_else(|error| error.into_inner())
             .get(session)
             .is_some_and(|entry| {
-                entry.driver.supports_steer()
+                (entry.driver.supports_steer() || entry.driver.confirms_steer())
                     && entry
                         .steer
                         .lock()
@@ -687,8 +715,11 @@ impl Supervisor {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get_mut(session)
-            .with_context(|| format!("session {session} has no queued messages"))?
-            .remove(id)?;
+            .with_context(|| format!("session {session} has no queued messages"))
+            .and_then(|queue| {
+                queue.find_unsent(id)?;
+                queue.remove(id)
+            })?;
         self.queue_changed(session);
         Ok(())
     }
@@ -711,7 +742,7 @@ impl Supervisor {
     /// leave the item in place; stopping useful work is never an implicit
     /// consequence of pressing "send now".
     pub fn send_queued_message_now(&self, session: &SessionId, id: u64) -> Result<()> {
-        let (sender, driver) = {
+        let (sender, driver, steering) = {
             let running = self
                 .running
                 .lock()
@@ -725,7 +756,7 @@ impl Supervisor {
                 .unwrap_or_else(|error| error.into_inner())
                 .clone()
                 .context("the running transport cannot receive a message now")?;
-            (sender, entry.driver.clone())
+            (sender, entry.driver.clone(), entry.steering.clone())
         };
         let mut queues = self
             .queued
@@ -734,14 +765,18 @@ impl Supervisor {
         let queue = queues
             .get_mut(session)
             .with_context(|| format!("session {session} has no queued messages"))?;
-        let message = queue
-            .items
-            .iter()
-            .find(|message| message.id == id)
-            .cloned()
-            .with_context(|| format!("queued message {id} does not exist"))?;
+        let message = queue.find_unsent(id)?.clone();
+        if driver.confirms_steer() {
+            steering.send(driver.as_ref(), &sender, queue, id)?;
+            drop(queues);
+            self.queue_changed(session);
+            return Ok(());
+        }
+        let text = steering
+            .skills
+            .resolve(driver.as_ref(), &message.text, false);
         let line = driver
-            .encode_user_message(&message.text)
+            .encode_user_message(&text)
             .context("the running transport cannot receive a message now")?;
         sender
             .try_send(line)
@@ -831,7 +866,8 @@ impl Supervisor {
             .unwrap_or_else(|error| error.into_inner())
             .get_mut(session)
         {
-            queue.items.clear();
+            // What is with the agent is still going to be read.
+            queue.items.retain(|message| message.sent);
             queue.interrupt_with = None;
             queue.paused = false;
             queue.resume_at = None;
@@ -930,7 +966,7 @@ impl Supervisor {
             // Into the running turn where the transport can take it; the queue
             // is what happens when it cannot (§3.3 N1).
             let steered = driver
-                .encode_user_message(&spec.prompt)
+                .encode_user_message(&spec.skills.resolve(driver.as_ref(), &spec.prompt, false))
                 .is_some_and(|line| {
                     entry
                         .steer
@@ -945,12 +981,21 @@ impl Supervisor {
                     .record(&session, TranscriptPayload::User { text: spec.prompt })?;
                 return Ok(());
             }
-            self.queued
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(session.clone())
-                .or_default()
-                .push(spec.prompt);
+            {
+                let mut queues = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+                let queue = queues.entry(session.clone()).or_default();
+                let id = queue.push(spec.prompt).id;
+                let sender = entry.steer.lock().unwrap_or_else(|e| e.into_inner());
+                // Where the transport says when the model is given it, the
+                // message is a row until then, and joins the transcript
+                // where the model read it.
+                if let Some(sender) = sender.as_ref()
+                    && driver.confirms_steer()
+                {
+                    // One that could not go is the next turn.
+                    entry.steering.send(driver.as_ref(), sender, queue, id).ok();
+                }
+            }
             drop(running);
             self.queue_changed(&session);
             return Ok(());
@@ -1153,9 +1198,14 @@ impl Supervisor {
         &self,
         session: SessionId,
         driver: Arc<dyn AgentDriver>,
-        spec: SessionSpec,
+        mut spec: SessionSpec,
         vendor_session_id: Option<String>,
     ) {
+        spec.resolved_prompt = Some(spec.skills.resolve(
+            driver.as_ref(),
+            &spec.prompt,
+            spec.preamble.is_none(),
+        ));
         let command = match &vendor_session_id {
             Some(vendor) => driver.resume_command(&spec, vendor),
             None => driver.start_command(&spec),
@@ -1254,6 +1304,11 @@ impl Supervisor {
         }
         let requests = Arc::new(Mutex::new(HashSet::new()));
         let response_driver = driver.clone();
+        let steering = Steering {
+            skills: spec.skills.clone(),
+            attachments: spec.attachments.clone(),
+            at: Arc::default(),
+        };
         let approvals = context.approval_scope(&session, spec.access_mode);
 
         // Held until the turn is entered below, so that one that is over at
@@ -1264,6 +1319,7 @@ impl Supervisor {
             let cancelled = cancelled.clone();
             let workspace_path = spec.workspace_path.clone();
             let steer = steer.clone();
+            let steering = steering.clone();
             let requests = requests.clone();
             let approvals = approvals.clone();
             async move {
@@ -1283,14 +1339,24 @@ impl Supervisor {
                         service_tier: spec.service_tier.as_deref(),
                         cancelled: &cancelled,
                         steer: &steer,
+                        steering: &steering,
                         requests: &requests,
                         approvals: approvals.as_ref(),
                         may_act: spec.access_mode != ginka_protocol::AccessMode::ReadOnly,
                         limit_resets_at: &limit_resets_at,
+                        queued: &queued,
                         parse,
                     },
                 )
                 .await;
+                let taken_back = queued
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&session)
+                    .is_some_and(PendingQueue::take_back);
+                if taken_back {
+                    queue_changed_in(&context, &queued, &session);
+                }
                 // The session counts as running until what comes next is
                 // decided, so a message sent meanwhile queues and a stop is
                 // seen; only the process is gone.
@@ -1455,6 +1521,7 @@ impl Supervisor {
                 approvals,
                 driver: response_driver,
                 cancelled,
+                steering,
                 _task: task,
             },
         );
@@ -1467,6 +1534,44 @@ impl Supervisor {
             cancelled_now.store(true, Ordering::SeqCst);
             stop_process_tree(pid);
         }
+    }
+}
+
+/// What a message sent into a running turn goes with.
+#[derive(Debug, Clone)]
+struct Steering {
+    /// The skills it can call.
+    skills: crate::skill_calls::SkillCalls,
+    /// Where the attachments it mentions are kept.
+    attachments: Option<std::path::PathBuf>,
+    /// The turn it goes into, on a transport that names it.
+    at: Arc<Mutex<Option<crate::driver::TurnAt>>>,
+}
+
+impl Steering {
+    /// Send queue row `id` on a transport that confirms, or have it go as
+    /// soon as the turn is open.
+    fn send(
+        &self,
+        driver: &dyn AgentDriver,
+        sender: &async_channel::Sender<String>,
+        queue: &mut PendingQueue,
+        id: u64,
+    ) -> Result<()> {
+        let message = queue.find_unsent(id)?;
+        let text = self.skills.resolve(driver, &message.text, false);
+        let at = self.at.lock().unwrap_or_else(|e| e.into_inner());
+        match driver.encode_steer(id, &text, self.attachments.as_deref(), at.as_ref()) {
+            Some(line) => {
+                sender
+                    .try_send(line)
+                    .context("the running transport stopped before receiving the message")?;
+                message.sent = true;
+            }
+            None if !queue.early.contains(&id) => queue.early.push(id),
+            None => {}
+        }
+        Ok(())
     }
 }
 
@@ -1492,6 +1597,8 @@ struct Turn<'a> {
     cancelled: &'a AtomicBool,
     /// The way into the turn while it runs, cleared when it ends.
     steer: &'a Mutex<Option<async_channel::Sender<String>>>,
+    /// What goes along that way.
+    steering: &'a Steering,
     /// Interaction ids this turn is blocked on.
     requests: &'a Mutex<HashSet<String>>,
     /// Where an approval given for good holds, when this turn can use one.
@@ -1502,6 +1609,8 @@ struct Turn<'a> {
     /// Set to a window's reset time (Unix seconds) when the vendor reports
     /// that window exhausted during the turn; 0 while none is.
     limit_resets_at: &'a AtomicI64,
+    /// The queues, for a message sent into the turn that was answered.
+    queued: &'a Mutex<HashMap<SessionId, PendingQueue>>,
     /// The reader's state as [`AgentDriver::begin`] left it.
     parse: ParseState,
 }
@@ -1537,10 +1646,12 @@ async fn pump(
         service_tier,
         cancelled,
         steer,
+        steering,
         requests,
         approvals,
         may_act,
         limit_resets_at,
+        queued,
         parse,
     } = turn;
     context.set_state(session, SessionState::Running, None);
@@ -1674,6 +1785,20 @@ async fn pump(
                     tracing::error!(%error, "could not record an agent event");
                 }
             }
+            for (id, given) in parse.steered.drain(..) {
+                settle_steer(context, queued, session, id, given);
+            }
+            let opened = {
+                let mut at = steering.at.lock().unwrap_or_else(|e| e.into_inner());
+                let opened = *at != parse.turn_at;
+                if opened {
+                    at.clone_from(&parse.turn_at);
+                }
+                opened
+            };
+            if opened {
+                send_early(context, driver, queued, session, steer, steering);
+            }
             // What the driver has to say back, before the next line is read.
             if !parse.outbox.is_empty() {
                 let sender = steer.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1701,6 +1826,62 @@ async fn pump(
     }
 
     outcome(reported, &parse, status, &complaints)
+}
+
+/// The turn is open: send what was written for it before it was, unless the
+/// queue was held since.
+fn send_early(
+    context: &Shared,
+    driver: &dyn AgentDriver,
+    queued: &Mutex<HashMap<SessionId, PendingQueue>>,
+    session: &SessionId,
+    steer: &Mutex<Option<async_channel::Sender<String>>>,
+    steering: &Steering,
+) {
+    {
+        let mut queues = queued.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(queue) = queues.get_mut(session) else {
+            return;
+        };
+        let early = std::mem::take(&mut queue.early);
+        let sender = steer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(sender) = sender.filter(|_| !queue.paused && !early.is_empty()) else {
+            return;
+        };
+        for id in early {
+            // One removed since has nothing to send.
+            steering.send(driver, &sender, queue, id).ok();
+        }
+    }
+    queue_changed_in(context, queued, session);
+}
+
+/// A message sent into the turn was answered. Given to the model, it is part
+/// of the conversation from here on; refused, it waits like any other.
+fn settle_steer(
+    context: &Shared,
+    queued: &Mutex<HashMap<SessionId, PendingQueue>>,
+    session: &SessionId,
+    id: u64,
+    given: bool,
+) {
+    let message = {
+        let mut queues = queued.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(queue) = queues.get_mut(session) else {
+            return;
+        };
+        match queue.find(id) {
+            Ok(message) if message.sent => message.sent = false,
+            _ => return,
+        }
+        given.then(|| queue.remove(id).ok()).flatten()
+    };
+    if let Some(message) = message
+        && let Err(error) = context.record(session, TranscriptPayload::User { text: message.text })
+    {
+        tracing::error!(%error, "could not record a message sent into a turn");
+    }
+    queue_changed_in(context, queued, session);
 }
 
 /// Decide how a turn ended.
@@ -1767,6 +1948,7 @@ pub(crate) fn is_inherited_session_state(name: &str) -> bool {
         "GROK_",
         "KIMI_",
         "QWEN_",
+        "GINKA_AGENT_",
     ];
     const NAMES: &[&str] = &[
         "CLAUDECODE",
@@ -1863,7 +2045,7 @@ fn spawn(
 /// Both go through the `kill` binary for the same reason git does: it is the
 /// implementation the platform already agrees with, and it keeps this crate
 /// free of unsafe.
-fn stop_process_tree(pid: u32) {
+pub(crate) fn stop_process_tree(pid: u32) {
     // Never signal our own group. On a machine where this process is not a
     // group leader that is the whole session it was started from.
     if pid == 0 || pid == std::process::id() {

@@ -200,6 +200,7 @@ fn an_agent_catalogue_keeps_the_options_each_model_accepts() {
     let response = Response::Agents {
         agents: vec![AgentStatus {
             takes_unlisted_models: false,
+            install: None,
             id: "codex".into(),
             display_name: "Codex".into(),
             program: "codex".into(),
@@ -676,4 +677,20 @@ fn batch_folders_carry_a_project_and_every_target_on_the_wire() {
         serde_json::from_value::<Request>(clear).unwrap(),
         Request::SetWorkspaceFolders { folder: None, .. }
     ));
+}
+
+#[test]
+fn a_request_with_an_api_key_can_be_logged_without_it() {
+    let request = Request::SetAccountKey {
+        id: "codex".into(),
+        key: ginka_protocol::model::ApiKey::new("sk-secret"),
+        replace: false,
+    };
+    assert!(!format!("{request:?}").contains("sk-secret"));
+    assert!(
+        serde_json::to_string(&request)
+            .unwrap()
+            .contains("\"key\":\"sk-secret\""),
+        "the daemon is given it all the same"
+    );
 }

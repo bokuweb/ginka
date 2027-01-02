@@ -55,11 +55,13 @@ It is a native reimplementation of what [band-app/band](https://github.com/band-
 - **Projects.** `ginka project label|move` and the rail's ⋯ menu rename and reorder projects; reconciling prunes worktrees deleted by hand, and a forced removal goes through a lock.
 - **Robustness.** A panic writes `crash-<process>-<unix>.log` into the logs directory; the daemon reads `settings.json` again when it is edited by hand.
 - **Usage outside Ginka.** The daemon reads Claude Code's and Codex's own session logs from a watermark per file (`usage::scan`) and Reports adds by-model and by-project rows; `scan_vendor_logs: false` turns it off.
-- **Skills and terminals from the CLI.** `ginka skills install` puts `ginka-start`, `ginka-chat`, `ginka-terminal` and `ginka-loop` (`skills/`) where Claude Code and Codex read skills; `ginka terminal list|open|send|read|close` drives the daemon's terminals.
+- **Skills and terminals from the CLI.** `ginka skills install` puts `ginka-start`, `ginka-chat`, `ginka-terminal`, `ginka-browser` and `ginka-loop` (`skills/`) where Claude Code and Codex read skills; `ginka terminal list|open|send|read|close` drives the daemon's terminals.
+- **Agents in the browser.** `ginka browser …` and `ginka_browser` open, read, click, type and evaluate in a workspace's browser. The daemon only carries the ask (`ginka-core::browser_calls`); the window that has the browser takes it, asks the user the first time, and runs the page script `ginka-ui/src/browser_agent.js`.
 - **Browser history.** The address bar completes from the workspace's history by frecency (`browser_history`).
 - **Cleanup of archived folders.** `cleanup_archived_days` (off by default) lets the daemon remove the worktrees Ginka made for archived workspaces (`service::cleanup`, run hourly off the lock). `ginka-core::cleanup` decides from git whether anything would be lost and keeps whatever is in doubt; never pass `--force` there. The row stays with `cleaned_at` set, `Service::worktree` refuses work in it, and restoring or a message makes the folder again.
 - **Linux archive.** `scripts/package-linux` and its `install.sh`; `scripts/test-package-linux` in CI.
 - **ACP agents.** Gemini CLI, OpenCode, GitHub Copilot, Grok Build, Kimi Code and Qwen Code are driven over the Agent Client Protocol by one driver (`driver::acp`); a driver writes back to its agent through `ParseState::outbox` and opens a turn with `AgentDriver::begin`. An agent is added with recordings of its real CLI (`tests/acp_agents.rs`). The model and effort are set on the open conversation before the prompt, and one the agent does not list fails the turn. What it lists is kept from every turn (`ginka-core::agent_models`), and an empty conversation is opened to ask only while nothing is known.
+- **The built-in agent.** `crates/ginka-agent` (provider `ginka`) is a program of its own: an ACP server on `kirin-core`'s turn engine, with our Responses API client, tools, session files and key store. The daemon finds it beside itself (`AcpDriver::built_in`) and treats it as any ACP agent, plus what only our own can promise: the access mode on its command line, standing approval of exact commands, cumulative usage, a home per login, and standing approval of Ginka's own tools. It starts the MCP servers it is handed (`src/mcp.rs`) with the first prompt; a tool of ours that only reads belongs in `READ_ONLY` in `ginka-core::mcp`, and nothing else does. Its key goes in through `login --with-api-key` on stdin; no command prints it. Only `kirin-core` may be depended on: the other kirin crates link another SQLite. A development build needs `cargo build -p ginka-agent`.
 - **One daemon per state directory.** `daemon.lock` is held for the daemon's life; a second daemon exits on it and a client that finds it held waits rather than starting another.
 - **Branches.** `ginka workspace branches|checkout [--create]` and the same over MCP; the context-bar branch picker uses those requests to search, switch or create. A checkout changes the branch column and nothing else (rule 4).
 - **Semantic indexing.** `ginka workspace index`, the palette, and the context-bar index status use the same daemon operation. `WorkspaceSummary.indexed` is the daemon-host filesystem truth; the command runs in a visible daemon terminal.
@@ -186,7 +188,8 @@ ginka/
 │  ├─ ginka-daemon/     # binary: WebSocket RPC server, owns SQLite + processes,
 │  │                    # hosts the Slack connector
 │  ├─ ginka-client/     # async RPC client used by the app and the CLI
-│  └─ ginka-cli/        # binary: the `ginka` command
+│  ├─ ginka-cli/        # binary: the `ginka` command
+│  └─ ginka-agent/      # binary: the built-in agent, an ACP server on kirin-core
 ├─ db/migrations/       # SQL migrations, embedded at compile time
 ├─ locales/app.yml      # every user-visible string, en and ja side by side
 ├─ assets/themes/       # design tokens (dark.json, light.json)

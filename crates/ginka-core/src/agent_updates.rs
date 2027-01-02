@@ -53,6 +53,14 @@ pub const PACKAGES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// The command that installs an agent, which is the one that updates it.
+pub fn install_command(agent: &str) -> Option<&'static str> {
+    PACKAGES
+        .iter()
+        .find(|(id, _, _)| *id == agent)
+        .map(|(_, _, command)| *command)
+}
+
 /// Where a package's latest published version is read.
 pub fn registry_url(package: &str) -> String {
     format!("https://registry.npmjs.org/{package}/latest")
@@ -151,6 +159,7 @@ mod tests {
 
         let agent = |id: &str, version: Option<&str>, installed: bool| AgentStatus {
             takes_unlisted_models: false,
+            install: None,
             id: id.into(),
             display_name: id.into(),
             program: id.into(),

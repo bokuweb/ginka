@@ -421,6 +421,16 @@ pub enum DaemonEvent {
         /// The connector's whole current state.
         state: ConnectorState,
     },
+    /// Someone asked for something to be done in a workspace's browser. A
+    /// window that has one takes the ask (`TakeBrowserAsk`) before doing it.
+    BrowserAsked {
+        /// The id to take and answer it under.
+        ask: String,
+        /// The workspace whose browser it is.
+        workspace: WorkspaceId,
+        /// What to do there.
+        action: crate::model::BrowserAction,
+    },
     /// A commit message asked for with `generate_commit_message` is ready, or
     /// could not be written. Pushed rather than answered because generation
     /// runs a model for tens of seconds, and a request that long would hold

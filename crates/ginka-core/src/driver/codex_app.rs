@@ -12,21 +12,23 @@
 //! `thread/start` (or `thread/resume` for a conversation Codex already has, or
 //! `thread/fork` for the first turn of a fork of one),
 //! then one `turn/start` once the thread's id is known, whose
-//! `turn/completed` ends the turn. The shapes are pinned by lines recorded
+//! `turn/completed` ends the turn. A message sent meanwhile is a `turn/steer`,
+//! which Codex takes at once and gives the model after the step that is
+//! running; it says so with a `userMessage` item. The shapes are pinned by lines recorded
 //! from Codex 0.154 (`tests` below) and checked against the protocol's own
 //! JSON Schema (`codex app-server generate-json-schema`).
 //!
 //! The server marks itself experimental, so [`super::codex::CodexDriver`]
 //! keeps `codex exec` as the transport a setting can fall back to.
 
-use super::{ActivityItem, ParseState, SessionSpec};
+use super::{ActivityItem, ParseState, SessionSpec, TurnAt};
 use crate::approval::Subject;
 use ginka_protocol::AgentEvent;
 use ginka_protocol::model::SessionState;
 use ginka_protocol::provider::AccessMode;
 use ginka_protocol::{ContextUsage, Usage};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// JSON-RPC's "method not found", for requests this client does not serve.
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -66,6 +68,10 @@ pub struct AppState {
     streamed: BTreeSet<String>,
     /// The files each edit touches, from when it started, for its card.
     files: BTreeMap<String, Vec<String>>,
+    /// Messages Codex took into the turn and has not given the model yet.
+    taken: VecDeque<u64>,
+    /// How many unnamed messages the model was given, the prompt first.
+    unnamed: usize,
 }
 
 impl AppState {
@@ -142,6 +148,48 @@ pub fn policy(access: AccessMode) -> (&'static str, &'static str) {
     }
 }
 
+/// The message `id` for the turn that is running.
+pub fn steer(id: u64, text: &str, at: &TurnAt) -> String {
+    let id = super::steer_id(id);
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "turn/steer",
+        "params": {
+            "threadId": at.thread,
+            "expectedTurnId": at.turn,
+            // Comes back on the item that says the model was given it.
+            "clientUserMessageId": id,
+            "input": [{"type": "text", "text": text}],
+        },
+    })
+    .to_string()
+}
+
+/// The model was given a message: the prompt, or one sent into the turn.
+fn given(item: &Value, turn: &Value, state: &mut ParseState) {
+    let named = item.get("clientId");
+    if let Some(id) = named.and_then(super::steered_id) {
+        state.codex.taken.retain(|taken| *taken != id);
+        state.steered.push((id, true));
+        return;
+    }
+    let ours = state
+        .turn_at
+        .as_ref()
+        .is_some_and(|at| turn.as_str() == Some(at.turn.as_str()));
+    // An older Codex (0.120 did) names none of them. It gives them in the
+    // order it took them, after the prompt.
+    if named.is_none() && ours {
+        state.codex.unnamed += 1;
+        if state.codex.unnamed > 1
+            && let Some(id) = state.codex.taken.pop_front()
+        {
+            state.steered.push((id, true));
+        }
+    }
+}
+
 /// The lines that open a turn, with its state set up for what comes back.
 pub fn begin(spec: &SessionSpec, resume: Option<&str>, state: &mut ParseState) -> Vec<String> {
     let app = &mut state.codex;
@@ -179,7 +227,18 @@ pub fn parse(value: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
     let method = value.get("method").and_then(Value::as_str);
     let id = value.get("id").filter(|id| !id.is_null());
     match (method, id) {
-        (None, Some(id)) => answer(id.as_u64(), value, state),
+        (None, Some(id)) => match super::steered_id(id) {
+            // Taken is not given: that is said by the message's own item.
+            Some(message) if value.get("result").is_some() => {
+                state.codex.taken.push_back(message);
+                Vec::new()
+            }
+            Some(message) => {
+                state.steered.push((message, false));
+                Vec::new()
+            }
+            None => answer(id.as_u64(), value, state),
+        },
         (Some(method), Some(id)) => server_request(method, id, &value["params"], state),
         (Some(method), None) => notification(method, &value["params"], state),
         (None, None) => Vec::new(),
@@ -497,10 +556,27 @@ fn notification(method: &str, params: &Value, state: &mut ParseState) -> Vec<Age
             .get("item")
             .map(|item| started(item, state))
             .unwrap_or_default(),
-        "item/completed" => params
-            .get("item")
-            .map(|item| completed(item, state))
-            .unwrap_or_default(),
+        "item/completed" => {
+            let item = params.get("item").unwrap_or(&Value::Null);
+            if item.get("type").and_then(Value::as_str) == Some("userMessage") {
+                given(item, &params["turnId"], state);
+            }
+            completed(item, state)
+        }
+        "turn/started" => {
+            let thread = params.get("threadId").and_then(Value::as_str);
+            let turn = params.pointer("/turn/id").and_then(Value::as_str);
+            // Not a subagent's, which has a thread of its own.
+            if let (Some(thread), Some(turn)) = (thread, turn)
+                && state.vendor_session_id.as_deref() == Some(thread)
+            {
+                state.turn_at = Some(TurnAt {
+                    thread: thread.to_string(),
+                    turn: turn.to_string(),
+                });
+            }
+            Vec::new()
+        }
         "turn/plan/updated" => plan(params),
         "thread/tokenUsage/updated" => {
             let usage = params.get("tokenUsage").unwrap_or(&Value::Null);
@@ -816,6 +892,76 @@ mod tests {
 
     fn sent(line: &str) -> Value {
         serde_json::from_str(line).unwrap()
+    }
+
+    /// A turn that Codex has started, as thread `th` and turn `tu`.
+    fn started_turn() -> ParseState {
+        let mut state = ParseState::default();
+        begin(&spec(AccessMode::Ask), None, &mut state);
+        feed(
+            &mut state,
+            r#"{"id":2,"result":{"thread":{"id":"th"},"model":"m"}}"#,
+        );
+        for (thread, turn) in [("th", "tu"), ("subagent", "other")] {
+            let line = json!({"method": "turn/started",
+                "params": {"threadId": thread, "turn": {"id": turn}}});
+            feed(&mut state, &line.to_string());
+        }
+        state
+    }
+
+    /// The item that says the model was given a message in turn `turn`.
+    fn given_line(turn: &str, client: Option<Value>) -> String {
+        let mut item = json!({"type": "userMessage", "id": "u",
+            "content": [{"type": "text", "text": "words"}]});
+        if let Some(client) = client {
+            item["clientId"] = client;
+        }
+        json!({"method": "item/completed",
+            "params": {"item": item, "threadId": "th", "turnId": turn}})
+        .to_string()
+    }
+
+    #[test]
+    fn a_message_is_sent_into_the_turn_that_is_running() {
+        let state = started_turn();
+        let line = sent(&steer(7, "use tabs", state.turn_at.as_ref().unwrap()));
+        assert_eq!(line["method"], "turn/steer");
+        assert_eq!(line["id"], "steer-7");
+        assert_eq!(
+            line["params"],
+            json!({"threadId": "th", "expectedTurnId": "tu", "clientUserMessageId": "steer-7",
+                "input": [{"type": "text", "text": "use tabs"}]})
+        );
+    }
+
+    #[test]
+    fn a_message_counts_as_read_when_the_model_was_given_it() {
+        let mut state = started_turn();
+        feed(&mut state, &given_line("tu", Some(Value::Null)));
+        feed(&mut state, r#"{"id":"steer-7","result":{"turnId":"tu"}}"#);
+        assert!(state.steered.is_empty(), "only taken");
+        feed(&mut state, &given_line("tu", Some(json!("steer-7"))));
+        assert_eq!(std::mem::take(&mut state.steered), [(7, true)]);
+        feed(
+            &mut state,
+            r#"{"id":"steer-8","error":{"code":-32600,"message":"no active turn to steer"}}"#,
+        );
+        assert_eq!(state.steered, [(8, false)]);
+    }
+
+    #[test]
+    fn a_codex_that_names_no_message_gives_them_in_order() {
+        let mut state = started_turn();
+        feed(&mut state, r#"{"id":"steer-7","result":{"turnId":"tu"}}"#);
+        feed(&mut state, r#"{"id":"steer-8","result":{"turnId":"tu"}}"#);
+        feed(&mut state, &given_line("tu", None));
+        feed(&mut state, &given_line("other", None));
+        assert!(state.steered.is_empty(), "the prompt, and a subagent's");
+        feed(&mut state, &given_line("tu", None));
+        assert_eq!(state.steered, [(7, true)]);
+        feed(&mut state, &given_line("tu", None));
+        assert_eq!(state.steered, [(7, true), (8, true)]);
     }
 
     fn feed(state: &mut ParseState, line: &str) -> Vec<AgentEvent> {

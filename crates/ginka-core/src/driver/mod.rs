@@ -168,6 +168,11 @@ pub struct SessionSpec {
     /// the digest of a conversation moved here from another agent
     /// (`crate::handoff`). Sent once, on the turn that carries it.
     pub preamble: Option<String>,
+    /// The skills a prompt can call by `$name`.
+    pub skills: crate::skill_calls::SkillCalls,
+    /// The prompt with its calls resolved for the agent, set as a turn
+    /// starts. The transcript keeps [`SessionSpec::prompt`].
+    pub resolved_prompt: Option<String>,
     /// Model id to run; `None` lets the CLI pick its default.
     pub model: Option<String>,
     /// The user added that model themselves: it runs although the agent does
@@ -185,6 +190,9 @@ pub struct SessionSpec {
     /// The MCP servers the agent is told about (`crate::tools`). Each driver
     /// puts them on the command line in its vendor's own way.
     pub mcp_servers: Vec<crate::tools::McpServer>,
+    /// Where the daemon keeps attachments, for a driver that hands over those
+    /// a prompt mentions rather than only naming them.
+    pub attachments: Option<PathBuf>,
     /// Resume as a branch of the vendor's thread rather than a continuation
     /// of it: the first turn of a fork that shares the original's thread
     /// (only for a driver whose [`AgentDriver::branches_threads`] is true).
@@ -198,6 +206,8 @@ impl SessionSpec {
             workspace_path: workspace_path.into(),
             prompt: prompt.into(),
             preamble: None,
+            skills: Default::default(),
+            resolved_prompt: None,
             model: None,
             model_added: false,
             reasoning_effort: None,
@@ -205,6 +215,7 @@ impl SessionSpec {
             access_mode: AccessMode::default(),
             env: Vec::new(),
             mcp_servers: Vec::new(),
+            attachments: None,
             fork_thread: false,
         }
     }
@@ -228,9 +239,21 @@ impl SessionSpec {
         self
     }
 
+    /// Say where attachments are kept ([`SessionSpec::attachments`]).
+    pub fn with_attachments(mut self, root: impl Into<PathBuf>) -> Self {
+        self.attachments = Some(root.into());
+        self
+    }
+
     /// Put `preamble` in front of the prompt, for the agent's eyes only.
     pub fn with_preamble(mut self, preamble: Option<String>) -> Self {
         self.preamble = preamble.filter(|text| !text.trim().is_empty());
+        self
+    }
+
+    /// Let the prompts call these skills.
+    pub fn with_skills(mut self, skills: crate::skill_calls::SkillCalls) -> Self {
+        self.skills = skills;
         self
     }
 
@@ -238,9 +261,10 @@ impl SessionSpec {
     /// one, then the prompt. The transcript records only the prompt, because
     /// the preamble is addressed to the agent and the reader has the original.
     pub fn agent_prompt(&self) -> String {
+        let prompt = self.resolved_prompt.as_ref().unwrap_or(&self.prompt);
         match &self.preamble {
-            Some(preamble) => format!("{preamble}\n\n---\n\n{}", self.prompt),
-            None => self.prompt.clone(),
+            Some(preamble) => format!("{preamble}\n\n---\n\n{prompt}"),
+            None => prompt.clone(),
         }
     }
 
@@ -275,6 +299,28 @@ impl SessionSpec {
     }
 }
 
+/// The turn a message is sent into, for a transport that asks for it by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnAt {
+    /// The vendor's id of the conversation.
+    pub thread: String,
+    /// The vendor's id of the turn that is running.
+    pub turn: String,
+}
+
+/// What the id of a steering request starts with; the message's own follows.
+const STEER: &str = "steer-";
+
+/// The request id message `id` goes into a turn under.
+fn steer_id(id: u64) -> String {
+    format!("{STEER}{id}")
+}
+
+/// The message a request id made by [`steer_id`] stands for.
+fn steered_id(value: &serde_json::Value) -> Option<u64> {
+    value.as_str()?.strip_prefix(STEER)?.parse().ok()
+}
+
 /// What a driver carries between the lines of one session.
 ///
 /// Vendors put the session id in a preamble and the accounting in a postscript,
@@ -304,6 +350,12 @@ pub struct ParseState {
     /// conversation — ACP answers `session/new` before it can be prompted —
     /// replies without the parser doing any I/O.
     pub outbox: Vec<String>,
+    /// What became of messages sent into the turn, by their id: whether the
+    /// model was given it. Taken by the supervisor after every line.
+    pub steered: Vec<(u64, bool)>,
+    /// The turn a message can be sent into, while there is one and the
+    /// transport names it.
+    pub turn_at: Option<TurnAt>,
     /// The models the agent just said it offers, taken by whoever keeps them.
     pub seen_models: Option<SeenModels>,
     /// The ACP driver's half of the exchange.
@@ -451,6 +503,27 @@ pub trait AgentDriver: Send + Sync + 'static {
         false
     }
 
+    /// Whether a message sent into a running turn is answered once the model
+    /// has been given it ([`AgentDriver::encode_steer`]).
+    fn confirms_steer(&self) -> bool {
+        false
+    }
+
+    /// The message `id` for the turn that is running, on a transport that
+    /// says what became of it: [`ParseState::steered`] is filled with the
+    /// answers. Attachments are kept in `attachments`, and `at` is the last
+    /// [`ParseState::turn_at`]. `None` from a transport that
+    /// [confirms](AgentDriver::confirms_steer) means its turn is not open yet.
+    fn encode_steer(
+        &self,
+        _id: u64,
+        _text: &str,
+        _attachments: Option<&std::path::Path>,
+        _at: Option<&TurnAt>,
+    ) -> Option<String> {
+        None
+    }
+
     /// Whether the vendor can resume a thread as a new branch of it
     /// ([`SessionSpec::fork_thread`]), so a fork from the end of a
     /// conversation keeps the agent's own memory of it. Without it a fork
@@ -528,6 +601,19 @@ pub trait AgentDriver: Send + Sync + 'static {
         None
     }
 
+    /// Where the agent finds skills itself, relative to the home directory
+    /// and to a project. Empty for one that is not known to look.
+    fn skill_roots(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// `prompt` with its `$name` put as this agent's own call for a skill it
+    /// finds itself. `at_start` says nothing comes before it in the message.
+    /// `None` where the agent cannot be told, and the skill goes along.
+    fn skill_call(&self, _prompt: &str, _name: &str, _at_start: bool) -> Option<String> {
+        None
+    }
+
     /// The vendor's own interactive CLI, picking up a thread: what a person
     /// would type to carry a session on in a terminal.
     fn interactive_resume(&self, _vendor_session_id: &str) -> Option<CommandSpec> {
@@ -540,6 +626,20 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// Ginka never performs a login itself: the browser round-trip and the
     /// token file are the vendor's, written into the account's directory.
     fn login_command(&self) -> Option<CommandSpec> {
+        None
+    }
+
+    /// What makes the CLI forget an account's sign-in, for one that keeps it
+    /// outside the account's directory: deleting the directory would leave it
+    /// behind. `None` where the directory is all there is.
+    fn logout_command(&self) -> Option<CommandSpec> {
+        None
+    }
+
+    /// How the vendor's CLI takes an API key it is to keep as its sign-in.
+    /// `None` for one that has no way a program can use, or whose key goes in
+    /// the account's `env`.
+    fn key_handover(&self) -> Option<crate::account::key::KeyHandover> {
         None
     }
 
@@ -711,7 +811,9 @@ mod tests {
         let registry = Registry::from_settings(&settings);
         assert_eq!(
             registry.ids(),
-            vec!["claude", "opencode", "copilot", "grok", "kimi", "qwen"]
+            vec![
+                "claude", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
+            ]
         );
         assert!(registry.get("codex").is_none());
         assert!(registry.get("gemini").is_none());
@@ -720,7 +822,7 @@ mod tests {
         assert_eq!(
             Registry::from_settings(&settings).ids(),
             vec![
-                "claude", "codex", "opencode", "copilot", "grok", "kimi", "qwen"
+                "claude", "codex", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
             ]
         );
     }
@@ -794,7 +896,7 @@ mod tests {
         assert_eq!(
             registry.ids(),
             vec![
-                "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen"
+                "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
             ]
         );
     }

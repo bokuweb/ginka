@@ -297,6 +297,8 @@ pub enum Agent {
     Kimi,
     /// Alibaba's Qwen Code.
     Qwen,
+    /// Ginka's own.
+    Ginka,
 }
 
 impl Agent {
@@ -314,6 +316,7 @@ impl Agent {
             "grok" => Self::Grok,
             "kimi" => Self::Kimi,
             "qwen" => Self::Qwen,
+            "ginka" => Self::Ginka,
             _ => Self::Claude,
         }
     }
@@ -344,6 +347,7 @@ impl Agent {
             Self::Grok => "grok",
             Self::Kimi => "kimi",
             Self::Qwen => "qwen",
+            Self::Ginka => "ginka",
         }
     }
 
@@ -358,6 +362,7 @@ impl Agent {
             Self::Grok => icon::AGENT_GROK,
             Self::Kimi => icon::AGENT_KIMI,
             Self::Qwen => icon::AGENT_QWEN,
+            Self::Ginka => icon::GINKA_MARK,
         })
     }
 
@@ -374,6 +379,7 @@ impl Agent {
             Self::Grok => icon::AGENT_GROK,
             Self::Kimi => icon::AGENT_KIMI,
             Self::Qwen => icon::AGENT_QWEN,
+            Self::Ginka => icon::GINKA_MARK,
         })
     }
 
@@ -386,7 +392,7 @@ impl Agent {
             Self::Claude => Some(gpui::rgb(0xd97757).into()),
             Self::Codex => Some(gpui::rgb(0x6f7df7).into()),
             Self::Gemini => Some(gpui::rgb(0x4796e3).into()),
-            Self::OpenCode | Self::Copilot | Self::Grok | Self::Kimi => None,
+            Self::OpenCode | Self::Copilot | Self::Grok | Self::Kimi | Self::Ginka => None,
             Self::Qwen => Some(gpui::rgb(0x615ced).into()),
         }
     }
@@ -402,6 +408,7 @@ impl Agent {
             Self::Grok => "Grok",
             Self::Kimi => "Kimi Code",
             Self::Qwen => "Qwen Code",
+            Self::Ginka => "Ginka",
         }
     }
 }
@@ -1251,6 +1258,7 @@ mod tests {
     fn status(id: &str, installed: bool, authenticated: Option<bool>) -> AgentStatus {
         AgentStatus {
             takes_unlisted_models: false,
+            install: None,
             id: id.into(),
             display_name: id.into(),
             program: id.into(),
@@ -1489,6 +1497,7 @@ mod tests {
             Agent::Grok,
             Agent::Kimi,
             Agent::Qwen,
+            Agent::Ginka,
         ] {
             assert_eq!(Agent::from_id(agent.driver_id()), agent);
         }

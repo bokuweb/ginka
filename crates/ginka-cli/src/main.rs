@@ -19,8 +19,8 @@ use clap::{Parser, Subcommand};
 use ginka_client::{Client, Discovery};
 use ginka_core::{Paths, project, settings};
 use ginka_protocol::model::{
-    Account, AgentStatus, ChangeSource, Changes, Checkpoint, ConnectorState, PlanSnapshot, Project,
-    Session, SessionMatch, UsageRow, WorkspaceSummary,
+    Account, AgentStatus, ApiKey, ChangeSource, Changes, Checkpoint, ConnectorState, PlanSnapshot,
+    Project, Session, SessionMatch, UsageRow, WorkspaceSummary,
 };
 use ginka_protocol::provider::ProviderKind;
 use ginka_protocol::rpc::{Attempt, Request, Response};
@@ -176,6 +176,10 @@ enum Command {
         #[arg(long)]
         text: Option<String>,
     },
+    /// Use a workspace's browser in the Ginka window. Every command prints
+    /// the page as it is afterwards.
+    #[command(subcommand)]
+    Browser(BrowserCommand),
     /// The skills the agents can load, and whether each is on.
     #[command(subcommand)]
     Skills(SkillsCommand),
@@ -702,6 +706,19 @@ enum AccountCommand {
         /// The login's id, as shown by `account list`.
         id: String,
     },
+    /// Run a login on an OpenAI API key, which its own CLI keeps.
+    ///
+    /// For Ginka's own agent (`ginka`), Codex and OpenCode. The key is asked for here, or read from a
+    /// pipe; it is never an argument, which other programs could see. Ginka
+    /// passes it on and keeps no copy.
+    ApiKey {
+        /// The login's id, as shown by `account list`.
+        id: String,
+        /// Go ahead although the login is signed in: the key takes the place
+        /// of that sign-in.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Ask the provider how much of a login's rate-limit windows is left.
     Refresh {
         /// The login's id, as shown by `account list`.
@@ -846,6 +863,17 @@ enum SettingsCommand {
         /// The model, as the agent's own CLI takes it.
         model: String,
         /// Forget one that was added.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Mark a model as a favorite: the window offers those first, whichever
+    /// agent runs them. `agents --models` marks them.
+    Favorite {
+        /// The agent, as `ginka agents` names it.
+        agent: String,
+        /// The model's id, as `agents --models` prints it.
+        model: String,
+        /// Take the mark away.
         #[arg(long)]
         remove: bool,
     },
@@ -1077,6 +1105,153 @@ enum TicketsCommand {
     },
 }
 
+/// `ginka browser …`.
+#[derive(Subcommand)]
+enum BrowserCommand {
+    /// Open a web page.
+    Open {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The address, such as `localhost:3000`.
+        url: String,
+    },
+    /// Read the page that is open.
+    Read {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Click something on the page.
+    Click {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// A number from the last output, or a CSS selector.
+        target: String,
+    },
+    /// Put text in a field, or choose an option by its label.
+    Type {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// A number from the last output, or a CSS selector.
+        target: String,
+        /// What the field is to hold, in place of what it holds.
+        text: String,
+        /// Press Enter afterwards.
+        #[arg(long)]
+        submit: bool,
+    },
+    /// Press a key, such as `Enter`, `Escape` or `ArrowDown`.
+    Press {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The key, as `KeyboardEvent.key` names it.
+        key: String,
+        /// What has it; whatever is focused when omitted.
+        target: Option<String>,
+    },
+    /// Scroll most of a screen, or to something.
+    Scroll {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// A number from the last output, or a CSS selector.
+        target: Option<String>,
+        /// Up rather than down.
+        #[arg(long, conflicts_with = "target")]
+        up: bool,
+    },
+    /// Wait until the page shows some text.
+    Wait {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The text.
+        text: String,
+    },
+    /// Run a JavaScript expression in the page and print what it gives.
+    Evaluate {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The expression, awaited if it is a promise.
+        script: String,
+    },
+    /// Go back one page.
+    Back {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Go forward one page.
+    Forward {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Load the page again.
+    Reload {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Show the page at a size, or at the panel's own when none is given.
+    Resize {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// Width in CSS pixels.
+        #[arg(requires = "height")]
+        width: Option<u32>,
+        /// Height in CSS pixels.
+        height: Option<u32>,
+    },
+}
+
+impl BrowserCommand {
+    fn request(self) -> Request {
+        use ginka_protocol::model::BrowserAction;
+        let (workspace, action) = match self {
+            Self::Open { workspace, url } => (workspace, BrowserAction::Open { url }),
+            Self::Read { workspace } => (workspace, BrowserAction::Read),
+            Self::Click { workspace, target } => (workspace, BrowserAction::Click { target }),
+            Self::Type {
+                workspace,
+                target,
+                text,
+                submit,
+            } => (
+                workspace,
+                BrowserAction::Type {
+                    target,
+                    text,
+                    submit,
+                },
+            ),
+            Self::Press {
+                workspace,
+                key,
+                target,
+            } => (workspace, BrowserAction::Press { key, target }),
+            Self::Scroll {
+                workspace,
+                target,
+                up,
+            } => (workspace, BrowserAction::Scroll { target, up }),
+            Self::Wait { workspace, text } => (workspace, BrowserAction::Wait { text }),
+            Self::Evaluate { workspace, script } => (workspace, BrowserAction::Evaluate { script }),
+            Self::Back { workspace } => (workspace, BrowserAction::Back),
+            Self::Forward { workspace } => (workspace, BrowserAction::Forward),
+            Self::Reload { workspace } => (workspace, BrowserAction::Reload),
+            Self::Resize {
+                workspace,
+                width,
+                height,
+            } => (
+                workspace,
+                BrowserAction::Resize {
+                    size: width.zip(height),
+                },
+            ),
+        };
+        Request::UseBrowser {
+            workspace: WorkspaceId(workspace),
+            action,
+        }
+    }
+}
+
 /// `ginka skills …`.
 #[derive(Subcommand)]
 enum SkillsCommand {
@@ -1085,6 +1260,9 @@ enum SkillsCommand {
         /// Only this project's skills, plus the user's own.
         #[arg(long)]
         project: Option<String>,
+        /// Only what an agent in this workspace finds.
+        #[arg(long, conflicts_with = "project")]
+        workspace: Option<String>,
     },
     /// Create a shared skill under the user or a registered project.
     Create {
@@ -1497,6 +1675,9 @@ fn main() -> Result<()> {
         Command::Mcp => mcp(&paths),
         Command::Daemon(command) => daemon(&paths, command, cli.json),
         Command::Account(AccountCommand::Login { id }) => account_login(&paths, &id),
+        Command::Account(AccountCommand::ApiKey { id, replace }) => {
+            account_api_key(&paths, id, replace)
+        }
         Command::Session(SessionCommand::Resume { session, run: true }) => {
             resume_here(&paths, &session)
         }
@@ -1734,9 +1915,7 @@ fn mcp(paths: &Paths) -> Result<()> {
                             serde_json::to_value(response).map_err(anyhow::Error::from)
                         });
                         match answered {
-                            Ok(response) => {
-                                mcp::reply(id, mcp::tool_result(serde_json::to_string(&response)?))
-                            }
+                            Ok(response) => mcp::reply(id, mcp::tool_result(response)),
                             Err(error) => {
                                 // The daemon may have gone; the next call
                                 // reconnects rather than failing forever.
@@ -1986,6 +2165,9 @@ fn request_for(command: Command) -> Result<Request> {
         Command::Account(AccountCommand::Login { .. }) => {
             unreachable!("a login is run here, not asked of the daemon")
         }
+        Command::Account(AccountCommand::ApiKey { .. }) => {
+            unreachable!("the key is asked for first")
+        }
         Command::Usage { days, models } => Request::Usage {
             days: Some(days),
             models,
@@ -2011,11 +2193,14 @@ fn request_for(command: Command) -> Result<Request> {
             into,
             message,
         },
+        Command::Browser(command) => command.request(),
         Command::Skills(SkillsCommand::Install { force }) => {
             Request::InstallBundledSkills { force }
         }
-        Command::Skills(SkillsCommand::List { project }) => Request::ListSkills {
+        Command::Skills(SkillsCommand::List { project, workspace }) => Request::ListSkills {
             project: project.map(ProjectName),
+            workspace: workspace.map(WorkspaceId),
+            query: None,
         },
         Command::Skills(SkillsCommand::Create {
             name,
@@ -2438,6 +2623,15 @@ fn request_for(command: Command) -> Result<Request> {
             model,
             added: !remove,
         },
+        Command::Settings(SettingsCommand::Favorite {
+            agent,
+            model,
+            remove,
+        }) => Request::SetFavoriteModel {
+            agent,
+            model,
+            favorite: !remove,
+        },
         Command::Settings(SettingsCommand::Set { key, value }) => Request::UpdateDaemonSettings {
             key,
             value: if serde_json::from_str::<serde_json::Value>(&value).is_ok() {
@@ -2857,13 +3051,16 @@ fn agent_models(paths: &Paths) -> Result<()> {
                 .iter()
                 .map(|effort| effort.id.as_str())
                 .collect();
-            let note = if model.is_default {
-                rust_i18n::t!("cli.agents.default_model").to_string()
-            } else if model.added {
-                rust_i18n::t!("cli.agents.added_model").to_string()
-            } else {
-                String::new()
-            };
+            let note = [
+                (model.is_default, "cli.agents.default_model"),
+                (model.added, "cli.agents.added_model"),
+                (model.favorite, "cli.agents.favorite_model"),
+            ]
+            .into_iter()
+            .filter(|(applies, _)| *applies)
+            .map(|(_, key)| rust_i18n::t!(key).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
             println!(
                 "{}\t{}\t{}\t{}\t{note}",
                 agent.id,
@@ -3275,6 +3472,13 @@ fn print(response: Response, patch: bool) {
                 );
             }
         }
+        Response::BrowserPage { page } => match page.value {
+            Some(value) => println!("{value}"),
+            None => println!(
+                "{}\n{}\n{}×{}\n\n{}",
+                page.title, page.url, page.width, page.height, page.text
+            ),
+        },
         Response::BrowserSuggestions { pages } => {
             for page in pages {
                 println!(
@@ -3613,10 +3817,15 @@ fn print(response: Response, patch: bool) {
             }
             for (index, message) in messages.into_iter().enumerate() {
                 println!(
-                    "{}\t{}\t{}",
+                    "{}\t{}\t{}{}",
                     index,
                     message.id,
-                    message.text.replace(['\r', '\n'], " ")
+                    message.text.replace(['\r', '\n'], " "),
+                    if message.sent {
+                        format!("\t{}", rust_i18n::t!("cli.queue.sent"))
+                    } else {
+                        String::new()
+                    }
                 );
             }
         }
@@ -4205,6 +4414,9 @@ fn account_login(paths: &Paths, id: &str) -> Result<()> {
         .iter()
         .find(|account| account.id.0 == id)
         .ok_or_else(|| anyhow::anyhow!("no account named {id}; `ginka account list` names them"))?;
+    if account.login.is_none() && account.takes_api_key {
+        anyhow::bail!("{id} signs in with an API key: `ginka account api-key {id}`");
+    }
     let login = account.login.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "{} has no sign-in command; sign in with the CLI itself",
@@ -4238,6 +4450,30 @@ fn account_login(paths: &Paths, id: &str) -> Result<()> {
             None => rust_i18n::t!("cli.account.login.unknown"),
         }
     );
+    Ok(())
+}
+
+/// Ask for an API key and have the daemon pass it to the login's CLI.
+fn account_api_key(paths: &Paths, id: String, replace: bool) -> Result<()> {
+    use std::io::IsTerminal as _;
+    let key = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(rust_i18n::t!("cli.account.key.ask", login = id))?
+    } else {
+        body_or_stdin(None)?
+    };
+    let request = Request::SetAccountKey {
+        id: AccountId(id.clone()),
+        key: ApiKey::new(key),
+        replace,
+    };
+    smol::block_on(async {
+        let client = connect(paths).await?;
+        client
+            .request(request)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    })?;
+    println!("{}", rust_i18n::t!("cli.account.key.done", login = id));
     Ok(())
 }
 

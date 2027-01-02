@@ -1,8 +1,8 @@
 # Using Ginka
 
 Ginka runs coding agents — Claude Code, Codex, Gemini CLI, OpenCode, GitHub
-Copilot, Grok, Kimi Code, Qwen Code — each in a git worktree of its own, and
-keeps what they do in one place: the
+Copilot, Grok, Kimi Code, Qwen Code, and one of its own — each in a git
+worktree of its own, and keeps what they do in one place: the
 conversation, the diff, the terminals, and what it cost. A background daemon
 owns all of it, so agents keep working when the window closes; the window,
 the `ginka` command and agents themselves (over MCP) are all clients of it.
@@ -69,6 +69,12 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
   Only the very same command goes ahead unasked, in that project, for that
   agent, and never in a read-only turn. Take it back in Settings → Always
   allowed.
+- **Call a skill** with `$` and its name, anywhere in a prompt: `$ship to
+  staging`. The list that opens takes ↑, ↓ and Return. It works with every
+  agent, whichever one the skill was installed for.
+- **Keep the models you use at hand**: the star beside a model in the picker
+  puts it in the favorites, which hold every agent's. Searching there looks
+  through every agent's models too.
 - **Use a model that is not listed**, such as a preview, with Claude, Codex or
   Gemini: type its full name in the model picker's search and choose *Add*.
   Whether your login may run it is for the agent to say. Forget it in
@@ -138,7 +144,11 @@ into the branch your project is on first.
   reaches the clipboard.
 - The **Browser** surface is a web view per workspace, with history
   completion and find in page; **Inspect** sends a page element to the
-  composer.
+  composer, and the frame button shows the page at a phone's or a tablet's
+  size.
+- Agents can use that browser too, so *check it in the browser* works: you
+  watch them open, click and type. The browser asks you the first time, since
+  it may hold your sign-ins, and the robot button takes it back.
 
 ## On a schedule
 
@@ -176,6 +186,44 @@ Removing a login keeps its folder. Where Codex has given you resets to spend,
 the count is there, and *Spend a reset* opens the limits early; it asks first,
 because it cannot be undone.
 
+### An OpenAI API key
+
+With no agent installed, the key is all there is to set up: press *Use an
+OpenAI API key…* on the home screen, or *Use API key* beside **Ginka** in
+**Settings → Logins**, or run
+
+```bash
+ginka account api-key ginka
+```
+
+That signs in the agent Ginka comes with. It reads, searches and edits files in
+the worktree and runs commands, and continues its conversations like any other.
+It asks before a command, and before an edit too when the chat is read-only;
+*Auto* asks about nothing. It reads the project's `AGENTS.md` or `CLAUDE.md`.
+It has Ginka's own tools, the workspace browser among them, and the MCP servers
+in `settings.json` → `tools.servers`. A tool whose server says that it only
+reads is used without asking; any other is asked about like a command, and one
+of Ginka's can be allowed for good. The browser asks in its own toolbar
+instead. Images you attach, marked-up ones included, are shown to the model,
+and it can look at pictures in the worktree. What you send while it works is
+read after the step it is on. The key is in the macOS keychain, or on Linux in
+`~/.ginka/agent/openai-key`, which only you can read. That keeps it from other
+users, not from a program you run yourself, and a command you let an agent run
+is one.
+
+Codex and OpenCode run on a key too, once they are installed:
+
+```bash
+ginka account api-key codex
+```
+
+The CLI keeps the key with its own sign-ins, and uses it in a terminal too.
+Ginka passes it on and stores no copy. To have a ChatGPT sign-in and a key side
+by side, add a second Codex login and give that one the key: on a login that is
+signed in, the key takes the place of the sign-in, which is asked about first.
+OpenAI checks the key with the first message and bills its use to your API
+account.
+
 ## With `claude` and `codex` in a terminal
 
 - *Import conversations from the CLIs* in the palette, or `ginka import`,
@@ -191,13 +239,37 @@ because it cannot be undone.
 ## Letting agents drive Ginka
 
 `ginka skills install` gives Claude Code and Codex skills for starting other
-agents, following a session, using a terminal and running a review loop —
+agents, following a session, using a terminal or the browser and running a review loop —
 all through the `ginka` command. Agents Ginka starts are also given Ginka's
 MCP server.
 
 **Settings → MCP servers** lists the servers Claude Code and Codex are
 configured with, and adds or removes them through their own CLIs
-(`ginka mcp-servers`). *Check for updates* asks npm whether a newer agent CLI
+(`ginka mcp-servers`). To give a server to every agent Ginka starts, the
+built-in one included, put it in `settings.json` in `~/.ginka`:
+
+```json
+{
+  "tools": {
+    "servers": {
+      "docs": { "command": "npx", "args": ["-y", "docs-mcp"] },
+      "tickets": {
+        "url": "https://tickets.example/mcp",
+        "headers": { "Authorization": "Bearer …" }
+      }
+    }
+  }
+}
+```
+
+A `url` is a server over streamable HTTP. Put a key in `headers`, not in the
+address: an address is on the command line of Claude Code and Codex, where
+other users of the machine can see it, and a header is not. Servers that want
+you to sign in through a browser do not work from here; add those to the
+agent's own configuration. Other agents are given such a server if they say
+that they take one.
+
+*Check for updates* asks npm whether a newer agent CLI
 is out and shows the command that updates it — nothing is installed for you.
 
 ## Making it yours
