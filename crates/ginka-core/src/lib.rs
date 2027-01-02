@@ -58,6 +58,7 @@ pub mod paths;
 pub mod pr_details;
 pub mod pr_watch;
 pub mod project;
+pub mod pull_requests;
 pub mod quick_commands;
 pub mod registry;
 pub mod repositories;

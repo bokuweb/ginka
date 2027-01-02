@@ -77,6 +77,9 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Call a skill** with `$` and its name, anywhere in a prompt: `$ship to
   staging`. The list that opens takes ↑, ↓ and Return. It works with every
   agent, whichever one the skill was installed for.
+- **Name a pull request** with `#` and its number, or a word of its title,
+  branch or author: `compare this with #cart`. The list needs the GitHub CLI,
+  signed in. The agent gets `#12`, and reads the rest with `gh` itself.
 - **Keep the models you use at hand**: the star beside a model in the picker
   puts it in the favorites, which hold every agent's. Searching there looks
   through every agent's models too.

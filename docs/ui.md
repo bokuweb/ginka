@@ -464,7 +464,7 @@ the same glance.
   signature rather than the filename, and every other file remains a filename
   chip. An attachment by itself is a sendable prompt; upload errors stay beside
   the chips. `@`
-  file mentions, `/` slash commands and `$` skills have an inline filtered menu,
+  file mentions, `/` slash commands, `$` skills and `#` pull requests have an inline filtered menu,
   whose highlighted row ↑ and ↓ move and Return takes; Escape puts it away. Ginka's
   `/goal` saves an objective and keeps starting turns until the agent says it is
   met or needs the reader, at most twenty; `/goal pause`, `resume` and `done`

@@ -11,6 +11,9 @@ Notable changes, newest first.
   Settings → Daemon or with `ginka settings set suggest_prompts true`; it is
   off by default because each one is a small request on your plan.
   `ginka session suggest <session>` asks for one.
+- `#` in the composer finds a pull request by number, title, branch or author
+  and puts its number in the prompt. `ginka prs` and the MCP tool
+  `ginka_pull_requests` search the same way. Needs the GitHub CLI.
 - Fixed: a commit message or pull request text written by Codex, Ginka's own
   agent or any agent over ACP always failed.
 - Asking an agent for a commit message no longer leaves a conversation behind

@@ -1299,6 +1299,23 @@ pub enum Request {
         /// The workspace whose branch's pull request to read.
         workspace: WorkspaceId,
     },
+    /// Find a repository's pull requests by number, title, branch or author,
+    /// read with `gh`: what `#` offers in the composer. Names a workspace, or
+    /// a project when there is none yet.
+    FindPullRequests {
+        /// The workspace whose repository to look in. Wins over `project`.
+        #[serde(default)]
+        workspace: Option<WorkspaceId>,
+        /// The project whose repository to look in.
+        #[serde(default)]
+        project: Option<ProjectName>,
+        /// What to look for; empty for the newest.
+        #[serde(default)]
+        query: String,
+        /// At most this many; 20 when absent.
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     /// Watch the pull request open from a workspace's branch: failed and
     /// passed checks, reviews, comments by people who can push, and conflicts
     /// are sent to a conversation as they happen, while it is idle. Ends by
@@ -1894,6 +1911,11 @@ pub enum Response {
     Published {
         /// Where the new repository is read.
         url: String,
+    },
+    /// Answers [`Request::FindPullRequests`].
+    PullRequests {
+        /// Best match first.
+        found: Vec<crate::model::PullRequestEntry>,
     },
     /// A pull request's checks, in the order `gh` lists them.
     Checks {

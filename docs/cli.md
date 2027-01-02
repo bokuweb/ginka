@@ -348,6 +348,14 @@ The checks on the workspace branch's pull request, read with `gh`; `--fix` hands
 
 `ginka checks <WORKSPACE> [--fix] [--agent <AGENT>]`
 
+## `ginka prs`
+
+Find a repository's pull requests by number, title, branch or author, read with `gh`. Without `--query`, the newest, open ones first
+
+`ginka prs <WORKSPACE> [--query <QUERY>] [--limit <LIMIT>]`
+
+`ginka prs --project <PROJECT> [--query <QUERY>] [--limit <LIMIT>]`
+
 ## `ginka watch-pr`
 
 Send a conversation the news on the pull request open from a workspace's branch: checks that failed, all of them passing, reviews and comments by people who can push, and conflicts. Nothing is sent while the agent works. It ends when the pull request is merged or closed, the conversation is stopped or the workspace archived

@@ -201,6 +201,8 @@ pub struct Service {
     /// Filled by the daemon's poller from `gh`, never by a listing: the
     /// sidebar must not wait on the network to draw.
     pull_requests: std::collections::HashMap<WorkspaceId, ginka_protocol::model::PullRequest>,
+    /// The pull requests read lately for the composer's `#`.
+    pull_request_lists: Arc<crate::pull_requests::Lists>,
     /// What each recent turn added, for line attribution — read once per
     /// turn, since its snapshots never change.
     turn_lines: crate::attribution::TurnLinesCache,
@@ -306,6 +308,7 @@ impl Service {
             drivers: Arc::new(Registry::with_defaults()),
             statuses: std::collections::HashMap::new(),
             pull_requests: std::collections::HashMap::new(),
+            pull_request_lists: Arc::default(),
             turn_lines: Default::default(),
             busy: Default::default(),
             agents: None,
@@ -1094,6 +1097,41 @@ impl Service {
                     Ok(Response::Checks { checks })
                 })
             }
+            Request::FindPullRequests {
+                workspace,
+                project,
+                query,
+                limit,
+            } => {
+                let (checkout, own) = match (&workspace, &project) {
+                    (Some(workspace), _) => match self.checkout_of(workspace) {
+                        Ok(worktree) => (
+                            worktree.path,
+                            self.pull_requests.get(workspace).map(|own| own.number),
+                        ),
+                        Err(error) => return Step::Done(Err(error)),
+                    },
+                    (None, Some(project)) => match self.project(project) {
+                        Ok(project) => (project.path, None),
+                        Err(error) => return Step::Done(Err(error)),
+                    },
+                    (None, None) => {
+                        return Step::Done(Err(RpcError::failed(
+                            "name the workspace or the project whose pull requests to find",
+                        )));
+                    }
+                };
+                let lists = self.pull_request_lists.clone();
+                let limit = limit.unwrap_or(20).clamp(1, 100) as usize;
+                Step::Away(Box::new(move || {
+                    let found = lists.find(&checkout, &query, own, limit);
+                    Box::new(move |_| {
+                        Ok(Response::PullRequests {
+                            found: found.map_err(failed)?,
+                        })
+                    })
+                }))
+            }
             Request::WatchPullRequest {
                 workspace,
                 watch: true,
@@ -1263,6 +1301,7 @@ impl Service {
             | Request::Sync { .. }
             | Request::CreatePullRequest { .. }
             | Request::PullRequestChecks { .. }
+            | Request::FindPullRequests { .. }
             | Request::FixFailingChecks { .. }
             | Request::WatchPullRequest { .. }
             | Request::CloneProject { .. }

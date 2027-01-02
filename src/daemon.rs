@@ -1309,6 +1309,29 @@ impl DaemonLink {
         }
     }
 
+    /// The pull requests `query` may mean, in `workspace`'s repository or, with
+    /// no workspace yet, `project`'s. None when `gh` cannot say, as it cannot
+    /// where there is no host.
+    pub async fn find_pull_requests(
+        &self,
+        workspace: Option<WorkspaceId>,
+        project: Option<ProjectName>,
+        query: &str,
+    ) -> Vec<ginka_protocol::model::PullRequestEntry> {
+        match self
+            .ask(Request::FindPullRequests {
+                workspace,
+                project,
+                query: query.to_string(),
+                limit: Some(20),
+            })
+            .await
+        {
+            Some(Response::PullRequests { found }) => found,
+            _ => Vec::new(),
+        }
+    }
+
     /// What was being typed in a workspace when it was last left.
     pub async fn draft(&self, workspace: &WorkspaceId) -> String {
         match self

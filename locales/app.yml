@@ -254,8 +254,8 @@ status.attention:
   ja: 要対応
 
 composer.placeholder:
-  en: Describe a task — / for commands, $ for skills, @ for files and chats
-  ja: 作業内容を入力 — / でコマンド、$ でスキル、@ でファイルと会話
+  en: "Describe a task — / for commands, $ for skills, @ for files and chats, # for PRs"
+  ja: "作業内容を入力 — / でコマンド、$ でスキル、@ でファイルと会話、# でPR"
 composer.suggestion:
   en: "%{text}  — Tab to use, Esc to dismiss"
   ja: "%{text}  — Tab で入力、Esc で消す"
@@ -1108,6 +1108,18 @@ transcript.note_failed:
 mention.conversation:
   en: Conversation · %{workspace}
   ja: 会話 · %{workspace}
+mention.pull_request.open:
+  en: Open · %{branch}
+  ja: オープン · %{branch}
+mention.pull_request.draft:
+  en: Draft · %{branch}
+  ja: 下書き · %{branch}
+mention.pull_request.merged:
+  en: Merged · %{branch}
+  ja: マージ済み · %{branch}
+mention.pull_request.closed:
+  en: Closed · %{branch}
+  ja: クローズ済み · %{branch}
 transcript.cite:
   en: Cite elsewhere
   ja: ほかの会話で引用
@@ -2724,6 +2736,9 @@ sidebar.unseen:
 surface.git.comment_lines:
   en: "Lines %{lines} — shift-click another line to cover a range"
   ja: "%{lines} 行目 — Shift+クリックで範囲を広げられます"
+cli.prs.none:
+  en: "no pull request matches"
+  ja: "該当するプルリクエストはありません"
 cli.checks.none:
   en: "no checks have reported on this pull request"
   ja: "このプルリクエストにはまだチェック結果がありません"

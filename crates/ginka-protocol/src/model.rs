@@ -254,6 +254,20 @@ pub struct PullRequest {
     pub closed_at: Option<i64>,
 }
 
+/// A pull request as a search finds it.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestEntry {
+    /// Its number, address and state.
+    pub pull_request: PullRequest,
+    /// What it is called.
+    pub title: String,
+    /// The branch it was opened from.
+    pub branch: String,
+    /// The login of who opened it; empty when the account is gone.
+    pub author: String,
+}
+
 /// A pull request whose news is sent to a conversation as it happens.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

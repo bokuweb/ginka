@@ -349,6 +349,22 @@ enum Command {
         #[arg(long, requires = "fix")]
         agent: Option<String>,
     },
+    /// Find a repository's pull requests by number, title, branch or author,
+    /// read with `gh`. The newest without a query, open ones first.
+    Prs {
+        /// The workspace id, as shown by `workspace list`.
+        #[arg(required_unless_present = "project", conflicts_with = "project")]
+        workspace: Option<String>,
+        /// Look in this project's repository instead.
+        #[arg(long)]
+        project: Option<String>,
+        /// What to look for.
+        #[arg(long, short)]
+        query: Option<String>,
+        /// At most this many.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
     /// Watch the pull request open from a workspace's branch, and send its
     /// conversation a message when checks fail or all pass, someone who can
     /// push reviews or comments, or it comes to conflict with its base.
@@ -2755,6 +2771,17 @@ fn request_for(command: Command) -> Result<Request> {
             name,
             scope: scope.as_deref().map(mcp_scope).transpose()?,
         },
+        Command::Prs {
+            workspace,
+            project,
+            query,
+            limit,
+        } => Request::FindPullRequests {
+            workspace: workspace.map(WorkspaceId),
+            project: project.map(ProjectName),
+            query: query.unwrap_or_default(),
+            limit: Some(limit),
+        },
         Command::Checks {
             workspace,
             fix: false,
@@ -4023,6 +4050,24 @@ fn print(response: Response, patch: bool) {
                     server.provider,
                     server.name,
                     server.target.unwrap_or_default()
+                );
+            }
+        }
+        Response::PullRequests { found } => {
+            if found.is_empty() {
+                println!("{}", rust_i18n::t!("cli.prs.none"));
+            }
+            for entry in found {
+                use ginka_protocol::model::PullRequestState;
+                let state = match entry.pull_request.state {
+                    PullRequestState::Open => "open",
+                    PullRequestState::Draft => "draft",
+                    PullRequestState::Merged => "merged",
+                    PullRequestState::Closed => "closed",
+                };
+                println!(
+                    "#{}\t{state}\t{}\t{}\t{}",
+                    entry.pull_request.number, entry.title, entry.branch, entry.author
                 );
             }
         }

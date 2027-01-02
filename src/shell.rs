@@ -132,6 +132,8 @@ enum Picker {
     Command,
     /// Which skill the `$` being typed means.
     Skill,
+    /// Which pull request the `#` being typed means.
+    PullRequest,
 }
 
 /// The settings page's form for a new quick command.
@@ -857,6 +859,8 @@ pub struct Shell {
     picker: Option<Picker>,
     /// The skills offered for the `$` being typed, if one is.
     skills: Vec<ginka_protocol::model::Skill>,
+    /// The pull requests the `#` being typed may mean.
+    named_pull_requests: Vec<ginka_ui::pull_request_mentions::Named>,
     /// The row of a typed-into picker that Return takes.
     picker_at: usize,
     /// Keeps that row in view.
@@ -2040,9 +2044,9 @@ impl Shell {
                     // A mention being chosen is not a message being sent.
                     // Something being chosen is not a message being sent.
                     match this.picker {
-                        Some(Picker::Mention | Picker::Command | Picker::Skill) => {
-                            this.take_highlighted(window, cx)
-                        }
+                        Some(
+                            Picker::Mention | Picker::Command | Picker::Skill | Picker::PullRequest,
+                        ) => this.take_highlighted(window, cx),
                         _ => this.submit(window, cx),
                     }
                 }
@@ -2416,6 +2420,7 @@ impl Shell {
             header_drag: Default::default(),
             picker: None,
             skills: Vec::new(),
+            named_pull_requests: Vec::new(),
             picker_at: 0,
             picker_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
@@ -13627,9 +13632,9 @@ impl Shell {
             !awaiting_input && !self.attachments.is_empty(),
         );
         let completions = match self.picker {
-            Some(kind @ (Picker::Command | Picker::Mention | Picker::Skill)) => {
-                self.picker_flyout(kind, cx)
-            }
+            Some(
+                kind @ (Picker::Command | Picker::Mention | Picker::Skill | Picker::PullRequest),
+            ) => self.picker_flyout(kind, cx),
             _ => None,
         };
         let model_chip = self.model_chip_button(cx);
@@ -14225,6 +14230,25 @@ impl Shell {
                     )
                 })
                 .collect(),
+            Picker::PullRequest => self
+                .named_pull_requests
+                .iter()
+                .enumerate()
+                .map(|(at, named)| {
+                    let reference = named.reference.clone();
+                    let (key, branch) = named.note();
+                    self.picker_row(
+                        SharedString::from(format!("pull-request:{reference}")),
+                        named.label(),
+                        Some(rust_i18n::t!(key, branch = branch).to_string()),
+                        at == self.picker_at,
+                        cx.listener(move |this, _, window, cx| {
+                            this.choose_pull_request(&reference, window, cx)
+                        }),
+                        cx,
+                    )
+                })
+                .collect(),
             Picker::Mention => self
                 .mentions
                 .iter()
@@ -14340,7 +14364,10 @@ impl Shell {
                 .max_h(px(320.))
                 .overflow_y_scroll()
                 .when(
-                    matches!(picker, Picker::Command | Picker::Mention | Picker::Skill),
+                    matches!(
+                        picker,
+                        Picker::Command | Picker::Mention | Picker::Skill | Picker::PullRequest
+                    ),
                     |list| list.track_scroll(&self.picker_scroll),
                 )
                 .children(rows)
@@ -15539,6 +15566,72 @@ impl Shell {
         true
     }
 
+    /// Offer the pull requests the `#` being typed may mean, in every
+    /// repository of the workspace or in the project chosen for the next chat.
+    /// Answers whether one is being typed.
+    fn offer_pull_requests(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        /// Long enough that a word typed at once is asked about once.
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
+        let Some(query) = ginka_ui::transcript::pull_request_being_typed(text) else {
+            if self.picker == Some(Picker::PullRequest) {
+                self.picker = None;
+                self.named_pull_requests.clear();
+            }
+            return false;
+        };
+        let query = query.to_string();
+        if self.picker == Some(Picker::PullRequest) {
+            let shown = std::mem::take(&mut self.named_pull_requests);
+            self.named_pull_requests = ginka_ui::pull_request_mentions::narrowed(shown, &query);
+            self.highlight(0);
+            if self.named_pull_requests.is_empty() {
+                self.picker = None;
+            }
+        }
+        let workspace = self.session.as_ref().map(|row| row.workspace.clone());
+        let others: Vec<WorkspaceId> = self
+            .session
+            .iter()
+            .flat_map(|row| &row.repositories)
+            .map(|known| known.id.clone())
+            .collect();
+        let project = self.target_project.clone();
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let still = |this: &Self, cx: &App| {
+                let text = this.composer.read(cx).value();
+                ginka_ui::transcript::pull_request_being_typed(&text) == Some(query.as_str())
+            };
+            cx.background_executor().timer(PAUSE).await;
+            if !this.update(cx, |this, cx| still(this, cx)).unwrap_or(false) {
+                return;
+            }
+            let asked = query.clone();
+            let found = cx
+                .background_spawn(async move {
+                    let own = link.find_pull_requests(workspace, project, &asked).await;
+                    let mut elsewhere = Vec::new();
+                    for id in others {
+                        elsewhere.push(link.find_pull_requests(Some(id), None, &asked).await);
+                    }
+                    ginka_ui::pull_request_mentions::listed(own, elsewhere)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if !still(this, cx) {
+                    return;
+                }
+                this.named_pull_requests = found;
+                this.highlight(0);
+                this.picker = (!this.named_pull_requests.is_empty()).then_some(Picker::PullRequest);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
     /// What the composer does on every keystroke.
     ///
     /// Two things, both of which have to be cheap: keep the draft, so leaving
@@ -15547,7 +15640,7 @@ impl Shell {
         // Send is lit by what is in the draft, with a workspace or without.
         cx.notify();
         let text = self.composer.read(cx).value().to_string();
-        if self.offer_skills(&text, cx) {
+        if self.offer_skills(&text, cx) || self.offer_pull_requests(&text, cx) {
             return self.save_composer_draft(text, cx);
         }
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
@@ -16132,6 +16225,21 @@ impl Shell {
         cx.notify();
     }
 
+    /// Put a chosen pull request into the prompt in place of what was typed.
+    fn choose_pull_request(
+        &mut self,
+        reference: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.composer.read(cx).value().to_string();
+        let completed = ginka_ui::transcript::complete_pull_request(&text, reference);
+        self.fill_composer(completed, window, cx);
+        self.picker = None;
+        self.named_pull_requests.clear();
+        cx.notify();
+    }
+
     /// Make row `at` of the open picker the one Return takes.
     fn highlight(&mut self, at: usize) {
         self.picker_at = at;
@@ -16144,6 +16252,7 @@ impl Shell {
             Some(Picker::Command) => self.commands.len(),
             Some(Picker::Mention) => self.mentions.len(),
             Some(Picker::Skill) => self.skills.len(),
+            Some(Picker::PullRequest) => self.named_pull_requests.len(),
             Some(Picker::Model) => self.model_choices().len(),
             _ => return false,
         };
@@ -16170,6 +16279,12 @@ impl Shell {
             Some(Picker::Skill) => {
                 if let Some(name) = self.skills.get(at).map(|skill| skill.name.clone()) {
                     self.choose_skill(&name, window, cx);
+                }
+            }
+            Some(Picker::PullRequest) => {
+                if let Some(named) = self.named_pull_requests.get(at) {
+                    let reference = named.reference.clone();
+                    self.choose_pull_request(&reference, window, cx);
                 }
             }
             Some(Picker::Model) => {
