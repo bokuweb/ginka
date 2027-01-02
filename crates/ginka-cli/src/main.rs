@@ -521,6 +521,18 @@ enum ProjectCommand {
         /// The new label.
         label: String,
     },
+    /// The other folders a project's agents may read and change, where they
+    /// are. Worktrees and git stay with the project's own folder.
+    Folders {
+        /// The project's name, as shown by `project list`.
+        project: String,
+        /// A folder to add; repeat for several.
+        #[arg(long, value_name = "FOLDER")]
+        add: Vec<PathBuf>,
+        /// A folder to take out again; its files are left alone.
+        #[arg(long, value_name = "FOLDER")]
+        remove: Vec<PathBuf>,
+    },
     /// Put a project at a position in the order, 0 first.
     Move {
         /// The project's name, as shown by `project list`.
@@ -2066,6 +2078,20 @@ fn request_for(command: Command) -> Result<Request> {
             project: ProjectName(project),
             label,
         },
+        Command::Project(ProjectCommand::Folders {
+            project,
+            add,
+            remove,
+        }) => {
+            let here = std::env::current_dir()?;
+            let from_here =
+                |paths: Vec<PathBuf>| paths.into_iter().map(|path| here.join(path)).collect();
+            Request::EditProjectFolders {
+                project: ProjectName(project),
+                add: from_here(add),
+                remove: from_here(remove),
+            }
+        }
         Command::Project(ProjectCommand::Move { project, index }) => Request::MoveProject {
             project: ProjectName(project),
             index,
@@ -3961,6 +3987,9 @@ fn print_projects(projects: &[Project]) {
                 .map(|label| format!("  [{label}]"))
                 .unwrap_or_default()
         );
+        for folder in &project.folders {
+            println!("{:<31} + {}", "", folder.display());
+        }
     }
 }
 

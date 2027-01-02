@@ -38,7 +38,14 @@ pub fn register_project_as(conn: &Connection, path: &Path, label: Option<&str>) 
     };
 
     let name = ProjectName(project_name_for(&root));
+    // Registering again says where the project is, not what goes with it.
+    let folders = crate::project::list_projects(conn)?
+        .into_iter()
+        .find(|known| known.name == name)
+        .map(|known| known.folders)
+        .unwrap_or_default();
     let project = Project {
+        folders,
         default_branch: match kind {
             ProjectKind::Git => git::default_branch(&root),
             ProjectKind::Plain => String::new(),

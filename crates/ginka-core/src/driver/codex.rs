@@ -292,6 +292,9 @@ impl AgentDriver for CodexDriver {
         if let Some(sandbox) = Self::sandbox(spec.access_mode) {
             command = command.args(["--sandbox", sandbox]);
         }
+        for folder in &spec.folders {
+            command = command.arg("--add-dir").arg(folder.display().to_string());
+        }
         command.args.push(spec.agent_prompt());
         let headers = crate::tools::header_env(&spec.mcp_servers);
         for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
@@ -315,6 +318,15 @@ impl AgentDriver for CodexDriver {
         // `exec resume` has no `--sandbox`, and refuses one.
         if let Some(sandbox) = Self::sandbox(spec.access_mode) {
             command = command.args(["-c".to_string(), format!("sandbox_mode=\"{sandbox}\"")]);
+        }
+        // Nor `--add-dir`. This takes the place of the user's own list, which
+        // the app server's way (`codex_app`) does not.
+        if !spec.folders.is_empty() {
+            let roots = serde_json::json!(spec.folders);
+            command = command.args([
+                "-c".to_string(),
+                format!("sandbox_workspace_write.writable_roots={roots}"),
+            ]);
         }
         command.args.push(spec.agent_prompt());
         let headers = crate::tools::header_env(&spec.mcp_servers);
@@ -1206,6 +1218,20 @@ mod tests {
                 .agent_prompt(),
             "x",
             "a blank preamble is no preamble"
+        );
+    }
+
+    #[test]
+    fn exec_is_let_into_the_other_folders() {
+        let driver = CodexDriver::default().with_exec();
+        let spec = SessionSpec::new("/w", "go").with_folders(vec!["/a b".into()]);
+        let args = driver.start_command(&spec).args;
+        assert!(args.windows(2).any(|pair| pair == ["--add-dir", "/a b"]));
+        let args = driver.resume_command(&spec, "th").args;
+        assert!(
+            args.windows(2).any(|pair| {
+                pair == ["-c", "sandbox_workspace_write.writable_roots=[\"/a b\"]"]
+            })
         );
     }
 

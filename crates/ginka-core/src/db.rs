@@ -162,6 +162,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0038_pull_request_watches",
         include_str!("../../../db/migrations/0038_pull_request_watches.sql"),
     ),
+    (
+        "0039_project_folders",
+        include_str!("../../../db/migrations/0039_project_folders.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

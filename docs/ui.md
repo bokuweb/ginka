@@ -235,10 +235,13 @@ the same glance.
   is selected: a project, the project of the selected workspace, or nothing at
   all.
 - **Section label** — `Projects`, small and muted, over the run of groups, with
-  a `+` beside it that opens the add-project modal. The modal keeps the
-  reader-facing project name and source-folder chooser in one card; selecting
-  a folder prefills its basename, and successful registration selects the new
-  project immediately. Escape, the close control and Cancel all dismiss it.
+  a `+` beside it that opens the add-project modal. The modal is a
+  card of rows under *Folders* or *Clone*, and a row for the name, whose
+  placeholder is what the project is called when none is typed. Several
+  folders can be picked at once; the first is the main one, and *Make main*
+  on another's row changes that. Successful registration selects the new
+  project immediately. Escape and Cancel dismiss it. *Folders…* in a project's
+  menu opens the same modal over that project, whose main folder is fixed.
   The `+` and the equivalent composer row are absent for an externally
   addressed daemon: a folder picked on the client is not a path on that
   daemon's host.

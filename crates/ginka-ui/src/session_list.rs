@@ -239,6 +239,7 @@ mod tests {
             default_branch: "main".into(),
             kind: ProjectKind::Git,
             unpublished: false,
+            folders: Vec::new(),
         }
     }
 

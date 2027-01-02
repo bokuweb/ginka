@@ -78,6 +78,11 @@ pub enum SidebarEvent {
     /// The reader asked for a project to be registered. The sidebar does not
     /// know how to pick a folder or how to reach the daemon; the shell does.
     AddProjectRequested,
+    /// Open a project's name and folders for editing.
+    EditProjectRequested {
+        /// The project to edit.
+        project: ProjectName,
+    },
     /// The reader named a branch for a new worktree in a project.
     CreateWorktree {
         /// The repository it is cut from.
@@ -938,6 +943,25 @@ impl SessionSidebar {
                     this.start_labelling(rename.clone(), current.clone(), window, cx)
                 })),
             );
+            // Folders are picked on this machine, so only for a daemon on it.
+            if self.local_paths {
+                let edit = project.clone();
+                items.push(
+                    menu_item(
+                        &tokens,
+                        format!("project-folders:{}", project.0),
+                        Icon::new(IconName::Folder),
+                        rust_i18n::t!("sidebar.action.edit_folders").to_string(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.project_menu_for = None;
+                        cx.emit(SidebarEvent::EditProjectRequested {
+                            project: edit.clone(),
+                        });
+                    })),
+                );
+            }
             if index > 0 {
                 items.push(
                     menu_item(
@@ -1247,7 +1271,7 @@ impl SessionSidebar {
     }
 
     /// The project a row hangs under, once the daemon has listed it.
-    fn project(&self, name: &str) -> Option<&ProjectRow> {
+    pub fn project(&self, name: &str) -> Option<&ProjectRow> {
         self.projects.iter().find(|project| project.name.0 == name)
     }
 

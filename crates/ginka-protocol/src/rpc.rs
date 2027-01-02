@@ -75,6 +75,19 @@ pub enum Request {
         /// The new label; blank clears it.
         label: String,
     },
+    /// Change which other folders a project's agents may read and change,
+    /// from their next turn. Nothing in the folders is touched. Answers with
+    /// the project; with neither list, as it is.
+    EditProjectFolders {
+        /// The project.
+        project: ProjectName,
+        /// Folders to add. Daemon-host paths.
+        #[serde(default)]
+        add: Vec<PathBuf>,
+        /// Folders to take out again.
+        #[serde(default)]
+        remove: Vec<PathBuf>,
+    },
     /// Put a project at `index` in the rail's order; an index past the end
     /// is the end.
     MoveProject {
@@ -1646,7 +1659,7 @@ pub enum Response {
         /// Every registered project, in sidebar order.
         projects: Vec<Project>,
     },
-    /// Answers [`Request::AddProject`].
+    /// Answers [`Request::AddProject`] and [`Request::EditProjectFolders`].
     Project {
         /// The project as registered.
         project: Project,

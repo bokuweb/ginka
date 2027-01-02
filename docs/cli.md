@@ -34,6 +34,7 @@ Manage registered projects
 - `ginka project search` — Find literal source lines across every active workspace (`ginka project search <PROJECT> <QUERY>`)
 - `ginka project remove` — Forget a project. Its files are left alone (`ginka project remove <PROJECT>`)
 - `ginka project label` — Name a project the way you group it; an empty label clears it (`ginka project label <PROJECT> <LABEL>`)
+- `ginka project folders` — The other folders a project's agents may read and change, where they are (`ginka project folders <PROJECT> [--add <FOLDER>]... [--remove <FOLDER>]...`). Worktrees and git stay with the project's own folder
 - `ginka project move` — Put a project at a position in the order, 0 first (`ginka project move <PROJECT> <INDEX>`)
 
 ## `ginka workspace`

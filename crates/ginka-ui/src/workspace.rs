@@ -58,6 +58,8 @@ pub struct ProjectRow {
     pub kind: ProjectKind,
     /// A repository with no `origin`, which can be published to GitHub.
     pub unpublished: bool,
+    /// The other folders its agents may read and change.
+    pub folders: Vec<PathBuf>,
 }
 
 impl ProjectRow {
@@ -74,6 +76,7 @@ impl ProjectRow {
             default_branch: project.default_branch.clone().into(),
             kind: project.kind,
             unpublished: project.kind == ProjectKind::Git && project.has_origin == Some(false),
+            folders: project.folders.clone(),
         }
     }
 }
@@ -131,41 +134,89 @@ pub fn branch_from_input(typed: &str) -> Option<String> {
     (!branch.is_empty()).then_some(branch)
 }
 
-/// A complete add-project dialog submission.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectDraft {
-    /// Human-readable name shown in the project rail.
-    pub label: String,
-    /// Source folder registered with the daemon.
-    pub path: PathBuf,
+/// The folders a project dialog has gathered, the project's own one first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectFolders {
+    paths: Vec<PathBuf>,
 }
 
-/// Why the add-project dialog cannot be submitted yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectDraftError {
-    /// The display name is empty after trimming whitespace.
-    MissingName,
-    /// No source folder has been chosen.
-    MissingSource,
-}
-
-/// Validate and normalize values from the add-project dialog.
-///
-/// The name is checked before the source so Return from the focused name field
-/// reports the field the user is currently editing.
-pub fn validate_project_draft(
-    name: &str,
-    path: Option<PathBuf>,
-) -> Result<ProjectDraft, ProjectDraftError> {
-    let label = name.trim();
-    if label.is_empty() {
-        return Err(ProjectDraftError::MissingName);
+impl ProjectFolders {
+    /// Those of a project that exists, whose own folder is `main`.
+    pub fn of(main: PathBuf, others: Vec<PathBuf>) -> Self {
+        let mut folders = Self { paths: vec![main] };
+        folders.add(others);
+        folders
     }
-    let path = path.ok_or(ProjectDraftError::MissingSource)?;
-    Ok(ProjectDraft {
-        label: label.to_string(),
-        path,
-    })
+
+    /// Every folder, the project's own one first.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// The project's own folder: the one worktrees are cut from.
+    pub fn main(&self) -> Option<&PathBuf> {
+        self.paths.first()
+    }
+
+    /// Add what was picked, once each. The first ever added is the main one.
+    pub fn add(&mut self, picked: impl IntoIterator<Item = PathBuf>) {
+        for path in picked {
+            if !self.paths.contains(&path) {
+                self.paths.push(path);
+            }
+        }
+    }
+
+    /// Take out the one at `index`; the next takes the place of the main one.
+    pub fn remove(&mut self, index: usize) {
+        if index < self.paths.len() {
+            self.paths.remove(index);
+        }
+    }
+
+    /// Make the one at `index` the project's own.
+    pub fn make_main(&mut self, index: usize) {
+        if index < self.paths.len() {
+            let path = self.paths.remove(index);
+            self.paths.insert(0, path);
+        }
+    }
+
+    /// The folders beside the main one.
+    pub fn others(&self) -> &[PathBuf] {
+        self.paths.get(1..).unwrap_or_default()
+    }
+
+    /// What to add and what to take out to get here from `before`.
+    pub fn changes(&self, before: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let missing = |from: &[PathBuf], of: &[PathBuf]| {
+            of.iter()
+                .filter(|path| !from.contains(path))
+                .cloned()
+                .collect()
+        };
+        (
+            missing(before, self.others()),
+            missing(self.others(), before),
+        )
+    }
+}
+
+/// What a folder is called: its last component, or all of it for a root.
+pub fn folder_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().to_string(),
+    )
+}
+
+/// A path as a reader writes it, with `~` for their home directory.
+pub fn short_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(below) if below.as_os_str().is_empty() => "~".to_string(),
+        Some(below) => format!("~/{}", below.display()),
+        None => path.display().to_string(),
+    }
 }
 
 /// The sidebar's tree: every registered project, with the workspaces in it.
@@ -995,32 +1046,41 @@ mod tests {
     }
 
     #[test]
-    fn a_project_draft_requires_a_name_and_source_folder() {
+    fn a_project_dialog_keeps_one_main_folder_and_says_what_changed() {
+        let path = PathBuf::from;
+        let mut folders = ProjectFolders::default();
+        assert_eq!(folders.main(), None);
+        assert!(folders.others().is_empty());
+        folders.add([path("/w/api"), path("/w/web"), path("/w/api")]);
+        assert_eq!(folders.main(), Some(&path("/w/api")));
+        folders.make_main(1);
+        assert_eq!(folders.paths(), [path("/w/web"), path("/w/api")]);
+        folders.remove(0);
+        assert_eq!(folders.main(), Some(&path("/w/api")), "the next one is");
+
+        let mut folders = ProjectFolders::of(path("/w/api"), vec![path("/w/web")]);
+        folders.add([path("/w/docs")]);
+        folders.remove(1);
         assert_eq!(
-            validate_project_draft("   ", Some(PathBuf::from("/tmp/comet"))),
-            Err(ProjectDraftError::MissingName)
+            folders.changes(&[path("/w/web")]),
+            (vec![path("/w/docs")], vec![path("/w/web")])
         );
-        assert_eq!(
-            validate_project_draft("Comet", None),
-            Err(ProjectDraftError::MissingSource)
-        );
+    }
+
+    #[test]
+    fn a_path_is_shown_from_the_readers_home() {
+        let home = std::path::Path::new("/home/ada");
+        let short = |path: &str| short_path(std::path::Path::new(path), Some(home));
+        assert_eq!(short("/home/ada/work/api"), "~/work/api");
+        assert_eq!(short("/home/ada"), "~");
+        assert_eq!(short("/home/adam"), "/home/adam");
+        assert_eq!(folder_name(std::path::Path::new("/w/My App")), "My App");
     }
 
     #[test]
     fn an_agent_this_build_does_not_know_keeps_its_own_name() {
         assert_eq!(Agent::name_of("claude"), "Claude Code");
         assert_eq!(Agent::name_of("cursor"), "cursor");
-    }
-
-    #[test]
-    fn a_project_draft_trims_the_display_name_before_submission() {
-        assert_eq!(
-            validate_project_draft("  Comet  ", Some(PathBuf::from("/tmp/comet"))),
-            Ok(ProjectDraft {
-                label: "Comet".into(),
-                path: PathBuf::from("/tmp/comet"),
-            })
-        );
     }
 
     #[test]
@@ -1033,6 +1093,7 @@ mod tests {
             sort_order: 0,
             kind: ProjectKind::Git,
             has_origin: Some(true),
+            folders: Vec::new(),
         };
         assert_eq!(ProjectRow::from_project(&project).label, "Comet");
 
@@ -1360,6 +1421,7 @@ mod tests {
             default_branch: default_branch.into(),
             kind: ProjectKind::Git,
             unpublished: false,
+            folders: Vec::new(),
         }
     }
 
@@ -1464,6 +1526,7 @@ mod tests {
         let folder = ProjectRow {
             kind: ProjectKind::Plain,
             unpublished: false,
+            folders: Vec::new(),
             ..project_row("notes", "")
         };
         assert_eq!(workspace_for_new_chat(&[row], &folder), Some(id));

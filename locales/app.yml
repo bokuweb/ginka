@@ -95,53 +95,86 @@ palette.navigation.forward:
   ja: ナビゲーション履歴を進む
 
 project.add.title:
-  en: Create a project
-  ja: プロジェクトを作成
-project.add.name.placeholder:
-  en: Project name
-  ja: プロジェクト名
-project.add.name.required:
-  en: Enter a project name
-  ja: プロジェクト名を入力してください
-project.add.source.label:
-  en: Source folder
-  ja: ソースフォルダー
-project.add.source.empty:
-  en: Choose a folder
-  ja: フォルダーを選択
-project.add.source.choose:
-  en: Choose source folder
-  ja: ソースフォルダーを選択
-project.add.source.hint:
-  en: Add a folder Ginka can read and edit
-  ja: Ginka が読み込み・編集できるフォルダーを追加
+  en: "New project"
+  ja: "新しいプロジェクト"
+project.add.title.edit:
+  en: "Edit project"
+  ja: "プロジェクトを編集"
+project.add.from.folders:
+  en: "Folders"
+  ja: "フォルダー"
+project.add.from.clone:
+  en: "Clone"
+  ja: "クローン"
+project.add.name.label:
+  en: "Name"
+  ja: "名前"
+project.add.name.optional:
+  en: "Same as the folder"
+  ja: "フォルダー名と同じ"
+project.add.folders.add:
+  en: "Add folders…"
+  ja: "フォルダーを追加…"
+project.add.folders.choose:
+  en: "Choose folders…"
+  ja: "フォルダーを選択…"
+project.add.folders.pick:
+  en: "Choose"
+  ja: "選択"
+project.add.folders.main:
+  en: "Main"
+  ja: "メイン"
+project.add.folders.make_main:
+  en: "Make main"
+  ja: "メインにする"
+project.add.folders.remove:
+  en: "Remove from the project"
+  ja: "プロジェクトから外す"
+project.add.folders.hint:
+  en: "Agents can read and change every folder here. You can add more later."
+  ja: "エージェントは、ここにあるすべてのフォルダーを読み書きできます。あとから追加もできます。"
+project.add.folders.hint.several:
+  en: "Worktrees, Git and undo cover the main folder. Agents change the others in place."
+  ja: "ワークツリー・Git・取り消しはメインだけが対象で、ほかは直接変更されます。"
 project.add.source.required:
-  en: Choose a source folder
-  ja: ソースフォルダーを選択してください
+  en: "Choose a folder"
+  ja: "フォルダーを選択してください"
 project.add.cancel:
-  en: Cancel
-  ja: キャンセル
+  en: "Cancel"
+  ja: "キャンセル"
 project.add.submit:
-  en: Create project
-  ja: プロジェクトを作成
+  en: "Create"
+  ja: "作成"
+project.add.submit.edit:
+  en: "Save"
+  ja: "保存"
+project.add.url.label:
+  en: "Repository"
+  ja: "リポジトリー"
 project.add.url.placeholder:
-  en: Or clone one — a Git address, or owner/name on GitHub
-  ja: またはクローン — Git のアドレス、GitHub なら owner/name
+  en: "owner/name, or a Git address"
+  ja: "owner/name または Git のアドレス"
 project.add.url.into:
-  en: Clone into
-  ja: クローン先
-project.add.url.hint:
-  en: Without a folder, it goes into Ginka's own
-  ja: 選ばなければ Ginka のフォルダーに入ります
+  en: "Into"
+  ja: "保存先"
+project.add.url.into.own:
+  en: "Ginka's own folder"
+  ja: "Ginka のフォルダー"
+project.add.url.choose:
+  en: "Choose…"
+  ja: "選択…"
 project.add.url.submit:
-  en: Clone project
-  ja: クローンして作成
+  en: "Clone"
+  ja: "クローン"
 project.add.url.working:
-  en: Cloning…
-  ja: クローン中…
-project.add.failed:
-  en: Ginka could not add this project
-  ja: プロジェクトを追加できませんでした
+  en: "Cloning…"
+  ja: "クローン中…"
+project.add.url.required:
+  en: "Enter a repository"
+  ja: "リポジトリーを入力してください"
+project.add.folders.unadded:
+  en: "The project was made, but without its other folders: %{error}"
+  ja: "プロジェクトは作成しましたが、ほかのフォルダーを追加できませんでした: %{error}"
 
 composer.branch.search:
   en: Search or create a branch
@@ -1899,6 +1932,9 @@ sidebar.action.move_down:
 sidebar.action.rename:
   en: Rename
   ja: 名前を変更
+sidebar.action.edit_folders:
+  en: Folders…
+  ja: フォルダー…
 sidebar.action.folder:
   en: Move to folder…
   ja: フォルダーへ移動…

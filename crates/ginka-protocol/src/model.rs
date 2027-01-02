@@ -46,6 +46,10 @@ pub struct Project {
     /// `None` means "not probed yet", and is treated as `true` so the first CI
     /// poll after a cold boot still runs.
     pub has_origin: Option<bool>,
+    /// The other folders its agents may read and change, where they are.
+    /// Worktrees, git and checkpoints stay with `path`.
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
 }
 
 /// Whether a project has git features at all.

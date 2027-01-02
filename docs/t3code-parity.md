@@ -99,7 +99,8 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Stacked PRs | **Missing.** |
 | GitLab, Forgejo, Bitbucket, Azure DevOps and others; several `gh` accounts | **Missing.** |
 | Linear and Jira | **Out** (§3.2). |
-| Several repositories in one project; submodules; sparse checkout; custom layout scripts | **Missing.** |
+| Several repositories in one project | **Partial**, *new*: a project has other folders its agents read and change in place, as in the Codex app. Worktrees, diffs, Git actions and undo cover the main one only. |
+| Submodules; sparse checkout; custom layout scripts | **Missing.** |
 | Setup scripts on a new worktree | **Done** per project; not read from a file in the repository. |
 | Worktree cleanup rules | **Done**, *new*: `cleanup_archived_days`, off by default; only what loses nothing, and restoring makes the folder again. |
 | Clone or publish a repository | **Done**, *new*: `project clone`, `project publish`, the add-project dialog and the Git surface. Publishing is to GitHub only. |
@@ -143,5 +144,5 @@ Known limit: a conversation whose directory no longer exists is not listed.
    It runs what the repository says, so it needs a trust question first.
 3. Move a conversation to another project.
 
-Each of the large ones — remote clients, workflows, devices, several
-repositories per project — is a milestone and needs its own design.
+Each of the large ones — remote clients, workflows, devices, a worktree in
+every repository of a project — is a milestone and needs its own design.

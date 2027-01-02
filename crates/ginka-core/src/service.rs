@@ -1259,6 +1259,22 @@ impl Service {
                 self.events.emit(DaemonEvent::ProjectsChanged);
                 Ok(Response::Ack)
             }
+            Request::EditProjectFolders {
+                project,
+                add,
+                remove,
+            } => {
+                let mut project = self.project(&project)?;
+                let folders = project::edited_folders(&project, &add, &remove)
+                    .map_err(|error| RpcError::failed(format!("{error:#}")))?;
+                if folders != project.folders {
+                    project::set_project_folders(&self.conn(), &project.name, &folders)
+                        .map_err(failed)?;
+                    project.folders = folders;
+                    self.events.emit(DaemonEvent::ProjectsChanged);
+                }
+                Ok(Response::Project { project })
+            }
             Request::MoveProject { project, index } => {
                 if !project::move_to(&self.conn(), &project, index as usize).map_err(failed)? {
                     return Err(RpcError::not_found(format!("no project named {project}")));
@@ -3413,6 +3429,7 @@ impl Service {
             .with_service_tier(service_tier)
             .with_access_mode(narrower.unwrap_or(access_mode))
             .with_narrowed(narrower.is_some())
+            .with_folders(self.folders_of(&worktree)?)
             .with_mcp_servers(self.mcp_servers(&worktree.path, &session.id));
         for (key, value) in self.account_layer(driver.as_ref(), &account)? {
             spec = spec.with_env(key, value);
@@ -3963,6 +3980,21 @@ impl Service {
             .unwrap_or_else(|| worktree.to_path_buf()))
     }
 
+    /// The other folders an agent in `worktree` is let into. One that is gone,
+    /// or on a disk that is not mounted, is left out rather than failing the
+    /// turn.
+    fn folders_of(&self, worktree: &Worktree) -> Result<Vec<std::path::PathBuf>, RpcError> {
+        let mut folders = self.project(&worktree.project)?.folders;
+        folders.retain(|folder| {
+            let there = folder.is_dir();
+            if !there {
+                tracing::warn!(folder = %folder.display(), "a project's folder is not there");
+            }
+            there
+        });
+        Ok(folders)
+    }
+
     /// What a person would type to carry a session on in the vendor's CLI.
     fn resume_command(
         &self,
@@ -4494,6 +4526,7 @@ impl Service {
             .with_narrowed(narrower.is_some())
             .with_preamble(preamble)
             .with_skills(self.skill_calls(&worktree, &stored.account))
+            .with_folders(self.folders_of(&worktree)?)
             .with_mcp_servers(self.mcp_servers(&worktree.path, id))
             // A fork's first turn branches the thread it shares with the
             // original instead of continuing it.
@@ -4699,6 +4732,7 @@ impl Service {
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
             .with_access_mode(stored.access_mode)
+            .with_folders(self.folders_of(&worktree)?)
             .with_mcp_servers(self.mcp_servers(&worktree.path, id));
         for (key, value) in self.account_layer(driver.as_ref(), &stored.account)? {
             spec = spec.with_env(key, value);
@@ -4735,8 +4769,13 @@ impl Service {
             // Drop the database guard before looking up each workspace again.
             let worktrees = project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
             for other in worktrees {
+                // An agent can also be at work here from a project that has
+                // this folder among its own.
+                let reaches = |root: &std::path::PathBuf| {
+                    checkpoint::undo::paths_overlap(&worktree.path, root)
+                };
                 if other.cleaned_at.is_none()
-                    && checkpoint::undo::paths_overlap(&worktree.path, &other.path)
+                    && (reaches(&other.path) || project.folders.iter().any(reaches))
                 {
                     let workspace = other.workspace_id();
                     self.worktree(&workspace)?;

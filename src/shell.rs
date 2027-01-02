@@ -31,7 +31,7 @@ use ginka_ui::transcript::{
 };
 use ginka_ui::work::{Heading, Role};
 use ginka_ui::workspace::{
-    ProjectDraftError, ProjectRow, SessionRow, validate_project_draft, workspace_for_new_chat,
+    ProjectFolders, ProjectRow, SessionRow, folder_name, short_path, workspace_for_new_chat,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -41,8 +41,8 @@ use gpui_component::slider::{SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName,
-    InteractiveElementExt as _, Sizable as _, StyledExt as _,
+    Disableable as _, ElementExt as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
+    StyledExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -1468,6 +1468,9 @@ impl Shell {
                 |this, sidebar, event, window, cx| match event {
                     // The window's own way in; see `add_project`.
                     SidebarEvent::AddProjectRequested => this.open_add_project(window, cx),
+                    SidebarEvent::EditProjectRequested { project } => {
+                        this.open_edit_project(project, window, cx)
+                    }
                     // A new conversation in whatever is selected: the project
                     // itself, the project of the selected workspace, or none
                     // at all. The column clears and the next message opens a
@@ -2356,75 +2359,73 @@ impl Shell {
         if !self.local_paths {
             return;
         }
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(rust_i18n::t!("project.add.name.placeholder").to_string())
+        let dialog = AddProject::new(window, cx);
+        self.add_project = Some(dialog);
+        self.project_sources_changed(window, cx);
+    }
+
+    /// The same dialog over a project that exists: its name, and the folders
+    /// beside its own.
+    fn open_edit_project(
+        &mut self,
+        project: &ProjectName,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.sidebar.read(cx).project(&project.0).cloned() else {
+            return;
+        };
+        let mut dialog = AddProject::new(window, cx);
+        dialog.edit(&row);
+        dialog.name.update(cx, |name, cx| {
+            name.set_value(row.label.clone(), window, cx);
+            name.focus(window, cx);
         });
-        let name_changed = cx.subscribe(&name, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
-        let url = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(rust_i18n::t!("project.add.url.placeholder").to_string())
-        });
-        let url_changed = cx.subscribe(&url, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
-        name.read(cx).focus_handle(cx).focus(window, cx);
-        self.add_project = Some(AddProject {
-            name,
-            url,
-            path: None,
-            error: None,
-            busy: false,
-            _changed: [name_changed, url_changed],
-        });
+        self.add_project = Some(dialog);
+        self.project_sources_changed(window, cx);
+    }
+
+    /// Redraw the project dialog, showing in the empty name what the project
+    /// would be called.
+    fn project_sources_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = &self.add_project {
+            let name = dialog.default_name(cx);
+            dialog
+                .name
+                .update(cx, |field, cx| field.set_placeholder(name, window, cx));
+        }
         cx.notify();
     }
 
-    /// Ask the platform for the source folder while keeping the project dialog open.
-    fn choose_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ask the platform for folders while keeping the project dialog open:
+    /// the project's, or the one a clone goes into.
+    fn choose_project_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cloning) = self.add_project.as_ref().map(|dialog| dialog.cloning) else {
+            return;
+        };
         let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
-            // A project is a directory: a repository, or a folder to work in.
             directories: true,
-            multiple: false,
-            prompt: Some(
-                rust_i18n::t!("project.add.source.choose")
-                    .to_string()
-                    .into(),
-            ),
+            multiple: !cloning,
+            prompt: Some(rust_i18n::t!("project.add.folders.pick").to_string().into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             // Cancelled, or the platform refused to ask: either way there is
-            // nothing to register.
+            // nothing to add.
             let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
                 let Some(dialog) = this.add_project.as_mut() else {
                     return;
                 };
-                // With an address typed, this is where the clone goes, not
-                // what it is called.
-                if dialog.name.read(cx).value().trim().is_empty()
-                    && dialog.url.read(cx).value().trim().is_empty()
-                    && let Some(folder) = path.file_name().and_then(|name| name.to_str())
-                {
-                    dialog
-                        .name
-                        .update(cx, |name, cx| name.set_value(folder, window, cx));
+                if cloning {
+                    dialog.into = paths.into_iter().next();
+                } else {
+                    dialog.folders.add(paths);
                 }
-                dialog.path = Some(path);
                 dialog.error = None;
-                cx.notify();
+                this.project_sources_changed(window, cx);
             })
             .ok();
         })
@@ -2786,7 +2787,7 @@ impl Shell {
         .detach();
     }
 
-    /// Register the folder selected in the add-project dialog.
+    /// Do what the project dialog says: register, clone or change a project.
     fn submit_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.add_project.as_mut() else {
             return;
@@ -2794,45 +2795,79 @@ impl Shell {
         if dialog.busy {
             return;
         }
-        let url = dialog.url.read(cx).value().trim().to_string();
-        if !url.is_empty() {
+        if dialog.cloning {
+            let url = dialog.url.read(cx).value().trim().to_string();
+            if url.is_empty() {
+                dialog.error = Some(rust_i18n::t!("project.add.url.required").to_string());
+                cx.notify();
+                return;
+            }
             return self.submit_clone(url, window, cx);
         }
-        let draft = match validate_project_draft(
-            dialog.name.read(cx).value().as_ref(),
-            dialog.path.clone(),
-        ) {
-            Ok(draft) => draft,
-            Err(ProjectDraftError::MissingName) => {
-                dialog.error = Some(rust_i18n::t!("project.add.name.required").to_string());
-                cx.notify();
-                return;
-            }
-            Err(ProjectDraftError::MissingSource) => {
-                dialog.error = Some(rust_i18n::t!("project.add.source.required").to_string());
-                cx.notify();
-                return;
-            }
+        let Some(main) = dialog.folders.main().cloned() else {
+            dialog.error = Some(rust_i18n::t!("project.add.source.required").to_string());
+            cx.notify();
+            return;
         };
+        let typed = dialog.name.read(cx).value().trim().to_string();
+        let editing = dialog.editing.clone();
+        let (add, remove) = dialog
+            .folders
+            .changes(editing.as_ref().map_or(&[], |row| row.folders.as_slice()));
         dialog.busy = true;
         dialog.error = None;
         cx.notify();
 
         let link = self.link.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let added = cx
-                .background_spawn(
-                    async move { link.add_project(draft.path, Some(draft.label)).await },
-                )
+            let done = cx
+                .background_spawn(async move {
+                    let Some(row) = editing else {
+                        let label = if typed.is_empty() {
+                            folder_name(&main)
+                        } else {
+                            typed
+                        };
+                        let name = link.add_project(main, Some(label)).await?.name;
+                        let refused = match add.is_empty() {
+                            true => None,
+                            false => link
+                                .edit_project_folders(&name, add, remove)
+                                .await
+                                .err()
+                                .map(|error| {
+                                    rust_i18n::t!("project.add.folders.unadded", error = error)
+                                        .to_string()
+                                }),
+                        };
+                        return Ok((Some(name), refused));
+                    };
+                    if !add.is_empty() || !remove.is_empty() {
+                        link.edit_project_folders(&row.name, add, remove).await?;
+                    }
+                    if typed != row.label.as_ref() {
+                        link.set_project_label(&row.name, typed).await?;
+                    }
+                    Ok((None, None))
+                })
                 .await;
-            this.update_in(cx, |this, window, cx| {
-                if let Some(project) = added {
+            this.update_in(cx, |this, window, cx| match done {
+                Ok((made, refused)) => {
                     this.add_project = None;
-                    this.start_new_chat(Some(project.name), window, cx);
-                } else if let Some(dialog) = this.add_project.as_mut() {
-                    dialog.busy = false;
-                    dialog.error = Some(rust_i18n::t!("project.add.failed").to_string());
+                    if let Some(project) = made {
+                        this.start_new_chat(Some(project), window, cx);
+                    }
+                    if let Some(refused) = refused {
+                        this.show_notice(refused, cx);
+                    }
                     cx.notify();
+                }
+                Err(error) => {
+                    if let Some(dialog) = this.add_project.as_mut() {
+                        dialog.busy = false;
+                        dialog.error = Some(error);
+                        cx.notify();
+                    }
                 }
             })
             .ok();
@@ -2846,7 +2881,7 @@ impl Shell {
             return;
         };
         let into = match (
-            dialog.path.clone(),
+            dialog.into.clone(),
             ginka_core::clone::folder_for(&url).map_err(|error| error.to_string()),
         ) {
             (_, Err(error)) => {
@@ -16291,36 +16326,236 @@ impl Shell {
         )
     }
 
-    /// Project name and source-folder selection, drawn as one modal workflow.
-    fn add_project_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The project dialog: what it is made from, and what it is called.
+    ///
+    /// One card of rows per choice, as in Settings, rather than a stack of
+    /// outlined boxes: the folders are the objects here and the fields are
+    /// lines of text beside their names.
+    fn add_project_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.add_project.as_ref()?;
         let tokens = Tokens::global(cx).clone();
-        let source = dialog
-            .path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| rust_i18n::t!("project.add.source.empty").to_string());
-        let cloning = !dialog.url.read(cx).value().trim().is_empty();
+        let colors = tokens.colors();
+        let (editing, cloning) = (dialog.editing.is_some(), dialog.cloning);
         let ready = !dialog.busy
-            && (cloning
-                || validate_project_draft(
-                    dialog.name.read(cx).value().as_ref(),
-                    dialog.path.clone(),
-                )
-                .is_ok());
-        let url_focused = dialog
-            .url
-            .read(cx)
-            .focus_handle(cx)
-            .contains_focused(window, cx);
-        // The box is the field's border, so it is the box that shows focus;
-        // the field inside draws none of its own.
-        let name_focused = dialog
-            .name
-            .read(cx)
-            .focus_handle(cx)
-            .contains_focused(window, cx);
+            && if cloning {
+                !dialog.url.read(cx).value().trim().is_empty()
+            } else {
+                dialog.folders.main().is_some()
+            };
+        let home = std::env::home_dir();
+        let line = || {
+            h_flex()
+                .w_full()
+                .min_h(px(40.))
+                .pl(px(12.))
+                .pr(px(8.))
+                .gap(px(10.))
+                .items_center()
+                .text_size(px(13.))
+        };
+        let ruled = |row: gpui::Div| row.border_t_1().border_color(colors.border_subtle);
+        let named = |label: &str| {
+            line().child(
+                div()
+                    .w(px(84.))
+                    .flex_shrink_0()
+                    .text_color(colors.text_muted)
+                    .child(rust_i18n::t!(label).to_string()),
+            )
+        };
+        let typed = |field: &Entity<InputState>| {
+            div().flex_1().min_w_0().child(
+                Input::new(field)
+                    .appearance(false)
+                    .focus_bordered(false)
+                    .disabled(dialog.busy)
+                    .px_0()
+                    .text_size(px(13.)),
+            )
+        };
 
+        let several = !dialog.folders.others().is_empty();
+        let sources = if cloning {
+            let into = dialog.into.as_ref().map_or_else(
+                || rust_i18n::t!("project.add.url.into.own").to_string(),
+                |path| short_path(path, home.as_deref()),
+            );
+            chrome::card(cx)
+                .child(named("project.add.url.label").child(typed(&dialog.url)))
+                .child(
+                    ruled(named("project.add.url.into"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(colors.text_secondary)
+                                .child(into),
+                        )
+                        .child(
+                            Button::new("choose-clone-folder")
+                                .ghost()
+                                .xsmall()
+                                .label(rust_i18n::t!("project.add.url.choose").to_string())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.choose_project_folders(window, cx)
+                                })),
+                        ),
+                )
+        } else {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for (index, path) in dialog.folders.paths().iter().enumerate() {
+                let group = SharedString::from(format!("project-folder-{index}"));
+                let parent = path.parent().unwrap_or(path);
+                let row = line()
+                    .group(group.clone())
+                    .child(chrome::icon_tile(Icon::new(IconName::Folder), cx))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_baseline()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(200.))
+                                    .truncate()
+                                    .font_medium()
+                                    .text_color(colors.text_primary)
+                                    .child(folder_name(path)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(colors.text_muted)
+                                    .child(short_path(parent, home.as_deref())),
+                            ),
+                    )
+                    // Which one is the main one only matters beside another.
+                    .when(index == 0 && several, |this| {
+                        this.child(chrome::pill(
+                            rust_i18n::t!("project.add.folders.main").to_string(),
+                            Tone::Quiet,
+                            cx,
+                        ))
+                    })
+                    .when(index > 0 && !editing, |this| {
+                        this.child(
+                            div()
+                                .opacity(0.)
+                                .group_hover(group, |this| this.opacity(1.))
+                                .child(
+                                    Button::new(("make-main-folder", index))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(
+                                            rust_i18n::t!("project.add.folders.make_main")
+                                                .to_string(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(dialog) = this.add_project.as_mut() {
+                                                dialog.folders.make_main(index);
+                                                this.project_sources_changed(window, cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
+                    // A project that exists keeps the folder it is keyed by.
+                    .when(index > 0 || !editing, |this| {
+                        this.child(
+                            Button::new(("remove-folder", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Close).text_color(colors.text_muted))
+                                .tooltip(rust_i18n::t!("project.add.folders.remove").to_string())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(dialog) = this.add_project.as_mut() {
+                                        dialog.folders.remove(index);
+                                        this.project_sources_changed(window, cx);
+                                    }
+                                })),
+                        )
+                    });
+                rows.push(if index > 0 {
+                    ruled(row).into_any_element()
+                } else {
+                    row.into_any_element()
+                });
+            }
+            let empty = rows.is_empty();
+            let hover = colors.row_hover();
+            let ring = colors.accent.opacity(0.55);
+            let add = if empty { line() } else { ruled(line()) };
+            rows.push(
+                // The card rounds its corners but does not clip to them.
+                add.id("choose-project-folders")
+                    .rounded_b(px(tokens.radius.card))
+                    .when(empty, |this| this.rounded(px(tokens.radius.card)))
+                    .tab_index(0)
+                    .focus_visible(move |this| this.bg(ring.opacity(0.2)))
+                    .cursor_pointer()
+                    .hover(move |this| this.bg(hover))
+                    .text_color(colors.text_secondary)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        // Return in a field submits; here it opens the picker.
+                        cx.stop_propagation();
+                        this.choose_project_folders(window, cx)
+                    }))
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .flex()
+                            .justify_center()
+                            .child(Icon::new(IconName::Plus).with_size(px(14.))),
+                    )
+                    .child(
+                        rust_i18n::t!(if empty {
+                            "project.add.folders.choose"
+                        } else {
+                            "project.add.folders.add"
+                        })
+                        .to_string(),
+                    )
+                    .into_any_element(),
+            );
+            chrome::card(cx).overflow_hidden().child(
+                v_flex()
+                    .id("project-folders")
+                    .max_h(px(246.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+        };
+
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.add_project = None;
+            cx.notify();
+        };
+        let hint = (!cloning).then(|| {
+            rust_i18n::t!(if several {
+                "project.add.folders.hint.several"
+            } else {
+                "project.add.folders.hint"
+            })
+            .to_string()
+        });
+        let choice = |id: &'static str, label: &str, clone: bool, cx: &mut Context<Self>| {
+            chrome::segment(id, rust_i18n::t!(label).to_string(), cloning == clone, cx).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    if let Some(dialog) = this.add_project.as_mut().filter(|dialog| !dialog.busy) {
+                        dialog.cloning = clone;
+                        dialog.error = None;
+                        let field = if clone { &dialog.url } else { &dialog.name };
+                        field.read(cx).focus_handle(cx).focus(window, cx);
+                        this.project_sources_changed(window, cx);
+                    }
+                }),
+            )
+        };
         Some(
             div()
                 .absolute()
@@ -16328,213 +16563,113 @@ impl Shell {
                 .left_0()
                 .size_full()
                 .flex()
-                .items_center()
                 .justify_center()
-                .bg(tokens.colors().bg_window.opacity(0.72))
+                .items_start()
+                .occlude()
+                .bg(colors.bg_window.opacity(0.5))
                 .child(
                     v_flex()
                         .id("add-project-dialog")
-                        .w(px(620.))
-                        .p_5()
-                        .gap_4()
-                        .rounded(px(tokens.radius.card))
-                        .bg(tokens.colors().popover())
+                        .occlude()
+                        .mt(px(120.))
+                        .w(px(480.))
+                        .p_4()
+                        .gap_3()
+                        .rounded(px(tokens.radius.card + 4.))
+                        .bg(colors.popover())
                         .border_1()
-                        .border_color(tokens.colors().border_strong)
-                        .shadow(tokens.colors().float_shadow())
+                        .border_color(colors.border_strong)
+                        .shadow(colors.float_shadow())
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             this.add_project_key(event, window, cx)
                         }))
                         .child(
                             h_flex()
                                 .w_full()
+                                .min_h(px(28.))
                                 .items_center()
                                 .child(
                                     div()
                                         .flex_1()
-                                        .text_xl()
+                                        .text_sm()
                                         .font_semibold()
-                                        .text_color(tokens.colors().text_primary)
-                                        .child(rust_i18n::t!("project.add.title").to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .id("add-project-close")
-                                        .p_1()
-                                        .rounded(px(tokens.radius.control()))
-                                        .cursor_pointer()
-                                        .hover(|this| this.bg(tokens.colors().row_hover()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.add_project = None;
-                                            cx.notify();
-                                        }))
+                                        .text_color(colors.text_primary)
                                         .child(
-                                            Icon::new(IconName::Close)
-                                                .size_4()
-                                                .text_color(tokens.colors().text_secondary),
+                                            rust_i18n::t!(if editing {
+                                                "project.add.title.edit"
+                                            } else {
+                                                "project.add.title"
+                                            })
+                                            .to_string(),
                                         ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .h(px(46.))
-                                .px_3()
-                                .gap_2()
-                                .items_center()
-                                .rounded(px(tokens.radius.control()))
-                                .border_1()
-                                .border_color(if name_focused {
-                                    cx.theme().ring
-                                } else {
-                                    tokens.colors().border_strong
-                                })
-                                .child(
-                                    Icon::new(IconName::Folder)
-                                        .size_4()
-                                        .text_color(tokens.colors().text_secondary),
                                 )
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&dialog.name)
-                                            .appearance(false)
-                                            .focus_bordered(false),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .h(px(46.))
-                                .px_3()
-                                .gap_2()
-                                .items_center()
-                                .rounded(px(tokens.radius.control()))
-                                .border_1()
-                                .border_color(if url_focused {
-                                    cx.theme().ring
-                                } else {
-                                    tokens.colors().border_subtle
-                                })
-                                .child(
-                                    Icon::new(IconName::Globe)
-                                        .size_4()
-                                        .text_color(tokens.colors().text_secondary),
-                                )
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&dialog.url)
-                                            .appearance(false)
-                                            .focus_bordered(false),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(tokens.colors().text_secondary)
-                                .child(if cloning {
-                                    rust_i18n::t!("project.add.url.into").to_string()
-                                } else {
-                                    rust_i18n::t!("project.add.source.label").to_string()
+                                .when(!editing, |this| {
+                                    let folders = choice(
+                                        "project-from-folders",
+                                        "project.add.from.folders",
+                                        false,
+                                        cx,
+                                    );
+                                    let clone = choice(
+                                        "project-from-clone",
+                                        "project.add.from.clone",
+                                        true,
+                                        cx,
+                                    );
+                                    this.child(chrome::segmented(cx).child(folders).child(clone))
                                 }),
                         )
+                        .child(sources)
                         .child(
-                            v_flex()
-                                .id("choose-project-folder")
-                                .w_full()
-                                .h(px(118.))
-                                .px_4()
-                                .gap_2()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(tokens.radius.control()))
-                                .border_1()
-                                .border_color(tokens.colors().border_subtle)
-                                .cursor_pointer()
-                                .hover(|this| this.bg(tokens.colors().row_hover()))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_project_folder(window, cx)
-                                }))
-                                .child(
-                                    Icon::new(IconName::Folder)
-                                        .size_5()
-                                        .text_color(tokens.colors().text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(tokens.colors().text_primary)
-                                        .child(source),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(tokens.colors().text_muted)
-                                        .child(if cloning {
-                                            rust_i18n::t!("project.add.url.hint").to_string()
-                                        } else {
-                                            rust_i18n::t!("project.add.source.hint").to_string()
-                                        }),
-                                ),
+                            chrome::card(cx)
+                                .child(named("project.add.name.label").child(typed(&dialog.name))),
                         )
+                        .children(hint.map(|hint| {
+                            div()
+                                .px(px(2.))
+                                .text_xs()
+                                .text_color(colors.text_muted)
+                                .child(hint)
+                        }))
                         .children(dialog.error.clone().map(|error| {
                             div()
+                                .px(px(2.))
                                 .text_xs()
-                                .text_color(tokens.colors().status_error)
+                                .text_color(colors.status_error)
                                 .child(error)
                         }))
                         .child(
                             h_flex()
                                 .w_full()
+                                .pt_1()
                                 .justify_end()
                                 .gap_2()
                                 .child(
-                                    div()
-                                        .id("add-project-cancel")
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(tokens.radius.row))
-                                        .text_sm()
-                                        .text_color(tokens.colors().text_secondary)
-                                        .cursor_pointer()
-                                        .hover(|this| this.bg(tokens.colors().row_hover()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.add_project = None;
-                                            cx.notify();
-                                        }))
-                                        .child(rust_i18n::t!("project.add.cancel").to_string()),
+                                    Button::new("add-project-cancel")
+                                        .ghost()
+                                        .compact()
+                                        .label(rust_i18n::t!("project.add.cancel").to_string())
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| close(this, cx)),
+                                        ),
                                 )
                                 .child(
-                                    div()
-                                        .id("add-project-submit")
-                                        .px_4()
-                                        .py_2()
-                                        .rounded(px(tokens.radius.row))
-                                        .bg(tokens.colors().accent.opacity(if ready {
-                                            0.7
-                                        } else {
-                                            0.2
-                                        }))
-                                        .text_sm()
-                                        .text_color(if ready {
-                                            tokens.colors().text_primary
-                                        } else {
-                                            tokens.colors().text_muted
-                                        })
-                                        .cursor_pointer()
+                                    Button::new("add-project-submit")
+                                        .primary()
+                                        .compact()
+                                        .disabled(!ready)
+                                        .label(
+                                            rust_i18n::t!(match (cloning, dialog.busy) {
+                                                (true, true) => "project.add.url.working",
+                                                (true, false) => "project.add.url.submit",
+                                                _ if editing => "project.add.submit.edit",
+                                                _ => "project.add.submit",
+                                            })
+                                            .to_string(),
+                                        )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_add_project(window, cx)
-                                        }))
-                                        .child(match (cloning, dialog.busy) {
-                                            (true, true) => {
-                                                rust_i18n::t!("project.add.url.working").to_string()
-                                            }
-                                            (true, false) => {
-                                                rust_i18n::t!("project.add.url.submit").to_string()
-                                            }
-                                            _ => rust_i18n::t!("project.add.submit").to_string(),
-                                        }),
+                                        })),
                                 ),
                         ),
                 )
@@ -18724,7 +18859,7 @@ impl Render for Shell {
                     .map(|view| overlay_fade("image-markup", view)),
             )
             .children(
-                self.add_project_view(window, cx)
+                self.add_project_view(cx)
                     .map(|view| overlay_fade("add-project", view)),
             )
             .children(
@@ -18889,21 +19024,74 @@ struct LoginKey {
     busy: bool,
 }
 
-/// The add-project modal's state while it is open.
+/// The project dialog's state while it is open.
 struct AddProject {
+    /// The project being edited; none while one is being added.
+    editing: Option<ProjectRow>,
+    /// Clone a repository rather than use folders that are here.
+    cloning: bool,
     /// Reader-facing name stored separately from the stable path-derived key.
     name: Entity<InputState>,
-    /// A repository to clone, instead of a folder that is already here.
+    /// The repository to clone.
     url: Entity<InputState>,
-    /// Source folder selected through the platform picker; with a `url`, the
-    /// one the clone goes into.
-    path: Option<PathBuf>,
+    /// Where the clone goes; Ginka's own directory when nothing is chosen.
+    into: Option<PathBuf>,
+    /// The project's folders, its own one first.
+    folders: ProjectFolders,
     /// What validation or the daemon refused.
     error: Option<String>,
     /// Set while the daemon is being asked, so Return twice is one request.
     busy: bool,
-    /// Keeps the fields driving the modal's validation state.
+    /// Redraw as the fields change what can be submitted.
     _changed: [Subscription; 2],
+}
+
+impl AddProject {
+    fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx));
+        let url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(rust_i18n::t!("project.add.url.placeholder").to_string())
+        });
+        let changed = [&name, &url].map(|field| {
+            cx.subscribe_in(field, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.project_sources_changed(window, cx);
+                }
+            })
+        });
+        name.read(cx).focus_handle(cx).focus(window, cx);
+        Self {
+            editing: None,
+            cloning: false,
+            name,
+            url,
+            into: None,
+            folders: ProjectFolders::default(),
+            error: None,
+            busy: false,
+            _changed: changed,
+        }
+    }
+
+    /// Show what `row` has now.
+    fn edit(&mut self, row: &ProjectRow) {
+        self.folders = ProjectFolders::of(PathBuf::from(row.path.to_string()), row.folders.clone());
+        self.editing = Some(row.clone());
+    }
+
+    /// What the project is called when no name is typed.
+    fn default_name(&self, cx: &App) -> String {
+        if let Some(row) = &self.editing {
+            return row.name.0.clone();
+        }
+        let from = if self.cloning {
+            ginka_core::clone::folder_for(&self.url.read(cx).value()).ok()
+        } else {
+            self.folders.main().map(|path| folder_name(path))
+        };
+        from.unwrap_or_else(|| rust_i18n::t!("project.add.name.optional").to_string())
+    }
 }
 
 /// The palette's own state while it is open.
@@ -20292,7 +20480,7 @@ impl Shell {
                         None => {
                             link.add_project(directory.path.clone(), None)
                                 .await
-                                .ok_or_else(|| rust_i18n::t!("import.refused").to_string())?
+                                .map_err(|_| rust_i18n::t!("import.refused").to_string())?
                                 .name
                         }
                     };

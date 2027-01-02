@@ -841,11 +841,31 @@ impl DaemonLink {
     /// The registered project comes back so the caller can aim the next chat
     /// at what the reader just added, rather than at whatever was selected
     /// before they went looking for a folder.
-    pub async fn add_project(&self, path: PathBuf, label: Option<String>) -> Option<Project> {
-        match self.ask(Request::AddProject { path, label }).await {
-            Some(Response::Project { project }) => Some(project),
-            _ => None,
+    pub async fn add_project(
+        &self,
+        path: PathBuf,
+        label: Option<String>,
+    ) -> Result<Project, String> {
+        match self.ask_result(Request::AddProject { path, label }).await? {
+            Response::Project { project } => Ok(project),
+            other => Err(format!("unexpected answer: {other:?}")),
         }
+    }
+
+    /// Change which other folders a project's agents work in.
+    pub async fn edit_project_folders(
+        &self,
+        project: &ProjectName,
+        add: Vec<PathBuf>,
+        remove: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::EditProjectFolders {
+            project: project.clone(),
+            add,
+            remove,
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Clone a repository into `into`, or into Ginka's own directory, and

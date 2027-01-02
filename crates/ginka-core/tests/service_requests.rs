@@ -4399,3 +4399,58 @@ fn a_project_with_an_origin_is_not_published_again() {
         .unwrap_err();
     assert!(error.message.contains("already has an origin"), "{error}");
 }
+
+#[test]
+fn a_projects_other_folders_are_kept_and_overlapping_ones_refused() {
+    let mut fixture = Fixture::new();
+    fixture.with_project();
+    let web = fixture.work.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    let web = web.canonicalize().unwrap();
+    let edit = |add: &[&std::path::Path], remove: &[&std::path::Path]| {
+        let owned = |paths: &[&std::path::Path]| paths.iter().map(|path| path.into()).collect();
+        Request::EditProjectFolders {
+            project: ProjectName("comet".into()),
+            add: owned(add),
+            remove: owned(remove),
+        }
+    };
+    let folders = |response: Response| match response {
+        Response::Project { project } => project.folders,
+        other => panic!("unexpected {other:?}"),
+    };
+    // Twice, and by another spelling, is once.
+    let again = web.join("../web");
+    assert_eq!(
+        folders(fixture.ask(edit(&[&web, &again], &[]))),
+        std::slice::from_ref(&web)
+    );
+
+    // Registering the project again keeps them.
+    let repo = fixture.repo();
+    fixture.ask(Request::AddProject {
+        path: repo.clone(),
+        label: None,
+    });
+    assert_eq!(
+        folders(fixture.ask(edit(&[], &[]))),
+        std::slice::from_ref(&web)
+    );
+
+    for refused in [
+        repo.join(".git").as_path(),
+        repo.as_path(),
+        repo.parent().unwrap(),
+        &web.join("missing"),
+    ] {
+        assert!(
+            fixture.service.handle(edit(&[refused], &[])).is_err(),
+            "{}",
+            refused.display()
+        );
+    }
+    // One that is gone can still be taken out.
+    std::fs::remove_dir_all(&web).unwrap();
+    assert!(folders(fixture.ask(edit(&[], &[&web]))).is_empty());
+    assert!(fixture.service.handle(edit(&[], &[&web])).is_err());
+}

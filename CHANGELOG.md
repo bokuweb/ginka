@@ -11,8 +11,14 @@ Notable changes, newest first.
   comes to conflict, the conversation is sent a message and goes on working.
   It ends when the pull request is merged or closed, the conversation is
   stopped, or the workspace is archived.
-- A project can be cloned: paste a Git address, or `owner/name`, in the
-  add-project dialog, or use `ginka project clone`.
+- A project can have several folders. Pick them together in the add-project
+  dialog, or later with *Folders…* in the project's menu or
+  `ginka project folders`. Agents read and change all of them; worktrees, Git
+  and undo stay with the main one.
+- The add-project dialog is smaller and calmer, and needs no name: the folder's
+  is used.
+- A project can be cloned: paste a Git address, or `owner/name`, under *Clone*
+  in the add-project dialog, or use `ginka project clone`.
 - A project with no remote can be published as a private GitHub repository
   from the Git surface, or with `ginka project publish` (`--public`, `--name`).
 - `ginka checks` no longer fails on a pull request that has no checks yet.
