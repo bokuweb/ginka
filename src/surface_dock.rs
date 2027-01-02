@@ -10,14 +10,17 @@
 //! bar is this crate's: the same tabs, a hairline under the strip, and the
 //! dock's selection, closing and drag-and-drop driven through the group.
 
+use crate::surfaces::SurfacePanel;
 use ginka_ui::Tokens;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::dock::{
     AnyDrag, BasePanelView, DockArea, DockAreaRenderer, DockContext, DockSkin, DragPanel,
-    DropIndicator, PanelHandle, PanelState, TabGroupContext, TabGroupRenderer, TilesRenderer,
+    DropIndicator, PanelHandle, PanelId, PanelState, TabGroupContext, TabGroupRenderer,
+    TilesRenderer,
 };
 use gpui_component::h_flex;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -29,15 +32,20 @@ const DRAG_PREVIEW: Size<Pixels> = size(px(112.), px(ginka_ui::chrome::TAB_HEIGH
 ///
 /// Built the way `DockSkin::dock_area` builds its own: the skin needs the
 /// area's weak handle, so it can only be made while the area is.
+///
+/// A lone group's tab bar is the panel's header too, so it asks `panel` for
+/// the controls that go in it.
 pub fn dock_area(
     id: impl Into<SharedString>,
     version: Option<usize>,
+    panel: WeakEntity<SurfacePanel>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<DockArea> {
     cx.new(|cx| {
         let skin = Rc::new(SurfaceSkin {
             inner: DockSkin::new(cx),
+            panel,
         });
         DockArea::new(id, version, window, cx).with_renderer(skin)
     })
@@ -46,6 +54,7 @@ pub fn dock_area(
 /// The toolkit's skin with the tab bar swapped out.
 struct SurfaceSkin {
     inner: Rc<DockSkin>,
+    panel: WeakEntity<SurfacePanel>,
 }
 
 impl DockAreaRenderer for SurfaceSkin {
@@ -89,6 +98,9 @@ impl DockAreaRenderer for SurfaceSkin {
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
         Rc::new(SurfaceTabs {
             inner: self.inner.tab_group_renderer(),
+            panel: self.panel.clone(),
+            scroll: ScrollHandle::new(),
+            shown: Cell::new(None),
         })
     }
 
@@ -101,6 +113,11 @@ impl DockAreaRenderer for SurfaceSkin {
 /// crate's tab bar.
 struct SurfaceTabs {
     inner: Rc<dyn TabGroupRenderer>,
+    panel: WeakEntity<SurfacePanel>,
+    scroll: ScrollHandle,
+    /// The tab the last frame had in front, how many there were and how wide
+    /// the strip was: a change in any of them scrolls it into view.
+    shown: Cell<Option<(PanelId, usize, Pixels)>>,
 }
 
 impl TabGroupRenderer for SurfaceTabs {
@@ -136,6 +153,20 @@ impl TabGroupRenderer for SurfaceTabs {
             .filter(|(_, panel)| panel.visible(cx))
             .map(|(ix, _)| ix)
             .collect();
+        let front = displayed.map(|id| (id, visible.len(), self.scroll.bounds().size.width));
+        if self.shown.replace(front) != front
+            && let Some(at) = visible
+                .iter()
+                .position(|ix| Some(group.panels()[*ix].panel_id(cx)) == displayed)
+        {
+            // After this frame: a tab that has just been added has no place to
+            // scroll to until it has been laid out once.
+            let scroll = self.scroll.clone();
+            window.on_next_frame(move |window, _| {
+                scroll.scroll_to_item(at);
+                window.refresh();
+            });
+        }
         let tabs: Vec<AnyElement> = visible
             .into_iter()
             .map(|ix| {
@@ -199,25 +230,54 @@ impl TabGroupRenderer for SurfaceTabs {
             })
             .collect();
         let count = group.panels().len();
+        let header = self
+            .panel
+            .update(cx, |panel, cx| panel.header_in_tabs(window, cx))
+            .ok()
+            .flatten();
+        let (leading, plus, controls) = match header {
+            Some(header) => (header.leading, Some(header.plus), Some(header.controls)),
+            None => (px(8.), None, None),
+        };
+        let merged = controls.is_some();
         h_flex()
-            .id("surface-dock-tabs")
             .w_full()
             .flex_shrink_0()
-            .h(px(36.))
-            .px_2()
+            .pr_2()
             .gap_1()
             .items_center()
-            .border_b_1()
-            .border_color(tokens.colors().border_subtle)
-            .overflow_x_scroll()
-            .children(tabs)
+            // As the panel's header it is as tall as the other columns' and,
+            // like theirs, has no line under it: the surface's own toolbar
+            // draws the one there is.
+            .when(merged, |this| {
+                this.h(ginka_ui::layout::HEADER_HEIGHT).pr_3()
+            })
+            .when(!merged, |this| {
+                this.h(px(36.))
+                    .border_b_1()
+                    .border_color(tokens.colors().border_subtle)
+            })
+            .child(
+                h_flex()
+                    .id("surface-dock-tabs")
+                    .h_full()
+                    .min_w_0()
+                    .pl(leading)
+                    .pr(px(2.))
+                    .gap_1()
+                    .items_center()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(tabs),
+            )
+            .children(plus)
             // Past the last tab: somewhere to drop a tab so it goes last.
             .child(
                 div()
                     .id("surface-dock-tabs-end")
                     .h_full()
                     .flex_1()
-                    .min_w_16()
+                    .min_w_4()
                     .when(droppable, |this| {
                         let node = group.node();
                         this.drag_over::<DragPanel>(move |this, _, _, _| this.bg(drop_tint))
@@ -239,6 +299,7 @@ impl TabGroupRenderer for SurfaceTabs {
                             })
                     }),
             )
+            .children(controls)
             .into_any_element()
     }
 

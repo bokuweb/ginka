@@ -6,7 +6,7 @@
     "bg.sidebar": "#0000000A",
     "bg.surface": "#FFFFFFCC",
     "bg.raised": "#F3F3F3F7",
-    "bg.terminal": "#16161A",
+    "bg.terminal": "#FAFAFA",
     "border.subtle": "#00000015",
     "border.strong": "#00000029",
     "text.primary": "#101010",

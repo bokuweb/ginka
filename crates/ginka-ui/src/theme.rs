@@ -822,6 +822,28 @@ mod tests {
     }
 
     #[test]
+    fn what_a_program_prints_can_be_read_on_the_terminal() {
+        // The terminal's colours are the theme's own (`terminal_colour` in the
+        // shell), so its ground has to be one they were chosen for.
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            for (name, text) in [
+                ("primary", colors.text_primary),
+                ("secondary", colors.text_secondary),
+                ("muted", colors.text_muted),
+                ("accent", colors.accent),
+                ("working", colors.status_working),
+                ("attention", colors.status_attention),
+                ("done", colors.status_done),
+                ("error", colors.status_error),
+            ] {
+                let ratio = contrast(text, colors.bg_terminal);
+                assert!(ratio >= 4.5, "{mode:?} {name}: {ratio}");
+            }
+        }
+    }
+
+    #[test]
     fn sidebar_keeps_at_least_one_third_of_the_blurred_backdrop() {
         for mode in [Mode::Dark, Mode::Light] {
             let colors = Tokens::load(mode).colors;

@@ -506,7 +506,42 @@ pub enum SurfaceEvent {
 
 impl EventEmitter<SurfaceEvent> for SurfacePanel {}
 
+/// The pieces of the panel's header, for the tab bar that is it.
+pub struct PanelHeader {
+    /// Where the first tab starts.
+    pub leading: Pixels,
+    /// Opens another surface; sits after the last tab.
+    pub plus: AnyElement,
+    /// Maximize and close, at the trailing edge.
+    pub controls: AnyElement,
+}
+
 impl SurfacePanel {
+    /// Put the fields' placeholders in the language the window is now in.
+    /// A field keeps the text it was made with, so the rest of the window
+    /// changing language would leave these behind.
+    pub fn retranslate(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (field, key) in [
+            (&self.finder, "surface.files.search"),
+            (&self.diff_finder, "surface.git.filter"),
+            (&self.skill_finder, "surface.skills.search"),
+            (&self.skill_name, "surface.skills.create.name"),
+            (&self.skill_description, "surface.skills.create.description"),
+        ] {
+            let text = rust_i18n::t!(key).to_string();
+            field.update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+        let text = rust_i18n::t!("surface.skills.create.body").to_string();
+        self.skill_body
+            .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let text = rust_i18n::t!("surface.browser.feedback").to_string();
+            self.browser_feedback
+                .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>, local_paths: bool) -> Self {
         let finder = cx.new(|cx| {
             InputState::new(window, cx)
@@ -565,7 +600,8 @@ impl SurfacePanel {
             TextareaState::new(window, cx)
                 .placeholder(rust_i18n::t!("surface.browser.feedback").to_string())
         });
-        let dock_area = crate::surface_dock::dock_area("surfaces", Some(1), window, cx);
+        let dock_area =
+            crate::surface_dock::dock_area("surfaces", Some(1), cx.weak_entity(), window, cx);
         cx.subscribe(&dock_area, |this, area, event: &DockEvent, cx| {
             if matches!(event, DockEvent::LayoutChanged) {
                 this.read_dock(&area, cx);
@@ -1818,6 +1854,8 @@ impl SurfacePanel {
                                 url: url.clone(),
                                 title: title.clone(),
                             });
+                            // The tab carries the page's title.
+                            cx.notify();
                         }
                         crate::browser::BrowserEvent::Typed(query) => {
                             cx.emit(SurfaceEvent::BrowserTyped {
@@ -2159,65 +2197,108 @@ impl SurfacePanel {
         }
     }
 
-    /// The strip across the top of the panel.
+    /// What the tab bar takes in when it is the panel's header: with one group
+    /// of tabs there is one strip across the top rather than a strip of
+    /// controls over a strip of tabs. A split has several tab bars and none of
+    /// them is the top of the panel, and the chooser has none.
+    pub fn header_in_tabs(&self, window: &Window, cx: &mut Context<Self>) -> Option<PanelHeader> {
+        self.header_is_tabs().then(|| PanelHeader {
+            leading: self.header_leading(window),
+            plus: self.choose_button(cx).into_any_element(),
+            controls: self.panel_controls(cx).into_any_element(),
+        })
+    }
+
+    fn header_is_tabs(&self) -> bool {
+        !self.choosing && matches!(self.dock.root(), Some(DockNode::Tabs { .. }))
+    }
+
+    /// Filling the window, the strip starts where the traffic lights are, and
+    /// keeps clear of them the way the centre's does.
+    fn header_leading(&self, window: &Window) -> Pixels {
+        if self.maximized {
+            ginka_ui::layout::leading_inset(window.is_fullscreen())
+        } else {
+            px(8.)
+        }
+    }
+
+    /// The panel's header where no tab bar can be it.
     ///
     /// The window has no title bar (`docs/ui.md` §3.1), so this is the right
     /// column's own header and it is the same height as the other two — three
     /// strips at three heights would read as three windows.
-    fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         h_flex()
             .w_full()
             .flex_shrink_0()
             .h(ginka_ui::layout::HEADER_HEIGHT)
-            .px_3()
-            // Filling the window, the strip starts where the traffic lights
-            // are, and keeps clear of them the way the centre's does.
-            .when(self.maximized, |this| {
-                this.pl(ginka_ui::layout::leading_inset(window.is_fullscreen()))
-            })
+            .pl(self.header_leading(window))
+            .pr_3()
             .justify_between()
             .items_center()
+            .child(self.choose_button(cx))
+            .child(self.panel_controls(cx))
+    }
+
+    fn choose_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        Button::new("choose-surface")
+            .icon(IconName::Plus)
+            .ghost()
+            .compact()
+            .small()
+            .tooltip(rust_i18n::t!("surface.choose").to_string())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_chooser(cx)))
+    }
+
+    /// Fill the window with the panel, or close it.
+    fn panel_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .flex_shrink_0()
+            .gap_1()
             .child(
-                Button::new("choose-surface")
-                    .icon(IconName::Plus)
+                Button::new("maximize-surfaces")
+                    .icon(if self.maximized {
+                        IconName::Minimize
+                    } else {
+                        IconName::Maximize
+                    })
                     .ghost()
                     .compact()
                     .small()
-                    .tooltip(rust_i18n::t!("surface.choose").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_chooser(cx))),
+                    .tooltip(if self.maximized {
+                        rust_i18n::t!("surface.restore").to_string()
+                    } else {
+                        rust_i18n::t!("surface.maximize").to_string()
+                    })
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::ToggleMaximized))),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("maximize-surfaces")
-                            .icon(if self.maximized {
-                                IconName::Minimize
-                            } else {
-                                IconName::Maximize
-                            })
-                            .ghost()
-                            .compact()
-                            .small()
-                            .tooltip(if self.maximized {
-                                rust_i18n::t!("surface.restore").to_string()
-                            } else {
-                                rust_i18n::t!("surface.maximize").to_string()
-                            })
-                            .on_click(
-                                cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::ToggleMaximized)),
-                            ),
-                    )
-                    .child(
-                        Button::new("close-surfaces")
-                            .icon(IconName::PanelRight)
-                            .ghost()
-                            .compact()
-                            .small()
-                            .tooltip(rust_i18n::t!("surface.close_panel").to_string())
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::Close))),
-                    ),
+                Button::new("close-surfaces")
+                    .icon(IconName::PanelRight)
+                    .ghost()
+                    .compact()
+                    .small()
+                    .tooltip(rust_i18n::t!("surface.close_panel").to_string())
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::Close))),
             )
+    }
+
+    /// What a surface's tab says: the page's title for a browser that has one
+    /// open, the surface's name otherwise.
+    fn tab_title(&self, surface: Surface, cx: &App) -> String {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if surface == Surface::Browser
+            && let Some(Ok(browser)) = self
+                .browser_workspace
+                .as_ref()
+                .and_then(|workspace| self.browser_tabs.get(workspace))
+            && let Some(title) = browser.read(cx).page_title(cx)
+        {
+            return title;
+        }
+        let _ = cx;
+        surface.title()
     }
 
     /// Say whether the panel fills the window, so its control says which way
@@ -5310,8 +5391,24 @@ impl SurfacePanel {
     }
 
     /// The empty-query explorer, folded from the daemon's bounded catalogue.
-    fn file_tree(&self, _: &mut Context<Self>) -> impl IntoElement + use<> {
-        self.file_explorer.clone()
+    fn file_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.has_worktree {
+            return self.file_explorer.clone().into_any_element();
+        }
+        let tokens = Tokens::global(cx);
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("surface.files.no_worktree").to_string()),
+            )
+            .into_any_element()
     }
 
     /// One file, as it is on disk.
@@ -5779,7 +5876,7 @@ impl Render for SurfacePanel {
             .bg(surface_bg)
             .border_l_1()
             .border_color(border)
-            .child(self.toolbar(window, cx))
+            .children((!self.header_is_tabs()).then(|| self.toolbar(window, cx)))
             .child(if self.choosing || self.dock.is_empty() {
                 self.empty_state(cx).into_any_element()
             } else {
@@ -5853,6 +5950,11 @@ impl Panel for SurfaceTab {
             .panel
             .upgrade()
             .is_some_and(|panel| panel.read(cx).shows(self.surface));
+        let title = self
+            .panel
+            .upgrade()
+            .map(|panel| panel.read(cx).tab_title(self.surface, cx))
+            .unwrap_or_else(|| self.surface.title());
         // What the tab holds; the tab itself — the same one as everywhere
         // else — is drawn around it by the dock's tab bar
         // (`crate::surface_dock`), which also owns closing it.
@@ -5860,7 +5962,7 @@ impl Panel for SurfaceTab {
             .gap(px(6.))
             .items_center()
             .child(chrome::tab_icon(self.surface.icon(), active, cx))
-            .child(chrome::tab_label(self.surface.title()))
+            .child(chrome::tab_label(title).max_w(px(160.)))
     }
 
     fn tab_name(&self, _: &App) -> Option<SharedString> {

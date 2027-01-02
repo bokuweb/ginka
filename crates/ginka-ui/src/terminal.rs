@@ -1123,22 +1123,45 @@ impl TerminalTabs {
     }
 }
 
-/// The rows and columns a terminal area of this size holds, at the given
-/// cell size, less the chrome above the grid, split between two panes when
-/// `split`. Never less than a usable minimum.
-pub fn grid_for_area(
-    width: f32,
-    height: f32,
-    cell_width: f32,
-    line_height: f32,
-    chrome: f32,
-    split: bool,
-) -> (u16, u16) {
-    let rows = ((height - chrome) / line_height).floor().max(4.) as u16;
-    let mut cols = (width / cell_width).floor().max(20.) as u16;
-    if split {
-        cols = (cols / 2).max(1);
+/// Input waiting to be sent, with what follows on in the same terminal joined
+/// into one write. Nothing changes places, so typing faster than the daemon
+/// answers costs fewer requests rather than a growing delay.
+pub fn join_input(waiting: Vec<(TerminalId, String)>) -> Vec<(TerminalId, String)> {
+    let mut joined: Vec<(TerminalId, String)> = Vec::new();
+    for (terminal, data) in waiting {
+        match joined.last_mut() {
+            Some((last, text)) if *last == terminal => text.push_str(&data),
+            _ => joined.push((terminal, data)),
+        }
     }
+    joined
+}
+
+/// The measures a terminal is laid out with, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridMetrics {
+    /// The advance of one character cell.
+    pub cell_width: f32,
+    /// The height of one line.
+    pub line_height: f32,
+    /// What stands above the grid: the tab strip.
+    pub chrome: f32,
+    /// The space a pane keeps at its left and right edges together.
+    pub inset: f32,
+}
+
+/// The rows and columns a terminal area of this size holds, less the chrome
+/// above the grid and each pane's own edges, split between two panes when
+/// `split`. Never less than a usable minimum.
+pub fn grid_for_area(width: f32, height: f32, metrics: GridMetrics, split: bool) -> (u16, u16) {
+    let rows = ((height - metrics.chrome) / metrics.line_height)
+        .floor()
+        .max(4.) as u16;
+    let pane = if split { width / 2. } else { width };
+    let least = if split { 10. } else { 20. };
+    let cols = ((pane - metrics.inset) / metrics.cell_width)
+        .floor()
+        .max(least) as u16;
     (rows, cols)
 }
 
@@ -1874,10 +1897,33 @@ mod tests {
     #[test]
     fn a_terminal_area_is_divided_into_whole_cells() {
         // 800 x 400 at 8 x 20, with 40 of chrome: 18 rows of 100 columns.
-        assert_eq!(grid_for_area(800., 400., 8., 20., 40., false), (18, 100));
-        // Two panes share the width.
-        assert_eq!(grid_for_area(800., 400., 8., 20., 40., true), (18, 50));
+        let metrics = GridMetrics {
+            cell_width: 8.,
+            line_height: 20.,
+            chrome: 40.,
+            inset: 16.,
+        };
+        assert_eq!(grid_for_area(816., 400., metrics, false), (18, 100));
+        // A column that does not fit whole would be drawn past the edge.
+        assert_eq!(grid_for_area(815., 400., metrics, false), (18, 99));
+        // Two panes share the width, and each keeps its own edges.
+        assert_eq!(grid_for_area(816., 400., metrics, true), (18, 49));
         // A panel too small for a shell still gets one that can be read.
-        assert_eq!(grid_for_area(10., 10., 8., 20., 40., false), (4, 20));
+        assert_eq!(grid_for_area(10., 10., metrics, false), (4, 20));
+    }
+
+    #[test]
+    fn waiting_input_is_joined_without_changing_places() {
+        let typed = |terminal: &str, data: &str| (TerminalId(terminal.into()), data.to_string());
+        assert_eq!(
+            join_input(vec![
+                typed("a", "l"),
+                typed("a", "s"),
+                typed("b", "x"),
+                typed("a", "\r"),
+            ]),
+            [typed("a", "ls"), typed("b", "x"), typed("a", "\r")]
+        );
+        assert!(join_input(Vec::new()).is_empty());
     }
 }

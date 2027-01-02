@@ -23,7 +23,8 @@ use gpui::*;
 use gpui_cef::{Webview, WebviewEvent, WebviewOptions};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::{IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use serde::Deserialize;
 use std::time::{Duration, Instant};
 
@@ -100,6 +101,9 @@ pub struct BrowserPane {
     viewport: Option<(u32, u32)>,
     /// The sizes are offered under the toolbar.
     choosing_viewport: bool,
+    /// Whether the less used actions are out, where they are a row
+    /// ([`BrowserPane::more_strip`]).
+    more_open: bool,
     /// Whether agents may use this browser.
     agents: AgentUse,
     /// An agent's action is under way; the next one waits for it.
@@ -233,6 +237,7 @@ impl BrowserPane {
                 import: CookieImport::Idle,
                 viewport: None,
                 choosing_viewport: false,
+                more_open: false,
                 agents: AgentUse::Off,
                 acting: false,
                 pointer: None,
@@ -376,7 +381,7 @@ impl BrowserPane {
     }
 
     /// The page in the user's own browser.
-    fn open_outside(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn open_outside(&mut self, cx: &mut Context<Self>) {
         let url = self.webview.read(cx).url();
         if url.starts_with("http://") || url.starts_with("https://") {
             cx.open_url(&url);
@@ -384,7 +389,7 @@ impl BrowserPane {
     }
 
     /// Open the find field, or close it.
-    fn toggle_find(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.finding.take().is_some() {
             cx.notify();
             return;
@@ -431,7 +436,7 @@ impl BrowserPane {
 impl BrowserPane {
     /// Start bringing Chrome's cookies over: pick a profile, or go straight to
     /// confirming when there is one.
-    fn begin_import(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn begin_import(&mut self, cx: &mut Context<Self>) {
         if self.import != CookieImport::Idle && !matches!(self.import, CookieImport::Done(_)) {
             self.import = CookieImport::Idle;
             cx.notify();
@@ -802,6 +807,231 @@ impl BrowserPane {
     }
 }
 
+/// What the toolbar keeps behind its last button: used now and then, and worth
+/// less than the room it took from the address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum More {
+    /// Another page.
+    NewTab,
+    /// Find text in the page.
+    Find,
+    /// Show the page at a device's size.
+    Viewport,
+    /// Record what is done in the page.
+    #[cfg(target_os = "macos")]
+    Record,
+    /// Open the page in the reader's own browser.
+    Outside,
+    /// Bring Chrome's cookies over; offered on macOS.
+    Import,
+}
+
+/// One row of the menu: what it does, its mark and words, whether it can be
+/// done now and whether it is on.
+struct MoreItem {
+    what: More,
+    icon: Icon,
+    label: String,
+    enabled: bool,
+    on: bool,
+}
+
+impl BrowserPane {
+    fn more_items(&self, cx: &App) -> Vec<MoreItem> {
+        let item = |what, icon: Icon, label: String| MoreItem {
+            what,
+            icon,
+            label,
+            enabled: true,
+            on: false,
+        };
+        let url = self.webview.read(cx).url();
+        let on_site = url.starts_with("http://") || url.starts_with("https://");
+        let mut items = vec![
+            MoreItem {
+                enabled: !self.acting && self.can_add_tab(),
+                ..item(
+                    More::NewTab,
+                    IconName::Plus.into(),
+                    rust_i18n::t!("surface.browser.tab.new").to_string(),
+                )
+            },
+            MoreItem {
+                on: self.finding.is_some(),
+                ..item(
+                    More::Find,
+                    IconName::Search.into(),
+                    rust_i18n::t!("surface.browser.find.menu").to_string(),
+                )
+            },
+            MoreItem {
+                on: self.viewport.is_some() || self.choosing_viewport,
+                ..item(
+                    More::Viewport,
+                    IconName::Frame.into(),
+                    rust_i18n::t!("surface.browser.viewport").to_string(),
+                )
+            },
+            #[cfg(target_os = "macos")]
+            MoreItem {
+                enabled: self.recorder.idle() && !self.acting && !self.loading && on_site,
+                ..item(
+                    More::Record,
+                    IconName::Play.into(),
+                    rust_i18n::t!("surface.browser.record").to_string(),
+                )
+            },
+            MoreItem {
+                enabled: on_site,
+                ..item(
+                    More::Outside,
+                    IconName::ExternalLink.into(),
+                    rust_i18n::t!("surface.browser.outside").to_string(),
+                )
+            },
+        ];
+        if cfg!(target_os = "macos") {
+            items.push(item(
+                More::Import,
+                IconName::CircleUser.into(),
+                rust_i18n::t!("surface.browser.import.menu").to_string(),
+            ));
+        }
+        items
+    }
+
+    fn do_more(&mut self, what: More, window: &mut Window, cx: &mut Context<Self>) {
+        self.more_open = false;
+        match what {
+            More::NewTab => {
+                if !self.acting {
+                    let _ = self.new_tab(window, cx);
+                }
+            }
+            More::Find => self.toggle_find(window, cx),
+            More::Viewport => self.choosing_viewport = !self.choosing_viewport,
+            #[cfg(target_os = "macos")]
+            More::Record => {
+                let _ = self.request_recording(cx);
+            }
+            More::Outside => self.open_outside(cx),
+            More::Import => self.begin_import(cx),
+        }
+        cx.notify();
+    }
+
+    /// The toolbar's last button. On Windows the page is a native view drawn
+    /// above everything GPUI paints, a menu included, so there it opens a row
+    /// over the page ([`Self::more_strip`]) instead.
+    fn more_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button = Button::new("browser-more")
+            .compact()
+            .small()
+            .icon(IconName::Ellipsis)
+            .tooltip(rust_i18n::t!("surface.browser.more").to_string());
+        if cfg!(target_os = "windows") {
+            return button
+                .when(!self.more_open, |button| button.ghost())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.more_open = !this.more_open;
+                    cx.notify();
+                }))
+                .into_any_element();
+        }
+        let pane = cx.entity();
+        button
+            .ghost()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                pane.read(cx)
+                    .more_items(cx)
+                    .into_iter()
+                    .fold(menu, |menu, item| {
+                        let pane = pane.clone();
+                        let what = item.what;
+                        menu.item(
+                            PopupMenuItem::new(item.label)
+                                // A row has room for one mark, and the menu
+                                // gives it to the icon over a check.
+                                .icon(if item.on {
+                                    IconName::Check.into()
+                                } else {
+                                    item.icon
+                                })
+                                .disabled(!item.enabled)
+                                .on_click(move |_, window, _| {
+                                    // Once the menu has gone: closing it gives
+                                    // the focus back, which Find is to take.
+                                    let pane = pane.clone();
+                                    window.on_next_frame(move |window, cx| {
+                                        pane.update(cx, |pane, cx| pane.do_more(what, window, cx))
+                                    });
+                                }),
+                        )
+                    })
+            })
+            .into_any_element()
+    }
+
+    /// The menu as a row under the toolbar, where a menu would be hidden.
+    fn more_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.more_open {
+            return None;
+        }
+        Some(
+            strip(cx)
+                .flex_wrap()
+                .gap_1()
+                .children(
+                    self.more_items(cx)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(at, item)| {
+                            let what = item.what;
+                            Button::new(("browser-more-item", at))
+                                .compact()
+                                .small()
+                                .when(!item.on, |button| button.ghost())
+                                .icon(item.icon)
+                                .label(item.label)
+                                .disabled(!item.enabled)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.do_more(what, window, cx)
+                                }))
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Mark the page up for the agent, where the engine can take its picture.
+    #[cfg(target_os = "macos")]
+    fn annotate_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        let blocked = self.acting || self.loading || origin(&self.webview.read(cx).url()).is_none();
+        Some(
+            Button::new("browser-annotate")
+                .ghost()
+                .compact()
+                .small()
+                .icon(Icon::default().path(ginka_ui::assets::icon::SQUARE_PEN))
+                .tooltip(rust_i18n::t!("surface.browser.annotate_tip").to_string())
+                .disabled(blocked)
+                .on_click(cx.listener(|this, _, _, cx| this.annotate(cx))),
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn annotate_button(&self, _: &mut Context<Self>) -> Option<Button> {
+        None
+    }
+
+    /// The title of the page in front, once it has one.
+    pub fn page_title(&self, cx: &App) -> Option<String> {
+        let title = self.webview.read(cx).title();
+        let title = title.trim();
+        (!title.is_empty() && title != "about:blank").then(|| title.to_string())
+    }
+}
+
 /// A row under the toolbar.
 fn strip(cx: &App) -> Div {
     let tokens = Tokens::global(cx);
@@ -1117,14 +1347,17 @@ impl Render for BrowserPane {
                 h_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .gap_1()
-                    .p_2()
+                    .h(px(40.))
+                    .px_2()
+                    .gap_0p5()
+                    .items_center()
                     .border_b_1()
                     .border_color(tokens.colors().border_subtle)
                     .child(
                         Button::new("browser-back")
                             .ghost()
                             .compact()
+                            .small()
                             .icon(IconName::ArrowLeft)
                             .tooltip(rust_i18n::t!("surface.browser.back").to_string())
                             .on_click(cx.listener(Self::back)),
@@ -1133,6 +1366,7 @@ impl Render for BrowserPane {
                         Button::new("browser-forward")
                             .ghost()
                             .compact()
+                            .small()
                             .icon(IconName::ArrowRight)
                             .tooltip(rust_i18n::t!("surface.browser.forward").to_string())
                             .on_click(cx.listener(Self::forward)),
@@ -1141,6 +1375,7 @@ impl Render for BrowserPane {
                         Button::new("browser-reload")
                             .ghost()
                             .compact()
+                            .small()
                             .icon(if loading {
                                 IconName::Close
                             } else {
@@ -1153,46 +1388,18 @@ impl Render for BrowserPane {
                             })
                             .on_click(cx.listener(Self::reload)),
                     )
-                    .child(div().flex_1().child(ginka_ui::field::input(&self.address)))
-                    .children(
-                        self.finding
-                            .as_ref()
-                            .map(|field| div().w(px(180.)).child(ginka_ui::field::input(field))),
-                    )
                     .child(
-                        Button::new("browser-find")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::Search)
-                            .tooltip(rust_i18n::t!("surface.browser.find").to_string())
-                            .on_click(cx.listener(Self::toggle_find)),
-                    )
-                    .child(
-                        Button::new("browser-viewport-sizes")
-                            .compact()
-                            .when(
-                                self.viewport.is_none() && !self.choosing_viewport,
-                                |button| button.ghost(),
-                            )
-                            .icon(IconName::Frame)
-                            .tooltip(rust_i18n::t!("surface.browser.viewport").to_string())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.choosing_viewport = !this.choosing_viewport;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("browser-outside")
-                            .ghost()
-                            .compact()
-                            .icon(IconName::ExternalLink)
-                            .tooltip(rust_i18n::t!("surface.browser.outside").to_string())
-                            .on_click(cx.listener(Self::open_outside)),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_1()
+                            .child(ginka_ui::field::input(&self.address).in_toolbar()),
                     )
                     .when(self.agents == AgentUse::Allowed, |this| {
                         this.child(
                             Button::new("browser-agent-off")
                                 .compact()
+                                .small()
                                 .icon(IconName::Bot)
                                 .tooltip(rust_i18n::t!("surface.browser.agent.off").to_string())
                                 .on_click(
@@ -1202,25 +1409,25 @@ impl Render for BrowserPane {
                                 ),
                         )
                     })
-                    .when(cfg!(target_os = "macos"), |this| {
-                        this.child(
-                            Button::new("browser-import")
-                                .ghost()
-                                .compact()
-                                .label(rust_i18n::t!("surface.browser.import").to_string())
-                                .tooltip(rust_i18n::t!("surface.browser.import.tip").to_string())
-                                .on_click(cx.listener(Self::begin_import)),
-                        )
-                    })
                     .child(
                         Button::new("browser-inspect")
                             .compact()
+                            .small()
                             .when(!self.inspecting, |button| button.ghost())
-                            .label(rust_i18n::t!("surface.browser.inspect").to_string())
+                            .icon(IconName::Inspector)
+                            .tooltip(rust_i18n::t!("surface.browser.inspect").to_string())
                             .on_click(cx.listener(Self::toggle_inspect)),
-                    ),
+                    )
+                    .children(self.annotate_button(cx))
+                    .child(self.more_button(cx)),
             )
-            .child(self.tab_bar(cx))
+            .children(self.tab_bar(cx))
+            .children(self.more_strip(cx))
+            .children(
+                self.finding
+                    .as_ref()
+                    .map(|field| strip(cx).child(ginka_ui::field::input(field).in_toolbar())),
+            )
             .children(self.recording_strip(cx))
             .children(self.agent_strip(cx))
             .children(self.viewport_strip(cx))

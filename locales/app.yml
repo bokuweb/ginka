@@ -475,9 +475,6 @@ composer.account.at_wall:
 composer.account.no_reading:
   en: no reading yet
   ja: 残量は未取得
-composer.usage.unknown:
-  en: Usage —
-  ja: 使用量 —
 composer.usage.tokens:
   en: "%{count} tokens"
   ja: "%{count} トークン"
@@ -547,6 +544,15 @@ surface.browser.reload:
 surface.browser.stop:
   en: Stop
   ja: 読み込みを中止
+surface.browser.find.menu:
+  en: Find in page
+  ja: ページ内を検索
+surface.browser.more:
+  en: More
+  ja: その他
+surface.browser.import.menu:
+  en: Bring sign-ins from Chrome
+  ja: Chrome のログインを引き継ぐ
 surface.browser.outside:
   en: Open in your browser
   ja: 普段のブラウザで開く
@@ -574,9 +580,6 @@ surface.browser.viewport.desktop:
 surface.browser.viewport.turn:
   en: Turn
   ja: 縦横を入れ替え
-surface.browser.annotate:
-  en: Annotate
-  ja: 書き込む
 surface.browser.annotate_tip:
   en: Capture this page and draw instructions for the agent
   ja: 表示中のページを撮影してエージェントへの指示を書き込む
@@ -616,12 +619,6 @@ surface.browser.feedback:
 surface.browser.needs_app:
   en: "The browser runs in the app bundle, where Chromium is: start Ginka.app, or scripts/dev-macos from a checkout."
   ja: "ブラウザは Chromium を含むアプリバンドルの中で動きます。Ginka.app を起動するか、チェックアウトから scripts/dev-macos を使ってください。"
-surface.browser.import:
-  en: From Chrome
-  ja: Chrome から
-surface.browser.import.tip:
-  en: Bring Chrome's cookies over, so pages open signed in
-  ja: Chrome の Cookie を引き継いで、ログインしたままページを開く
 surface.browser.import.choose:
   en: "Which Chrome profile?"
   ja: "どの Chrome プロファイルですか？"
@@ -1177,13 +1174,13 @@ surface.files.truncated:
   ja: 先頭部分のみ表示しています。
 palette.panel.open:
   en: "Open the %{panel}"
-  ja: "%{panel} を開く"
+  ja: "%{panel}を開く"
 palette.panel.close:
   en: "Close the %{panel}"
-  ja: "%{panel} を閉じる"
+  ja: "%{panel}を閉じる"
 palette.surface:
   en: "Show %{surface}"
-  ja: "%{surface} を表示"
+  ja: "%{surface}を表示"
 palette.terminal.new:
   en: New terminal
   ja: 新しいターミナル
@@ -1208,6 +1205,24 @@ palette.conversation.switch:
 palette.placeholder:
   en: Type a command
   ja: コマンドを入力
+palette.group.window:
+  en: Window
+  ja: ウィンドウ
+palette.group.workspace:
+  en: This workspace
+  ja: このワークスペース
+palette.group.quick:
+  en: Quick commands
+  ja: クイックコマンド
+palette.group.terminal:
+  en: Terminal
+  ja: ターミナル
+palette.group.project:
+  en: This project
+  ja: このプロジェクト
+palette.group.conversations:
+  en: Go to
+  ja: 移動
 palette.empty:
   en: Nothing matches
   ja: 一致するものはありません
@@ -1262,6 +1277,9 @@ surface.files.editor:
 surface.files.empty:
   en: Nothing matches
   ja: 一致するものはありません
+surface.files.no_worktree:
+  en: Open a conversation to browse its worktree
+  ja: 会話を開くと、そのワークツリーのファイルが表示されます
 surface.files.tree.empty:
   en: This workspace has no files yet.
   ja: このワークスペースにはまだファイルがありません。
@@ -3012,6 +3030,15 @@ surface.git.checks.loading:
 surface.git.checks.none:
   en: This pull request has no checks.
   ja: このプルリクエストにはチェックがありません。
+panel.name.sidebar:
+  en: Sidebar
+  ja: サイドバー
+panel.name.right:
+  en: Right Panel
+  ja: 右パネル
+panel.name.terminal:
+  en: Terminal
+  ja: ターミナル
 surface.name.terminal:
   en: Terminal
   ja: ターミナル

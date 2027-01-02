@@ -497,16 +497,49 @@ const TERMINAL_LINE_HEIGHT: f32 = 15.5;
 /// or test failure and its cause, not a whole session's log.
 const TERMINAL_CONTEXT_LINES: usize = 400;
 
-/// Width of one monospace cell in the terminal grid: 0.6 of the text size,
-/// the advance of the system monospace faces.
-const TERMINAL_CELL_WIDTH: f32 = TERMINAL_TEXT * 0.6;
+/// The hover group of one path in the terminal, which its cells share.
+const TERMINAL_LINK: &str = "terminal-link";
 
-/// How wide a terminal is told it is.
-///
-/// Fixed rather than measured: the dock's width changes with every window
-/// resize, and a shell told a new width on every frame spends its time
-/// re-wrapping instead of working. Eighty is what everything assumes anyway.
+/// The space a terminal pane keeps at its left edge, and again at its right.
+const TERMINAL_PADDING: f32 = 8.;
+
+/// How wide a terminal is told it is until the place it is drawn in has been
+/// measured.
 const TERMINAL_COLUMNS: u16 = 100;
+
+/// The advance of one cell of the terminal's grid in the theme's mono font.
+///
+/// Measured, because the shell is told how many of them fit: a guess a tenth
+/// of a pixel short puts the end of every long line past the edge.
+fn terminal_cell_width(cx: &App) -> f32 {
+    let text = cx.text_system();
+    let font = text.resolve_font(&gpui::font(cx.theme_mono_font()));
+    text.em_advance(font, px(TERMINAL_TEXT))
+        .map(f32::from)
+        .unwrap_or(TERMINAL_TEXT * 0.6)
+}
+
+/// The queue terminal input goes through, and the task that empties it for as
+/// long as the window holds the other end.
+fn terminal_input_queue(
+    link: Arc<DaemonLink>,
+    cx: &App,
+) -> smol::channel::Sender<(ginka_protocol::TerminalId, String)> {
+    let (sender, receiver) = smol::channel::unbounded();
+    cx.background_spawn(async move {
+        while let Ok(first) = receiver.recv().await {
+            let mut waiting = vec![first];
+            while let Ok(next) = receiver.try_recv() {
+                waiting.push(next);
+            }
+            for (terminal, data) in ginka_ui::terminal::join_input(waiting) {
+                link.write_terminal(&terminal, data).await;
+            }
+        }
+    })
+    .detach();
+    sender
+}
 
 /// How far past the screen the transcript list lays blocks out, so a short
 /// scroll does not show a block being measured.
@@ -980,6 +1013,8 @@ pub struct Shell {
     picker_chip_hovered: bool,
     /// Search or new-branch text in the branch popover.
     branch_query: Entity<InputState>,
+    /// The session list's search field.
+    sidebar_query: Entity<InputState>,
     /// A copied query keeps branch filtering in the testable `ginka-ui` layer.
     branch_filter: String,
     /// The branches most recently read from git through the daemon.
@@ -1007,6 +1042,13 @@ pub struct Shell {
     notice: Option<(SharedString, u64)>,
     /// The size the right panel's terminal area was last laid out at.
     terminal_area: Option<(f32, f32)>,
+    /// The size the terminal dock was last laid out at; `None` until it has
+    /// been on screen.
+    terminal_dock_area: Option<(f32, f32)>,
+    /// What was typed and pasted, on its way to the daemon in that order.
+    terminal_input: smol::channel::Sender<(ginka_protocol::TerminalId, String)>,
+    /// The advance of one cell of the grid, as last measured.
+    terminal_cell: f32,
     /// The conversations open across the top of the centre column.
     tabs: ginka_ui::tabs::Tabs,
     /// Saved commands and prompts for the project on screen (Orca's Quick
@@ -2293,6 +2335,7 @@ impl Shell {
             this.refresh_queue(cx);
             this.refresh_tickets(cx);
         });
+        let terminal_input = terminal_input_queue(link.clone(), cx);
         Self {
             layout: Layout::from_settings(&settings),
             link,
@@ -2399,6 +2442,7 @@ impl Shell {
             model_favorites: false,
             picker_chip_hovered: false,
             branch_query,
+            sidebar_query: sidebar_search,
             branch_filter: String::new(),
             branches: Vec::new(),
             branch_error: None,
@@ -2416,6 +2460,9 @@ impl Shell {
             panel_motion: Default::default(),
             notice: None,
             terminal_area: None,
+            terminal_dock_area: None,
+            terminal_input,
+            terminal_cell: terminal_cell_width(cx),
             notes,
             tabs: restored_tabs,
             quick_commands: Vec::new(),
@@ -3189,6 +3236,7 @@ impl Shell {
             self.restore_workspace_view(&workspace, cx);
             self.surfaces
                 .update(cx, |surfaces, cx| surfaces.clear_file(cx));
+            self.load_restored_surfaces(cx);
             self.save_settings();
         }
         cx.notify();
@@ -5040,12 +5088,7 @@ impl Shell {
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
             return;
         };
-        let (rows, mut cols) = self.dock_size();
-        if split && self.terminals.split_ids().is_none() {
-            cols = (cols / 2).max(1);
-        } else if !split && self.terminals.split_ids().is_some() {
-            cols = TERMINAL_COLUMNS;
-        }
+        let (rows, cols) = self.terminal_grid(split);
         let link = self.link.clone();
         self.terminal_focus.focus(window, cx);
         cx.spawn(async move |this, cx| {
@@ -5110,9 +5153,7 @@ impl Shell {
             self.open_terminal_with_input(Some(selection), false, window, cx);
             return;
         };
-        let link = self.link.clone();
-        cx.background_spawn(async move { link.write_terminal(&terminal, selection).await })
-            .detach();
+        self.send_to_terminal(terminal, selection);
     }
 
     /// Start or refresh semantic indexing in a visible daemon terminal.
@@ -5547,33 +5588,30 @@ impl Shell {
         .detach();
     }
 
-    /// How many rows and columns the dock has room for.
-    ///
-    /// From the dock's height and the window's width at the mono metrics the
-    /// screen is drawn with. Approximate on purpose: the shell only needs to
-    /// know roughly how much room it has, and being a column out is better
-    /// than measuring the grid every frame.
+    /// How many rows and columns the terminals have room for where they are
+    /// drawn now.
     fn dock_size(&self) -> (u16, u16) {
-        if self.terminal_in_panel
-            && let Some((width, height)) = self.terminal_area
-        {
-            return ginka_ui::terminal::grid_for_area(
-                width,
-                height,
-                TERMINAL_CELL_WIDTH,
-                TERMINAL_LINE_HEIGHT,
-                TERMINAL_CHROME,
-                self.terminals.split_ids().is_some(),
-            );
-        }
-        let height = f32::from(self.layout.size(Panel::TerminalDock));
-        let rows = ((height - TERMINAL_CHROME) / TERMINAL_LINE_HEIGHT).max(4.) as u16;
-        let columns = if self.terminals.split_ids().is_some() {
-            (TERMINAL_COLUMNS / 2).max(1)
-        } else {
-            TERMINAL_COLUMNS
+        self.terminal_grid(self.terminals.split_ids().is_some())
+    }
+
+    /// The same, for one pane of two when `split`.
+    fn terminal_grid(&self, split: bool) -> (u16, u16) {
+        let metrics = ginka_ui::terminal::GridMetrics {
+            cell_width: self.terminal_cell,
+            line_height: TERMINAL_LINE_HEIGHT,
+            chrome: TERMINAL_CHROME,
+            inset: TERMINAL_PADDING * 2.,
         };
-        (rows, columns)
+        let (width, height) = match self.terminal_area.filter(|_| self.terminal_in_panel) {
+            Some(area) => area,
+            // As it was laid out, which in a short window is less than the
+            // height the layout remembers.
+            None => self.terminal_dock_area.unwrap_or((
+                f32::from(TERMINAL_COLUMNS) * metrics.cell_width + metrics.inset,
+                f32::from(self.layout.size(Panel::TerminalDock)),
+            )),
+        };
+        ginka_ui::terminal::grid_for_area(width, height, metrics, split)
     }
 
     /// Send a keystroke to the shell.
@@ -5604,9 +5642,50 @@ impl Shell {
         }) else {
             return;
         };
-        let link = self.link.clone();
-        cx.background_spawn(async move { link.write_terminal(&terminal, data).await })
-            .detach();
+        self.send_to_terminal(terminal, data);
+    }
+
+    /// Put the placeholders of the fields that outlive a change of language in
+    /// the one the window is now in. Fields made when something opens, like the
+    /// palette's, read the language then.
+    fn retranslate(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (field, key) in [
+            (&self.sidebar_query, "sidebar.sessions.search"),
+            (&self.model_query, "composer.model.search"),
+            (&self.branch_query, "composer.branch.search"),
+            (&self.quick_form.name, "settings.quick.name"),
+            (&self.quick_form.body, "settings.quick.body"),
+            (&self.price_form.model, "settings.prices.model"),
+            (&self.price_form.input, "settings.prices.input"),
+            (&self.price_form.output, "settings.prices.output"),
+            (&self.cron_form.name, "settings.cron.name"),
+            (&self.cron_form.schedule, "settings.cron.schedule"),
+            (&self.cron_form.body, "settings.cron.body"),
+            (&self.cron_form.precheck, "settings.cron.precheck"),
+            (&self.mcp_form.name, "settings.mcp_servers.name"),
+            (&self.mcp_form.target, "settings.mcp_servers.target"),
+            (&self.mcp_form.key, "settings.mcp_servers.key"),
+        ] {
+            let text = rust_i18n::t!(key).to_string();
+            field.update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+        let text = rust_i18n::t!("composer.placeholder").to_string();
+        self.composer
+            .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        self.surfaces
+            .update(cx, |surfaces, cx| surfaces.retranslate(window, cx));
+        self.notes
+            .update(cx, |notes, cx| notes.retranslate(window, cx));
+    }
+
+    /// Queue what a terminal is to read behind everything typed before it.
+    ///
+    /// One queue and one task that empties it: a task per key has no order
+    /// among its tasks, and a word typed quickly arrived with its letters
+    /// swapped.
+    fn send_to_terminal(&self, terminal: ginka_protocol::TerminalId, data: String) {
+        // It only fails when the task has gone, which it does with the window.
+        self.terminal_input.try_send((terminal, data)).ok();
     }
 
     /// Paste clipboard text using the active terminal's negotiated paste mode.
@@ -5629,9 +5708,7 @@ impl Shell {
         }
         self.terminal_selection = None;
         cx.stop_propagation();
-        let link = self.link.clone();
-        cx.background_spawn(async move { link.write_terminal(&terminal, data).await })
-            .detach();
+        self.send_to_terminal(terminal, data);
     }
 
     fn active_terminal_selection_text(&self) -> Option<String> {
@@ -5693,9 +5770,9 @@ impl Shell {
             .tabs()
             .iter()
             .find(|tab| &tab.id == terminal)?;
-        let x = (position.x - bounds.origin.x - px(8.)).max(px(0.));
+        let x = (position.x - bounds.origin.x - px(TERMINAL_PADDING)).max(px(0.));
         let y = (position.y - bounds.origin.y - px(4.)).max(px(0.));
-        let column = (x.as_f32() / TERMINAL_CELL_WIDTH).floor() as usize;
+        let column = (x.as_f32() / self.terminal_cell).floor() as usize;
         let row = (y.as_f32() / TERMINAL_LINE_HEIGHT).floor() as usize;
         Some(ginka_ui::terminal::TerminalPoint::new(
             row.min(tab.screen.rows() as usize - 1),
@@ -7508,6 +7585,7 @@ impl Shell {
                         this.save_settings();
                         let resolved = ginka_core::i18n::init(tag.as_deref());
                         rust_i18n::set_locale(&resolved);
+                        this.retranslate(window, cx);
                         window.refresh();
                         cx.notify();
                     },
@@ -8405,8 +8483,8 @@ impl Shell {
             .child(
                 div()
                     .flex_1()
-                    .text_sm()
-                    .font_medium()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tokens.colors().text_primary)
                     .child(rust_i18n::t!("nav.board").to_string()),
             )
@@ -8615,6 +8693,19 @@ impl Shell {
         if let Some(saved) = self.settings.workspace_layouts.get_mut(&workspace.0) {
             saved.terminal_split = split;
             saved.terminal_active = active;
+        }
+    }
+
+    /// Read what the surfaces a workspace came back with are to show. One that
+    /// is opened asks for itself; one that was already open is not opened
+    /// again, and said the workspace had nothing in it.
+    fn load_restored_surfaces(&mut self, cx: &mut Context<Self>) {
+        use ginka_ui::surface::Surface;
+        if self.surfaces.read(cx).shows(Surface::Files) {
+            self.find_files(String::new(), cx);
+        }
+        if self.surfaces.read(cx).shows(Surface::Skills) {
+            self.refresh_skills(cx);
         }
     }
 
@@ -9024,6 +9115,7 @@ impl Shell {
                     // to the top: Return must never run something the reader
                     // has not looked at.
                     palette.chosen = 0;
+                    palette.scroll.scroll_to_item(0);
                 }
                 cx.notify();
             }
@@ -9034,6 +9126,7 @@ impl Shell {
             query,
             typed: String::new(),
             chosen: 0,
+            scroll: ScrollHandle::new(),
             selected_text: ginka_ui::transcript::selected_quote(&selected_text).map(str::to_owned),
             returns_to,
         });
@@ -9110,10 +9203,12 @@ impl Shell {
             }
             "down" => {
                 palette.chosen = (palette.chosen + 1).min(found.len().saturating_sub(1));
+                palette.scroll.scroll_to_item(palette.chosen);
                 cx.notify();
             }
             "up" => {
                 palette.chosen = palette.chosen.saturating_sub(1);
+                palette.scroll.scroll_to_item(palette.chosen);
                 cx.notify();
             }
             "enter" => {
@@ -16406,11 +16501,12 @@ impl Shell {
         if let Some(headroom) = headroom_label {
             labels.push(headroom);
         }
-        let label = if labels.is_empty() {
-            rust_i18n::t!("composer.usage.unknown").to_string()
-        } else {
-            labels.join(" · ")
-        };
+        // Before anything is known there is nothing to say: a dash took the
+        // place of a word beside the button that sends.
+        if labels.is_empty() {
+            return None;
+        }
+        let label = labels.join(" · ");
         let account = account.id.clone();
 
         Some(
@@ -18280,7 +18376,6 @@ impl Shell {
             .as_ref()
             .map(|session| session.branch.clone())
             .filter(|branch| !branch.is_empty());
-        let branch_picker = branch.is_some();
         let indexed = self.session.as_ref().map(|session| session.indexed);
         let index_label = if self.index_starting {
             rust_i18n::t!("composer.index.starting").to_string()
@@ -18407,7 +18502,7 @@ impl Shell {
                             )
                             .child(div().text_size(px(11.)).child(index_label))
                     }))
-                    .child(
+                    .children(branch.map(|branch| {
                         self.picker_host(
                             Picker::Branch,
                             h_flex()
@@ -18421,13 +18516,11 @@ impl Shell {
                                 .when(self.picker == Some(Picker::Branch), |this| {
                                     this.bg(tokens.colors().row_active())
                                 })
-                                .when(branch_picker, |this| {
-                                    this.cursor_pointer()
-                                        .hover(|this| this.bg(tokens.colors().row_hover()))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_branch_picker(window, cx)
-                                        }))
-                                })
+                                .cursor_pointer()
+                                .hover(|this| this.bg(tokens.colors().row_hover()))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_branch_picker(window, cx)
+                                }))
                                 .child(
                                     Icon::empty()
                                         .path(ginka_ui::assets::icon::GIT_BRANCH)
@@ -18440,18 +18533,16 @@ impl Shell {
                                         .text_size(px(11.))
                                         .text_color(tokens.colors().text_muted)
                                         .truncate()
-                                        .child(branch.unwrap_or_else(|| "—".into())),
+                                        .child(branch),
                                 )
-                                .when(branch_picker, |this| {
-                                    this.child(
-                                        Icon::new(IconName::ChevronDown)
-                                            .size(px(11.))
-                                            .text_color(tokens.colors().text_muted),
-                                    )
-                                }),
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(px(11.))
+                                        .text_color(tokens.colors().text_muted),
+                                ),
                             cx,
-                        ),
-                    )
+                        )
+                    }))
                     .children(new_session),
             )
     }
@@ -18478,7 +18569,9 @@ impl Shell {
 
         v_flex()
             .size_full()
-            .border_t_1()
+            // Docked, it is divided from the conversation above it; in the
+            // panel the header above is its own.
+            .when(!self.terminal_in_panel, |this| this.border_t_1())
             .border_color(tokens.colors().border_subtle)
             .bg(tokens.colors().bg_terminal)
             .child(
@@ -18849,6 +18942,7 @@ impl Shell {
     ) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
         let mono = cx.theme_mono_font();
+        let cell_width = px(self.terminal_cell);
         let selected = self.terminal_search.as_ref().and_then(|search| {
             (search.terminal == *terminal)
                 .then(|| search.chosen.and_then(|chosen| search.matches.get(chosen)))
@@ -18873,7 +18967,8 @@ impl Shell {
         v_flex()
             .id(SharedString::from(format!("terminal-screen:{terminal}")))
             .flex_1()
-            .px_2()
+            .min_w_0()
+            .px(px(TERMINAL_PADDING))
             .py_1()
             .overflow_hidden()
             .font_family(mono)
@@ -18935,25 +19030,29 @@ impl Shell {
                             .h(px(TERMINAL_LINE_HEIGHT))
                             .p_0()
                             .accessibility_label(label)
-                            .child(h_flex().children(
-                                row[column..end].iter().cloned().enumerate().map(
-                                    |(offset, cell)| {
-                                        terminal_cell(
-                                            cell,
-                                            &tokens,
-                                            true,
-                                            selection.is_some_and(|selection| {
-                                                selection.contains(
-                                                    ginka_ui::terminal::TerminalPoint::new(
-                                                        row_index,
-                                                        column + offset,
-                                                    ),
-                                                )
-                                            }),
-                                        )
-                                    },
-                                ),
-                            ))
+                            .child(
+                                h_flex()
+                                    .group(TERMINAL_LINK)
+                                    .text_size(px(TERMINAL_TEXT))
+                                    .children(row[column..end].iter().cloned().enumerate().map(
+                                        |(offset, cell)| {
+                                            terminal_cell(
+                                                cell,
+                                                cell_width,
+                                                &tokens,
+                                                true,
+                                                selection.is_some_and(|selection| {
+                                                    selection.contains(
+                                                        ginka_ui::terminal::TerminalPoint::new(
+                                                            row_index,
+                                                            column + offset,
+                                                        ),
+                                                    )
+                                                }),
+                                            )
+                                        },
+                                    )),
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(range) = click_link.selection_range() {
                                     this.open_file_at(path.clone(), range, window, cx);
@@ -18967,6 +19066,7 @@ impl Shell {
                     } else {
                         elements.push(terminal_cell(
                             row[column].clone(),
+                            cell_width,
                             &tokens,
                             false,
                             selection.is_some_and(|selection| {
@@ -18993,47 +19093,73 @@ impl Shell {
         let dock_height = self.layout.size(Panel::TerminalDock);
 
         v_flex().size_full().child(
-            v_resizable("centre-rows")
-                .on_resize({
-                    let this = cx.entity();
-                    let slots = self.layout.rows();
-                    move |state, _, cx| {
-                        let slots = slots.clone();
-                        let state = state.clone();
-                        this.update(cx, |this, cx| this.record_resize(slots, &state, cx));
-                    }
-                })
-                .child(resizable_panel().child(match self.compare_view(cx) {
-                    Some(compare) => compare,
-                    None => {
-                        // An empty column is the ordinary way this window
-                        // opens, so it is a front door with the composer at
-                        // its centre rather than a blank over a foot-bar.
-                        let conversation = if self.shows_home() {
-                            self.home(cx)
-                        } else {
-                            v_flex()
+            // Named by its row count, like the columns: a group that gains a
+            // row shares its height out again, and the dock came back shorter
+            // than it was left.
+            v_resizable(SharedString::from(format!(
+                "centre-rows:{}",
+                1 + usize::from(dock_open)
+            )))
+            .on_resize({
+                let this = cx.entity();
+                let slots = self.layout.rows();
+                move |state, _, cx| {
+                    let slots = slots.clone();
+                    let state = state.clone();
+                    this.update(cx, |this, cx| this.record_resize(slots, &state, cx));
+                }
+            })
+            .child(resizable_panel().child(match self.compare_view(cx) {
+                Some(compare) => compare,
+                None => {
+                    // An empty column is the ordinary way this window
+                    // opens, so it is a front door with the composer at
+                    // its centre rather than a blank over a foot-bar.
+                    let conversation = if self.shows_home() {
+                        self.home(cx)
+                    } else {
+                        v_flex()
+                            .size_full()
+                            .child(self.transcript(selected_text, cx))
+                            .children(self.question_form_view(cx))
+                            .child(self.composer(cx))
+                            .into_any_element()
+                    };
+                    self.attachment_drop_target(conversation, cx)
+                }
+            }))
+            .when(dock_open, |this| {
+                this.child(
+                    resizable_panel()
+                        .size(dock_height)
+                        .size_range(px(120.)..px(560.))
+                        .child(panel_entrance(
+                            div()
+                                .relative()
                                 .size_full()
-                                .child(self.transcript(selected_text, cx))
-                                .children(self.question_form_view(cx))
-                                .child(self.composer(cx))
-                                .into_any_element()
-                        };
-                        self.attachment_drop_target(conversation, cx)
-                    }
-                }))
-                .when(dock_open, |this| {
-                    this.child(
-                        resizable_panel()
-                            .size(dock_height)
-                            .size_range(px(120.)..px(560.))
-                            .child(panel_entrance(
-                                div().size_full().child(self.terminal_dock(cx)),
-                                dock_motion,
-                                0.0,
-                            )),
-                    )
-                }),
+                                .child(self.terminal_dock(cx))
+                                .child({
+                                    let shell = cx.entity().downgrade();
+                                    canvas(
+                                        move |bounds, _, cx| {
+                                            shell
+                                                .update(cx, |shell, cx| {
+                                                    shell.terminal_dock_measured(bounds.size, cx)
+                                                })
+                                                .ok();
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                }),
+                            dock_motion,
+                            0.0,
+                        )),
+                )
+            }),
         )
     }
 }
@@ -19067,11 +19193,17 @@ fn terminal_colour(colour: ginka_ui::terminal::TerminalColor, tokens: &Tokens) -
 /// Draw one terminal cell without giving the view ownership of terminal state.
 fn terminal_cell(
     cell: ginka_ui::terminal::ScreenCell,
+    width: Pixels,
     tokens: &Tokens,
     linked: bool,
     selected: bool,
 ) -> AnyElement {
     div()
+        // The grid's own width, whatever the glyph's: a fallback face or a
+        // wide character would otherwise move everything after it.
+        .w(width)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .when(cell.search_match, |this| {
             this.bg(tokens.colors().accent.opacity(0.35))
         })
@@ -19088,8 +19220,12 @@ fn terminal_cell(
             .when_some(cell.background, |this, colour| {
                 this.bg(terminal_colour(colour, tokens))
             })
+            // A path keeps the colour the program gave it, and is a link once
+            // the pointer is on it: most lines of a build name a file.
             .when(linked, |this| {
-                this.text_color(tokens.colors().accent).underline()
+                this.group_hover(TERMINAL_LINK, |this| {
+                    this.text_color(tokens.colors().accent).underline()
+                })
             })
         })
         .when(cell.bold, |this| this.font_semibold())
@@ -19369,6 +19505,7 @@ async fn pull_rows(
                 this.session = Some(row);
                 if arrived {
                     this.restore_workspace_view(&workspace, cx);
+                    this.load_restored_surfaces(cx);
                 }
             }
             // Nothing selected is the home screen, which is where a window
@@ -19773,6 +19910,7 @@ impl Shell {
         let tokens = Tokens::global(cx).clone();
         let found = self.palette_entries(cx);
         let chosen = palette.chosen;
+        let untyped = palette.typed.trim().is_empty();
 
         Some(
             div()
@@ -19826,10 +19964,26 @@ impl Shell {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scroll()
+                                .track_scroll(&palette.scroll)
                                 .p(px(6.))
                                 .children(found.iter().enumerate().map(|(index, entry)| {
                                     let command = entry.command.clone();
-                                    h_flex()
+                                    // Headings only over the whole list: what
+                                    // matches a word is in order of how well.
+                                    let group = entry.command.group();
+                                    let heading = (untyped
+                                        && (index == 0
+                                            || found[index - 1].command.group() != group))
+                                        .then(|| {
+                                            div()
+                                                .px_2p5()
+                                                .pt(px(if index == 0 { 4. } else { 12. }))
+                                                .pb_1()
+                                                .text_size(px(11.))
+                                                .text_color(tokens.colors().text_muted)
+                                                .child(rust_i18n::t!(group.label_key()).to_string())
+                                        });
+                                    let row = h_flex()
                                         .id(SharedString::from(format!("palette:{}", entry.id)))
                                         .w_full()
                                         .px_2p5()
@@ -19856,8 +20010,15 @@ impl Shell {
                                             );
                                         }))
                                         .child(
+                                            palette_icon(&entry.command)
+                                                .size(px(14.))
+                                                .flex_shrink_0()
+                                                .text_color(tokens.colors().text_muted),
+                                        )
+                                        .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
                                                 .text_sm()
                                                 .text_color(tokens.colors().text_primary)
                                                 .truncate()
@@ -19868,7 +20029,12 @@ impl Shell {
                                                 .hint
                                                 .clone()
                                                 .map(|hint| chrome::key_cap(hint, cx)),
-                                        )
+                                        );
+                                    v_flex()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .children(heading)
+                                        .child(row)
                                 }))
                                 .children(found.is_empty().then(|| {
                                     div()
@@ -19882,6 +20048,42 @@ impl Shell {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// The mark before a line of the palette: what it acts on, so the eye can skip
+/// to the right run without reading every line.
+fn palette_icon(command: &ginka_ui::palette::Command) -> Icon {
+    use ginka_ui::palette::{Command, Group};
+    let path = |path: &'static str| Icon::empty().path(path);
+    match command {
+        Command::ShowSurface(surface) => surface.icon(),
+        Command::TogglePanel(Panel::Sidebar) => Icon::new(IconName::PanelLeft),
+        Command::TogglePanel(Panel::RightPanel) => Icon::new(IconName::PanelRight),
+        Command::TogglePanel(Panel::TerminalDock) => Icon::new(IconName::PanelBottom),
+        Command::SearchEverywhere | Command::FindTranscript | Command::FindTerminal => {
+            Icon::new(IconName::Search)
+        }
+        Command::ToggleAppearance => Icon::new(IconName::Sun),
+        Command::OpenHost(_) => Icon::new(IconName::Globe),
+        Command::AttachFiles => path(ginka_ui::assets::icon::PAPERCLIP),
+        Command::CopyTerminalOutput | Command::CopyTerminalContext | Command::CopyCliCommand => {
+            Icon::new(IconName::Copy)
+        }
+        Command::QuoteTerminalSelection | Command::QuoteTranscriptSelection => {
+            path(ginka_ui::assets::icon::QUOTE)
+        }
+        Command::NavigateBack | Command::PreviousSession => Icon::new(IconName::ArrowLeft),
+        Command::NavigateForward | Command::NextSession => Icon::new(IconName::ArrowRight),
+        Command::OpenInCli | Command::ResumeFromCli => Icon::new(IconName::SquareTerminal),
+        other => match other.group() {
+            Group::Window => Icon::new(IconName::LayoutDashboard),
+            Group::Workspace => path(ginka_ui::assets::icon::GIT_BRANCH),
+            Group::Quick => Icon::new(IconName::Play),
+            Group::Terminal => Icon::new(IconName::SquareTerminal),
+            Group::Project => Icon::new(IconName::Folder),
+            Group::Conversations => Icon::new(IconName::ArrowRight),
+        },
     }
 }
 
@@ -20115,6 +20317,8 @@ struct Palette {
     typed: String,
     /// Which entry Return would run.
     chosen: usize,
+    /// Where the list is, so that the keys keep what they choose on screen.
+    scroll: ScrollHandle,
     /// Text selected before the palette took focus, retained for quote actions.
     selected_text: Option<String>,
     /// What had the focus before the palette took it.
@@ -20242,10 +20446,23 @@ impl Shell {
 
     /// The right panel's terminal area was laid out at this size.
     fn terminal_area_measured(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) {
+        self.terminal_cell = terminal_cell_width(cx);
         let area = (f32::from(size.width), f32::from(size.height));
         if self.terminal_area != Some(area) {
             self.terminal_area = Some(area);
             if self.terminal_in_panel {
+                self.resize_terminal(cx);
+            }
+        }
+    }
+
+    /// The terminal dock was laid out at this size.
+    fn terminal_dock_measured(&mut self, size: Size<Pixels>, cx: &mut Context<Self>) {
+        self.terminal_cell = terminal_cell_width(cx);
+        let area = (f32::from(size.width), f32::from(size.height));
+        if self.terminal_dock_area != Some(area) {
+            self.terminal_dock_area = Some(area);
+            if !self.terminal_in_panel {
                 self.resize_terminal(cx);
             }
         }

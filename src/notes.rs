@@ -64,6 +64,21 @@ pub struct NotesView {
 }
 
 impl NotesView {
+    /// Put the fields' placeholders in the language the window is now in.
+    pub fn retranslate(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (field, key) in [
+            (&self.search, "notes.search"),
+            (&self.title, "notes.title"),
+            (&self.tags, "notes.tags"),
+        ] {
+            let text = rust_i18n::t!(key).to_string();
+            field.update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+        let text = rust_i18n::t!("notes.body").to_string();
+        self.body
+            .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+    }
+
     pub fn new(link: Arc<DaemonLink>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(rust_i18n::t!("notes.search").to_string())

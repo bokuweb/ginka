@@ -119,13 +119,24 @@ impl Panel {
     /// Every panel, in the order the View menu and palette list them.
     pub const ALL: &'static [Panel] = &[Panel::Sidebar, Panel::RightPanel, Panel::TerminalDock];
 
-    /// Shown in tooltips and the command palette.
+    /// The panel's stable English name, used as an element id; what the reader
+    /// sees is [`Panel::title`].
     pub fn label(self) -> &'static str {
         match self {
             Self::Sidebar => "Sidebar",
             Self::RightPanel => "Right Panel",
             Self::TerminalDock => "Terminal",
         }
+    }
+
+    /// The panel's name in the command palette, in the window's language.
+    pub fn title(self) -> String {
+        match self {
+            Self::Sidebar => rust_i18n::t!("panel.name.sidebar"),
+            Self::RightPanel => rust_i18n::t!("panel.name.right"),
+            Self::TerminalDock => rust_i18n::t!("panel.name.terminal"),
+        }
+        .to_string()
     }
 }
 
