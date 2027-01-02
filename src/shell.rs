@@ -31,6 +31,7 @@ use ginka_ui::navigation::NavigationHistory;
 use ginka_ui::transcript::{
     Activity, Applied, Block as TranscriptBlock, Reveal, Transcript, head_of,
 };
+use ginka_ui::ui_debug::Named as _;
 use ginka_ui::work::{Heading, Role};
 use ginka_ui::workspace::{
     ProjectFolders, ProjectRow, SessionRow, folder_name, short_path, workspace_for_new_chat,
@@ -9652,9 +9653,23 @@ impl Shell {
             tokens.colors().text_muted
         };
         let hover_bg = tokens.colors().bg_raised;
+        let toggle_label = if open {
+            rust_i18n::t!("palette.panel.close", panel = panel.label()).to_string()
+        } else {
+            rust_i18n::t!("palette.panel.open", panel = panel.label()).to_string()
+        };
 
         div()
-            .id(SharedString::from(format!("toggle-{}", panel.label())))
+            .named(
+                match panel {
+                    Panel::Sidebar => "toggle-sidebar",
+                    Panel::RightPanel => "toggle-right-panel",
+                    Panel::TerminalDock => "toggle-terminal-dock",
+                },
+                gpui::Role::Button,
+                toggle_label,
+            )
+            .aria_expanded(open)
             .p_1()
             .rounded(px(tokens.radius.control))
             .hover(move |this| this.bg(hover_bg))
@@ -9807,7 +9822,11 @@ impl Shell {
             )
         });
         let new_chat = div()
-            .id("header-new-chat")
+            .named(
+                "header-new-chat",
+                gpui::Role::Button,
+                rust_i18n::t!("sidebar.new_chat").to_string(),
+            )
             .p_1()
             .rounded(px(tokens.radius.control))
             .cursor_pointer()
@@ -14067,9 +14086,19 @@ impl Shell {
                             .children(prompt_editing)
                             .children(queue_editing)
                             .child(
-                                Textarea::new(&self.composer)
-                                    .appearance(false)
-                                    .text_size(px(PROSE_SIZE)),
+                                div()
+                                    .named(
+                                        "composer",
+                                        gpui::Role::Group,
+                                        rust_i18n::t!("composer.label").to_string(),
+                                    )
+                                    .w_full()
+                                    .child(
+                                        Textarea::new(&self.composer)
+                                            .appearance(false)
+                                            .aria_label(rust_i18n::t!("composer.label").to_string())
+                                            .text_size(px(PROSE_SIZE)),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -14157,7 +14186,12 @@ impl Shell {
                                                     // soon as there is a draft this place turns
                                                     // back into Send for steer-or-queue.
                                                     div()
-                                                        .id("stop")
+                                                        .named(
+                                                            "stop",
+                                                            gpui::Role::Button,
+                                                            rust_i18n::t!("composer.stop")
+                                                                .to_string(),
+                                                        )
                                                         .ml_1p5()
                                                         .size(px(28.))
                                                         .rounded_full()
@@ -14190,7 +14224,12 @@ impl Shell {
                                                         .into_any_element()
                                                 } else {
                                                     div()
-                                                        .id("send")
+                                                        .named(
+                                                            "send",
+                                                            gpui::Role::Button,
+                                                            rust_i18n::t!("composer.send")
+                                                                .to_string(),
+                                                        )
                                                         .ml_1p5()
                                                         .size(px(28.))
                                                         .rounded_full()
@@ -16854,7 +16893,7 @@ impl Shell {
         Some(
             div().relative().children(flyout).child(
                 h_flex()
-                    .id("access-chip")
+                    .named("access-chip", gpui::Role::Button, access_label(mode))
                     .h(px(28.))
                     .px(px(9.))
                     .gap(px(6.))
@@ -16996,6 +17035,7 @@ impl Shell {
         div()
             .rounded(px(tokens.radius.control))
             .id("agent-chip")
+            .accessibility_id("agent-chip")
             .role(gpui::Role::Button)
             .aria_label(rust_i18n::t!("composer.agent.pick").to_string())
             .focusable()
@@ -17141,7 +17181,9 @@ impl Shell {
         Some(
             h_flex()
                 .id("account-chip")
+                .accessibility_id("account-chip")
                 .role(gpui::Role::Button)
+                .aria_label(label.clone())
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(|style| style.bg(tokens.colors().row_active()))
@@ -17234,7 +17276,7 @@ impl Shell {
 
         Some(
             h_flex()
-                .id("usage-chip")
+                .named("usage-chip", gpui::Role::Button, label.clone())
                 .h(px(28.))
                 .px(px(9.))
                 .gap(px(6.))
@@ -18588,6 +18630,7 @@ impl Shell {
             div().relative().children(effort_panel).child(
                 h_flex()
                     .id("model-chip")
+                    .accessibility_id("model-chip")
                     .role(gpui::Role::Button)
                     .aria_label(
                         effort_label
@@ -18840,6 +18883,7 @@ impl Shell {
         Some(
             h_flex()
                 .id("service-tier-chip")
+                .accessibility_id("service-tier-chip")
                 .role(gpui::Role::Button)
                 .aria_label(label.clone())
                 .focusable()
@@ -18948,7 +18992,11 @@ impl Shell {
         let tokens = Tokens::global(cx).clone();
         Some(
             h_flex()
-                .id("new-session")
+                .named(
+                    "new-session",
+                    gpui::Role::Button,
+                    rust_i18n::t!("composer.new_session").to_string(),
+                )
                 .h(px(22.))
                 .px(px(7.))
                 .gap(px(5.))
@@ -19030,6 +19078,7 @@ impl Shell {
                     Picker::Project,
                     h_flex()
                         .id("project-chip")
+                        .accessibility_id("project-chip")
                         .role(gpui::Role::Button)
                         .aria_label(label.clone())
                         .focusable()
@@ -19130,7 +19179,7 @@ impl Shell {
                         self.picker_host(
                             Picker::Branch,
                             h_flex()
-                                .id("branch-chip")
+                                .named("branch-chip", gpui::Role::Button, branch.clone())
                                 .min_w_0()
                                 .h(px(22.))
                                 .px(px(6.))
@@ -20237,6 +20286,34 @@ trait MonoFont {
 impl MonoFont for App {
     fn theme_mono_font(&self) -> SharedString {
         gpui_component::Theme::global(self).mono_font_family.clone()
+    }
+}
+
+#[cfg(all(unix, feature = "ui-debug"))]
+impl Shell {
+    /// What the window believes it is showing, for the debug socket.
+    ///
+    /// View state only: anything the daemon owns is asked of the daemon.
+    pub(crate) fn debug_state(&self, cx: &App) -> serde_json::Value {
+        let sidebar = self.sidebar.read(cx);
+        serde_json::json!({
+            "place": format!("{:?}", sidebar.place()),
+            "project": self.target_project,
+            "workspace": self.session.as_ref().map(|row| &row.workspace),
+            "session": self.session.as_ref().and_then(|row| row.session.as_ref()),
+            "session_state": self.session_state,
+            "sidebar_open": self.layout.is_open(Panel::Sidebar),
+            "right_panel_open": self.layout.is_open(Panel::RightPanel),
+            "terminal_dock_open": self.layout.is_open(Panel::TerminalDock),
+            "surface": self.surfaces.read(cx).open_surface().map(|it| format!("{it:?}")),
+            "picker": self.picker.map(|picker| format!("{picker:?}")),
+            "palette": self.palette.as_ref().map(|palette| &palette.typed),
+            "tabs": self.tabs.tabs().len(),
+            "active_tab": self.tabs.active_index(),
+            "composer": self.composer.read(cx).value().to_string(),
+            "composer_focused": self.composer_focused,
+            "window_active": self.window_active,
+        })
     }
 }
 

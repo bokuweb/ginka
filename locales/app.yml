@@ -11,6 +11,12 @@ sidebar.projects:
 sidebar.sessions.empty:
   en: No conversations yet
   ja: 会話はまだありません
+sidebar.project.menu:
+  en: Project actions
+  ja: プロジェクトの操作
+sidebar.session.menu:
+  en: Conversation actions
+  ja: 会話の操作
 sidebar.sessions.search:
   en: Search
   ja: 検索
@@ -346,6 +352,9 @@ composer.agent.signed_out:
 composer.agent.missing:
   en: not installed
   ja: 未インストール
+composer.label:
+  en: Message to the agent
+  ja: エージェントへのメッセージ
 composer.stop:
   en: Stop the agent
   ja: エージェントを停止

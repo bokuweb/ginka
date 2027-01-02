@@ -189,6 +189,8 @@ cargo run -p ginka-protocol --features export --bin export-types   # TypeScript 
 
 `GINKA_HOME` overrides `~/.ginka`; point it at a temp directory rather than testing against your real state, and at a directory of its own (`GINKA_HOME=~/.ginka-dev scripts/dev-macos`) to keep a development build — and the daemon it starts — apart from a release install's. `GINKA_LOG` sets the tracing filter.
 
+To check a view without a person looking at it, run `GINKA_UI_DEBUG=1 cargo run --features ui-debug` and send `tree`, `state`, `key`, `click` or `screenshot` to the socket in `GINKA_HOME` (`docs/ui-debug.md`). Give every new hand-built control an id, role and label with `ginka_ui::ui_debug::Named`.
+
 ## Layout
 
 ```

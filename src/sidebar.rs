@@ -22,6 +22,7 @@ use ginka_ui::Tokens;
 use ginka_ui::chrome::{self, Tone};
 use ginka_ui::folders::{Destination, Selection};
 use ginka_ui::moving::MoveTo;
+use ginka_ui::ui_debug::Named as _;
 use ginka_ui::workspace::{AgentState, ProjectRow, SessionRow};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -635,7 +636,8 @@ impl SessionSidebar {
         let tokens = Tokens::global(cx);
         let on = self.place == place;
         h_flex()
-            .id(SharedString::from(format!("place:{place:?}")))
+            .named(format!("place:{place:?}"), Role::Button, label.clone())
+            .aria_selected(on)
             .w_full()
             .px_2()
             .h(px(30.))
@@ -847,7 +849,11 @@ impl SessionSidebar {
             })
             .child(
                 h_flex()
-                    .id("focus-sidebar-search")
+                    .named(
+                        "focus-sidebar-search",
+                        Role::Button,
+                        rust_i18n::t!("sidebar.sessions.search").to_string(),
+                    )
                     .h_full()
                     .flex_shrink_0()
                     .cursor_pointer()
@@ -911,6 +917,7 @@ impl SessionSidebar {
             })
             .child(
                 Button::new("new-chat")
+                    .accessibility_id("new-chat")
                     .ghost()
                     .small()
                     .icon(Icon::empty().path(ginka_ui::assets::icon::SQUARE_PEN))
@@ -944,7 +951,11 @@ impl SessionSidebar {
             )
             .child(
                 div()
-                    .id("add-project")
+                    .named(
+                        "add-project",
+                        Role::Button,
+                        rust_i18n::t!("sidebar.empty.add").to_string(),
+                    )
                     .px_2()
                     .pt_3()
                     .pb_1()
@@ -1218,7 +1229,12 @@ impl SessionSidebar {
         let (toggle, fold, branch) = (project.clone(), project.clone(), project.clone());
         let worktrees = self.has_worktrees(&project);
         h_flex()
-            .id(SharedString::from(format!("project:{}", project.0)))
+            .named(
+                format!("project:{}", project.0),
+                Role::Button,
+                project.0.clone(),
+            )
+            .aria_selected(selected)
             .group(PROJECT_ROW)
             .w_full()
             .pl_2()
@@ -1256,7 +1272,12 @@ impl SessionSidebar {
             .on_click(cx.listener(move |this, _, _, cx| this.select_project(project.clone(), cx)))
             .child(
                 div()
-                    .id(SharedString::from(format!("project-menu:{}", toggle.0)))
+                    .named(
+                        format!("project-menu:{}", toggle.0),
+                        Role::Button,
+                        rust_i18n::t!("sidebar.project.menu").to_string(),
+                    )
+                    .aria_expanded(menu_open)
                     .flex_shrink_0()
                     .p_1()
                     .rounded(px(tokens.radius.mark))
@@ -1544,7 +1565,12 @@ impl SessionSidebar {
 
         v_flex().w_full().child(
             v_flex()
-                .id(("session", index))
+                .named(
+                    format!("session:{}", row.workspace.0),
+                    Role::Button,
+                    row.title.clone(),
+                )
+                .aria_selected(selected)
                 .group(SESSION_ROW)
                 .w_full()
                 .pl_2p5()
@@ -1710,7 +1736,12 @@ impl SessionSidebar {
                         // square is the row's menu.
                         .child(
                             div()
-                                .id(("session-menu", index))
+                                .named(
+                                    format!("session-menu:{}", row.workspace.0),
+                                    Role::Button,
+                                    rust_i18n::t!("sidebar.session.menu").to_string(),
+                                )
+                                .aria_expanded(menu_open)
                                 .relative()
                                 .size(px(18.))
                                 .flex_shrink_0()
@@ -2967,7 +2998,11 @@ impl SessionSidebar {
             .w_full()
             .child(
                 h_flex()
-                    .id(("archived", index))
+                    .named(
+                        format!("archived:{}", row.workspace.0),
+                        Role::Button,
+                        row.title.clone(),
+                    )
                     .group(SESSION_ROW)
                     .w_full()
                     .px_2p5()
@@ -3050,7 +3085,11 @@ impl SessionSidebar {
                     .child({
                         let workspace = row.workspace.clone();
                         div()
-                            .id(("restore", index))
+                            .named(
+                                format!("restore:{}", row.workspace.0),
+                                Role::Button,
+                                rust_i18n::t!("sidebar.action.restore").to_string(),
+                            )
                             .opacity(0.)
                             .group_hover(SESSION_ROW, |this| this.opacity(1.))
                             .px_2()
@@ -3294,7 +3333,7 @@ fn floating_menu(
 /// One action of a [`floating_menu`].
 fn menu_item(tokens: &Tokens, id: String, icon: Icon, label: String) -> Stateful<Div> {
     h_flex()
-        .id(SharedString::from(id))
+        .named(id, Role::MenuItem, label.clone())
         .w_full()
         .px_2()
         .py_1p5()
