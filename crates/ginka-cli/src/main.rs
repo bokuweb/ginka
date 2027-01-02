@@ -307,8 +307,9 @@ enum Command {
         #[arg(long)]
         out_dir: Option<std::path::PathBuf>,
     },
-    /// The MCP servers Claude Code and Codex are configured with outside
-    /// Ginka, and with `--workspace` that repository's own.
+    /// The MCP servers Ginka hands to every agent, those Claude Code and Codex
+    /// are configured with outside Ginka, and with `--workspace` that
+    /// repository's own.
     McpServers {
         /// A workspace id: its repository's servers are listed too, and a
         /// project or local scope refers to its project.
@@ -810,7 +811,7 @@ enum ApprovalCommand {
 /// `ginka settings …`.
 #[derive(Subcommand)]
 enum SettingsCommand {
-    /// Print the daemon's settings as JSON, environment values hidden.
+    /// Print the daemon's settings as JSON, environment and header values hidden.
     Show,
     /// List the shipped providers and their enabled state and executable override.
     Providers,
@@ -1570,30 +1571,38 @@ enum SessionCommand {
     },
 }
 
-/// Changing the MCP servers an agent CLI is configured with, through that
-/// CLI.
+/// Changing the MCP servers every agent is handed, or those an agent CLI is
+/// configured with, through that CLI.
 #[derive(Subcommand)]
 enum McpServersAction {
     /// Add a server: `--url <URL>`, or the command after `--`.
     Add {
-        /// claude or codex.
+        /// all, for every agent Ginka starts, or claude or codex, for that
+        /// CLI's own configuration.
         provider: String,
-        /// What the server is called in the agent's configuration.
+        /// What the server is called.
         name: String,
         /// user (every project), project (the workspace's `.mcp.json`) or
-        /// local (this project, for you only). Codex has user only.
+        /// local (this project, for you only). Codex and all have user only.
         #[arg(long, default_value = "user")]
         scope: String,
         /// The address of a server reached over HTTP.
         #[arg(long, conflicts_with = "command")]
         url: Option<String>,
+        /// Ask for a key for the server, or read it from standard input. It is
+        /// sent as a bearer token. Only with `all`.
+        #[arg(long, requires = "url")]
+        key: bool,
+        /// Send the key as it is, in this header.
+        #[arg(long, value_name = "HEADER", requires = "key")]
+        key_header: Option<String>,
         /// The program and its arguments, after `--`.
         #[arg(last = true, required_unless_present = "url")]
         command: Vec<String>,
     },
     /// Remove a server.
     Remove {
-        /// claude or codex.
+        /// all, claude or codex.
         provider: String,
         /// The server's configured name.
         name: String,
@@ -2405,16 +2414,34 @@ fn request_for(command: Command) -> Result<Request> {
                     name,
                     scope,
                     url,
+                    key,
+                    key_header,
                     command,
                 }),
         } => Request::AddMcpServer {
             workspace: workspace.map(WorkspaceId),
             spec: ginka_protocol::model::McpServerSpec {
-                name,
-                provider,
-                scope: mcp_scope(&scope)?,
                 target: match url {
-                    Some(url) => ginka_protocol::model::McpTarget::Url { url },
+                    Some(url) => ginka_protocol::model::McpTarget::Url {
+                        url,
+                        headers: if key {
+                            let asked = rust_i18n::t!("cli.mcp_servers.key.ask", server = name);
+                            let key = ask_key(&asked)?;
+                            let key = key.trim();
+                            let (header, value) = match key_header {
+                                Some(header) => (header, key.to_string()),
+                                None => ("Authorization".into(), format!("Bearer {key}")),
+                            };
+                            anyhow::ensure!(
+                                !key.is_empty(),
+                                "{}",
+                                rust_i18n::t!("cli.mcp_servers.key.none")
+                            );
+                            [(header, ApiKey::new(value))].into()
+                        } else {
+                            Default::default()
+                        },
+                    },
                     None => {
                         let mut command = command.into_iter();
                         ginka_protocol::model::McpTarget::Command {
@@ -2423,6 +2450,9 @@ fn request_for(command: Command) -> Result<Request> {
                         }
                     }
                 },
+                name,
+                provider,
+                scope: mcp_scope(&scope)?,
             },
         },
         Command::McpServers {
@@ -4453,14 +4483,20 @@ fn account_login(paths: &Paths, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A key, typed without being shown or read from standard input. Never an
+/// argument: every user of the machine can read those.
+fn ask_key(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal as _;
+    if std::io::stdin().is_terminal() {
+        Ok(rpassword::prompt_password(prompt)?)
+    } else {
+        body_or_stdin(None)
+    }
+}
+
 /// Ask for an API key and have the daemon pass it to the login's CLI.
 fn account_api_key(paths: &Paths, id: String, replace: bool) -> Result<()> {
-    use std::io::IsTerminal as _;
-    let key = if std::io::stdin().is_terminal() {
-        rpassword::prompt_password(rust_i18n::t!("cli.account.key.ask", login = id))?
-    } else {
-        body_or_stdin(None)?
-    };
+    let key = ask_key(&rust_i18n::t!("cli.account.key.ask", login = id))?;
     let request = Request::SetAccountKey {
         id: AccountId(id.clone()),
         key: ApiKey::new(key),
