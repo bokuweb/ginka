@@ -1,0 +1,54 @@
+name: Diagnose hang
+
+# Temporary: removed before this branch is merged.
+on:
+  push:
+    branches: [claude/hopeful-mendel-6ywsit]
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    strategy:
+      fail-fast: false
+      matrix:
+        rev: [4b0f91de44c76db2a59bd8fb1cea64909a0c469e, 12fe47c]
+        copy: [1, 2]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+      - run: git checkout --detach ${{ matrix.rev }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test -p ginka-core --test agent_sessions --no-run
+      - name: Run until it hangs
+        run: |
+          bin=$(ls -t target/debug/deps/agent_sessions-* | grep -v '\.d$' | head -1)
+          bin=$PWD/$bin
+          cd crates/ginka-core
+          hung=0
+          for i in $(seq 1 12); do
+            "$bin" > "/tmp/run$i.log" 2>&1 &
+            pid=$!
+            seen=0
+            while kill -0 $pid 2>/dev/null; do
+              sleep 2
+              if [ $seen = 0 ] && grep -q 'FAILED' "/tmp/run$i.log"; then
+                seen=1; hung=1
+                echo "=== run $i: first failure"
+                grep FAILED "/tmp/run$i.log"
+                ps -axo pid,ppid,etime,stat,command | cut -c1-220 | tail -60
+                sample $pid 1 -mayDie -file /tmp/sample.txt > /dev/null 2>&1
+                cat /tmp/sample.txt | head -600
+                echo "=== pipes"
+                sudo lsof -n -P 2>/dev/null | grep PIPE | grep -E 'git|sh |agent_ses|sleep|cat|python|node' | head -200
+                kill -9 $pid
+              fi
+            done
+            wait $pid; echo "run $i exited $? $(grep 'test result' /tmp/run$i.log)"
+            [ $hung = 1 ] && break
+          done
+          exit $hung
