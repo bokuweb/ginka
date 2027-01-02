@@ -110,6 +110,20 @@ Notable changes, newest first.
   the daemon was started from.
 
 ### Window
+- The sidebar and the right panel keep their width when the window is resized.
+- Opening the terminal starts a shell at once.
+- Sidebar rows are one line each and stay put when one is selected.
+- Settings that are on or off are switches, and their fields have outlines.
+- *Stage* and *Undo* show on the changed file under the pointer, in place of its
+  line counts; the file filter appears once there are eight files to filter.
+- Menus are grouped, with deleting last and in red, and muting a project asks
+  for how long in a second step. In the light theme they are as white as the
+  dialogs.
+- Right-click a conversation or a project for its menu.
+- Empty panels say what will show up in them, and a filter that hides every
+  changed file offers to clear itself. The Files tree draws indent guides.
+- An open file's tools are icons on one line that fits a narrow panel.
+- A terminal found running at launch is wrapped to its panel.
 - Corners are tighter and come in three sizes only, by what a thing is.
 - Creating a project asks for its name and then its source, with cloning a
   repository in a menu. All dialogs are laid out alike and close with a cross.

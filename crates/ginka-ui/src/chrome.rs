@@ -5,10 +5,11 @@
 use crate::{Tokens, theme::Colors};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, ClickEvent, Div, ElementId, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, App, ClickEvent, Div, ElementId, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Stateful, StyleRefinement, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::switch::Switch;
 use gpui_component::text::TextViewStyle;
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -114,6 +115,112 @@ pub fn pill(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
         .child(label.into())
 }
 
+/// A status as a dot and a word, for a list where a [`pill`] on every other
+/// row would be all there is to see.
+pub fn dotted(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
+    let color = tone.color(Tokens::global(cx).colors());
+    h_flex()
+        .flex_shrink_0()
+        .gap(px(5.))
+        .items_center()
+        .text_size(px(11.))
+        .line_height(px(18.))
+        .font_medium()
+        .text_color(color)
+        .child(div().size(px(6.)).rounded_full().bg(color))
+        .child(label.into())
+}
+
+/// What a list or a panel says while it holds nothing: a mark on a tile, what
+/// is missing, a line on what will show up, and the first step where the
+/// reader can take one. Fills the room it is given.
+pub fn empty(
+    icon: Icon,
+    title: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    action: Option<AnyElement>,
+    cx: &App,
+) -> Div {
+    let tokens = Tokens::global(cx);
+    let colors = tokens.colors();
+    v_flex()
+        .flex_1()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .px_8()
+        .py_6()
+        .child(
+            div()
+                .size(px(34.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(tokens.radius.control))
+                .bg(colors.tray())
+                .child(icon.size(px(16.)).text_color(colors.text_muted)),
+        )
+        .child(
+            v_flex()
+                .max_w(px(280.))
+                .gap(px(4.))
+                .items_center()
+                .text_center()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_medium()
+                        .text_color(colors.text_secondary)
+                        .child(title.into()),
+                )
+                .children(
+                    hint.map(|hint| div().text_xs().text_color(colors.text_muted).child(hint)),
+                ),
+        )
+        .children(action)
+}
+
+/// How many lines were added and removed, leaving out the side that is zero.
+pub fn line_counts(added: u32, removed: u32, cx: &App) -> Div {
+    let colors = Tokens::global(cx).colors();
+    h_flex()
+        .flex_shrink_0()
+        .gap(px(6.))
+        .text_xs()
+        .when(added > 0, |this| {
+            this.child(
+                div()
+                    .text_color(colors.status_done)
+                    .child(format!("+{added}")),
+            )
+        })
+        .when(removed > 0, |this| {
+            this.child(
+                div()
+                    .text_color(colors.status_error)
+                    .child(format!("-{removed}")),
+            )
+        })
+}
+
+/// On or off, for a setting that is one or the other. `name` is the setting,
+/// for a screen reader.
+pub fn switch(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    on: bool,
+    cx: &App,
+) -> Switch {
+    Switch::new(id)
+        // In ink rather than the accent: a page of these is mostly on, and
+        // none of them is asking for anything.
+        .color(Tokens::global(cx).colors().text_primary)
+        .small()
+        .checked(on)
+        .accessibility_label(name)
+}
+
 /// How many there are, beside the name of what is counted.
 pub fn count(count: usize, cx: &App) -> Div {
     let tokens = Tokens::global(cx);
@@ -199,9 +306,15 @@ pub fn tray_head(title: impl Into<SharedString>, cx: &App) -> Div {
 
 /// A titled card: a [`tray`] with its [`tray_head`] and one [`card`] around
 /// `body`.
-pub fn section(title: impl Into<SharedString>, body: impl IntoElement, cx: &App) -> Div {
+/// `action` is what can be done to the whole of it, at the heading's right.
+pub fn section(
+    title: impl Into<SharedString>,
+    action: Option<AnyElement>,
+    body: impl IntoElement,
+    cx: &App,
+) -> Div {
     tray(cx)
-        .child(tray_head(title, cx))
+        .child(tray_head(title, cx).children(action))
         .child(card(cx).px_4().py_1().child(body))
 }
 
@@ -238,7 +351,7 @@ pub fn dialog(id: impl Into<ElementId>, width: f32, cx: &App) -> Stateful<Div> {
         .p_5()
         .gap_4()
         .rounded(px(tokens.radius.surface))
-        .bg(colors.dialog())
+        .bg(colors.popover())
         .border_1()
         .border_color(colors.border_subtle)
         .shadow(colors.float_shadow())

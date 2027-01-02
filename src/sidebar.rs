@@ -304,6 +304,8 @@ pub struct SessionSidebar {
     snoozed_open: bool,
     /// Whether the open row menu is offering snooze times.
     snoozing: bool,
+    /// Whether the open project menu is choosing how long to mute for.
+    muting: bool,
     collapsed_folders: ginka_core::settings::CollapsedWorkspaceFolders,
     /// Projects closed to their heading, by name.
     collapsed_projects: std::collections::BTreeSet<String>,
@@ -347,6 +349,9 @@ pub struct SessionSidebar {
     /// The row whose actions are open: MonoCode's session menu, drawn under
     /// the row rather than floating, so the list stays one column.
     menu_for: Option<WorkspaceId>,
+    /// Where the pointer asked for the open row or project menu; `None` when
+    /// its `…` did.
+    menu_at: Option<Point<Pixels>>,
     /// The project whose menu is open in the sidebar.
     project_menu_for: Option<ProjectName>,
     /// The project being renamed, and the field its name is typed in.
@@ -386,6 +391,7 @@ impl SessionSidebar {
             archived_open: false,
             snoozed_open: false,
             snoozing: false,
+            muting: false,
             collapsed_folders: Default::default(),
             collapsed_projects: Default::default(),
             session_list: ListState::new(0, ListAlignment::Top, px(600.)),
@@ -405,6 +411,7 @@ impl SessionSidebar {
             muted: std::collections::BTreeMap::new(),
             status: ginka_ui::workspace::StatusFilter::All,
             menu_for: None,
+            menu_at: None,
             project_menu_for: None,
             labelling: None,
             branching: None,
@@ -1022,6 +1029,49 @@ impl SessionSidebar {
         }
         let menu_open = self.project_menu_for.as_ref() == Some(&project);
         let menu = menu_open.then(|| {
+            if self.muting {
+                let mut times = Vec::new();
+                for choice in ginka_ui::notify::MuteFor::CHOICES {
+                    let mute = project.clone();
+                    let label = match choice {
+                        ginka_ui::notify::MuteFor::Hours(hours) => {
+                            rust_i18n::t!("sidebar.action.mute_hours", hours = hours).to_string()
+                        }
+                        ginka_ui::notify::MuteFor::UntilResumed => {
+                            rust_i18n::t!("sidebar.action.mute_forever").to_string()
+                        }
+                    };
+                    times.push(
+                        menu_item(
+                            &tokens,
+                            format!("project-mute:{}:{choice:?}", project.0),
+                            Icon::new(IconName::Bell),
+                            label,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.project_menu_for = None;
+                            this.muting = false;
+                            cx.emit(SidebarEvent::MuteProject {
+                                project: mute.clone(),
+                                until: Some(choice.until(chrono::Utc::now().timestamp())),
+                            });
+                        })),
+                    );
+                }
+                return floating_menu(
+                    &tokens,
+                    self.menu_at,
+                    vec![times],
+                    cx.listener(|this, _, _, cx| {
+                        this.project_menu_for = None;
+                        this.muting = false;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element();
+            }
+            let mut groups = Vec::new();
             let (rename, up, down) = (project.clone(), project.clone(), project.clone());
             let current = label.clone();
             let mut items = Vec::new();
@@ -1087,6 +1137,7 @@ impl SessionSidebar {
                     })),
                 );
             }
+            groups.push(std::mem::take(&mut items));
             if index > 0 {
                 items.push(
                     menu_item(
@@ -1123,8 +1174,10 @@ impl SessionSidebar {
                     })),
                 );
             }
-            // MonoCode's per-project mute: a choice of how long, or the way
-            // back once it is on.
+            groups.push(items);
+            // A project's mute: how long, chosen in the menu's place, or the
+            // way back once it is on.
+            let mut items = Vec::new();
             let now = chrono::Utc::now().timestamp();
             if ginka_ui::notify::muted(&self.muted, &project.0, now) {
                 let unmute = project.clone();
@@ -1145,44 +1198,31 @@ impl SessionSidebar {
                     })),
                 );
             } else {
-                for choice in ginka_ui::notify::MuteFor::CHOICES {
-                    let mute = project.clone();
-                    let label = match choice {
-                        ginka_ui::notify::MuteFor::Hours(hours) => {
-                            rust_i18n::t!("sidebar.action.mute_hours", hours = hours).to_string()
-                        }
-                        ginka_ui::notify::MuteFor::UntilResumed => {
-                            rust_i18n::t!("sidebar.action.mute_forever").to_string()
-                        }
-                    };
-                    items.push(
-                        menu_item(
-                            &tokens,
-                            format!("project-mute:{}:{choice:?}", project.0),
-                            Icon::new(IconName::Bell),
-                            label,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.project_menu_for = None;
-                            cx.emit(SidebarEvent::MuteProject {
-                                project: mute.clone(),
-                                until: Some(choice.until(chrono::Utc::now().timestamp())),
-                            });
-                        })),
-                    );
-                }
+                items.push(
+                    menu_item(
+                        &tokens,
+                        format!("project-mute:{}", project.0),
+                        Icon::new(IconName::Bell),
+                        rust_i18n::t!("sidebar.action.mute").to_string(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.muting = true;
+                        cx.notify();
+                    })),
+                );
             }
+            groups.push(items);
+            let mut items = Vec::new();
             // Forgetting is not deleting: the checkout stays, and adding the
             // folder again brings the project back. Still asked twice, since
             // its conversations go from the rail with it.
             let armed = self.removing == Some(Removal::Project(project.clone()));
             let remove = project.clone();
             items.push(
-                menu_item(
+                losing_item(
                     &tokens,
                     format!("project-remove:{}", project.0),
-                    Icon::new(IconName::Delete),
                     if armed {
                         rust_i18n::t!("sidebar.action.remove_project.confirm").to_string()
                     } else {
@@ -1203,9 +1243,11 @@ impl SessionSidebar {
                     cx.notify();
                 })),
             );
+            groups.push(items);
             floating_menu(
                 &tokens,
-                items,
+                self.menu_at,
+                groups,
                 cx.listener(|this, _, _, cx| {
                     this.project_menu_for = None;
                     this.removing = None;
@@ -1248,6 +1290,7 @@ impl SessionSidebar {
         let collapsed = self.listing().is_closed(&project.0);
         let narrowed = self.listing().is_narrowed();
         let (toggle, fold, branch) = (project.clone(), project.clone(), project.clone());
+        let pointed = project.clone();
         let worktrees = self.has_worktrees(&project);
         h_flex()
             .id(SharedString::from(format!("project:{}", project.0)))
@@ -1285,6 +1328,18 @@ impl SessionSidebar {
                         .child(sessions.to_string()),
                 )
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.close_row_menu();
+                    this.muting = false;
+                    this.removing = None;
+                    this.menu_at = Some(event.position);
+                    this.project_menu_for = Some(pointed.clone());
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| this.select_project(project.clone(), cx)))
             .child(
                 div()
@@ -1301,6 +1356,8 @@ impl SessionSidebar {
                     .hover(|this| this.bg(tokens.colors().row_active()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        this.muting = false;
+                        this.menu_at = None;
                         this.project_menu_for = if this.project_menu_for.as_ref() == Some(&toggle) {
                             None
                         } else {
@@ -1468,7 +1525,7 @@ impl SessionSidebar {
                             .color(tokens.colors().status_working),
                     )
                 } else {
-                    this.child(chrome::pill(label, Tone::Attention, cx))
+                    this.child(chrome::dotted(label, Tone::Attention, cx))
                 }
             })
             .when(row.state.label().is_none(), |this| {
@@ -1538,6 +1595,7 @@ impl SessionSidebar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let menu_open = self.menu_for.as_ref() == Some(&row.workspace);
+        let pointed = row.workspace.clone();
         let actions = menu_open.then(|| self.row_actions(row, cx));
         let folder_controls = self.folder_controls(row, cx);
         let tokens = Tokens::sidebar(cx);
@@ -1545,10 +1603,6 @@ impl SessionSidebar {
         // is not what the reader is looking at.
         let selected =
             self.place == Place::Workspace && self.selected.as_ref() == Some(&row.workspace);
-        // The branch is a second line on the row being read, and nowhere else:
-        // on every row it is a list of slugs between the titles.
-        let branch = selected && row.branch_worth_showing();
-        let divergence = row.divergence().filter(|_| selected);
         let workspace = row.workspace.clone();
         let rename_field = self
             .renaming
@@ -1572,7 +1626,24 @@ impl SessionSidebar {
         let check_workspace = row.workspace.clone();
         let checked = self.batch.contains(&row.workspace);
         let checkout = ginka_ui::workspace::Checkout::of(row, self.project(&row.origin));
-        let checkout_hint = format!("{} · {}", checkout.label(), row.path.display());
+        // What would otherwise be a second line: selecting a row must not push
+        // the ones under it down.
+        let checkout_hint = match row.session {
+            Some(_) => checkout.label(),
+            None => {
+                rust_i18n::t!("sidebar.checkout.empty", checkout = checkout.label()).to_string()
+            }
+        };
+        let checkout_hint = [
+            Some(checkout_hint),
+            (!row.branch.is_empty()).then(|| row.branch.to_string()),
+            row.divergence(),
+            Some(row.path.display().to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
 
         v_flex().w_full().child(
             v_flex()
@@ -1593,6 +1664,17 @@ impl SessionSidebar {
                 .when(!selected && !checked, |this| {
                     this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
                 })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.close_row_menu();
+                        this.project_menu_for = None;
+                        this.menu_at = Some(event.position);
+                        this.menu_for = Some(pointed.clone());
+                        cx.notify();
+                    }),
+                )
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     if event.modifiers().shift && this.in_batch_project(&workspace) {
                         this.batch.range(&workspace, &this.batch_order());
@@ -1760,6 +1842,7 @@ impl SessionSidebar {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.snoozing = false;
+                                    this.menu_at = None;
                                     this.menu_for = (this.menu_for.as_ref()
                                         != Some(&menu_workspace))
                                     .then(|| menu_workspace.clone());
@@ -1796,56 +1879,6 @@ impl SessionSidebar {
                                 .children(actions),
                         ),
                 )
-                .when(row.session.is_none(), |this| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(tokens.colors().text_muted)
-                            .truncate()
-                            .child(
-                                rust_i18n::t!(
-                                    "sidebar.checkout.empty",
-                                    checkout = checkout.label()
-                                )
-                                .to_string(),
-                            ),
-                    )
-                })
-                .when(branch || divergence.is_some(), |this| {
-                    this.child(
-                        h_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .items_center()
-                            .when(branch, |this| {
-                                this.child(
-                                    Icon::empty()
-                                        .path(ginka_ui::assets::icon::GIT_BRANCH)
-                                        .size_3()
-                                        .text_color(tokens.colors().text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_xs()
-                                        .text_color(tokens.colors().text_muted)
-                                        // Paths and branches carry their meaning in
-                                        // the tail, so the head is what gets
-                                        // dropped.
-                                        .truncate()
-                                        .child(row.branch.clone()),
-                                )
-                            })
-                            .when(!branch, |this| this.child(div().flex_1()))
-                            .children(divergence.map(|summary| {
-                                div()
-                                    .text_xs()
-                                    .text_color(tokens.colors().text_muted)
-                                    .child(summary)
-                            })),
-                    )
-                })
                 .children(folder_controls)
                 .children(row.snoozed_until.map(|until| {
                     div()
@@ -2468,7 +2501,8 @@ impl SessionSidebar {
             });
             return floating_menu(
                 &tokens,
-                choices,
+                self.menu_at,
+                vec![choices.into_iter().collect()],
                 cx.listener(|this, _, _, cx| {
                     this.close_row_menu();
                     cx.notify();
@@ -2535,7 +2569,7 @@ impl SessionSidebar {
             menu_item(
                 &tokens,
                 format!("note:{key}"),
-                Icon::empty().path(ginka_ui::assets::icon::SQUARE_PEN),
+                Icon::empty().path(ginka_ui::assets::icon::NOTEBOOK),
                 rust_i18n::t!("sidebar.action.note").to_string(),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2698,10 +2732,9 @@ impl SessionSidebar {
         // and a running turn is stopped — so it asks twice.
         let forget = row.session.clone().map(|session| {
             let armed = self.removing == Some(Removal::Session(session.clone()));
-            menu_item(
+            losing_item(
                 &tokens,
                 format!("forget:{key}"),
-                Icon::new(IconName::Delete),
                 if armed {
                     rust_i18n::t!("sidebar.action.forget.confirm").to_string()
                 } else {
@@ -2724,17 +2757,15 @@ impl SessionSidebar {
         });
         floating_menu(
             &tokens,
-            resolve
-                .into_iter()
-                .chain(rename)
-                .chain([note, folder])
-                .chain(on_top)
-                .chain(relocate)
-                .chain(pop_out)
-                .chain(copy_id)
-                .chain(copy_link)
-                .chain([pin, snooze, archive])
-                .chain(forget),
+            self.menu_at,
+            vec![
+                resolve.into_iter().collect(),
+                rename.into_iter().chain([note, folder, pin]).collect(),
+                on_top.into_iter().chain(relocate).chain(pop_out).collect(),
+                copy_id.into_iter().chain(copy_link).collect(),
+                vec![snooze, archive],
+                forget.into_iter().collect(),
+            ],
             cx.listener(|this, _, _, cx| {
                 this.close_row_menu();
                 cx.notify();
@@ -3315,16 +3346,23 @@ impl Render for SessionSidebar {
 
 /// A menu of a row's actions, floating under the button that opened it.
 ///
+/// It opens at the pointer where a right click asked for it (`at`), and under
+/// its `…` otherwise. `groups` are set apart by a hairline, an empty one leaving none.
+///
 /// Drawn over the list rather than into it: a menu that pushed the rows
 /// below it down would move the row the pointer was about to click.
 fn floating_menu(
     tokens: &Tokens,
-    items: impl IntoIterator<Item = Stateful<Div>>,
+    at: Option<Point<Pixels>>,
+    groups: Vec<Vec<Stateful<Div>>>,
     dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> Deferred {
     deferred(
         anchored()
-            .anchor(Anchor::TopRight)
+            .map(|this| match at {
+                Some(at) => this.anchor(Anchor::TopLeft).position(at),
+                None => this.anchor(Anchor::TopRight),
+            })
             .snap_to_window_with_margin(px(8.))
             .child(ginka_ui::motion::rise_in(
                 "row-menu",
@@ -3339,7 +3377,24 @@ fn floating_menu(
                     .border_color(tokens.colors().border_strong)
                     .shadow(tokens.colors().float_shadow())
                     .on_mouse_down_out(dismiss)
-                    .children(items),
+                    .children(
+                        groups
+                            .into_iter()
+                            .filter(|group| !group.is_empty())
+                            .enumerate()
+                            .map(|(at, group)| {
+                                v_flex()
+                                    .w_full()
+                                    .gap_0p5()
+                                    .when(at > 0, |this| {
+                                        this.mt_1()
+                                            .pt_1()
+                                            .border_t_1()
+                                            .border_color(tokens.colors().border_subtle)
+                                    })
+                                    .children(group)
+                            }),
+                    ),
             )),
     )
     .with_priority(1)
@@ -3347,6 +3402,26 @@ fn floating_menu(
 
 /// One action of a [`floating_menu`].
 fn menu_item(tokens: &Tokens, id: String, icon: Icon, label: String) -> Stateful<Div> {
+    let colors = tokens.colors();
+    item_toned(
+        tokens,
+        id,
+        icon,
+        label,
+        colors.text_primary,
+        colors.text_muted,
+    )
+}
+
+/// A [`menu_item`] in the colours given for its words and its mark.
+fn item_toned(
+    tokens: &Tokens,
+    id: String,
+    icon: Icon,
+    label: String,
+    words: Hsla,
+    mark: Hsla,
+) -> Stateful<Div> {
     h_flex()
         .id(SharedString::from(id))
         .w_full()
@@ -3356,9 +3431,23 @@ fn menu_item(tokens: &Tokens, id: String, icon: Icon, label: String) -> Stateful
         .items_center()
         .rounded(px(tokens.radius.mark))
         .text_sm()
-        .text_color(tokens.colors().text_primary)
+        .text_color(words)
         .cursor_pointer()
         .hover(|this| this.bg(tokens.colors().row_hover()))
-        .child(icon.size_3p5().text_color(tokens.colors().text_muted))
+        .child(icon.size_3p5().text_color(mark))
         .child(label)
+}
+
+/// The [`menu_item`] that loses something: in the colour of a failure, and the
+/// last of its menu, in a group of its own.
+fn losing_item(tokens: &Tokens, id: String, label: String) -> Stateful<Div> {
+    let color = tokens.colors().status_error;
+    item_toned(
+        tokens,
+        id,
+        Icon::empty().path(ginka_ui::assets::icon::TRASH),
+        label,
+        color,
+        color,
+    )
 }

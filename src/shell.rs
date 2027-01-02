@@ -892,6 +892,10 @@ pub struct Shell {
     picker_scroll: ScrollHandle,
     /// Where the settings page is, which its index follows and moves.
     settings_scroll: ScrollHandle,
+    /// The window's columns as the toolkit keeps them, and the window width
+    /// and open panels they were laid out for.
+    columns: Entity<ResizableState>,
+    columns_for: Option<(Pixels, bool, bool)>,
     /// The section last picked from the index, until the page is scrolled by
     /// hand: the last few are too short to reach the top of it.
     settings_picked: Option<usize>,
@@ -1635,6 +1639,9 @@ impl Shell {
                         pull_rows(&this, &link, cx).await.ok();
                     })
                     .detach();
+                }
+                crate::surfaces::SurfaceEvent::TerminalChosen => {
+                    this.open_first_terminal(window, cx)
                 }
                 crate::surfaces::SurfaceEvent::RefreshSkills => this.refresh_skills(cx),
                 crate::surfaces::SurfaceEvent::CreateSkill {
@@ -2532,6 +2539,8 @@ impl Shell {
             picker_at: 0,
             picker_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
+            columns: cx.new(|_| ResizableState::default()),
+            columns_for: None,
             settings_picked: None,
             mentions: Vec::new(),
             commands: Vec::new(),
@@ -5331,6 +5340,38 @@ impl Shell {
             }))
     }
 
+    /// Start a shell if this workspace has none running: someone who asked for
+    /// the terminal has said what they want, and an empty panel with a button
+    /// in it would ask them again.
+    fn open_first_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+            return;
+        };
+        if !self.terminals.is_empty() {
+            return;
+        }
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let asked = workspace.clone();
+            let running = cx
+                .background_spawn(async move { link.terminals(&asked).await })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let still_here =
+                    this.session.as_ref().map(|row| &row.workspace) == Some(&workspace);
+                if running.is_empty()
+                    && still_here
+                    && this.terminals.is_empty()
+                    && this.terminal_on_screen(cx)
+                {
+                    this.open_terminal(window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Start a shell in the workspace on screen.
     ///
     /// Sized for the dock as it is now, and focused, because someone who
@@ -5809,7 +5850,6 @@ impl Shell {
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
             return;
         };
-        let (rows, cols) = self.dock_size();
         let link = self.link.clone();
         let requested_workspace = workspace.clone();
         cx.spawn(async move |this, cx| {
@@ -5821,6 +5861,9 @@ impl Shell {
                     if this.session.as_ref().map(|row| &row.workspace) != Some(&workspace) {
                         return Vec::new();
                     }
+                    // Asked now rather than before the daemon was: at launch the
+                    // window is laid out while it answers.
+                    let (rows, cols) = this.dock_size();
                     let was_split = this.terminals.split_ids().is_some();
                     let fresh = this.terminals.adopt(&running, rows, cols);
                     let remembered = this
@@ -7655,7 +7698,7 @@ impl Shell {
             }))
             .child(mcp_form);
         // One of the daemon's settings: what it is, what it does, its control.
-        let daemon_row = |key: &str, control: gpui::Div| {
+        let daemon_row = |key: &str, control: AnyElement| {
             h_flex()
                 .w_full()
                 .py_2p5()
@@ -7705,127 +7748,108 @@ impl Shell {
                         this.set_daemon_setting(key, days.to_string(), cx);
                     }))
                 }));
-                daemon_row(key, control)
+                daemon_row(key, control.into_any_element())
             }))
             .children(self.daemon_toggles.iter().map(|&(key, on)| {
-                let control = chrome::segmented(cx).children(
-                    [(true, "settings.on"), (false, "settings.off")]
-                        .into_iter()
-                        .map(|(value, label)| {
-                            choice(
-                                format!("daemon:{key}:{value}"),
-                                rust_i18n::t!(label).to_string(),
-                                on == value,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if on != value {
-                                        this.set_daemon_toggle(key, value, cx);
-                                    }
-                                },
-                            ))
-                        }),
+                let name = rust_i18n::t!(format!("settings.daemon.{key}")).to_string();
+                let control = chrome::switch(format!("daemon:{key}"), name, on, cx).on_click(
+                    cx.listener(move |this, on: &bool, _, cx| {
+                        this.set_daemon_toggle(key, *on, cx);
+                    }),
                 );
-                daemon_row(key, control)
+                daemon_row(key, control.into_any_element())
             }));
+        // An update check, on request only: the answer names the command, and
+        // nothing is installed from here.
+        let mut updates_check = Some(
+            Button::new("check-agent-updates")
+                .ghost()
+                .compact()
+                .small()
+                .disabled(self.checking_updates)
+                .label(if self.checking_updates {
+                    rust_i18n::t!("settings.updates.checking").to_string()
+                } else {
+                    rust_i18n::t!("settings.updates.check").to_string()
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.check_agent_updates(cx)))
+                .into_any_element(),
+        );
         let provider_section = v_flex()
             .w_full()
             .py_2()
-            // MonoCode's update check, on request only: the answer names
-            // the command, and nothing is installed from here.
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Button::new("check-agent-updates")
-                            .ghost()
-                            .compact()
-                            .small()
-                            .disabled(self.checking_updates)
-                            .label(if self.checking_updates {
-                                rust_i18n::t!("settings.updates.checking").to_string()
-                            } else {
-                                rust_i18n::t!("settings.updates.check").to_string()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.check_agent_updates(cx))),
-                    )
-                    .children(self.agent_updates.as_ref().map(|updates| {
-                        let behind: Vec<String> = updates
-                            .iter()
-                            .filter(|update| update.update_available)
-                            .map(|update| {
-                                rust_i18n::t!(
-                                    "settings.updates.available",
-                                    agent = update.agent.clone(),
-                                    installed = update.installed.clone().unwrap_or_default(),
-                                    latest = update.latest.clone().unwrap_or_default(),
-                                    command = update.command.clone()
-                                )
-                                .to_string()
-                            })
-                            .collect();
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(tokens.colors().text_secondary)
-                            .when(behind.is_empty(), |this| {
-                                this.child(rust_i18n::t!("settings.updates.none").to_string())
-                            })
-                            .children(behind)
-                    })),
-            )
-            .children(self.provider_settings.iter().map(|setting| {
-                let provider = setting.provider;
-                let control = chrome::segmented(cx)
-                    .children(
-                        [(true, "settings.on"), (false, "settings.off")]
-                            .into_iter()
-                            .map(|(enabled, key)| {
-                                choice(
-                                    format!("provider:{}:{enabled}", provider.as_str()),
-                                    rust_i18n::t!(key).to_string(),
-                                    setting.enabled == enabled,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.set_provider_enabled(provider, enabled, cx);
-                                    },
-                                ))
-                            }),
-                    )
-                    .into_any_element();
-                let control = h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(control)
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "provider-edit-{}",
-                            provider.as_str()
-                        )))
-                        .ghost()
-                        .compact()
-                        .label(rust_i18n::t!("settings.providers.edit").to_string())
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.edit_provider_program(provider, window, cx);
-                            },
-                        )),
-                    )
-                    .into_any_element();
-                row(
-                    false,
-                    ginka_ui::workspace::Agent::name_of(provider.as_str()).to_string(),
-                    setting
-                        .program
-                        .clone()
-                        .unwrap_or_else(|| rust_i18n::t!("settings.providers.auto").to_string()),
-                    control,
-                )
+            .children(self.agent_updates.as_ref().map(|updates| {
+                let behind: Vec<String> = updates
+                    .iter()
+                    .filter(|update| update.update_available)
+                    .map(|update| {
+                        rust_i18n::t!(
+                            "settings.updates.available",
+                            agent = update.agent.clone(),
+                            installed = update.installed.clone().unwrap_or_default(),
+                            latest = update.latest.clone().unwrap_or_default(),
+                            command = update.command.clone()
+                        )
+                        .to_string()
+                    })
+                    .collect();
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(tokens.colors().text_secondary)
+                    .when(behind.is_empty(), |this| {
+                        this.child(rust_i18n::t!("settings.updates.none").to_string())
+                    })
+                    .children(behind)
             }))
+            .children(
+                self.provider_settings
+                    .iter()
+                    .enumerate()
+                    .map(|(at, setting)| {
+                        let provider = setting.provider;
+                        let name =
+                            ginka_ui::workspace::Agent::name_of(provider.as_str()).to_string();
+                        let control = chrome::switch(
+                            format!("provider:{}", provider.as_str()),
+                            name.clone(),
+                            setting.enabled,
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |this, on: &bool, _, cx| {
+                                this.set_provider_enabled(provider, *on, cx);
+                            },
+                        ));
+                        let control =
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "provider-edit-{}",
+                                        provider.as_str()
+                                    )))
+                                    .ghost()
+                                    .compact()
+                                    .label(rust_i18n::t!("settings.providers.edit").to_string())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.edit_provider_program(provider, window, cx);
+                                    })),
+                                )
+                                .child(control)
+                                .into_any_element();
+                        row(
+                            at == 0 && self.agent_updates.is_none(),
+                            name,
+                            setting.program.clone().unwrap_or_else(|| {
+                                rust_i18n::t!("settings.providers.auto").to_string()
+                            }),
+                            control,
+                        )
+                    }),
+            )
             .children(self.provider_program.as_ref().map(|form| {
                 let provider = form.provider;
                 v_flex()
@@ -7842,7 +7866,7 @@ impl Shell {
                                 rust_i18n::t!("settings.providers.path")
                             )),
                     )
-                    .child(ginka_ui::field::input(&form.path))
+                    .child(ginka_ui::field::input(&form.path).in_card())
                     .child(
                         h_flex()
                             .gap_2()
@@ -7890,43 +7914,31 @@ impl Shell {
                     }))
             }));
         let notifying = self.settings.notifications;
-        let notifications_control = chrome::segmented(cx)
-            .children(
-                [(true, "settings.on"), (false, "settings.off")]
-                    .into_iter()
-                    .map(|(value, key)| {
-                        choice(
-                            format!("notifications:{value}"),
-                            rust_i18n::t!(key).to_string(),
-                            notifying == value,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.notifications = value;
-                            this.save_settings();
-                            cx.notify();
-                        }))
-                    }),
-            )
-            .into_any_element();
+        let notifications_control = chrome::switch(
+            "notifications",
+            rust_i18n::t!("settings.notifications").to_string(),
+            notifying,
+            cx,
+        )
+        .on_click(cx.listener(|this, on: &bool, _, cx| {
+            this.settings.notifications = *on;
+            this.save_settings();
+            cx.notify();
+        }))
+        .into_any_element();
         let sounding = self.settings.notification_sounds;
-        let sounds_control = chrome::segmented(cx)
-            .children(
-                [(true, "settings.on"), (false, "settings.off")]
-                    .into_iter()
-                    .map(|(value, key)| {
-                        choice(
-                            format!("sounds:{value}"),
-                            rust_i18n::t!(key).to_string(),
-                            sounding == value,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.notification_sounds = value;
-                            this.save_settings();
-                            cx.notify();
-                        }))
-                    }),
-            )
-            .into_any_element();
+        let sounds_control = chrome::switch(
+            "sounds",
+            rust_i18n::t!("settings.sounds").to_string(),
+            sounding,
+            cx,
+        )
+        .on_click(cx.listener(|this, on: &bool, _, cx| {
+            this.settings.notification_sounds = *on;
+            this.save_settings();
+            cx.notify();
+        }))
+        .into_any_element();
         let shown = self.settings.steps;
         let steps_control = chrome::segmented(cx)
             .children(
@@ -7947,25 +7959,19 @@ impl Shell {
             )
             .into_any_element();
         let drawing = self.settings.math;
-        let math_control = chrome::segmented(cx)
-            .children(
-                [(true, "settings.on"), (false, "settings.off")]
-                    .into_iter()
-                    .map(|(value, key)| {
-                        choice(
-                            format!("math:{value}"),
-                            rust_i18n::t!(key).to_string(),
-                            drawing == value,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings.math = value;
-                            this.save_settings();
-                            ginka_ui::math::set_drawn(value);
-                            cx.notify();
-                        }))
-                    }),
-            )
-            .into_any_element();
+        let math_control = chrome::switch(
+            "math",
+            rust_i18n::t!("settings.math").to_string(),
+            drawing,
+            cx,
+        )
+        .on_click(cx.listener(|this, on: &bool, _, cx| {
+            this.settings.math = *on;
+            this.save_settings();
+            ginka_ui::math::set_drawn(*on);
+            cx.notify();
+        }))
+        .into_any_element();
         let language_control = chrome::segmented(cx)
             .children(locales.into_iter().map(|(tag, label)| {
                 let on = locale.as_deref() == tag;
@@ -8175,7 +8181,10 @@ impl Shell {
                             .gap_4()
                             .when(!indexed, |this| this.items_center())
                             .children(sections.into_iter().map(|(key, body)| {
-                                chrome::section(rust_i18n::t!(key).to_string(), body, cx)
+                                let action = (key == "settings.providers")
+                                    .then(|| updates_check.take())
+                                    .flatten();
+                                chrome::section(rust_i18n::t!(key).to_string(), action, body, cx)
                                     .flex_shrink_0()
                                     .w_full()
                                     .max_w(px(720.))
@@ -8265,15 +8274,16 @@ impl Shell {
                     .child(
                         div()
                             .w(px(160.))
-                            .child(ginka_ui::field::input(&self.mcp_form.name)),
+                            .child(ginka_ui::field::input(&self.mcp_form.name).in_card()),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .child(ginka_ui::field::input(&self.mcp_form.target)),
+                            .child(ginka_ui::field::input(&self.mcp_form.target).in_card()),
                     )
                     .child(
                         Button::new("mcp-add")
+                            .outline()
                             .compact()
                             .small()
                             .label(rust_i18n::t!("settings.mcp_servers.add").to_string())
@@ -8291,7 +8301,7 @@ impl Shell {
                         .child(
                             div()
                                 .w(px(260.))
-                                .child(ginka_ui::field::input(&self.mcp_form.key)),
+                                .child(ginka_ui::field::input(&self.mcp_form.key).in_card()),
                         )
                         .child(
                             div()
@@ -8476,15 +8486,17 @@ impl Shell {
                     .child(
                         div()
                             .w(px(160.))
-                            .child(ginka_ui::field::input(&self.quick_form.name)),
+                            .child(ginka_ui::field::input(&self.quick_form.name).in_card()),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .child(ginka_ui::field::input(&self.quick_form.body)),
+                            .child(ginka_ui::field::input(&self.quick_form.body).in_card()),
                     )
                     .child(
                         Button::new("quick-save")
+                            .outline()
+                            .small()
                             .compact()
                             .label(rust_i18n::t!("settings.quick.add").to_string())
                             .on_click(
@@ -8785,20 +8797,22 @@ impl Shell {
                     .child(
                         div()
                             .w(px(140.))
-                            .child(ginka_ui::field::input(&self.cron_form.name)),
+                            .child(ginka_ui::field::input(&self.cron_form.name).in_card()),
                     )
                     .child(
                         div()
                             .w(px(130.))
-                            .child(ginka_ui::field::input(&self.cron_form.schedule)),
+                            .child(ginka_ui::field::input(&self.cron_form.schedule).in_card()),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .child(ginka_ui::field::input(&self.cron_form.body)),
+                            .child(ginka_ui::field::input(&self.cron_form.body).in_card()),
                     )
                     .child(
                         Button::new("cron-save")
+                            .outline()
+                            .small()
                             .compact()
                             .label(if self.cron_form.editing.is_some() {
                                 rust_i18n::t!("settings.cron.save").to_string()
@@ -8835,7 +8849,7 @@ impl Shell {
                     .child(
                         div()
                             .flex_1()
-                            .child(ginka_ui::field::input(&self.cron_form.precheck)),
+                            .child(ginka_ui::field::input(&self.cron_form.precheck).in_card()),
                     ),
             )
             .children(self.cron_form.error.clone().map(|error| {
@@ -9762,10 +9776,13 @@ impl Shell {
     fn on_toggle_terminal_dock(
         &mut self,
         _: &ToggleTerminalDock,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.toggle(Panel::TerminalDock, cx);
+        if self.layout.is_open(Panel::TerminalDock) {
+            self.open_first_terminal(window, cx);
+        }
     }
 
     /// A title-bar control that opens or closes a panel.
@@ -10859,12 +10876,10 @@ impl Shell {
                     .rounded(px(tokens.radius.control))
                     .text_xs()
                     .font_medium()
-                    .map(|this| match waiting {
-                        true => this
-                            .text_color(tokens.colors().text_primary)
-                            .bg(tokens.colors().lifted())
-                            .shadow(tokens.colors().lift_shadow()),
-                        false => this.text_color(tokens.colors().text_secondary),
+                    .text_color(if waiting {
+                        tokens.colors().text_primary
+                    } else {
+                        tokens.colors().text_secondary
                     })
                     .child(reason.action()),
             )
@@ -12395,16 +12410,7 @@ impl Shell {
                             .gap_2()
                             .text_xs()
                             .child(div().text_color(tokens.colors().text_muted).child(state))
-                            .child(
-                                div()
-                                    .text_color(tokens.colors().status_done)
-                                    .child(format!("+{}", entry.added)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(tokens.colors().status_error)
-                                    .child(format!("-{}", entry.removed)),
-                            ),
+                            .child(chrome::line_counts(entry.added, entry.removed, cx)),
                     )
                     .child(
                         h_flex()
@@ -16550,20 +16556,22 @@ impl Shell {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(ginka_ui::field::input(&self.price_form.model)),
+                            .child(ginka_ui::field::input(&self.price_form.model).in_card()),
                     )
                     .child(
                         div()
                             .w(px(100.))
-                            .child(ginka_ui::field::input(&self.price_form.input)),
+                            .child(ginka_ui::field::input(&self.price_form.input).in_card()),
                     )
                     .child(
                         div()
                             .w(px(100.))
-                            .child(ginka_ui::field::input(&self.price_form.output)),
+                            .child(ginka_ui::field::input(&self.price_form.output).in_card()),
                     )
                     .child(
                         Button::new("price-add")
+                            .outline()
+                            .small()
                             .label(rust_i18n::t!("settings.quick.add").to_string())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let read = |field: &Entity<InputState>| {
@@ -17134,11 +17142,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(12.))
-                                .text_color(access_colour(
-                                    mode,
-                                    tokens.colors().text_muted,
-                                    &tokens,
-                                ))
+                                .text_color(tokens.colors().text_muted)
                                 .child(access_note(mode)),
                         ),
                 )
@@ -19196,14 +19200,14 @@ impl Shell {
             .map(|session| session.branch.clone())
             .filter(|branch| !branch.is_empty());
         let indexed = self.session.as_ref().map(|session| session.indexed);
+        // In words while it starts and when it failed; the rest of the time a
+        // mark in its state's colour, and the tooltip.
         let index_label = if self.index_starting {
             rust_i18n::t!("composer.index.starting").to_string()
-        } else if indexed == Some(true) {
-            rust_i18n::t!("composer.index.ready").to_string()
         } else if self.index_error.is_some() {
             rust_i18n::t!("composer.index.failed").to_string()
         } else {
-            rust_i18n::t!("composer.index.action").to_string()
+            String::new()
         };
         let index_colour = if self.index_error.is_some() {
             tokens.colors().status_error
@@ -19319,7 +19323,28 @@ impl Shell {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.index_workspace(window, cx)),
                             )
-                            .child(div().text_size(px(11.)).child(index_label))
+                            .accessibility_label(
+                                rust_i18n::t!(if ready {
+                                    "composer.index.ready"
+                                } else {
+                                    "composer.index.action"
+                                })
+                                .to_string(),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .child(
+                                        Icon::empty()
+                                            .path(ginka_ui::assets::icon::INDEX)
+                                            .size(px(13.))
+                                            .text_color(index_colour),
+                                    )
+                                    .when(!index_label.is_empty(), |this| {
+                                        this.child(div().text_size(px(11.)).child(index_label))
+                                    }),
+                            )
                     }))
                     .children(branch.map(|branch| {
                         self.picker_host(
@@ -20440,11 +20465,15 @@ impl MonoFont for App {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.terminal_in_panel = self
+        let in_panel = self
             .surfaces
             .read(cx)
             .shows(ginka_ui::surface::Surface::Terminal)
             && self.layout.is_open(Panel::RightPanel);
+        if in_panel != self.terminal_in_panel {
+            self.terminal_in_panel = in_panel;
+            self.resize_terminal(cx);
+        }
         // Before anything is measured: the tail on screen is whatever the
         // reveal has walked out so far.
         self.write_a_little_more(window);
@@ -20519,8 +20548,18 @@ impl Render for Shell {
         let right_open = shown(Panel::RightPanel) && in_workspace;
         let sidebar_motion = self.panel_motion.current(&Panel::Sidebar, now);
         let right_motion = self.panel_motion.current(&Panel::RightPanel, now);
-        let sidebar_width = self.layout.size(Panel::Sidebar);
-        let right_width = self.layout.size(Panel::RightPanel);
+        // The toolkit's columns share a new window width out in proportion,
+        // which would widen the sidebar with the window. A group that starts
+        // over takes the widths it is given instead.
+        let window_width = window.viewport_size().width;
+        let (sidebar_width, right_width) =
+            self.layout
+                .side_widths(window_width, sidebar_open, right_open);
+        let columns = (window_width, sidebar_open, right_open);
+        if self.columns_for != Some(columns) {
+            self.columns_for = Some(columns);
+            self.columns = cx.new(|_| ResizableState::default());
+        }
         // Only a workspace has a right panel to fill the window with.
         let maximized = self.surfaces_maximized && right_open;
         // Built before the column chain: both headers bind listeners, and the
@@ -20624,71 +20663,69 @@ impl Render for Shell {
                     .when(!maximized, |this| {
                         this.child(
                             div().flex_1().w_full().overflow_hidden().child(
-                                h_resizable(SharedString::from(format!(
-                                    "shell-columns:{}",
-                                    slots.len()
-                                )))
-                                .on_resize({
-                                    let this = cx.entity();
-                                    let slots = slots.clone();
-                                    move |state, _, cx| {
+                                h_resizable("shell-columns")
+                                    .with_state(&self.columns)
+                                    .on_resize({
+                                        let this = cx.entity();
                                         let slots = slots.clone();
-                                        let state = state.clone();
-                                        this.update(cx, |this, cx| {
-                                            this.record_resize(slots, &state, cx)
-                                        });
-                                    }
-                                })
-                                .when(sidebar_open, |this| {
-                                    this.child(
-                                        resizable_panel()
-                                            .size(sidebar_width)
-                                            .size_range(SIDEBAR_RANGE)
-                                            .child(
-                                                // The column runs to the top of the
-                                                // window and carries the window's own
-                                                // controls in its top strip, over
-                                                // its own background.
-                                                panel_entrance(
-                                                    div()
-                                                        .relative()
-                                                        .size_full()
-                                                        .child(self.sidebar.clone())
-                                                        .children(window_controls),
-                                                    sidebar_motion,
-                                                    -1.0,
+                                        move |state, _, cx| {
+                                            let slots = slots.clone();
+                                            let state = state.clone();
+                                            this.update(cx, |this, cx| {
+                                                this.record_resize(slots, &state, cx)
+                                            });
+                                        }
+                                    })
+                                    .when(sidebar_open, |this| {
+                                        this.child(
+                                            resizable_panel()
+                                                .size(sidebar_width)
+                                                .size_range(SIDEBAR_RANGE)
+                                                .child(
+                                                    // The column runs to the top of the
+                                                    // window and carries the window's own
+                                                    // controls in its top strip, over
+                                                    // its own background.
+                                                    panel_entrance(
+                                                        div()
+                                                            .relative()
+                                                            .size_full()
+                                                            .child(self.sidebar.clone())
+                                                            .children(window_controls),
+                                                        sidebar_motion,
+                                                        -1.0,
+                                                    ),
                                                 ),
+                                        )
+                                    })
+                                    // The conversation keeps a readable measure: the
+                                    // panels either side give way before it does, and
+                                    // what is left over is clipped rather than drawn
+                                    // under them.
+                                    .child(
+                                        resizable_panel()
+                                            .size_range(CENTRE_MIN_WIDTH..Pixels::MAX)
+                                            .child(
+                                                div()
+                                                    .size_full()
+                                                    .overflow_hidden()
+                                                    // Every place shares the same opaque base.
+                                                    .bg(tokens.colors().reading())
+                                                    .child(main),
                                             ),
                                     )
-                                })
-                                // The conversation keeps a readable measure: the
-                                // panels either side give way before it does, and
-                                // what is left over is clipped rather than drawn
-                                // under them.
-                                .child(
-                                    resizable_panel()
-                                        .size_range(CENTRE_MIN_WIDTH..Pixels::MAX)
-                                        .child(
-                                            div()
-                                                .size_full()
-                                                .overflow_hidden()
-                                                // Every place shares the same opaque base.
-                                                .bg(tokens.colors().reading())
-                                                .child(main),
-                                        ),
-                                )
-                                .when(right_open, |this| {
-                                    this.child(
-                                        resizable_panel()
-                                            .size(right_width)
-                                            .size_range(RIGHT_PANEL_RANGE)
-                                            .child(panel_entrance(
-                                                div().size_full().child(self.surfaces.clone()),
-                                                right_motion,
-                                                1.0,
-                                            )),
-                                    )
-                                }),
+                                    .when(right_open, |this| {
+                                        this.child(
+                                            resizable_panel()
+                                                .size(right_width)
+                                                .size_range(RIGHT_PANEL_RANGE)
+                                                .child(panel_entrance(
+                                                    div().size_full().child(self.surfaces.clone()),
+                                                    right_motion,
+                                                    1.0,
+                                                )),
+                                        )
+                                    }),
                             ),
                         )
                     }),
@@ -22385,7 +22422,7 @@ impl Shell {
             let agent = self.agents.iter().find(|agent| agent.id == provider)?;
             Some(
                 Button::new(SharedString::from(format!("login-add:{provider}")))
-                    .ghost()
+                    .outline()
                     .compact()
                     .small()
                     .label(

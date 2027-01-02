@@ -325,6 +325,34 @@ impl Layout {
         }
     }
 
+    /// How wide the sidebar and the right panel are drawn in a window `width`
+    /// wide, either being zero while it is closed.
+    ///
+    /// Each keeps the width the reader left it at whatever the window does;
+    /// only when the conversation would fall under [`CENTRE_MIN_WIDTH`] do
+    /// they give way, the right panel first.
+    pub fn side_widths(&self, width: Pixels, sidebar: bool, right: bool) -> (Pixels, Pixels) {
+        let wanted = |open: bool, panel: Panel| match open {
+            true => self.size(panel),
+            false => px(0.),
+        };
+        let sidebar_wanted = wanted(sidebar, Panel::Sidebar);
+        let mut right_width = wanted(right, Panel::RightPanel);
+        let spare = width - CENTRE_MIN_WIDTH;
+        if right {
+            right_width = right_width
+                .min(spare - sidebar_wanted)
+                .max(RIGHT_PANEL_RANGE.start);
+        }
+        let sidebar_width = match sidebar {
+            true => sidebar_wanted
+                .min(spare - right_width)
+                .max(SIDEBAR_RANGE.start),
+            false => px(0.),
+        };
+        (sidebar_width, right_width)
+    }
+
     /// The panel's remembered width (or, for the dock, height), open or not.
     pub fn size(&self, panel: Panel) -> Pixels {
         px(match panel {
@@ -486,6 +514,37 @@ mod tests {
         layout.record_sizes(&slots, &[px(300.), px(900.)]);
         assert_eq!(layout.size(Panel::Sidebar), px(300.));
         assert_eq!(layout.size(Panel::RightPanel), right);
+    }
+
+    #[test]
+    fn the_side_panels_keep_their_width_until_the_conversation_needs_it() {
+        let mut layout = Layout::from_settings(&all_open());
+        layout.set_size(Panel::Sidebar, px(300.));
+        layout.set_size(Panel::RightPanel, px(500.));
+        for width in [1160., 1500., 2560.] {
+            assert_eq!(
+                layout.side_widths(px(width), true, true),
+                (px(300.), px(500.))
+            );
+        }
+        // The right panel gives way first, then the sidebar, each to its own
+        // least width.
+        assert_eq!(
+            layout.side_widths(px(1000.), true, true),
+            (px(300.), px(340.))
+        );
+        assert_eq!(
+            layout.side_widths(px(900.), true, true),
+            (px(260.), px(280.))
+        );
+        assert_eq!(
+            layout.side_widths(px(600.), true, true),
+            (px(240.), px(280.))
+        );
+        assert_eq!(
+            layout.side_widths(px(1500.), true, false),
+            (px(300.), px(0.))
+        );
     }
 
     #[test]

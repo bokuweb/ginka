@@ -334,10 +334,15 @@ impl Render for RegistryView {
                     .w_full()
                     .gap_2()
                     .when(self.agents.is_some(), |this| {
-                        this.child(div().flex_1().child(ginka_ui::field::input(&self.query)))
+                        this.child(
+                            div()
+                                .flex_1()
+                                .child(ginka_ui::field::input(&self.query).in_card()),
+                        )
                     })
                     .child(
                         Button::new("registry-load")
+                            .outline()
                             .compact()
                             .small()
                             .disabled(self.loading)

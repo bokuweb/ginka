@@ -57,6 +57,7 @@ pub struct Field {
     disabled: bool,
     in_toolbar: bool,
     in_dialog: bool,
+    in_card: bool,
     leading: Option<Icon>,
 }
 
@@ -67,6 +68,7 @@ pub fn input(state: &Entity<InputState>) -> Field {
         disabled: false,
         in_toolbar: false,
         in_dialog: false,
+        in_card: false,
         leading: None,
     }
 }
@@ -91,6 +93,13 @@ impl Field {
         self
     }
 
+    /// In a card of settings: outlined as in a dialog, and as tall as the
+    /// button beside it.
+    pub fn in_card(mut self) -> Self {
+        self.in_card = true;
+        self
+    }
+
     /// A mark before the text, in a cell of its own ([`Self::in_dialog`]).
     pub fn leading(mut self, icon: Icon) -> Self {
         self.leading = Some(icon);
@@ -105,9 +114,13 @@ impl RenderOnce for Field {
             .read(cx)
             .focus_handle(cx)
             .contains_focused(window, cx);
-        if self.in_dialog {
+        if self.in_dialog || self.in_card {
+            let (height, text) = match self.in_dialog {
+                true => (36., 13.),
+                false => (30., 12.5),
+            };
             return boxed(focused, cx)
-                .h(px(36.))
+                .h(px(height))
                 .flex()
                 .items_center()
                 .children(self.leading.map(|icon| {
@@ -130,7 +143,7 @@ impl RenderOnce for Field {
                             .focus_bordered(false)
                             .disabled(self.disabled)
                             .px(px(10.))
-                            .text_size(px(13.)),
+                            .text_size(px(text)),
                     ),
                 )
                 .into_any_element();

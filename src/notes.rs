@@ -13,6 +13,7 @@ use ginka_protocol::model::Note;
 use ginka_ui::Tokens;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::tooltip::Tooltip;
@@ -408,12 +409,6 @@ impl NotesView {
                     .gap_2()
                     .items_center()
                     .child(
-                        Icon::empty()
-                            .path(ginka_ui::assets::icon::NOTEBOOK)
-                            .size_4()
-                            .text_color(tokens.colors().text_secondary),
-                    )
-                    .child(
                         div()
                             .flex_1()
                             .text_size(px(14.))
@@ -450,7 +445,12 @@ impl NotesView {
                     .text_color(tokens.colors().text_muted)
                     .child(heading),
             )
-            .child(div().px_3().pb_2().child(Input::new(&self.search)))
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .child(ginka_ui::field::input(&self.search).in_card()),
+            )
             .when(
                 !available_tags.is_empty() || self.selected_tag.is_some(),
                 |this| {
@@ -606,30 +606,22 @@ impl NotesView {
         }
         let tokens = Tokens::global(cx).clone();
         if !self.composing {
-            return v_flex()
+            let new = gpui_component::button::Button::new("note-new-centre")
+                .outline()
+                .small()
+                .label(rust_i18n::t!("notes.new").to_string())
+                .on_click(cx.listener(|this, _, _, cx| this.open(None, cx)))
+                .into_any_element();
+            return div()
                 .size_full()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .text_color(tokens.colors().text_secondary)
-                        .child(rust_i18n::t!("notes.pick").to_string()),
-                )
-                .child(
-                    div()
-                        .id("note-new-centre")
-                        .px_3()
-                        .py_1p5()
-                        .rounded(px(tokens.radius.mark))
-                        .bg(tokens.colors().row_active())
-                        .text_size(px(12.5))
-                        .text_color(tokens.colors().text_primary)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.open(None, cx)))
-                        .child(rust_i18n::t!("notes.new").to_string()),
-                )
+                .flex()
+                .child(ginka_ui::chrome::empty(
+                    gpui_component::Icon::empty().path(ginka_ui::assets::icon::NOTEBOOK),
+                    rust_i18n::t!("notes.pick").to_string(),
+                    None,
+                    Some(new),
+                    cx,
+                ))
                 .into_any_element();
         }
         let preview = self.preview;
@@ -735,7 +727,7 @@ impl NotesView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(Input::new(&self.title).appearance(false)),
                             )
-                            .child(Input::new(&self.tags))
+                            .child(ginka_ui::field::input(&self.tags).in_card())
                             .when_some(self.image_error.clone(), |this, error| {
                                 this.child(div().text_color(tokens.colors().status_error).child(
                                     format!("{}: {error}", rust_i18n::t!("notes.image.error")),
