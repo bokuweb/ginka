@@ -2864,15 +2864,19 @@ impl Service {
             Request::WorkspaceTerminals { workspace } => Ok(Response::Terminals {
                 terminals: self.terminals.list(&workspace),
             }),
-            Request::TerminalHistory { terminal } => Ok(Response::TerminalHistory {
+            Request::TerminalHistory { terminal } => {
                 // A terminal that has closed is one the client is asking about
                 // because it has not heard yet, which is a `not found` rather
                 // than a failure.
-                data: self
+                let history = self
                     .terminals
                     .history(&terminal)
-                    .map_err(|error| RpcError::not_found(error.to_string()))?,
-            }),
+                    .map_err(|error| RpcError::not_found(error.to_string()))?;
+                Ok(Response::TerminalHistory {
+                    data: history.data,
+                    sizes: history.sizes,
+                })
+            }
             Request::WriteTerminal { terminal, data } => {
                 self.terminals.write(&terminal, &data).map_err(failed)?;
                 Ok(Response::Ack)

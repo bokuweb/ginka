@@ -7,11 +7,13 @@
 //! What comes out is forwarded as bytes, escapes and all. Deciding what they
 //! mean belongs to the client, because the client is the one with a screen —
 //! and a daemon that interpreted them would have to guess at a size it cannot
-//! see.
+//! see. What the daemon does know is the size it gave the pty, and it keeps that
+//! beside the output: the bytes only draw correctly at the width they were
+//! written for.
 
 use crate::service::EventSink;
 use anyhow::{Context, Result};
-use ginka_protocol::model::TerminalInfo;
+use ginka_protocol::model::{TerminalInfo, TerminalSizeMark};
 use ginka_protocol::{DaemonEvent, TerminalId, WorkspaceId};
 use portable_pty::{CommandBuilder, NativePtySystem, PtySize, PtySystem};
 use std::collections::HashMap;
@@ -34,6 +36,76 @@ const READ_CHUNK: usize = 8 * 1024;
 /// screens of a build's output and small enough to keep per terminal.
 const HISTORY_LIMIT: usize = 256 * 1024;
 
+/// What a terminal has printed lately, and the sizes it was printed at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalHistory {
+    /// The retained output, escapes and all, oldest first.
+    pub data: String,
+    /// The pty sizes `data` was written at, by ascending offset. Never empty,
+    /// and the first is always at 0.
+    pub sizes: Vec<TerminalSizeMark>,
+}
+
+impl TerminalHistory {
+    /// An empty history of a pty opened at this size.
+    fn new(rows: u16, cols: u16) -> Self {
+        Self {
+            data: String::new(),
+            sizes: vec![TerminalSizeMark {
+                offset: 0,
+                rows,
+                cols,
+            }],
+        }
+    }
+
+    /// Keep `data`, dropping the oldest output to stay within `HISTORY_LIMIT`.
+    ///
+    /// Trimmed on a character boundary rather than a byte one: a screen
+    /// replayed from half a character starts with a replacement glyph, and the
+    /// escape sequences around it are what draw the screen.
+    fn remember(&mut self, data: &str) {
+        self.data.push_str(data);
+        if self.data.len() > HISTORY_LIMIT {
+            self.forget(self.data.len() - HISTORY_LIMIT);
+        }
+    }
+
+    /// Record that what comes next is written at another size.
+    fn resized(&mut self, rows: u16, cols: u16) {
+        let offset = self.data.len();
+        // A size nothing was printed at is not worth replaying.
+        if self.sizes.last().is_some_and(|last| last.offset == offset) {
+            self.sizes.pop();
+        }
+        if self
+            .sizes
+            .last()
+            .is_none_or(|last| (last.rows, last.cols) != (rows, cols))
+        {
+            self.sizes.push(TerminalSizeMark { offset, rows, cols });
+        }
+    }
+
+    /// Drop the first `cut` bytes, or up to the next character after them,
+    /// keeping the size that was in force where the output now starts.
+    fn forget(&mut self, mut cut: usize) {
+        while !self.data.is_char_boundary(cut) {
+            cut += 1;
+        }
+        self.data.drain(..cut);
+        let in_force = self
+            .sizes
+            .iter()
+            .rposition(|mark| mark.offset <= cut)
+            .unwrap_or(0);
+        self.sizes.drain(..in_force);
+        for mark in &mut self.sizes {
+            mark.offset = mark.offset.saturating_sub(cut);
+        }
+    }
+}
+
 /// One running shell.
 struct Running {
     writer: Box<dyn std::io::Write + Send>,
@@ -46,12 +118,12 @@ struct Running {
     title: String,
     /// Monotonic daemon-local creation order; titles may change or sort oddly.
     opened_order: u64,
-    /// What it has printed, trimmed to `HISTORY_LIMIT`.
+    /// What it has printed, trimmed to `HISTORY_LIMIT`, and at what sizes.
     ///
     /// Shared with the thread reading the pty rather than passed through the
     /// event sink, because the sink's job is to tell the windows that are here
     /// now and this is for the one that is not.
-    history: Arc<Mutex<String>>,
+    history: Arc<Mutex<TerminalHistory>>,
 }
 
 /// A command to run in a terminal instead of the user's shell.
@@ -158,11 +230,12 @@ impl Terminals {
         cols: u16,
         on_exit: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<TerminalId> {
+        let (rows, cols) = (rows.max(1), cols.max(1));
         let system = NativePtySystem::default();
         let pair = system
             .openpty(PtySize {
-                rows: rows.max(1),
-                cols: cols.max(1),
+                rows,
+                cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })
@@ -193,7 +266,7 @@ impl Terminals {
         let writer = pair.master.take_writer().context("taking the pty writer")?;
         let reader = pair.master.try_clone_reader().context("reading the pty")?;
         let id = TerminalId(uuid::Uuid::new_v4().simple().to_string());
-        let history = Arc::new(Mutex::new(String::new()));
+        let history = Arc::new(Mutex::new(TerminalHistory::new(rows, cols)));
         let (opened_order, ordinal) = {
             let mut numbers = self
                 .next_workspace_number
@@ -251,7 +324,7 @@ impl Terminals {
     }
 
     /// What a terminal has printed lately, for a window that has just found it.
-    pub fn history(&self, id: &TerminalId) -> Result<String> {
+    pub fn history(&self, id: &TerminalId) -> Result<TerminalHistory> {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let shell = running
             .get(id)
@@ -269,7 +342,7 @@ impl Terminals {
         &self,
         id: TerminalId,
         mut reader: Box<dyn std::io::Read + Send>,
-        history: Arc<Mutex<String>>,
+        history: Arc<Mutex<TerminalHistory>>,
         on_exit: Option<Box<dyn FnOnce() + Send>>,
     ) {
         let events = self.events.clone();
@@ -283,7 +356,10 @@ impl Terminals {
                         // sequence across two reads, and refusing to forward
                         // the chunk would stall the screen over one byte.
                         let data = String::from_utf8_lossy(&buffer[..read]).to_string();
-                        remember(&history, &data);
+                        history
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remember(&data);
                         events.emit(DaemonEvent::TerminalOutput {
                             terminal: id.clone(),
                             data,
@@ -318,12 +394,17 @@ impl Terminals {
         let terminal = running
             .get(id)
             .with_context(|| format!("no terminal with id {id}"))?;
+        let (rows, cols) = (rows.max(1), cols.max(1));
+        // Held across the resize, so the redraw it provokes cannot be recorded
+        // before the size it was drawn for.
+        let mut history = terminal.history.lock().unwrap_or_else(|e| e.into_inner());
         terminal.master.resize(PtySize {
-            rows: rows.max(1),
-            cols: cols.max(1),
+            rows,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         })?;
+        history.resized(rows, cols);
         Ok(())
     }
 
@@ -354,23 +435,6 @@ impl Terminals {
     /// How many shells are running. For the daemon's own logging, and tests.
     pub fn count(&self) -> usize {
         self.running.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-}
-
-/// Keep `data` in a terminal's history, dropping the oldest to stay bounded.
-///
-/// Trimmed on a character boundary rather than a byte one: a screen replayed
-/// from half a character starts with a replacement glyph, and the escape
-/// sequences around it are what draw the screen.
-fn remember(history: &Mutex<String>, data: &str) {
-    let mut history = history.lock().unwrap_or_else(|e| e.into_inner());
-    history.push_str(data);
-    if history.len() > HISTORY_LIMIT {
-        let mut cut = history.len() - HISTORY_LIMIT;
-        while cut < history.len() && !history.is_char_boundary(cut) {
-            cut += 1;
-        }
-        history.drain(..cut);
     }
 }
 
@@ -628,7 +692,7 @@ mod tests {
 
         let history = terminals.history(&id).unwrap();
         assert!(
-            history.contains("replayed-me"),
+            history.data.contains("replayed-me"),
             "the history is what the shell printed: {history:?}"
         );
         terminals.close(&id).unwrap();
@@ -642,12 +706,84 @@ mod tests {
     fn history_is_bounded_and_keeps_the_newest() {
         // A build printing for an hour must not grow the daemon without limit,
         // and what a returning reader wants is the end of it.
-        let history = Mutex::new(String::new());
-        remember(&history, &"a".repeat(HISTORY_LIMIT));
-        remember(&history, "the newest words");
-        let kept = history.lock().unwrap();
-        assert!(kept.len() <= HISTORY_LIMIT);
-        assert!(kept.ends_with("the newest words"));
+        let mut history = TerminalHistory::new(24, 80);
+        history.remember(&"a".repeat(HISTORY_LIMIT));
+        history.remember("the newest words");
+        assert!(history.data.len() <= HISTORY_LIMIT);
+        assert!(history.data.ends_with("the newest words"));
+    }
+
+    /// A history's sizes as `(offset, rows, cols)`.
+    fn sizes(history: &TerminalHistory) -> Vec<(usize, u16, u16)> {
+        history
+            .sizes
+            .iter()
+            .map(|mark| (mark.offset, mark.rows, mark.cols))
+            .collect()
+    }
+
+    #[test]
+    fn history_says_what_size_each_part_was_written_at() {
+        let mut history = TerminalHistory::new(24, 80);
+        history.remember("wide");
+        history.resized(24, 80);
+        assert_eq!(sizes(&history), [(0, 24, 80)], "nothing changed");
+        history.resized(24, 60);
+        history.resized(24, 40);
+        assert_eq!(
+            sizes(&history),
+            [(0, 24, 80), (4, 24, 40)],
+            "a size nothing was printed at is not kept"
+        );
+        history.resized(24, 80);
+        assert_eq!(sizes(&history), [(0, 24, 80)], "back where it was");
+    }
+
+    #[test]
+    fn trimmed_history_keeps_the_size_in_force_where_it_now_starts() {
+        let mut history = TerminalHistory::new(24, 80);
+        history.remember("first");
+        history.resized(24, 60);
+        history.remember("second");
+        history.resized(24, 40);
+        // Ends up cutting 8 bytes: all of "first" and half of "second".
+        history.remember(&"c".repeat(HISTORY_LIMIT - 3));
+        assert!(history.data.starts_with("ondc"));
+        assert_eq!(sizes(&history), [(0, 24, 60), (3, 24, 40)]);
+
+        // A cut inside a character moves on to the next one, marks with it.
+        let mut history = TerminalHistory::new(24, 80);
+        history.remember("あ");
+        history.resized(24, 40);
+        history.remember(&"c".repeat(HISTORY_LIMIT - 1));
+        assert!(history.data.starts_with('c'));
+        assert_eq!(sizes(&history), [(0, 24, 40)]);
+    }
+
+    #[test]
+    fn a_resize_is_recorded_with_the_output_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let terminals = Terminals::new(recorder.clone());
+        let id = terminals.open(&workspace(), dir.path(), 24, 80).unwrap();
+        assert!(typed(&terminals, &id, "echo before-it\n", || recorder
+            .printed(&id)
+            .contains("before-it")));
+
+        terminals.resize(&id, 40, 132).unwrap();
+        assert!(typed(&terminals, &id, "echo after-it\n", || recorder
+            .printed(&id)
+            .contains("after-it")));
+
+        let history = terminals.history(&id).unwrap();
+        terminals.close(&id).unwrap();
+        let [before, after] = history.sizes[..] else {
+            panic!("one size before and one after: {:?}", history.sizes);
+        };
+        assert_eq!((before.offset, before.rows, before.cols), (0, 24, 80));
+        assert_eq!((after.rows, after.cols), (40, 132));
+        assert!(history.data[..after.offset].contains("before-it"));
+        assert!(history.data[after.offset..].contains("after-it"));
     }
 
     #[test]

@@ -19,7 +19,7 @@ pub enum Column {
     /// The last turn finished and there is work to look at: changes in the
     /// worktree or commits not yet pushed.
     Review,
-    /// Nothing to do: never started, stopped, or finished with nothing left
+    /// Nothing to do: stopped, or finished with nothing left
     /// to review.
     Idle,
 }
@@ -62,8 +62,15 @@ impl Column {
     }
 }
 
+/// Whether an agent has anything to do with `row`. A worktree nobody has
+/// talked to yet — every project's own checkout, to begin with — says nothing
+/// about an agent, unless it is stopped on conflicts or has work queued.
+fn has_agent(row: &SessionRow) -> bool {
+    row.session.is_some() || row.status.conflict || row.queued > 0
+}
+
 /// The board's rows, grouped by column in drawing order, archived and
-/// snoozed ones left out and each column keeping the order it was given — the daemon's, which
+/// snoozed ones and those without an agent left out and each column keeping the order it was given — the daemon's, which
 /// already puts recent work first. `project` narrows it to one project.
 pub fn columns<'a>(
     rows: &'a [SessionRow],
@@ -76,6 +83,7 @@ pub fn columns<'a>(
     for row in rows {
         if row.archived
             || row.snoozed_until.is_some()
+            || !has_agent(row)
             || project.is_some_and(|project| row.origin.as_ref() != project)
         {
             continue;
@@ -96,10 +104,26 @@ mod tests {
     fn row(state: Option<SessionState>) -> SessionRow {
         let mut row = Row::samples().remove(0);
         row.archived = false;
+        row.session = Some(ginka_protocol::SessionId("one".into()));
         row.session_state = state;
         row.status = Default::default();
         row.queued = 0;
         row
+    }
+
+    #[test]
+    fn a_worktree_without_a_conversation_is_not_an_agent() {
+        let mut checkout = row(None);
+        checkout.session = None;
+        let total = |row: &SessionRow| -> usize {
+            columns(std::slice::from_ref(row), None)
+                .iter()
+                .map(|(_, members)| members.len())
+                .sum()
+        };
+        assert_eq!(total(&checkout), 0);
+        checkout.status.conflict = true;
+        assert_eq!(total(&checkout), 1);
     }
 
     #[test]

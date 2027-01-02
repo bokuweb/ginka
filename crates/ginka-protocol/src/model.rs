@@ -1565,6 +1565,21 @@ pub struct TerminalInfo {
     pub title: String,
 }
 
+/// The size a terminal had from one point in its retained output onwards.
+///
+/// A shell wraps its own line editing at the width it was told, so its output
+/// draws correctly only on a screen of that width.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSizeMark {
+    /// Where in the output the size takes effect, in UTF-8 bytes.
+    pub offset: usize,
+    /// Screen height in rows.
+    pub rows: u16,
+    /// Screen width in columns.
+    pub cols: u16,
+}
+
 /// A workspace with everything the dashboard draws for it.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

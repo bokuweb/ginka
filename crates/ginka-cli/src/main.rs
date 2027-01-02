@@ -4079,7 +4079,7 @@ fn print(response: Response, patch: bool) {
         // Escapes and all: what a terminal printed is only meaningful to
         // something that renders a terminal, and rewriting it here would be
         // guessing at a screen this end does not have.
-        Response::TerminalHistory { data } => {
+        Response::TerminalHistory { data, .. } => {
             print!("{}", ginka_core::terminal::plain_text(&data))
         }
         Response::Usage {

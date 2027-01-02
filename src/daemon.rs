@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use ginka_protocol::model::{
     Account, AgentStatus, Attachment, BranchInfo, ChangeSource, Changes, Checkpoint, ContentMatch,
     FileContent, FileEntry, Note, PlanSnapshot, Project, ReviewComment, Session, SessionMatch,
-    Skill, SlashCommand, TerminalInfo, TranscriptEntry, WorkspaceSummary,
+    Skill, SlashCommand, TerminalInfo, TerminalSizeMark, TranscriptEntry, WorkspaceSummary,
 };
 use ginka_protocol::rpc::{ProviderSetting, Request, Response};
 use ginka_protocol::{AccountId, CheckpointId, ProjectName, SessionId, TerminalId, WorkspaceId};
@@ -1149,15 +1149,19 @@ impl DaemonLink {
         }
     }
 
-    /// What a shell printed while this window was not looking.
-    pub async fn terminal_history(&self, terminal: &TerminalId) -> Option<String> {
+    /// What a shell printed while this window was not looking, and the sizes
+    /// it was printed at.
+    pub async fn terminal_history(
+        &self,
+        terminal: &TerminalId,
+    ) -> Option<(String, Vec<TerminalSizeMark>)> {
         match self
             .ask(Request::TerminalHistory {
                 terminal: terminal.clone(),
             })
             .await
         {
-            Some(Response::TerminalHistory { data }) => Some(data),
+            Some(Response::TerminalHistory { data, sizes }) => Some((data, sizes)),
             _ => None,
         }
     }

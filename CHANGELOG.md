@@ -52,6 +52,23 @@ Notable changes, newest first.
 - Drag the window from the top of any pane, including empty space in Notes.
   The sidebar footer now keeps Settings and the theme switch in one row.
   The composer still shows the agent and its usage.
+- The terminal can be read in the light theme, which now gives it a light
+  background.
+- Keys typed quickly into the terminal arrive in the order they were typed.
+- Terminal lines are no longer cut at the right edge or hidden below the bottom
+  one, and the terminal dock opens at the height you left it. File paths are
+  underlined when you point at them.
+- The command palette is grouped under headings, has an icon on every row, and
+  keeps the chosen row in view. Panel names follow the window's language.
+- Changing the language also changes the hints in the fields already on screen.
+- The Agents board lists only workspaces an agent has worked in.
+- A window that opens on the Files or Skills tab lists what is there instead of
+  saying there is nothing.
+- The right panel has one header: tabs, the plus and the panel's controls share
+  a row. The browser has one toolbar instead of two, with less used actions in
+  a menu, and its tab shows the page's title.
+- Opening a panel tab scrolls it into view, and the composer hides its usage and
+  branch when there is nothing to show.
 
 ### Workspace browser
 - On macOS, record and preview a browser bug. Add the silent clip, last frame,
@@ -64,7 +81,12 @@ Notable changes, newest first.
 - On macOS, each workspace starts with its own Chromium profile. Sign in again
   or import Chrome cookies into the workspaces that need them. Agents can compare
   screenshots, move the pointer, drag, and inspect console and HTTP activity.
-  Update the window, CLI and daemon together for protocol 58.
+  Update the window, CLI and daemon together for protocol 59.
+
+### Terminals
+- Reopening a workspace with a terminal area of another width no longer loses
+  characters where a long command line had wrapped, and the shell is told the
+  new width.
 
 ### Agents
 - Choosing a file, command or skill in the composer leaves the caret after it
