@@ -2,7 +2,7 @@
   "name": "Ginka Dark",
   "appearance": "dark",
   "colors": {
-    "bg.window": "#0B0B0DB8",
+    "bg.window": "#0B0B0D85",
     "bg.sidebar": "#FFFFFF0A",
     "bg.surface": "#17171AB0",
     "bg.raised": "#222225C8",
