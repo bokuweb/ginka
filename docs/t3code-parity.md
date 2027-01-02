@@ -132,11 +132,13 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Background service | **Done**: the daemon starts itself. Not started at boot. |
 | Managed policy | **Missing.** |
 | Windows | **Missing.** |
-| Phone and web clients, T3 Connect, pairing, SSH hosts, moving threads between machines, widgets, remote MCP | **Out** for v1 (Q1, §3.2). |
+| SSH hosts: the window on another machine's server | **Done** ([`hosts.md`](hosts.md)): Settings → Machines, one window per machine, and `--host` on every command. Nothing listens beyond loopback. |
+| Agents handing work to a linked machine, for its GPU or platform | **Done**: `ginka_hosts`, `host` on the tools that start, follow and read a session, `ginka_session_wait`. Code travels by git. |
+| Phone and web clients, T3 Connect, pairing, moving threads between machines, widgets, remote MCP | **Out** for v1 (Q1, §3.2). |
 | Telemetry | **Out** by default (Q7). |
 
 ## Next, in order
 
 Nothing cheap is left that daily use would notice. Each of the large ones —
-remote clients, workflows, devices, several repositories per project — is a
+phone and web clients, workflows, devices, several repositories per project — is a
 milestone and needs its own design.

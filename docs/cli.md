@@ -5,6 +5,9 @@ talks to the daemon, starting it when it is not running; `--json` on any
 command prints the daemon's own answer instead of a table. In a checkout
 the command is built as `ginka-cli`.
 
+`--host <NAME>` on any command asks the daemon on another machine instead,
+over ssh ([`hosts.md`](hosts.md)); `ginka host add` registers one.
+
 This page lists every command. `ginka <command> --help` says the rest.
 
 ## `ginka doctor`
@@ -22,6 +25,22 @@ Inspect and control the background daemon
 - `ginka daemon status` — Report whether a daemon is running, and where
 - `ginka daemon start` — Start a daemon if there is not one already
 - `ginka daemon stop` — Ask the running daemon to exit. Agents it is running are stopped
+- `ginka daemon stdio` — Carry a connection to the daemon over stdin and stdout, starting it if needed. What `--host` runs on the other machine
+
+## `ginka host`
+
+Other machines with Ginka on them, reached over ssh ([`hosts.md`](hosts.md))
+
+- `ginka host add` — Register a machine and say whether its daemon answers (`ginka host add <NAME> [<USER@MACHINE>]`). `--ginka <PATH>` when it is not on the `PATH` ssh gives; `--no-agents` to keep it from agents
+- `ginka host list` — List the registered machines
+- `ginka host check` — Connect to one machine, or all, and report what each has; fails if one does not answer (`ginka host check [NAME]`)
+- `ginka host remove` — Forget a machine. Nothing on it is touched (`ginka host remove <NAME>`)
+
+## `ginka machine`
+
+What the daemon's machine has to work with: platform, processors, memory and GPUs
+
+`ginka machine`
 
 ## `ginka project`
 
@@ -87,6 +106,7 @@ Start and steer agent sessions
 
 - `ginka session list` — List sessions, most recently active first
 - `ginka session start` — Start an agent in a workspace (`ginka session start <WORKSPACE> <PROMPT>`)
+- `ginka session wait` — Wait until the agent stops working, then print the last thing it said. Fails if it is still working after `--timeout` seconds (`ginka session wait <SESSION>`)
 - `ginka session send` — Send a follow-up. Queued if the agent is still working. With `--from <SESSION>` it is sent as that session, and the receiver is told who sent it and how to answer (`ginka session send <SESSION> <TEXT>`)
 - `ginka session queue` — List follow-ups waiting behind the active turn (`ginka session queue <SESSION>`)
 - `ginka session queue-edit` — Replace one queued follow-up without moving it (`ginka session queue-edit <SESSION> <ID> <TEXT>`)

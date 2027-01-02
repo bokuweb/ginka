@@ -330,6 +330,21 @@ is out and shows the command that updates it — nothing is installed for you.
   worktree; `.worktreeshare` lists heavy ignored directories (`node_modules`)
   linked into each instead of copied.
 
+## On another machine
+
+With Ginka on a second computer you can log in to over ssh, link it:
+
+```bash
+ginka host add gaming-pc me@192.168.1.20
+```
+
+**Settings → Machines** opens a window on it, where the projects, agents and
+terminals are that machine's. Agents here are told about it too, so asking for
+something that needs its GPU lets them start an agent there and bring the
+result back by way of git. `ginka --host gaming-pc …` runs any command there.
+[`hosts.md`](hosts.md) has the details, including how to keep a machine from
+agents.
+
 ## Where things are
 
 State lives in `~/.ginka` (`GINKA_HOME` to move it): the database, the

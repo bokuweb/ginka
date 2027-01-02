@@ -235,6 +235,8 @@ pub struct Service {
     /// Probing runs two subprocesses per agent, and the sidebar asks on every
     /// tick; an installed CLI does not come and go between them.
     agents: Option<(std::time::Instant, Vec<AgentStatus>)>,
+    /// What this machine has, once somebody has asked.
+    machine: Option<ginka_protocol::model::MachineInfo>,
     /// Agents asked for their models since the daemon started, whatever came
     /// of it, so one that is signed out is not started again and again.
     /// `None` keeps the service from asking any.
@@ -327,6 +329,7 @@ impl Service {
             turn_lines: Default::default(),
             busy: Default::default(),
             agents: None,
+            machine: None,
             asked_for_models: None,
             settings,
             accounts: None,
@@ -1505,6 +1508,13 @@ impl Service {
             }
             Request::ListAgents => Ok(Response::Agents {
                 agents: self.agents(),
+            }),
+            Request::Machine => Ok(Response::Machine {
+                // Nothing in it changes while the daemon runs.
+                machine: self
+                    .machine
+                    .get_or_insert_with(crate::machine::probe)
+                    .clone(),
             }),
             Request::Accounts => Ok(Response::Accounts {
                 accounts: self.accounts(),

@@ -48,10 +48,19 @@ impl Subject {
     /// One of Ginka's own tools, whatever it is called with. The one that
     /// answers other agents' questions is always asked about: remembered, it
     /// would let an agent approve in the user's place.
-    pub fn own_tool(name: &str) -> Option<Self> {
-        (name.starts_with("ginka_") && name != "ginka_session_respond").then(|| Self {
+    ///
+    /// Called on another machine it is another thing: what was allowed here
+    /// was not allowed there, so `host` is part of what is remembered.
+    pub fn own_tool(name: &str, host: Option<&serde_json::Value>) -> Option<Self> {
+        if !name.starts_with("ginka_") || name == "ginka_session_respond" {
+            return None;
+        }
+        Some(Self {
             kind: ApprovalKind::Tool,
-            text: name.to_string(),
+            text: match host {
+                None => name.to_string(),
+                Some(host) => format!("{name} on {}", host.as_str()?),
+            },
         })
     }
 }
@@ -189,8 +198,20 @@ mod tests {
         assert!(Subject::command(&"x".repeat(LONGEST)).is_some());
         assert!(Subject::command(&"x".repeat(LONGEST + 1)).is_none());
         assert!(Subject::command("  ").is_none());
-        assert!(Subject::own_tool("ginka_session_start").is_some());
-        assert!(Subject::own_tool("ginka_session_respond").is_none());
-        assert!(Subject::own_tool("delete_repository").is_none());
+        assert!(Subject::own_tool("ginka_session_start", None).is_some());
+        assert!(Subject::own_tool("ginka_session_respond", None).is_none());
+        assert!(Subject::own_tool("delete_repository", None).is_none());
+    }
+
+    #[test]
+    fn allowing_a_tool_here_does_not_allow_it_on_another_machine() {
+        let on = |host: serde_json::Value| Subject::own_tool("ginka_session_start", Some(&host));
+        let here = Subject::own_tool("ginka_session_start", None);
+        let there = on("gaming-pc".into());
+        assert!(there.is_some());
+        assert_ne!(there, here);
+        assert_ne!(there, on("nas".into()));
+        // Not something the bridge takes, so not something to remember.
+        assert_eq!(on(7.into()), None);
     }
 }

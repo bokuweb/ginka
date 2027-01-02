@@ -2999,6 +2999,7 @@ dependencies = [
  "rpassword",
  "rusqlite",
  "rust-i18n",
+ "serde",
  "serde_json",
  "smol",
  "tempfile",
