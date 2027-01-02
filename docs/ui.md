@@ -109,6 +109,8 @@ level for the whole system (`ginka_ui::theme::font_smoothing_override`): the
 toolkit thickens strokes by colour brightness whenever the setting is absent,
 which is how a Mac ships, and near-white text then reads as bold.
 
+A reader's own themes are files in `themes/` in the state directory with the same tokens (`ginka_ui::themes`): a colour left out is the built-in theme's, and an unknown name refuses the file. They may colour code (`syntax`); corners and motion are not theirs. One is chosen for dark and one for light, and the appearance setting decides between the two. The file on screen is followed, and one that stops being valid gives way to the built-in theme with a notice. Importing a VS Code theme keeps its ground, text, named colours and code; surfaces are worked out from the ground, and text, status words included, is moved to AA on all of them (code to 3:1). The Git client keeps its two built-in themes.
+
 A light theme ships with the same token names and WCAG AA contrast pairs.
 The light sidebar uses a white search field. Both themes mark the current row
 with a flat neutral tint over glass (6 % light, 8 % dark). Hover uses half

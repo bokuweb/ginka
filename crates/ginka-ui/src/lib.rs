@@ -73,6 +73,7 @@ pub mod surface;
 pub mod tabs;
 pub mod terminal;
 pub mod theme;
+pub mod themes;
 pub mod work;
 pub mod workspace;
 

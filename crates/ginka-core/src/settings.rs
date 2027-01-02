@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 pub struct AppSettings {
     /// Light, dark, or following the system.
     pub appearance: Appearance,
+    /// The reader's theme for a light window, by its file's name in `themes/`;
+    /// `None` is the one that comes with Ginka.
+    pub light_theme: Option<String>,
+    /// The same for a dark window.
+    pub dark_theme: Option<String>,
     /// Whether the session sidebar is shown; global across workspaces.
     pub sidebar_open: bool,
     /// Sidebar width in logical pixels; widths of 420 and more were saved for
@@ -76,6 +81,8 @@ impl AppSettings {
     pub fn for_another_machine(&self) -> Self {
         Self {
             appearance: self.appearance,
+            light_theme: self.light_theme.clone(),
+            dark_theme: self.dark_theme.clone(),
             locale: self.locale.clone(),
             sidebar_open: self.sidebar_open,
             sidebar_width: self.sidebar_width,
@@ -94,6 +101,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             appearance: Appearance::System,
+            light_theme: None,
+            dark_theme: None,
             // The defaults in docs/ui.md §2.
             sidebar_open: true,
             sidebar_width: 288.0,

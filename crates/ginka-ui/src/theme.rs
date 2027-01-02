@@ -11,7 +11,10 @@ use gpui::{
     App, Background, BoxShadow, Global, Hsla, Rgba, WindowAppearance, linear_color_stop,
     linear_gradient, px,
 };
-use serde::{Deserialize, Deserializer};
+use gpui_component::highlighter::HighlightTheme;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 const DARK: &str = include_str!("../../../assets/themes/dark.json");
@@ -76,7 +79,7 @@ pub struct Tokens {
 }
 
 /// The `appearance` a theme file declares; decides which toolkit mode and derived tints apply.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeAppearance {
     /// Dark text on a light window.
@@ -84,6 +87,37 @@ pub enum ThemeAppearance {
     /// Light text on the dark glass window; the default.
     #[default]
     Dark,
+}
+
+impl From<Mode> for ThemeAppearance {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Light => Self::Light,
+            Mode::Dark => Self::Dark,
+        }
+    }
+}
+
+/// Everything a window is painted with.
+#[derive(Debug, Clone)]
+pub struct Theme {
+    /// The tokens views resolve against.
+    pub tokens: Tokens,
+    /// The colours of code.
+    pub syntax: Arc<HighlightTheme>,
+}
+
+impl Theme {
+    /// The theme that comes with the app for `mode`.
+    pub fn built_in(mode: Mode) -> Self {
+        Self {
+            tokens: Tokens::load(mode),
+            syntax: match mode {
+                Mode::Dark => HighlightTheme::default_dark(),
+                Mode::Light => HighlightTheme::default_light(),
+            },
+        }
+    }
 }
 
 /// Every colour the app may paint.
@@ -257,16 +291,33 @@ impl Tokens {
         tokens
     }
 
+    /// These, named `name`, with `colors` in place of their own. A token there
+    /// is none of, or that is no colour, is refused.
+    pub(crate) fn with(
+        mut self,
+        name: String,
+        colors: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        for (token, color) in colors {
+            let color = parse_hex(color).map_err(|error| format!("{token}: {error}"))?;
+            *self
+                .colors
+                .token(token)
+                .ok_or_else(|| format!("there is no colour named `{token}`"))? = color;
+        }
+        self.name = name;
+        Ok(self)
+    }
+
     /// The tokens installed as the app global; panics before `install` has run.
     pub fn global(cx: &App) -> &Tokens {
         cx.global::<Tokens>()
     }
 
-    /// Load the theme for `mode` and make it the app global every view resolves against.
-    pub fn install(mode: Mode, cx: &mut App) {
-        let tokens = Tokens::load(mode);
-        cx.set_global(SidebarTokens(tokens.for_sidebar(cfg!(target_os = "macos"))));
-        cx.set_global(tokens);
+    /// Make these the app global every view resolves against.
+    fn install(self, cx: &mut App) {
+        cx.set_global(SidebarTokens(self.for_sidebar(cfg!(target_os = "macos"))));
+        cx.set_global(self);
     }
 
     /// The sidebar needs darker labels over light glass on a dark desktop.
@@ -301,8 +352,11 @@ fn hex<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hsla, D::Error> {
     parse_hex(&raw).map_err(D::Error::custom)
 }
 
-fn parse_hex(raw: &str) -> Result<Hsla, String> {
+pub(crate) fn parse_hex(raw: &str) -> Result<Hsla, String> {
     let digits = raw.strip_prefix('#').unwrap_or(raw);
+    if !digits.is_ascii() {
+        return Err(format!("expected #RRGGBB or #RRGGBBAA, got {raw:?}"));
+    }
     let (rgb, alpha) = match digits.len() {
         6 => (digits, 0xFF),
         8 => (
@@ -332,14 +386,20 @@ fn parse_hex(raw: &str) -> Result<Hsla, String> {
 /// once here is what keeps them from drifting; nothing else in the app should
 /// touch `Theme::global_mut`.
 pub fn apply(mode: Mode, cx: &mut App) {
-    Tokens::install(mode, cx);
+    apply_theme(Theme::built_in(mode), cx);
+}
+
+/// [`apply`] for a theme that may be the reader's own.
+pub fn apply_theme(applied: Theme, cx: &mut App) {
+    applied.tokens.install(cx);
     let tokens = *Tokens::global(cx).colors();
     let radii = Tokens::global(cx).radius;
 
     let theme = gpui_component::Theme::global_mut(cx);
-    theme.mode = match mode {
-        Mode::Dark => gpui_component::ThemeMode::Dark,
-        Mode::Light => gpui_component::ThemeMode::Light,
+    theme.mode = if tokens.light() {
+        gpui_component::ThemeMode::Light
+    } else {
+        gpui_component::ThemeMode::Dark
     };
 
     theme.colors.background = tokens.window_tint(cfg!(target_os = "macos"));
@@ -453,10 +513,7 @@ pub fn apply(mode: Mode, cx: &mut App) {
     theme.radius_lg = gpui::px(radii.surface);
     theme.font_size = gpui::px(13.);
     theme.mono_font_size = gpui::px(12.);
-    theme.highlight_theme = match mode {
-        Mode::Dark => gpui_component::highlighter::HighlightTheme::default_dark(),
-        Mode::Light => gpui_component::highlighter::HighlightTheme::default_light(),
-    };
+    theme.highlight_theme = applied.syntax;
 
     // `Root` and several components paint from the derived semantic tokens
     // rather than from `colors`. Without regenerating them the window keeps the
@@ -476,7 +533,81 @@ impl Tokens {
     }
 }
 
+/// WCAG contrast between a text colour and the opaque fill under it.
+pub fn contrast(text: Hsla, fill: Hsla) -> f32 {
+    fn luminance(colour: Hsla) -> f32 {
+        let rgb = Rgba::from(colour);
+        let linear = |channel: f32| {
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    }
+    let (a, b) = (luminance(text), luminance(fill));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 impl Colors {
+    /// Every colour, by its name in a theme file.
+    pub fn named(&self) -> [(&'static str, Hsla); 16] {
+        [
+            ("bg.window", self.bg_window),
+            ("bg.sidebar", self.bg_sidebar),
+            ("bg.surface", self.bg_surface),
+            ("bg.raised", self.bg_raised),
+            ("bg.terminal", self.bg_terminal),
+            ("border.subtle", self.border_subtle),
+            ("border.strong", self.border_strong),
+            ("text.primary", self.text_primary),
+            ("text.secondary", self.text_secondary),
+            ("text.muted", self.text_muted),
+            ("accent", self.accent),
+            ("status.working", self.status_working),
+            ("status.attention", self.status_attention),
+            ("status.done", self.status_done),
+            ("status.error", self.status_error),
+            ("code.bg", self.code_bg),
+        ]
+    }
+
+    fn token(&mut self, name: &str) -> Option<&mut Hsla> {
+        Some(match name {
+            "bg.window" => &mut self.bg_window,
+            "bg.sidebar" => &mut self.bg_sidebar,
+            "bg.surface" => &mut self.bg_surface,
+            "bg.raised" => &mut self.bg_raised,
+            "bg.terminal" => &mut self.bg_terminal,
+            "border.subtle" => &mut self.border_subtle,
+            "border.strong" => &mut self.border_strong,
+            "text.primary" => &mut self.text_primary,
+            "text.secondary" => &mut self.text_secondary,
+            "text.muted" => &mut self.text_muted,
+            "accent" => &mut self.accent,
+            "status.working" => &mut self.status_working,
+            "status.attention" => &mut self.status_attention,
+            "status.done" => &mut self.status_done,
+            "status.error" => &mut self.status_error,
+            "code.bg" => &mut self.code_bg,
+            _ => return None,
+        })
+    }
+
+    /// Every fill text may lie on, as it comes out on the opaque window.
+    pub fn grounds(&self) -> [Hsla; 5] {
+        let window = self.bg_window_opaque();
+        let tray = window.blend(self.tray());
+        [
+            window,
+            window.blend(self.bg_surface),
+            window.blend(self.bg_raised),
+            tray,
+            tray.blend(self.lifted()),
+        ]
+    }
+
     /// Whether these are the light theme's colours.
     pub fn light(&self) -> bool {
         self.appearance == ThemeAppearance::Light
@@ -748,23 +879,6 @@ pub fn font_smoothing_override(current: Option<i64>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// WCAG contrast between a text colour and the opaque fill under it.
-    fn contrast(text: Hsla, fill: Hsla) -> f32 {
-        fn luminance(colour: Hsla) -> f32 {
-            let rgb = Rgba::from(colour);
-            let linear = |channel: f32| {
-                if channel <= 0.04045 {
-                    channel / 12.92
-                } else {
-                    ((channel + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
-        }
-        let (a, b) = (luminance(text), luminance(fill));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
 
     #[test]
     fn both_built_in_themes_parse() {

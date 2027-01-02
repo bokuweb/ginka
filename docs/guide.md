@@ -385,6 +385,17 @@ is out and shows the command that updates it — nothing is installed for you.
   for one, or turn *Formulas* off in the same place.
 - A project's ⋯ menu mutes its notifications for a few hours, or until you
   turn them back on.
+- Settings → Themes picks a theme for dark and one for light. *Import…* takes a
+  VS Code color theme (the `.json` in an extension's `themes` folder) and moves
+  text that would be hard to read until it is not. *Copy the current one to
+  edit* writes the theme on screen to a file and opens it. The palette lists
+  every theme as *Theme: …*.
+- A theme is a file in `themes/` beside `app.json`, and says only what it
+  changes: `{"name": "Harbour", "appearance": "dark", "colors":
+  {"bg.window": "#101820", "accent": "#7FD1C7"}, "syntax": {"keyword":
+  "#C39BD3"}}`. The colours are those of `assets/themes/dark.json`. What you, or
+  an agent, save in the file of the theme on screen shows within seconds; a
+  mistake puts the built-in theme back and says what is wrong.
 - `keymap.json` beside `app.json` rebinds or frees shortcuts:
   `[{"keys": "cmd-shift-b", "action": "toggle_sidebar"}, {"keys": "cmd-b", "action": null}]`.
   The action names are in `ginka_ui::keymap::ACTIONS`.

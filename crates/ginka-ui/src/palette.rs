@@ -40,6 +40,9 @@ pub enum Command {
     PopOut,
     /// Show this much of a turn still going.
     ShowSteps(ginka_core::settings::Steps),
+    /// Paint windows of this appearance with a theme, by its file's name; the
+    /// one that comes with Ginka is `None`.
+    Theme(Option<String>, crate::theme::ThemeAppearance),
     /// Show a surface in the right panel, opening it if it is closed.
     ShowSurface(Surface),
     /// Start another shell in the dock.
@@ -541,6 +544,7 @@ impl Command {
             | Self::ConversationAlone
             | Self::PopOut
             | Self::ShowSteps(_)
+            | Self::Theme(..)
             | Self::OpenHost(_) => Group::Window,
             Self::Row(_)
             | Self::QuoteTranscriptSelection

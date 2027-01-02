@@ -3799,3 +3799,54 @@ side_chat.failed:
 side_chat.placeholder:
   en: "Ask aside…"
   ja: "ここで続けて質問…"
+themes.other_appearance:
+  en: "The theme %{name} is for the other appearance, so the built-in one is shown."
+  ja: "テーマ %{name} は明暗が逆のため、標準のテーマを表示しています。"
+themes.too_large:
+  en: "The file is too large to be a theme."
+  ja: "ファイルが大きすぎるため、テーマとして読めません。"
+themes.not_a_theme:
+  en: "This is neither a Ginka theme nor a VS Code color theme."
+  ja: "GinkaのテーマでもVS Codeの配色テーマでもありません。"
+palette.theme:
+  en: "Theme: %{name}"
+  ja: "テーマ: %{name}"
+settings.themes:
+  en: Themes
+  ja: テーマ
+settings.themes.note:
+  en: "One for dark and one for light. Import takes a VS Code color theme too. An edit to the file shows at once."
+  ja: "ダーク用とライト用を1つずつ選べます。VS Codeの配色テーマも読み込めます。ファイルを編集するとすぐ反映されます。"
+settings.themes.dark:
+  en: Dark
+  ja: ダーク
+settings.themes.light:
+  en: Light
+  ja: ライト
+settings.themes.import:
+  en: Import…
+  ja: 読み込む…
+settings.themes.not_imported:
+  en: "The theme was not imported: %{error}"
+  ja: "テーマを読み込めませんでした: %{error}"
+settings.themes.copy:
+  en: Copy the current one to edit
+  ja: 今のテーマを複製して編集
+settings.themes.copy_of:
+  en: "%{name} copy"
+  ja: "%{name} のコピー"
+settings.themes.open:
+  en: Open file
+  ja: ファイルを開く
+settings.themes.remove:
+  en: Remove
+  ja: 削除
+settings.themes.remove_confirm:
+  en: Delete the file?
+  ja: ファイルを削除しますか？
+settings.themes.when_dark:
+  en: "This theme shows when the system turns dark."
+  ja: "このテーマは、システムがダークになると表示されます。"
+settings.themes.when_light:
+  en: "This theme shows when the system turns light."
+  ja: "このテーマは、システムがライトになると表示されます。"

@@ -127,7 +127,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Tokens and cost by model, project and day, from the vendors' logs | **Done.** |
 | Custom prices, model mapping, model filters | **Done**, *new*: `settings price`, and Settings; mapping from the CLI; filters in Reports and `usage --model`. |
 | Rebindable shortcuts | **Done.** |
-| Custom and imported themes, CSS, background images | **Partial**: light and dark. |
+| Custom and imported themes, CSS, background images | **Partial**, *new*: theme files, edited live, and VS Code themes brought in from a file. No search for themes online, no background image; CSS has nothing to apply to in a native window. |
 | Keep awake while agents work | **Done.** |
 | Diagnostics, traces, OpenTelemetry | **Partial**: `ginka doctor` and the log. |
 | Notifications | **Done** on macOS. |
