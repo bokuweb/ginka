@@ -22,6 +22,7 @@ mod hosts;
 mod inbox;
 mod lsp;
 mod notes;
+mod registry;
 mod shell;
 mod sidebar;
 mod surface_dock;

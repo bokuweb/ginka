@@ -122,6 +122,12 @@ impl Paths {
         self.root.join("accounts")
     }
 
+    /// The agents installed from the ACP registry, one directory for each
+    /// release ([`crate::acp_registry`]).
+    pub fn acp_agents(&self) -> PathBuf {
+        self.root.join("acp")
+    }
+
     /// The embedded browser's profile: its cache, and the cookies it keeps
     /// or was given from Chrome. Private to the user, like the connectors'
     /// secrets.

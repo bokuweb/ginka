@@ -21,6 +21,8 @@ struct Home {
     work: tempfile::TempDir,
     /// The `ssh` its commands are given, when it has other machines.
     ssh: Option<PathBuf>,
+    /// Where the ACP registry is, when a test has one.
+    registry: Option<String>,
 }
 
 impl Home {
@@ -29,6 +31,7 @@ impl Home {
             dir: tempfile::tempdir().unwrap(),
             work: tempfile::tempdir().unwrap(),
             ssh: None,
+            registry: None,
         }
     }
 
@@ -73,6 +76,9 @@ impl Home {
             .env_remove("CLAUDE_CONFIG_DIR");
         if let Some(ssh) = &self.ssh {
             command.env("GINKA_SSH", ssh);
+        }
+        if let Some(registry) = &self.registry {
+            command.env("GINKA_ACP_REGISTRY", registry);
         }
         command
     }
@@ -1166,6 +1172,105 @@ fn listed_commands(args: &[&str]) -> Vec<String> {
         .filter(|name| *name != "help")
         .map(str::to_string)
         .collect()
+}
+
+/// The public ACP registry, standing in: one agent, whose download is the
+/// scripted one beside the CLI.
+fn acp_registry(version: &'static str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let system = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let registry = serde_json::json!({"version": "1.0.0", "agents": [
+        {"id": "parrot", "name": "Parrot", "version": version, "description": "Says it again.",
+         "distribution": {"binary": {format!("{system}-{}", std::env::consts::ARCH): {
+            "archive": format!("{address}/parrot"), "cmd": "./parrot", "args": ["acp"],
+            "env": {"GINKA_FAKE_AGENT_FORGETS": "1"}}}}},
+        {"id": "gemini", "name": "Gemini CLI", "version": "9.9.9", "description": "",
+         "distribution": {"npx": {"package": "@google/gemini-cli"}}},
+    ]})
+    .to_string();
+    let agent = std::fs::read(Path::new(CLI).with_file_name("ginka-fake-agent")).unwrap();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+            let asked = lines.next().unwrap().unwrap();
+            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+            let body = if asked.contains("/parrot") {
+                &agent[..]
+            } else {
+                registry.as_bytes()
+            };
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+    format!("{address}/registry.json")
+}
+
+#[test]
+fn an_agent_from_the_acp_registry_is_installed_used_and_removed() {
+    let mut home = Home::new();
+    home.registry = Some(acp_registry("1.0.0"));
+    let listed = home.ok(&["agents", "registry"]);
+    assert!(
+        listed.contains("Parrot") && listed.contains("Gemini"),
+        "{listed}"
+    );
+    assert!(
+        !home
+            .ok(&["agents", "registry", "parrot"])
+            .contains("Gemini")
+    );
+    assert!(!home.run(&["agents", "install", "gemini"]).status.success());
+    assert!(!home.run(&["agents", "login", "parrot"]).status.success());
+
+    home.ok(&["agents", "install", "parrot"]);
+    let agents: serde_json::Value = serde_json::from_str(&home.ok(&["agents", "--json"])).unwrap();
+    let agents = agents["agents"].as_array().or(agents.as_array()).unwrap();
+    let parrot = agents.iter().find(|agent| agent["id"] == "parrot").unwrap();
+    assert_eq!(parrot["version"], "1.0.0");
+    assert_eq!(parrot["installed"], true);
+    home.ok(&["agents", "login", "parrot"]);
+
+    // A conversation with it, which it does not remember by itself.
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    home.ok(&["workspace", "new", "comet", "fix"]);
+    home.ok(&[
+        "session",
+        "start",
+        "comet/fix",
+        "first words",
+        "--agent",
+        "parrot",
+    ]);
+    let sessions: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "session", "list"])).unwrap();
+    let id = sessions["sessions"][0]["id"].as_str().unwrap().to_string();
+    home.ok(&["session", "wait", &id]);
+    home.ok(&["session", "send", &id, "second words"]);
+    home.ok(&["session", "wait", &id]);
+    let shown = home.ok(&["session", "log", &id]);
+    let second = shown.rsplit("[acp:").next().unwrap();
+    assert!(
+        second.contains("first words") && second.contains("second words"),
+        "it was told what was said before: {shown}"
+    );
+
+    home.ok(&["agents", "remove", "parrot"]);
+    assert!(!home.root().join("acp/parrot").exists());
+    assert!(!home.ok(&["agents"]).contains("parrot"));
+    assert!(home.ok(&["session", "log", &id]).contains("first words"));
 }
 
 #[test]

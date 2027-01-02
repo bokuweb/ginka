@@ -302,6 +302,34 @@ pub enum Request {
     /// does not phone home. Answers `Ack`; the result arrives as
     /// `DaemonEvent::AgentUpdatesChecked`. Nothing is installed.
     CheckAgentUpdates,
+    /// The agents of the public ACP registry, and which are installed. Reads
+    /// the registry, so only when asked.
+    ListRegistryAgents,
+    /// Install an agent of the ACP registry into Ginka's own directory, or
+    /// bring it to the release that is out. Answers once it has been started
+    /// and has answered.
+    InstallRegistryAgent {
+        /// Its id in the registry.
+        id: String,
+    },
+    /// Take an installed registry agent out again. Its conversations stay
+    /// readable, and go on once it is installed again.
+    RemoveRegistryAgent {
+        /// Its id in the registry.
+        id: String,
+    },
+    /// Sign in to an installed registry agent, in a terminal in a
+    /// workspace's dock.
+    LoginRegistryAgent {
+        /// Its id in the registry.
+        id: String,
+        /// The workspace whose dock gets the terminal.
+        workspace: WorkspaceId,
+        /// The terminal's height.
+        rows: u16,
+        /// The terminal's width.
+        cols: u16,
+    },
     /// Which agents this machine has, and whether they are usable.
     ///
     /// Probing runs each vendor's CLI, so this is a request rather than
@@ -1724,6 +1752,13 @@ pub enum Response {
     Project {
         /// The project as registered.
         project: Project,
+    },
+    /// Answers [`Request::ListRegistryAgents`].
+    RegistryAgents {
+        /// By name. Only the installed ones when the registry is out of reach.
+        agents: Vec<crate::model::RegistryAgent>,
+        /// Why the registry could not be read.
+        error: Option<String>,
     },
     /// Answers [`Request::ProjectSetup`], [`Request::AllowSetup`] and
     /// [`Request::SaveSetup`], the project's own repository first.

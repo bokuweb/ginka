@@ -100,6 +100,30 @@ pub fn newer(installed: &str, latest: &str) -> bool {
     }
 }
 
+/// The same for the agents installed from the ACP registry, whose releases it
+/// names. `registry` is `None` when it could not be read.
+pub fn check_registry(
+    installed: &std::collections::BTreeMap<String, crate::settings::AcpAgentSettings>,
+    registry: Option<&crate::acp_registry::Registry>,
+) -> Vec<AgentUpdate> {
+    installed
+        .iter()
+        .map(|(id, agent)| {
+            let latest = registry
+                .and_then(|registry| registry.latest(id))
+                .map(str::to_string);
+            AgentUpdate {
+                agent: id.clone(),
+                installed: Some(agent.version.clone()),
+                // The registry's release is the one to have, whatever its name.
+                update_available: latest.as_ref().is_some_and(|out| *out != agent.version),
+                latest,
+                command: format!("ginka agents install {id}"),
+            }
+        })
+        .collect()
+}
+
 /// Check every installed agent Ginka knows a package for. `fetch` reads a
 /// URL's body; a failure leaves that agent's `latest` unknown rather than
 /// failing the rest.

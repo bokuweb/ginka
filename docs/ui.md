@@ -686,6 +686,15 @@ an immediate enable/disable control. Edit path opens a focused executable field;
 Save applies the trimmed path, Use automatic clears the override, and errors stay
 beside the field. The daemon owns these settings; the window, CLI and MCP use the
 same request to set or clear an executable override.
+The More agents section is the ACP registry. It is read when *Browse the
+registry* is pressed, not before, since that goes to the network. Each row has
+the agent's name, what its maker says of it, and a line with the release, where
+it comes from, the license and whether a checksum is missing; installed agents
+come first. *Install* and *Update* work in the row, which says *Working…* and
+then why it failed if it did; *Remove* acts on the second press; *Sign in* goes
+to the workspace's terminal, which stays open on the outcome until Return. An
+agent Ginka drives itself says so instead of having a button. In the model
+picker's rail such an agent is its initial, and on a row the neutral mark.
 The Daemon section offers the archiving rules with its switches: the idle days
 as *Off*, 7, 14 and 30, plus whatever the CLI set, and the days after which an
 archived workspace's folder goes, offered the same way.

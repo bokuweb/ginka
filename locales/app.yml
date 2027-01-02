@@ -2769,6 +2769,60 @@ cli.mcp_servers.key.ask:
 cli.mcp_servers.key.none:
   en: "no key was given"
   ja: "キーが入力されていません"
+settings.registry:
+  en: More agents
+  ja: エージェントの追加
+settings.registry.about:
+  en: "Agents from the public ACP registry. Each is downloaded from its maker into Ginka's own directory and runs with your permissions. Ginka has not tested them."
+  ja: 公開ACPレジストリのエージェントを追加できます。配布元からGinka専用のフォルダにダウンロードされ、あなたの権限で動きます。Ginkaでは動作を検証していません。
+settings.registry.browse:
+  en: Browse the registry
+  ja: 一覧を見る
+settings.registry.loading:
+  en: Reading the registry…
+  ja: 読み込み中…
+settings.registry.reload:
+  en: Reload
+  ja: 再読み込み
+settings.registry.search:
+  en: Search agents
+  ja: エージェントを検索
+settings.registry.none:
+  en: No agent matches
+  ja: 一致するエージェントはありません
+settings.registry.install:
+  en: Install
+  ja: インストール
+settings.registry.update:
+  en: Update
+  ja: 更新
+settings.registry.busy:
+  en: Working…
+  ja: 処理中…
+settings.registry.installed:
+  en: "%{version} installed"
+  ja: "%{version} をインストール済み"
+settings.registry.current:
+  en: Installed
+  ja: インストール済み
+settings.registry.covered:
+  en: "Built in as %{agent}"
+  ja: "%{agent} として対応済み"
+settings.registry.not_here:
+  en: Not available for this machine
+  ja: このマシン向けの配布なし
+settings.registry.download:
+  en: Direct download
+  ja: 直接ダウンロード
+settings.registry.npm:
+  en: npm
+  ja: npm
+settings.registry.pypi:
+  en: PyPI
+  ja: PyPI
+settings.registry.unchecked:
+  en: no checksum published
+  ja: チェックサムの公開なし
 settings.hosts:
   en: Machines
   ja: 他のマシン
@@ -2889,6 +2943,30 @@ cli.agents.update_available:
 cli.agents.up_to_date:
   en: up to date
   ja: 最新です
+cli.registry.covered:
+  en: "built in, as %{agent}"
+  ja: "Ginka本体が対応（%{agent}）"
+cli.registry.update:
+  en: "installed: %{version}, update available"
+  ja: "%{version} をインストール済み、更新あり"
+cli.registry.installed:
+  en: "installed"
+  ja: "インストール済み"
+cli.registry.not_here:
+  en: "not available for this machine"
+  ja: "このマシン向けの配布なし"
+cli.registry.login.which:
+  en: "Sign in with which one?"
+  ja: "どの方法でサインインしますか？"
+cli.registry.login.wait:
+  en: "Signing in with %{way}. Finish it in the browser, if one opens."
+  ja: "%{way} でサインインします。ブラウザが開いたら、そちらで完了してください。"
+cli.registry.login.close:
+  en: "Press Return to close this terminal."
+  ja: "Enterキーを押すと、このターミナルを閉じます。"
+cli.registry.login.done:
+  en: "%{agent} says the sign-in is done."
+  ja: "%{agent} からサインイン完了の応答がありました。"
 cli.agents.unknown_latest:
   en: "could not read the latest release"
   ja: "最新版を確認できませんでした"

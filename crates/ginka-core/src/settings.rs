@@ -397,6 +397,9 @@ pub struct DaemonSettings {
     /// for is ignored rather than refused, so a settings file can outlive the
     /// build that reads it.
     pub agents: BTreeMap<String, AgentSettings>,
+    /// The agents installed from the ACP registry, by their id there
+    /// (`crate::acp_registry`). Written by installing one.
+    pub acp_agents: BTreeMap<String, AcpAgentSettings>,
     /// Logins beyond each provider's own, keyed by account id
     /// (`docs/accounts.md` §3). A provider's default account is never here:
     /// it is the vendor's own home, configured by `agents` above.
@@ -472,6 +475,40 @@ pub struct AgentSettings {
     pub transport: Option<String>,
 }
 
+/// One agent installed from the ACP registry: the release, and how it is run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpAgentSettings {
+    /// What it is called.
+    pub name: String,
+    /// The release installed.
+    pub version: String,
+    /// The program, by its whole path.
+    pub program: String,
+    /// What makes it speak ACP.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The environment the registry says it needs.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Whether it can pick a conversation up again. One that cannot is told
+    /// what was said so far on every turn.
+    #[serde(default)]
+    pub remembers: bool,
+}
+
+impl AcpAgentSettings {
+    /// The command that starts it.
+    pub fn command(&self) -> crate::driver::CommandSpec {
+        let mut command =
+            crate::driver::CommandSpec::new(&self.program).args(self.args.iter().cloned());
+        for (key, value) in &self.env {
+            command = command.env(key, value);
+        }
+        command
+    }
+}
+
 /// One login of one provider, beyond the provider's own.
 ///
 /// Its directory is `~/.ginka/accounts/<id>/`, derived from the id, unless the
@@ -521,6 +558,7 @@ impl Default for DaemonSettings {
             scan_vendor_logs: true,
             disabled_providers: Vec::new(),
             agents: BTreeMap::new(),
+            acp_agents: BTreeMap::new(),
             accounts: BTreeMap::new(),
             active_accounts: BTreeMap::new(),
             connectors: crate::connector::ConnectorsSettings::default(),

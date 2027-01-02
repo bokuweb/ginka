@@ -260,6 +260,29 @@ signed in, the key takes the place of the sign-in, which is asked about first.
 OpenAI checks the key with the first message and bills its use to your API
 account.
 
+### Other agents
+
+Settings → *More agents* lists the public
+[ACP registry](https://agentclientprotocol.com/registry): Cursor, Cline, Goose,
+Junie, Kiro and others. *Install* downloads one from its maker into
+`~/.ginka/acp`, starts it once to see that it answers, and from then on it is in
+the model picker like the rest. *Sign in* runs the agent's own sign-in in the
+workspace's terminal. On the command line:
+
+```bash
+ginka agents registry
+```
+
+```bash
+ginka agents install goose
+```
+
+Ginka has not tested these agents, and one runs with your permissions like any
+program you install. It asks before acting only if it raises permission
+requests itself. Nothing updates on its own: *Update* appears in the list when
+another release is out. Your agents can use an installed one, but cannot
+install any.
+
 ## With `claude` and `codex` in a terminal
 
 - *Import conversations from the CLIs* in the palette, or `ginka import`,

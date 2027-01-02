@@ -1199,6 +1199,65 @@ pub struct AgentStatus {
     pub install: Option<String>,
 }
 
+/// How an agent of the ACP registry gets onto this machine.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrySource {
+    /// A program its maker publishes for this platform.
+    Download,
+    /// A package from npm.
+    Npm,
+    /// A package from PyPI.
+    PyPi,
+}
+
+/// One agent of the ACP registry, and whether it is installed.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryAgent {
+    /// Its id in the registry, which is the agent id it has here.
+    pub id: String,
+    /// What it is called.
+    pub name: String,
+    /// The release that is out.
+    pub version: String,
+    /// What its maker says about it.
+    pub description: String,
+    /// Its license, as the registry says it.
+    pub license: Option<String>,
+    /// Where to read about it.
+    pub website: Option<String>,
+    /// How it would be installed; `None` when there is nothing for this
+    /// machine.
+    pub source: Option<RegistrySource>,
+    /// Whether what is downloaded can be checked against what was published.
+    pub checksum: bool,
+    /// The release installed here.
+    pub installed: Option<String>,
+    /// The agent Ginka already drives that this one is.
+    pub covered_by: Option<String>,
+}
+
+impl RegistryAgent {
+    /// Whether what the reader typed is in its name, id or description.
+    pub fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        [&self.name, &self.id, &self.description]
+            .iter()
+            .any(|text| text.to_lowercase().contains(&query))
+    }
+
+    /// Whether another release is out than the one installed.
+    pub fn update_available(&self) -> bool {
+        self.source.is_some()
+            && self
+                .installed
+                .as_ref()
+                .is_some_and(|installed| *installed != self.version)
+    }
+}
+
 impl AgentStatus {
     /// Whether a session started with this agent has a chance of working.
     ///
