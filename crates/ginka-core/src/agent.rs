@@ -149,12 +149,14 @@ impl Shared {
         label: &str,
         start: Option<&checkpoint::TurnStart>,
     ) {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(Some(stored)) = session::get(&conn, session) else {
+        let lock = || self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(Some(stored)) = session::get(&lock(), session) else {
             return;
         };
-        if let Err(error) = checkpoint::take(
-            &conn,
+        // Git runs with the database free: a snapshot takes as long as the
+        // repository is big, and every request and every other agent's output
+        // waits on this connection.
+        let taken = checkpoint::snapshot(
             workspace_path,
             checkpoint::TurnRef {
                 workspace: &stored.workspace,
@@ -162,23 +164,29 @@ impl Shared {
                 turn,
             },
             label,
-            start,
             now(),
-        ) {
+        );
+        let recorded = taken.and_then(|taken| {
+            let id = taken.id.clone();
+            let recorded = checkpoint::record(&lock(), taken, start);
+            if recorded.is_err() {
+                // The session went while git ran; nothing names the commit.
+                checkpoint::drop_refs(workspace_path, &[id]);
+            }
+            recorded
+        });
+        if let Err(error) = recorded {
             tracing::warn!(%error, session = %session, turn, "could not take a checkpoint");
             return;
         }
         // Here rather than on a timer: a workspace only gains checkpoints by
         // taking one, and this is the moment it just did.
-        match checkpoint::prune(
-            &conn,
-            workspace_path,
-            &stored.workspace,
-            self.checkpoint_limit,
-        ) {
-            Ok(dropped) if dropped > 0 => {
+        let stale = checkpoint::forget_stale(&lock(), &stored.workspace, self.checkpoint_limit);
+        match stale {
+            Ok(stale) if !stale.is_empty() => {
+                checkpoint::drop_refs(workspace_path, &stale);
                 tracing::debug!(
-                    dropped,
+                    dropped = stale.len(),
                     workspace = stored.workspace.0,
                     "pruned old checkpoints"
                 )
@@ -1346,6 +1354,8 @@ async fn pump(
     // What the agent last said, which is the useful label for the checkpoint
     // taken at the end of the turn.
     let mut last_text = String::new();
+    // The vendor's session id as this turn last stored it.
+    let mut stored_vendor: Option<String> = None;
 
     if let Some(stdout) = stdout {
         let mut lines = BufReader::new(stdout).lines();
@@ -1420,9 +1430,15 @@ async fn pump(
                     }
                 }
             }
-            if let Some(vendor) = parse.vendor_session_id.as_deref() {
+            // Once per id rather than once per line: an agent streams
+            // thousands of lines and names its conversation in the first.
+            if parse.vendor_session_id != stored_vendor
+                && let Some(vendor) = parse.vendor_session_id.as_deref()
+            {
                 let conn = context.conn.lock().unwrap_or_else(|e| e.into_inner());
-                session::set_vendor_session_id(&conn, session, vendor).ok();
+                if session::set_vendor_session_id(&conn, session, vendor).is_ok() {
+                    stored_vendor = Some(vendor.to_string());
+                }
             }
         }
     }

@@ -78,3 +78,7 @@ far is unreleased.
 ### Robustness
 - Crash reports written to the logs directory, and the daemon's settings
   read again when edited by hand.
+- Checkpoints no longer read the whole repository at every turn, and nothing
+  waits on one being taken; long conversations draw faster.
+- What a turn changed is recorded in worktrees Ginka creates, where the
+  snapshot before the turn used to fail.

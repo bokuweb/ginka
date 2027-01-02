@@ -215,3 +215,30 @@ fn a_directory_that_is_not_a_repository_fails_clearly() {
         .to_string();
     assert!(error.to_lowercase().contains("git"), "{error}");
 }
+
+#[test]
+fn a_turn_in_a_linked_worktree_is_captured_too() {
+    // Every workspace Ginka creates is one, and there `.git` is a file.
+    let repo = TempRepo::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let worktree = elsewhere.path().join("harbor");
+    repo.git([
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "harbor",
+        worktree.to_str().unwrap(),
+    ]);
+    let checkpoints = Checkpoints::new(&worktree);
+
+    std::fs::write(worktree.join("by-hand.txt"), "mine\n").unwrap();
+    checkpoints.capture_turn_start(&turn(1)).unwrap();
+    std::fs::write(worktree.join("by-agent.txt"), "theirs\n").unwrap();
+    checkpoints.capture_turn_end(&turn(1)).unwrap();
+
+    assert_eq!(
+        checkpoints.changed_files(&turn(1)).unwrap(),
+        vec!["by-agent.txt".to_string()]
+    );
+}

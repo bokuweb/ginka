@@ -430,18 +430,7 @@ const CHECKPOINT_EMAIL: &str = "ginka@localhost";
 /// Untracked files are included; ignored ones are not, because that is where
 /// `node_modules` and `.env` live.
 pub fn snapshot(worktree: &Path, reference: &str, message: &str) -> Result<String> {
-    let index = scratch_index(worktree)?;
-    let index = index.to_string_lossy().to_string();
-    let env = [("GIT_INDEX_FILE", index.as_str())];
-
-    // Seed the scratch index from HEAD when there is one, so files that are
-    // unchanged are recorded as they already are rather than re-hashed.
-    if head_commit(worktree).is_some() {
-        git_with_env(worktree, &["read-tree", "HEAD"], &env)?;
-    }
-    git_with_env(worktree, &["add", "-A"], &env)?;
-    let tree = git_with_env(worktree, &["write-tree"], &env)?;
-    std::fs::remove_file(&index).ok();
+    let tree = snapshot_tree(worktree)?;
 
     // A checkpoint is Ginka's commit, not the user's: it is on no branch, it
     // was not asked for by name, and attributing it to whoever happens to be
@@ -498,14 +487,65 @@ pub fn head_commit(worktree: &Path) -> Option<String> {
         .filter(|commit| !commit.is_empty())
 }
 
-/// A private index file to build a snapshot in.
+/// Write the worktree's files as a tree object, leaving the user's index as it
+/// is: `HEAD`'s files as they are on disk, and untracked ones that are not
+/// ignored.
+pub(crate) fn snapshot_tree(worktree: &Path) -> Result<String> {
+    let git_dir = PathBuf::from(git(worktree, &["rev-parse", "--absolute-git-dir"])?);
+    let scratch = ScratchIndex::new(&git_dir);
+    let index = scratch.0.to_string_lossy().to_string();
+    let env = [("GIT_INDEX_FILE", index.as_str())];
+
+    if head_commit(worktree).is_some() {
+        // Started from the worktree's own index, whose record of each file's
+        // size and times is what lets `add` skip the files nobody touched.
+        // Reading `HEAD` into an empty index records none, and every file in
+        // the repository is then read and hashed again on every snapshot.
+        if !scratch.seed(worktree, &git_dir.join("index"), &env) {
+            std::fs::remove_file(&scratch.0).ok();
+        }
+        git_with_env(worktree, &["read-tree", "--reset", "HEAD"], &env)?;
+    }
+    git_with_env(worktree, &["add", "-A"], &env)?;
+    git_with_env(worktree, &["write-tree"], &env)
+}
+
+/// A private index file to build a snapshot in, removed when dropped.
 ///
 /// It lives beside the worktree's own index — inside the git directory, which
-/// for a linked worktree is its own directory under `.git/worktrees/` — so two
-/// workspaces snapshotting at once cannot write over each other.
-fn scratch_index(worktree: &Path) -> Result<PathBuf> {
-    let git_dir = git(worktree, &["rev-parse", "--absolute-git-dir"])?;
-    Ok(PathBuf::from(git_dir).join("ginka-snapshot-index"))
+/// for a linked worktree is its own directory under `.git/worktrees/` — and is
+/// named for one snapshot, so two taken at once cannot write over each other.
+struct ScratchIndex(PathBuf);
+
+impl ScratchIndex {
+    fn new(git_dir: &Path) -> Self {
+        let name = format!("ginka-snapshot-index-{}", uuid::Uuid::new_v4().simple());
+        Self(git_dir.join(name))
+    }
+
+    /// Copy the worktree's index here. Answers whether it can be used: an
+    /// index that hides files from git (`--assume-unchanged`, a sparse
+    /// checkout) or holds a conflict would carry that into the snapshot, which
+    /// has to record what is on disk.
+    fn seed(&self, worktree: &Path, index: &Path, env: &[(&str, &str)]) -> bool {
+        let copy = || -> std::io::Result<()> {
+            let mut from = std::fs::File::open(index)?;
+            let mut to = std::fs::File::create(&self.0)?;
+            std::io::copy(&mut from, &mut to)?;
+            // Git compares an index's own time with its entries' to tell a
+            // file written in the same instant, so the copy keeps it.
+            to.set_modified(from.metadata()?.modified()?)
+        };
+        copy().is_ok()
+            && git_with_env(worktree, &["ls-files", "-v"], env)
+                .is_ok_and(|listed| listed.lines().all(|line| line.starts_with("H ")))
+    }
+}
+
+impl Drop for ScratchIndex {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
 }
 
 /// Run `git` with extra environment, and return stdout, trimmed.
@@ -2035,7 +2075,58 @@ prunable
         repository(&root);
         snapshot(&root, REF, "checkpoint").unwrap();
         let git_dir = git(&root, &["rev-parse", "--absolute-git-dir"]).unwrap();
-        assert!(!Path::new(&git_dir).join("ginka-snapshot-index").exists());
+        let left: Vec<_> = std::fs::read_dir(git_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains("ginka"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_snapshot_reads_the_disk_and_not_what_the_index_says_of_it() {
+        // The snapshot starts from the worktree's own index, so everything
+        // that index can say that is not on disk has to be kept out of it.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        repository(&root);
+        for name in ["hidden.txt", "same-size.txt", "ignored.txt", "gone.txt"] {
+            std::fs::write(root.join(name), "one\n").unwrap();
+        }
+        git(&root, &["add", "-A"]).unwrap();
+        git(&root, &["commit", "-q", "-m", "files"]).unwrap();
+        // Written straight after the index was, at the same size.
+        std::fs::write(root.join("same-size.txt"), "two\n").unwrap();
+        // Staged, then changed again; and removed from the index alone.
+        std::fs::write(root.join("staged.txt"), "staged\n").unwrap();
+        git(&root, &["add", "staged.txt"]).unwrap();
+        std::fs::write(root.join("staged.txt"), "on disk\n").unwrap();
+        // Tracked, and ignored since.
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        git(&root, &["rm", "-q", "--cached", "ignored.txt"]).unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+
+        let expected = |commit: &str| {
+            let show = |name: &str| git(&root, &["show", &format!("{commit}:{name}")]);
+            assert_eq!(show("same-size.txt").unwrap(), "two");
+            assert_eq!(show("staged.txt").unwrap(), "on disk");
+            assert_eq!(show("ignored.txt").unwrap(), "one");
+            assert!(show("gone.txt").is_err());
+        };
+        expected(&snapshot(&root, REF, "checkpoint").unwrap());
+
+        // A file git has been told not to look at is still the user's work.
+        git(&root, &["update-index", "--assume-unchanged", "hidden.txt"]).unwrap();
+        std::fs::write(root.join("hidden.txt"), "edited since\n").unwrap();
+        let commit = snapshot(&root, REF, "checkpoint").unwrap();
+        expected(&commit);
+        assert_eq!(
+            git(&root, &["show", &format!("{commit}:hidden.txt")]).unwrap(),
+            "edited since"
+        );
+        // And the user's own index is as they left it.
+        let status = git(&root, &["status", "--porcelain"]).unwrap();
+        assert!(status.contains("AM staged.txt"), "{status}");
     }
 
     #[test]

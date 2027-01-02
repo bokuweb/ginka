@@ -73,21 +73,17 @@ pub fn take(
     start: Option<&TurnStart>,
     now: i64,
 ) -> Result<Checkpoint> {
-    let TurnRef {
-        workspace,
-        session,
-        turn,
-    } = at;
-    let mut checkpoint = snapshot(
-        workspace_path,
-        TurnRef {
-            workspace,
-            session,
-            turn,
-        },
-        label,
-        now,
-    )?;
+    let checkpoint = snapshot(workspace_path, at, label, now)?;
+    record(conn, checkpoint, start)
+}
+
+/// Store a [`snapshot`] taken at the end of a turn, with the state the turn
+/// began at: the database half of [`take`].
+pub fn record(
+    conn: &Connection,
+    mut checkpoint: Checkpoint,
+    start: Option<&TurnStart>,
+) -> Result<Checkpoint> {
     checkpoint.has_turn_start = start.is_some();
     insert(conn, &checkpoint)?;
     if let Some(start) = start {
@@ -194,19 +190,36 @@ pub fn prune(
     workspace: &WorkspaceId,
     keep: u32,
 ) -> Result<usize> {
-    let all = list(conn, workspace)?;
-    let stale = all.into_iter().skip(keep as usize);
-    let mut dropped = 0;
-    for checkpoint in stale {
-        // Best-effort: a ref that is already gone -- a worktree removed by
-        // hand, a repository re-cloned -- must not stop the row going with it.
-        if let Err(error) = git::drop_snapshot(workspace_path, &reference(&checkpoint.id)) {
-            tracing::debug!(%error, id = checkpoint.id.0, "no ref to drop for this checkpoint");
-        }
+    let stale = forget_stale(conn, workspace, keep)?;
+    drop_refs(workspace_path, &stale);
+    Ok(stale.len())
+}
+
+/// Delete the rows of all but the newest `keep` checkpoints, answering which
+/// went: the database half of [`prune`]. Their refs are left to [`drop_refs`].
+pub fn forget_stale(
+    conn: &Connection,
+    workspace: &WorkspaceId,
+    keep: u32,
+) -> Result<Vec<CheckpointId>> {
+    let mut stale = Vec::new();
+    for checkpoint in list(conn, workspace)?.into_iter().skip(keep as usize) {
         conn.execute("DELETE FROM checkpoints WHERE id = ?1", [&checkpoint.id.0])?;
-        dropped += 1;
+        stale.push(checkpoint.id);
     }
-    Ok(dropped)
+    Ok(stale)
+}
+
+/// Drop the refs holding these checkpoints' commits: the git half of
+/// [`prune`], which can run without the database.
+pub fn drop_refs(workspace_path: &Path, checkpoints: &[CheckpointId]) {
+    for id in checkpoints {
+        // Best-effort: a ref that is already gone -- a worktree removed by
+        // hand, a repository re-cloned -- leaves nothing to do.
+        if let Err(error) = git::drop_snapshot(workspace_path, &reference(id)) {
+            tracing::debug!(%error, id = id.0, "no ref to drop for this checkpoint");
+        }
+    }
 }
 
 /// Cut a label down to something a menu can show.

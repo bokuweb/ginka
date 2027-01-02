@@ -674,6 +674,9 @@ pub struct Shell {
     plans: Vec<ginka_protocol::model::PlanSnapshot>,
     /// How much of the answer being written is on screen.
     reveal: Reveal,
+    /// The answers on screen, their file locations linked once rather than
+    /// on every frame.
+    linked_answers: ginka_ui::transcript::LinkedAnswers,
     /// What the daemon last said the shown session was doing.
     ///
     /// Followed from its pushes rather than from the sidebar's rows, which are
@@ -1846,6 +1849,7 @@ impl Shell {
             accounts: Vec::new(),
             plans: Vec::new(),
             reveal: Reveal::new(),
+            linked_answers: Default::default(),
             palette: None,
             terminal_focus: cx.focus_handle(),
             terminal_search: None,
@@ -8404,26 +8408,28 @@ impl Shell {
     fn transcript_outline(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         const LABEL_CHARS: usize = 72;
 
-        let prompts = self
-            .transcript
-            .prompt_outline()
-            .enumerate()
-            .map(|(number, (block, prompt))| {
-                (
-                    number + 1,
-                    block,
-                    ginka_ui::transcript::prompt_outline_label(prompt, LABEL_CHARS),
-                )
-            })
-            .collect::<Vec<_>>();
-        if prompts.is_empty() {
+        let count = self.transcript.prompt_outline().len();
+        if count == 0 {
             return None;
         }
 
         let tokens = Tokens::global(cx).clone();
-        let count = prompts.len();
         let open = self.prompt_outline_open;
+        // Labelled only while the list is open: closed, it shows a count, and
+        // this is drawn on every frame of an answer.
         let rows = open.then(|| {
+            let prompts = self
+                .transcript
+                .prompt_outline()
+                .enumerate()
+                .map(|(number, (block, prompt))| {
+                    (
+                        number + 1,
+                        block,
+                        ginka_ui::transcript::prompt_outline_label(prompt, LABEL_CHARS),
+                    )
+                })
+                .collect::<Vec<_>>();
             v_flex()
                 .w_full()
                 .max_h(px(184.))
@@ -9384,7 +9390,12 @@ impl Shell {
     /// Each kind is drawn differently on purpose: the reader has to be able to
     /// tell what the agent said from what it was thinking, and both from what
     /// it did.
-    fn block(&self, index: usize, block: &TranscriptBlock, cx: &mut Context<Self>) -> AnyElement {
+    fn block(
+        &mut self,
+        index: usize,
+        block: &TranscriptBlock,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let prose = |text: &str, color: Hsla| {
             div()
@@ -9433,15 +9444,13 @@ impl Shell {
                 // frame, so the line still being written is drawn as the plain
                 // text it is until its block is done.
                 let (formatted, writing) = ginka_ui::transcript::settled(text);
-                let linked = Arc::new(
-                    self.session
-                        .as_ref()
-                        .map(|row| ginka_ui::transcript::link_file_locations(formatted, &row.path))
-                        .unwrap_or_else(|| ginka_ui::transcript::LinkedMarkdown {
-                            markdown: formatted.to_string(),
-                            targets: Vec::new(),
-                        }),
-                );
+                let linked = match self.session.as_ref() {
+                    Some(row) => self.linked_answers.linked(index, formatted, &row.path),
+                    None => Arc::new(ginka_ui::transcript::LinkedMarkdown {
+                        markdown: formatted.to_string(),
+                        targets: Vec::new(),
+                    }),
+                };
                 let linked_click = linked.clone();
                 let shell = cx.entity().downgrade();
                 v_flex()

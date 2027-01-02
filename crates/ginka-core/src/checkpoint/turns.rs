@@ -227,20 +227,7 @@ impl Checkpoints {
     /// The index git stages into is a temporary file, so a checkpoint taken
     /// mid-turn cannot disturb a `git add` the user is in the middle of.
     fn snapshot_tree(&self) -> Result<String> {
-        let index = self.root.join(".git").join("ginka-checkpoint-index");
-        // A stale index from a killed process would be reused as a starting
-        // point and hide deletions, so it is always started from empty.
-        if index.exists() {
-            std::fs::remove_file(&index)
-                .with_context(|| format!("clearing {}", index.display()))?;
-        }
-        let env = [("GIT_INDEX_FILE", index.as_os_str())];
-        let result = (|| -> Result<String> {
-            self.git.run_with_env(&["add", "-A", "."], &env)?;
-            self.git.run_with_env(&["write-tree"], &env)
-        })();
-        let _ = std::fs::remove_file(&index);
-        result.context("snapshotting the working tree")
+        crate::git::snapshot_tree(&self.root).context("snapshotting the working tree")
     }
 
     fn commit_tree(&self, tree: &str, parent: Option<&str>, message: &str) -> Result<String> {
