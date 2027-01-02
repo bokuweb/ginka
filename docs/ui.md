@@ -750,6 +750,14 @@ credential refresh and SQS operations to the AWS CLI within the app-owned
 profile. Identity Center mode obtains temporary role credentials and signs
 SQS requests directly without AWS CLI.
 
+### Browser controls
+
+The row under the address bar shows stable tab numbers, the current title and
+compact add and close controls. The selected tab uses the standard button style.
+Other tabs use ghost buttons. The approval strip names the exact origin.
+Selecting the robot button returns control to the user. A brief system-color
+marker identifies agent clicks and typed fields in the page.
+
 ## 4. Component mapping
 
 | Region | Component source |
@@ -770,7 +778,7 @@ SQS requests directly without AWS CLI.
 | Terminal grid | our `ginka-terminal` view over `alacritty_terminal` |
 | Agent status glyphs | ours (see §5) |
 | Charts (Reports) | `gpui-component` charts |
-| Embedded browser (M5) | `gpui-cef` (Chromium off-screen on macOS, WebView2 on Windows), pinned by revision |
+| Embedded browser (M5) | `gpui-cef` (Chromium off-screen on macOS, WebView2 on Windows), patched under `vendor/gpui-cef` |
 
 The model picker is a searchable popover with a provider rail. The rail shows
 each provider's own mark (Claude's starburst, Codex's prompt cloud, Gemini's

@@ -466,9 +466,15 @@ surface.browser.viewport.desktop:
 surface.browser.viewport.turn:
   en: Turn
   ja: 縦横を入れ替え
+surface.browser.tab.new:
+  en: New tab
+  ja: 新しいタブ
+surface.browser.tab.close:
+  en: Close active tab
+  ja: 現在のタブを閉じる
 surface.browser.agent.ask:
-  en: "An agent wants to use this browser: read its pages, click and type, with the sign-ins you have here."
-  ja: "エージェントがこのブラウザを使おうとしています。ページの閲覧、クリック、入力を、ここでのログイン状態のまま行えます。"
+  en: "Allow agents in this workspace to control %{origin} with your sign-ins, capture the page and inspect logs?"
+  ja: "このワークスペースのエージェントに、ログイン中の %{origin} の操作、画面の撮影、ログの閲覧を許可しますか？"
 surface.browser.agent.allow:
   en: Allow
   ja: 許可

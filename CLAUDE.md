@@ -2,6 +2,10 @@
 
 **This project's agent instructions live in [`AGENTS.md`](AGENTS.md). Read it first, then [`docs/roadmap.md`](docs/roadmap.md) — [`docs/ui.md`](docs/ui.md) for anything that renders, and [`docs/connectors.md`](docs/connectors.md) for anything that talks to Slack.**
 
+The workspace browser uses protocol 53. The CLI and MCP actions are listed in
+`skills/ginka-browser/SKILL.md`. The macOS host uses a local patch of the existing
+gpui-cef dependency, documented in `vendor/gpui-cef/README.md`.
+
 Quick orientation:
 
 - **Ginka** is an IDE-agnostic coding-agent orchestrator written in Rust on **GPUI**. It targets the feature set of [band-app/band](https://github.com/band-app/band) as a native single binary, borrowing interaction ideas from [Orca](https://www.onorca.dev/). Everything in it is written here: no code is copied or ported in from another project.

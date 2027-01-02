@@ -4,6 +4,14 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Workspace browser
+- Agents can switch tabs, work inside same-origin frames and open shadow roots,
+  and hand control back to you. The window asks before granting access to each site.
+- On macOS, each workspace starts with its own Chromium profile. Sign in again
+  or import Chrome cookies into the workspaces that need them. Agents can compare
+  screenshots, move the pointer, drag, and inspect console and HTTP activity.
+  Update the window, CLI and daemon together for protocol 53.
+
 ### Agents
 - Ginka comes with an agent of its own, for an OpenAI API key and no other CLI.
   Enter the key on the home screen or with `ginka account api-key ginka`. It

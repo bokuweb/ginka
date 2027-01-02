@@ -2947,8 +2947,10 @@ dependencies = [
  "rust-i18n",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "smol",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -3412,7 +3414,6 @@ dependencies = [
 [[package]]
 name = "gpui-cef"
 version = "0.1.1"
-source = "git+https://github.com/bokuweb/gpui-cef?tag=v0.1.1#1e8870069d8765d7aeb6cc74f1026bd7bca4aed2"
 dependencies = [
  "cef",
  "core-foundation 0.10.1",

@@ -18636,7 +18636,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let Some(needs_leave) = self.surfaces.update(cx, |surfaces, cx| {
-            surfaces.browser_for_agent(&workspace, window, cx)
+            surfaces.browser_for_agent(&action, &workspace, window, cx)
         }) else {
             return;
         };
