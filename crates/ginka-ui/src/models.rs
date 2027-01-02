@@ -148,6 +148,23 @@ pub fn added_models(agents: &[AgentStatus]) -> Vec<(&AgentStatus, &ProviderModel
         .collect()
 }
 
+/// Slider stop zero leaves the choice to the provider.
+pub fn effort_position(model: &ProviderModel, effort: Option<&str>) -> usize {
+    model
+        .reasoning_efforts
+        .iter()
+        .position(|item| Some(item.id.as_str()) == effort)
+        .map_or(0, |i| i + 1)
+}
+
+/// Keep the provider's ordering, including levels added by future CLIs.
+pub fn effort_at(model: &ProviderModel, position: usize) -> Option<&str> {
+    model
+        .reasoning_efforts
+        .get(position.checked_sub(1)?)
+        .map(|item| item.id.as_str())
+}
+
 /// Human-readable effort for the selected model, if the id is still valid.
 pub fn effort_label<'a>(model: &'a ProviderModel, effort: Option<&str>) -> Option<&'a str> {
     let effort = effort?;
@@ -276,6 +293,27 @@ mod tests {
             names(&choices(&providers, &Tab::Favorites, "")),
             ["claude:opus-4.1", "codex:opus-4.1"]
         );
+    }
+
+    #[test]
+    fn slider_reserves_zero_for_default_and_reaches_persistent() {
+        let model = ProviderModel::new("gpt", "GPT").with_reasoning_efforts(
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent",
+            ]
+            .map(|id| ginka_protocol::provider::ProviderOption::new(id, id)),
+        );
+        assert_eq!(effort_position(&model, None), 0);
+        assert_eq!(effort_position(&model, Some("unknown")), 0);
+        assert_eq!(effort_position(&model, Some("persistent")), 7);
+        assert_eq!(effort_at(&model, 7), Some("persistent"));
+        assert_eq!(effort_at(&model, 0), None);
     }
 
     #[test]

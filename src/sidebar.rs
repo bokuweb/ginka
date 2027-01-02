@@ -3033,7 +3033,7 @@ impl Render for SessionSidebar {
             // Kept free for the window's own controls, which the shell lays
             // over this strip.
             .pt(ginka_ui::layout::HEADER_HEIGHT)
-            .bg(tokens.colors().bg_sidebar)
+            .bg(tokens.colors().sidebar_glass())
             .border_r_1()
             .border_color(tokens.colors().border_subtle)
             .child(self.search_row(window, cx))

@@ -10,6 +10,8 @@
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod assets;
+#[cfg(target_os = "macos")]
+mod backdrop;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod browser;
 mod daemon;
@@ -125,12 +127,21 @@ fn main() -> Result<()> {
             // The glass surface of docs/ui.md §1: the window is translucent and
             // the desktop behind it is blurred. The theme's `bg.window` carries
             // the alpha, so painting it opaque anywhere would cancel this out.
-            options.window_background = WindowBackgroundAppearance::Blurred;
+            options.window_background = if cfg!(target_os = "macos") {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Blurred
+            };
             options.window_bounds = Some(cx.update(|cx| {
                 WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(920.)), cx))
             }));
 
             cx.open_window(options, |window, cx| {
+                #[cfg(target_os = "macos")]
+                if backdrop::install(window).is_none() {
+                    tracing::warn!("AppKit backdrop unavailable, using GPUI blur");
+                    window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+                }
                 // The window opens with no rows and fills in as soon as the
                 // daemon answers: starting one takes long enough that waiting
                 // for it here would show a blank screen instead of a window.
