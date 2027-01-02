@@ -884,6 +884,11 @@ pub struct Shell {
     /// The last state each session was seen in, so a notification is for a
     /// move out of work rather than for every reading.
     session_states: std::collections::HashMap<SessionId, SessionState>,
+    /// Conversations whose turn ended while this window was open, and whose
+    /// next prompt has not been asked for.
+    turns_ended: std::collections::HashSet<SessionId>,
+    /// The next prompt guessed for a conversation, until its next turn.
+    suggestions: std::collections::HashMap<SessionId, String>,
     /// Set by ⌘↩: the next prompt goes to the back of the queue even where
     /// the running turn could take it now — the Codex CLI's Tab.
     queue_next: bool,
@@ -2057,6 +2062,11 @@ impl Shell {
             },
         );
 
+        // Whatever changed may be what leaves room for a suggestion: a turn
+        // ended, its conversation was opened, or a draft was cleared.
+        cx.observe_self(|this, cx| this.want_suggestion(cx))
+            .detach();
+
         // Worktrees change outside the app -- an agent commits, the user
         // switches a branch in a terminal, someone runs `git worktree add`. A
         // tick is how those reach the window without the user reopening it.
@@ -2148,6 +2158,12 @@ impl Shell {
                         DaemonEvent::SessionStateChanged { session, state } => this
                             .update(cx, |this, cx| {
                                 let before = this.session_states.insert(session.clone(), state);
+                                this.suggestions.remove(&session);
+                                if state == SessionState::Finished {
+                                    this.turns_ended.insert(session.clone());
+                                } else {
+                                    this.turns_ended.remove(&session);
+                                }
                                 if this.settings.notifications
                                     && !this.window_active
                                     && let Some(notable) = ginka_ui::notify::notable(before, state)
@@ -2260,6 +2276,19 @@ impl Shell {
                                 this.checking_updates = false;
                                 this.agent_updates = Some(updates);
                                 cx.notify();
+                            })
+                            .map_err(|_| ()),
+                        DaemonEvent::PromptSuggested {
+                            session, prompt, ..
+                        } => this
+                            .update(cx, |this, cx| {
+                                // Another turn may have begun meanwhile.
+                                let over = this.session_states.get(&session)
+                                    == Some(&SessionState::Finished);
+                                if let Some(prompt) = prompt.filter(|_| over) {
+                                    this.suggestions.insert(session, prompt);
+                                    cx.notify();
+                                }
                             })
                             .map_err(|_| ()),
                         DaemonEvent::CommitMessageGenerated {
@@ -2408,6 +2437,8 @@ impl Shell {
             queue_resume_at: None,
             window_active: true,
             session_states: std::collections::HashMap::new(),
+            turns_ended: std::collections::HashSet::new(),
+            suggestions: std::collections::HashMap::new(),
             queue_next: false,
             editing_queued_message: None,
             editing_prompt: None,
@@ -7679,6 +7710,25 @@ impl Shell {
                     }),
             )
             .into_any_element();
+        let suggesting = self.settings.suggest_prompts;
+        let suggestions_control = chrome::segmented(cx)
+            .children(
+                [(true, "settings.on"), (false, "settings.off")]
+                    .into_iter()
+                    .map(|(value, key)| {
+                        choice(
+                            format!("suggestions:{value}"),
+                            rust_i18n::t!(key).to_string(),
+                            suggesting == value,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.suggest_prompts = value;
+                            this.save_settings();
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .into_any_element();
         let language_control = chrome::segmented(cx)
             .children(locales.into_iter().map(|(tag, label)| {
                 let on = locale.as_deref() == tag;
@@ -7728,6 +7778,12 @@ impl Shell {
                             rust_i18n::t!("settings.sounds").to_string(),
                             rust_i18n::t!("settings.sounds.note").to_string(),
                             sounds_control,
+                        ))
+                        .child(row(
+                            false,
+                            rust_i18n::t!("settings.suggestions").to_string(),
+                            rust_i18n::t!("settings.suggestions.note").to_string(),
+                            suggestions_control,
                         ))
                         .child(row(
                             false,
@@ -13771,6 +13827,44 @@ impl Shell {
             })
             .collect::<Vec<_>>();
         let attachment_error = self.attachment_error.clone();
+        let suggestion = self.suggestion(cx).map(|(_, prompt)| {
+            h_flex()
+                .id("prompt-suggestion")
+                .w_full()
+                // In line with what is typed above it.
+                .px(px(10.))
+                .items_start()
+                .gap_2()
+                .cursor_pointer()
+                .text_color(tokens.colors().text_secondary)
+                .hover(|this| this.text_color(tokens.colors().text_primary))
+                .tooltip(|window, cx| {
+                    Tooltip::new(rust_i18n::t!("composer.suggestion.take").to_string())
+                        .build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.take_suggestion(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .px_1()
+                        .rounded(px(tokens.radius.row))
+                        .border_1()
+                        .border_color(tokens.colors().border_subtle)
+                        .text_xs()
+                        .text_color(tokens.colors().text_muted)
+                        .child("Tab"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .line_clamp(2)
+                        .text_sm()
+                        .child(prompt.to_string()),
+                )
+        });
 
         v_flex()
             .w_full()
@@ -13831,6 +13925,17 @@ impl Shell {
                                         this.composer.read(cx).focus_handle(cx).focus(window, cx);
                                         cx.stop_propagation();
                                         cx.notify();
+                                    } else if let Some((id, _)) = this.suggestion(cx) {
+                                        this.suggestions.remove(&id);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .capture_action(cx.listener(
+                                |this, _: &gpui_component::input::IndentInline, window, cx| {
+                                    if this.take_suggestion(window, cx) {
+                                        cx.stop_propagation();
                                     }
                                 },
                             ))
@@ -13858,6 +13963,7 @@ impl Shell {
                                     .appearance(false)
                                     .text_size(px(PROSE_SIZE)),
                             )
+                            .children(suggestion)
                             .child(
                                 h_flex()
                                     .w_full()
@@ -15464,6 +15570,71 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// Ask for the next prompt of the conversation on screen, once after each
+    /// of its turns and only where it would be shown.
+    fn want_suggestion(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.suggestible(cx) else {
+            return;
+        };
+        if !self.turns_ended.contains(&id) || !self.queued_messages.is_empty() {
+            return;
+        }
+        // What is left of a plan near its wall is for the reader's own turns.
+        let near_wall = self
+            .workspace_sessions
+            .iter()
+            .find(|session| session.id == id)
+            .and_then(|session| ginka_ui::accounts::snapshot_of(&self.plans, &session.account))
+            .and_then(|plan| plan.usage.tightest())
+            .is_some_and(|window| window.used_percent >= ginka_ui::accounts::SUGGEST_AT_PERCENT);
+        if near_wall {
+            return;
+        }
+        self.turns_ended.remove(&id);
+        let link = self.link.clone();
+        cx.background_spawn(async move { link.suggest_prompt(id).await })
+            .detach();
+    }
+
+    /// The conversation a next prompt can be shown for: the one on screen,
+    /// with its turn over and nothing being written.
+    fn suggestible(&self, cx: &App) -> Option<SessionId> {
+        (self.settings.suggest_prompts
+            && !self.start_fresh
+            && !self.submitted
+            && self.session_state == Some(SessionState::Finished)
+            && self.attachments.is_empty()
+            && self.editing_prompt.is_none()
+            && self.editing_queued_message.is_none()
+            && self.composer.read(cx).value().is_empty())
+        .then(|| self.session.as_ref()?.session.clone())
+        .flatten()
+    }
+
+    /// The next prompt on show, and whose it is.
+    fn suggestion(&self, cx: &App) -> Option<(SessionId, &str)> {
+        let id = self.suggestible(cx)?;
+        let prompt = self.suggestions.get(&id)?;
+        Some((id, prompt))
+    }
+
+    /// Put the suggested prompt in the composer, for the reader to change or
+    /// send. Answers whether there was one.
+    fn take_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((id, _)) = self.suggestion(cx) else {
+            return false;
+        };
+        let Some(prompt) = self.suggestions.remove(&id) else {
+            return false;
+        };
+        self.fill_composer(prompt.clone(), window, cx);
+        // Setting the text says nothing of a change.
+        self.save_composer_draft(prompt, cx);
+        self.composer.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+        true
     }
 
     /// Put back what was being typed here when it was last left.

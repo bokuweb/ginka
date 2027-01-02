@@ -42,11 +42,12 @@ pub struct MessageModel {
 pub fn message_model(provider: ProviderKind, _session: &SessionOptions) -> MessageModel {
     let (model, effort) = match provider {
         ProviderKind::Claude => (Some("haiku"), Some("low")),
-        ProviderKind::Codex => (None, Some("minimal")),
-        ProviderKind::Gemini => (Some("flash"), None),
+        // The lowest every Codex model takes.
+        ProviderKind::Codex => (None, Some("low")),
         // No cheap tier we can name: take the CLI's default, at its lowest
         // effort where it has one.
-        ProviderKind::Amp
+        ProviderKind::Gemini
+        | ProviderKind::Amp
         | ProviderKind::OpenCode
         | ProviderKind::Cursor
         | ProviderKind::Copilot
@@ -110,25 +111,36 @@ pub fn generate(
 }
 
 /// Ask `driver` one question on its cheap tier, read-only, and answer with
-/// what it said (§3.3 N9). Shared by commit messages and pull request
-/// details: both are a fixed classification over a diff already in the
-/// prompt, and both run off the service's lock.
+/// what it said (§3.3 N9). Shared by commit messages, pull request details
+/// and the next prompt: each is a fixed question with everything it needs in
+/// the prompt, and each runs off the service's lock.
 pub fn ask_cheap(
     driver: &dyn AgentDriver,
     worktree: &Path,
     env: &[(String, String)],
     prompt: &str,
 ) -> Result<String> {
+    use ginka_protocol::AgentEvent;
+    use ginka_protocol::model::SessionState;
     use std::io::{BufRead as _, Write as _};
 
-    let model = ProviderKind::parse(driver.id())
-        .map(|provider| message_model(provider, &SessionOptions::default()).model)
-        .unwrap_or_default();
-    let prompt = prompt.to_string();
-    let spec = SessionSpec::new(worktree, prompt.clone())
-        .with_model(model)
-        .with_access_mode(AccessMode::ReadOnly);
+    let provider = ProviderKind::parse(driver.id());
+    let cheap = provider.map(|provider| message_model(provider, &SessionOptions::default()));
+    let mut spec = SessionSpec::new(worktree, prompt)
+        .with_model(cheap.as_ref().and_then(|cheap| cheap.model.clone()))
+        .with_access_mode(AccessMode::ReadOnly)
+        .as_one_shot();
+    // The others refuse a level the model does not list, or have a cheap
+    // model that needs none.
+    if provider == Some(ProviderKind::Codex) {
+        spec = spec.with_reasoning_effort(cheap.and_then(|cheap| cheap.reasoning_effort));
+    }
     let command = driver.start_command(&spec);
+    let mut state = ParseState::default();
+    let mut opening = driver.begin(&spec, None, &mut state);
+    if opening.is_empty() && driver.supports_steer() {
+        opening.extend(driver.encode_user_message(prompt));
+    }
 
     let mut process = std::process::Command::new(&command.program);
     process.args(&command.args).current_dir(worktree);
@@ -136,27 +148,28 @@ pub fn ask_cheap(
     for (key, value) in command.env.iter().chain(env.iter()) {
         process.env(key, value);
     }
-    let streamed = driver.supports_steer();
     let mut child = process
-        .stdin(if streamed {
-            std::process::Stdio::piped()
-        } else {
+        .stdin(if opening.is_empty() {
             std::process::Stdio::null()
+        } else {
+            std::process::Stdio::piped()
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .with_context(|| format!("starting {}", command.program))?;
 
-    // The prompt, then a closed input: the one message this turn gets.
-    if streamed
-        && let Some(mut stdin) = child.stdin.take()
-        && let Some(line) = driver.encode_user_message(&prompt)
-    {
-        let _ = writeln!(stdin, "{line}");
-        let _ = stdin.flush();
-        drop(stdin);
-    }
+    // Open until the turn is over: a transport that is a conversation is
+    // answered on it, and takes its closing for the client leaving.
+    let mut stdin = child.stdin.take();
+    let mut say = |lines: &mut Vec<String>| {
+        for line in lines.drain(..) {
+            if let Some(stdin) = &mut stdin {
+                let _ = writeln!(stdin, "{line}").and_then(|()| stdin.flush());
+            }
+        }
+    };
+    say(&mut opening);
 
     let stdout = child.stdout.take().context("no stdout to read")?;
     let (sender, lines) = std::sync::mpsc::channel::<String>();
@@ -169,36 +182,50 @@ pub fn ask_cheap(
         }
     });
 
+    let name = driver.display_name();
     let deadline = std::time::Instant::now() + GENERATE_TIMEOUT;
-    let mut state = ParseState::default();
     let mut said = String::new();
-    loop {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            let _ = child.kill();
-            bail!(
-                "{} did not answer within {:?}",
-                driver.display_name(),
-                GENERATE_TIMEOUT
-            );
-        }
-        match lines.recv_timeout(deadline - now) {
-            Ok(line) => {
-                for event in driver.parse_line(&line, &mut state) {
-                    if let ginka_protocol::AgentEvent::TextDelta { text } = event {
-                        said.push_str(&text);
+    let mut answer = || -> Result<()> {
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = match lines.recv_timeout(left) {
+                Ok(line) => line,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    bail!("{name} did not answer within {GENERATE_TIMEOUT:?}")
+                }
+                // The pipe closed: the agent has said all it will.
+                Err(_) => return Ok(()),
+            };
+            for event in driver.parse_line(&line, &mut state) {
+                match event {
+                    AgentEvent::TextDelta { text } => said.push_str(&text),
+                    AgentEvent::SessionResult {
+                        state: SessionState::Failed,
+                        summary,
+                    } => bail!(
+                        "{name} failed: {}",
+                        summary.as_deref().unwrap_or("it did not say why")
+                    ),
+                    AgentEvent::SessionResult { .. } => return Ok(()),
+                    // Nobody is there to be asked.
+                    AgentEvent::AskUser { .. }
+                    | AgentEvent::Permission { .. }
+                    | AgentEvent::PlanProposal { .. } => {
+                        bail!("{name} stopped to ask instead of answering")
                     }
+                    _ => {}
                 }
             }
-            // The pipe closed: the agent has said all it will.
-            Err(_) => break,
+            say(&mut state.outbox);
         }
-    }
+    };
+    let answered = answer();
+    let _ = child.kill();
     let _ = child.wait();
+    answered?;
     if said.trim().is_empty() {
         bail!(
-            "{} said nothing this build could read ({} unrecognized lines)",
-            driver.display_name(),
+            "{name} said nothing this build could read ({} unrecognized lines)",
             state.unrecognized
         );
     }
@@ -299,7 +326,7 @@ pub fn commit_all(worktree: &Path, message: &CommitMessage) -> Result<String> {
 }
 
 /// Drop a surrounding ``` fence, which models add even when asked not to.
-fn strip_fences(text: &str) -> String {
+pub(crate) fn strip_fences(text: &str) -> String {
     let trimmed = text.trim();
     let Some(inner) = trimmed.strip_prefix("```") else {
         return trimmed.to_string();

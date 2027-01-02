@@ -1588,6 +1588,12 @@ enum SessionCommand {
         /// Limit to one workspace, by id.
         workspace: Option<String>,
     },
+    /// Print what you would likely say next, guessed by the agent's cheap
+    /// model. Sends nothing. Claude and Codex only.
+    Suggest {
+        /// The session's id, as shown by `session list`.
+        session: String,
+    },
     /// Start an agent in a workspace.
     Start {
         /// The workspace id, as shown by `workspace list`.
@@ -2036,6 +2042,9 @@ fn main() -> Result<()> {
         Command::Host(command) => hosts::run(&paths, command, cli.json),
         Command::Session(SessionCommand::Wait { session, timeout }) => {
             session_wait(&at, &session, timeout, cli.json)
+        }
+        Command::Session(SessionCommand::Suggest { session }) => {
+            session_suggest(&at, &session, cli.json)
         }
         Command::Account(AccountCommand::Login { id }) => account_login(&at, &id),
         Command::Account(AccountCommand::ApiKey { id, replace }) => {
@@ -3338,7 +3347,7 @@ fn request_for(command: Command) -> Result<Request> {
         | Command::Daemon(_)
         | Command::Mcp
         | Command::Host(_)
-        | Command::Session(SessionCommand::Wait { .. })
+        | Command::Session(SessionCommand::Wait { .. } | SessionCommand::Suggest { .. })
         | Command::Workspace(WorkspaceCommand::Index { .. }) => unreachable!("handled in main"),
     })
 }
@@ -3356,6 +3365,19 @@ fn mcp_scope(word: &str) -> Result<ginka_protocol::model::McpScope> {
         "local" => ginka_protocol::model::McpScope::Local,
         other => anyhow::bail!("{other} is not a scope: user, project or local"),
     })
+}
+
+/// `ginka session suggest`: wait for the guess, and print it alone so that it
+/// can be piped.
+fn session_suggest(daemon: &Discovery, session: &str, json: bool) -> Result<()> {
+    let session = SessionId(session.to_string());
+    let prompt = smol::block_on(async { connect(daemon).await?.suggest_prompt(session).await })?;
+    match prompt {
+        _ if json => println!("{}", serde_json::json!({ "prompt": prompt })),
+        Some(prompt) => println!("{prompt}"),
+        None => eprintln!("{}", rust_i18n::t!("cli.suggest.none")),
+    }
+    Ok(())
 }
 
 /// `ginka commit --fix-with-agent`: commit, and if git or a hook refuses,

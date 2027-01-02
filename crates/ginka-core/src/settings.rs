@@ -57,6 +57,9 @@ pub struct AppSettings {
     /// Play a sound with each notification — a different one for done,
     /// asked and failed.
     pub notification_sounds: bool,
+    /// Suggest the next prompt when a turn ends in the conversation on screen,
+    /// which asks the agent's cheap model once.
+    pub suggest_prompts: bool,
     /// The conversations open as tabs across the centre column, by
     /// workspace id, left to right. Restored where the workspace still exists.
     pub open_tabs: Vec<String>,
@@ -79,6 +82,7 @@ impl AppSettings {
             terminal_dock_height: self.terminal_dock_height,
             notifications: self.notifications,
             notification_sounds: self.notification_sounds,
+            suggest_prompts: self.suggest_prompts,
             ..Self::default()
         }
     }
@@ -110,6 +114,7 @@ impl Default for AppSettings {
             recent_access: None,
             notifications: true,
             notification_sounds: true,
+            suggest_prompts: true,
             open_tabs: Vec::new(),
             muted_projects: BTreeMap::new(),
         }

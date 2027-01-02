@@ -2133,6 +2133,18 @@ settings.sounds:
 settings.sounds.note:
   en: "Play a sound with each notification: one for done, one for a question, one for a failure."
   ja: "通知ごとに音を鳴らします（完了・質問・失敗で別の音）。"
+settings.suggestions:
+  en: Suggest the next prompt
+  ja: 次のプロンプトの提案
+settings.suggestions.note:
+  en: When a turn ends, ask the agent's cheap model what you would say next, and press Tab to use it. Each one uses a little of your plan. Claude Code and Codex.
+  ja: ターンが終わると、次に送りそうな一言をエージェントの安価なモデルに聞いて表示します。Tab で入力欄に入ります。毎回プランを少し使います。Claude Code と Codex のみ。
+composer.suggestion.take:
+  en: Put this in the prompt (Tab). Esc dismisses it.
+  ja: 入力欄に入れる（Tab）。Esc で消します。
+cli.suggest.none:
+  en: Nothing is clearly next.
+  ja: 次に言うことは特になさそうです。
 settings.on:
   en: "On"
   ja: オン

@@ -95,9 +95,28 @@ impl ClaudeDriver {
         // not ours. What it would ask about is asked over the same pipes
         // (`control`) rather than refused, so the reader answers a card.
         args.push("--permission-mode".to_string());
-        args.push(permission_mode(spec.access_mode).to_string());
+        // A one-shot has no tools to ask about, and read-only is the CLI's
+        // plan mode, which has the model speak of its plan.
+        args.push(if spec.one_shot {
+            "default".to_string()
+        } else {
+            permission_mode(spec.access_mode).to_string()
+        });
         args.push("--permission-prompt-tool".to_string());
         args.push("stdio".to_string());
+        if spec.one_shot {
+            args.extend(
+                [
+                    "--no-session-persistence",
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--settings",
+                    r#"{"disableAllHooks":true}"#,
+                ]
+                .map(str::to_string),
+            );
+        }
         for folder in &spec.folders {
             args.push("--add-dir".to_string());
             args.push(folder.display().to_string());
@@ -333,6 +352,10 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn supports_responses(&self) -> bool {
+        true
+    }
+
+    fn forgets_one_shots(&self) -> bool {
         true
     }
 
@@ -623,6 +646,29 @@ mod tests {
                 .as_deref()
                 .map(|line| line.contains("write the test first")),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn a_one_shot_has_no_tools_hooks_or_record() {
+        let driver = ClaudeDriver::default();
+        let asked = driver.start_command(&SessionSpec::new("/w", "go").as_one_shot());
+        let has = |pair: [&str; 2]| asked.args.windows(2).any(|args| args == pair);
+        assert!(has(["--tools", ""]));
+        assert!(has(["--settings", r#"{"disableAllHooks":true}"#]));
+        assert!(has(["--permission-mode", "default"]));
+        assert!(
+            asked
+                .args
+                .iter()
+                .any(|arg| arg == "--no-session-persistence")
+        );
+        let turn = driver.start_command(&SessionSpec::new("/w", "go"));
+        assert!(
+            !turn
+                .args
+                .iter()
+                .any(|arg| arg == "--no-session-persistence")
         );
     }
 

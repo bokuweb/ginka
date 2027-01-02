@@ -143,6 +143,7 @@ Start and steer agent sessions
 - `ginka session cli` — List conversations an agent's own CLI started in a workspace's directory, which Ginka can adopt (`ginka session cli <WORKSPACE>`)
 - `ginka session adopt` — Bring a conversation started in an agent's CLI into Ginka and carry on from it: the next turn resumes the same thread (`ginka session adopt <WORKSPACE> <AGENT> <ID>`)
 - `ginka session search` — Find what was said, across conversations (`ginka session search <QUERY>`)
+- `ginka session suggest` — Guess what you would send next, from the last exchange; nothing is sent (`ginka session suggest <SESSION>`). Claude Code and Codex only, asked on the agent's cheap model; the same turn is answered once
 - A prompt cites another conversation as `@chat:#<id>`, of which the first eight characters do, and one message of it as `@chat:#<id>/<number>`; the agent is given a digest of it, or the message
 - `ginka session log` — Print a session's transcript (`ginka session log <SESSION>`)
 

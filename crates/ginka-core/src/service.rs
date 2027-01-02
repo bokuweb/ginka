@@ -197,6 +197,8 @@ pub struct Service {
     /// What each recent turn added, for line attribution — read once per
     /// turn, since its snapshots never change.
     turn_lines: crate::attribution::TurnLinesCache,
+    /// The next prompt guessed for a conversation.
+    suggestions: Suggestions,
     /// Workspaces whose worktree is being deleted or rewound off the lock,
     /// and which; closed to every other request until that is done.
     busy: std::collections::HashMap<WorkspaceId, &'static str>,
@@ -299,6 +301,7 @@ impl Service {
             statuses: std::collections::HashMap::new(),
             pull_requests: std::collections::HashMap::new(),
             turn_lines: Default::default(),
+            suggestions: Default::default(),
             busy: Default::default(),
             agents: None,
             machine: None,
@@ -2538,6 +2541,7 @@ impl Service {
                     .map_err(failed)?;
                 Ok(Response::Terminal { terminal })
             }
+            Request::SuggestPrompt { session } => self.suggest_prompt(session),
             Request::GenerateCommitMessage {
                 workspace,
                 generation_id,
@@ -5495,6 +5499,85 @@ impl Service {
         Ok(Response::Ack)
     }
 
+    /// Guess what the user says next in `id` (`crate::suggestion`), on a thread
+    /// of its own for the reason [`Service::generate_commit_message`] has one.
+    fn suggest_prompt(&mut self, id: SessionId) -> Result<Response, RpcError> {
+        let session = self.session(&id)?;
+        if matches!(
+            session.state,
+            SessionState::Starting | SessionState::Running | SessionState::AwaitingInput
+        ) {
+            return Err(RpcError::failed("the agent's turn is not over"));
+        }
+        let driver = self.driver(&session.agent)?;
+        if !driver.forgets_one_shots() {
+            return Err(RpcError::failed(format!(
+                "{} would list the question among your conversations",
+                driver.display_name()
+            )));
+        }
+        let worktree = self.checkout_of(&session.workspace)?;
+        let entries =
+            session::transcript_tail(&self.conn(), &id, None, SUGGESTED_FROM).map_err(failed)?;
+        let Some(at) = entries.last().map(|entry| entry.seq) else {
+            return Err(RpcError::failed("nothing has been said yet"));
+        };
+        // Every window on the conversation asks as the turn ends.
+        {
+            let mut known = self.suggestions.lock().unwrap_or_else(|e| e.into_inner());
+            match known.get(&id) {
+                Some((made_at, None)) if *made_at == at => return Ok(Response::Ack),
+                Some((made_at, Some(prompt))) if *made_at == at => {
+                    self.events.emit(DaemonEvent::PromptSuggested {
+                        session: id,
+                        prompt: prompt.clone(),
+                        error: None,
+                    });
+                    return Ok(Response::Ack);
+                }
+                _ => known.insert(id.clone(), (at, None)),
+            };
+        }
+        let env = self.account_layer(driver.as_ref(), &session.account);
+        let env = match env {
+            Ok(env) => env,
+            Err(error) => {
+                self.suggestions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                return Err(error);
+            }
+        };
+        let events = self.events.clone();
+        let suggestions = self.suggestions.clone();
+        std::thread::spawn(move || {
+            let made = crate::suggestion::generate(driver.as_ref(), &worktree.path, &env, &entries);
+            let mut known = suggestions.lock().unwrap_or_else(|e| e.into_inner());
+            // Asked again since, further on: that one answers.
+            if known.get(&id).is_none_or(|(asked_at, _)| *asked_at != at) {
+                return;
+            }
+            let (prompt, error) = match made {
+                Ok(prompt) => {
+                    known.insert(id.clone(), (at, Some(prompt.clone())));
+                    (prompt, None)
+                }
+                Err(error) => {
+                    known.remove(&id);
+                    (None, Some(format!("{error:#}")))
+                }
+            };
+            drop(known);
+            events.emit(DaemonEvent::PromptSuggested {
+                session: id,
+                prompt,
+                error,
+            });
+        });
+        Ok(Response::Ack)
+    }
+
     /// Write a commit message for a workspace on a thread of its own, and
     /// push it when it lands (§3.3 N9).
     ///
@@ -6720,6 +6803,14 @@ impl GitState {
         }
     }
 }
+
+/// The next prompt by conversation, with the transcript position it was
+/// guessed at: `None` while it is being, then the guess, which may be none.
+type Suggestions = Arc<Mutex<HashMap<SessionId, (u64, Option<Option<String>>)>>>;
+
+/// How many of a transcript's last entries a next prompt is guessed from. A
+/// streamed reply is many, and the turns wanted are the last few.
+const SUGGESTED_FROM: u32 = 4_000;
 
 /// How many recent turns line attribution reads at most.
 const ATTRIBUTION_TURNS: usize = 20;

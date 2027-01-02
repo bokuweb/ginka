@@ -62,6 +62,11 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Put a prompt aside** with ⌘S (Ctrl+S on Linux); the same keys in an empty
   composer bring the last one back, in any conversation. ↑ and ↓ in an empty
   composer go through the prompts you sent in this one.
+- **Suggested next prompt.** When a turn ends, a line under the empty composer
+  guesses what you would send next. Tab, or a click, puts it in the composer to
+  edit or send; Esc dismisses it. It asks the agent's cheap model, which uses a
+  little of your plan each time, and stops when a limit is near. Claude Code and
+  Codex only. Turn it off in Settings → General.
 - **Set a goal** with `/goal <what you want>`: the agent goes on, turn after
   turn, until it says the goal is met or asks for you, for at most twenty turns.
   Stop or `/goal pause` holds it, `/goal resume` goes on, `/goal done` forgets it.

@@ -6732,3 +6732,103 @@ fn a_repository_the_turn_cannot_be_undone_in_keeps_the_whole_from_it() {
             .can_undo
     );
 }
+
+/// Wait for the `nth` answer to "what comes next", counted from one.
+fn suggested(fixture: &Fixture, nth: usize) -> (Option<String>, Option<String>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let found = fixture
+            .recorder
+            .all()
+            .into_iter()
+            .filter_map(|event| match event {
+                DaemonEvent::PromptSuggested { prompt, error, .. } => Some((prompt, error)),
+                _ => None,
+            })
+            .nth(nth - 1);
+        if let Some(found) = found {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "nothing was ever suggested");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn the_next_prompt_is_guessed_once_for_a_turn_and_not_sent() {
+    let reply = |text: &str| {
+        [
+            r#"{"type":"system","subtype":"init","session_id":"s-1"}"#.to_string(),
+            format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{text}"}}]}}}}"#
+            ),
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s-1"}"#
+                .to_string(),
+        ]
+        .join("\n")
+    };
+    let mut fixture = Fixture::new();
+    let session = fixture.start(&reply("The parser is fixed."), "fix the parser");
+    fixture.settle(&session);
+    let before = fixture.transcript(&session).len();
+
+    let ask = Request::SuggestPrompt {
+        session: session.clone(),
+    };
+    std::fs::write(&fixture.script, reply("run the tests")).unwrap();
+    fixture.ask(ask.clone());
+    assert_eq!(suggested(&fixture, 1), (Some("run the tests".into()), None));
+    // Another window asks: the same answer, and no second question.
+    std::fs::write(&fixture.script, reply("something else")).unwrap();
+    fixture.ask(ask.clone());
+    assert_eq!(suggested(&fixture, 2), (Some("run the tests".into()), None));
+    assert_eq!(
+        fixture.transcript(&session).len(),
+        before,
+        "nothing is said"
+    );
+
+    // A later turn is a new question, and may have no answer.
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "and now?".into(),
+    });
+    // Until the turn is taken up, the conversation still reads as finished.
+    fixture.wait_for_said(&session, "something else");
+    std::fs::write(&fixture.script, reply("NONE")).unwrap();
+    fixture.ask(ask);
+    assert_eq!(suggested(&fixture, 3), (None, None));
+}
+
+#[test]
+fn an_agent_that_would_keep_the_question_is_not_asked_it() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with("gemini", "", "hello");
+    fixture.settle(&session);
+    let refused = fixture
+        .service
+        .handle(Request::SuggestPrompt { session })
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("among your conversations"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn agents_that_talk_over_a_protocol_answer_one_question_too() {
+    let mut fixture = Fixture::new();
+    fixture.use_codex_app_server();
+    let worktree = fixture.paths.root().to_path_buf();
+    let driver = CodexDriver::with_program(FAKE_AGENT);
+    let ask = |driver: &dyn ginka_core::driver::AgentDriver, prompt: &str| {
+        ginka_core::commit::ask_cheap(driver, &worktree, &[], prompt)
+    };
+    assert_eq!(ask(&driver, "name it").unwrap(), "[codex:name it]");
+    // Asking to run something has nobody to answer it.
+    let refused = ask(&driver, "permission").unwrap_err().to_string();
+    assert!(refused.contains("stopped to ask"), "{refused}");
+
+    let acp = ginka_core::driver::acp::AcpDriver::gemini().with_program(FAKE_AGENT);
+    assert!(ask(&acp, "name it").unwrap().contains("name it"));
+}

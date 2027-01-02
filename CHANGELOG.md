@@ -11,6 +11,14 @@ Notable changes, newest first.
   into `~/.ginka/acp`, and Ginka has not tested them.
 - The model picker also lists an installed agent whose models are not known yet.
 
+### Conversations
+- When a Claude Code or Codex turn ends, a line under the empty composer
+  suggests what to send next. Tab or a click puts it in the composer, Esc
+  dismisses it, and nothing is sent by itself. Each one uses a little of the
+  plan; turn it off in Settings. `ginka session suggest` asks for one.
+- Fixed: a written commit message or pull request text never arrived with Codex
+  on its app server, or with an agent over ACP.
+
 ### Pull requests and repositories
 - A large change can go to review as a stack of pull requests. *New worktree on
   top…* in a row's menu, or `ginka stack new`, builds a branch on another one;

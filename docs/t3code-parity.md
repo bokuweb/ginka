@@ -62,7 +62,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Attach files; paste images; `@` paths | **Done.** |
 | `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: conversations and single messages, in any project, *new*, and quoting a selection. No `@` for a model or `#` for a pull request. |
 | Prompt stash; recall sent prompts with Up | **Done**, *new*. |
-| Suggested next prompt | **Missing.** |
+| Suggested next prompt | **Done**, *new*, for Claude Code and Codex: a line under the empty composer, taken with Tab; also `ginka session suggest`. |
 | Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |
 | An approval remembered for the project, and taken back | **Done** for Claude and Codex, *new*, and wider: an exact command as well as Ginka's own tools. |
 | Questions, approvals and plans as cards | **Done.** No files on an answer. |

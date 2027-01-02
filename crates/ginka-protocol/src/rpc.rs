@@ -1144,6 +1144,17 @@ pub enum Request {
         /// Terminal width in character cells.
         cols: u16,
     },
+    /// Guess what the user says next in a conversation whose turn is over, on
+    /// its agent's cheap model and login. Answers `Ack` at once; the guess
+    /// arrives as `DaemonEvent::PromptSuggested`, and is made once for a
+    /// point in the conversation however many ask. Nothing is sent.
+    ///
+    /// Refused while the agent works or waits for an answer, and for an agent
+    /// that would list the question among the user's own conversations.
+    SuggestPrompt {
+        /// The conversation to read.
+        session: SessionId,
+    },
     /// Write a commit message for a workspace's changes on a cheap model
     /// (`docs/roadmap.md` §3.3 N9). Answers `Ack` at once; the message
     /// arrives as `DaemonEvent::CommitMessageGenerated`. `agent` names the

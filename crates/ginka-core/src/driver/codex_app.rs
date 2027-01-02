@@ -51,6 +51,8 @@ pub struct AppState {
     effort: Option<String>,
     service_tier: Option<String>,
     access: AccessMode,
+    /// Keep no record of the thread ([`SessionSpec::one_shot`]).
+    ephemeral: bool,
     /// The thread to continue, when this turn continues one.
     resume: Option<String>,
     next_id: u64,
@@ -112,6 +114,9 @@ impl AppState {
             }
             None => {
                 self.resuming = false;
+                if self.ephemeral {
+                    params["ephemeral"] = json!(true);
+                }
                 "thread/start"
             }
         };
@@ -227,6 +232,7 @@ pub fn begin(spec: &SessionSpec, resume: Option<&str>, state: &mut ParseState) -
         effort: spec.reasoning_effort.clone(),
         service_tier: spec.service_tier.clone(),
         access: spec.access_mode,
+        ephemeral: spec.one_shot,
         resume: resume.map(str::to_string),
         fork: spec.fork_thread,
         ..AppState::default()

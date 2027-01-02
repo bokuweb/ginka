@@ -498,6 +498,11 @@ the same glance.
   the last one back; a notice says which happened. ↑ and ↓ step through the
   conversation's sent prompts only from an empty composer or while an unedited
   recalled one is shown; otherwise they move the caret.
+- **The next prompt, suggested** — after a turn the window saw finish, one line
+  under the empty composer: a *Tab* keycap and the guess, in secondary text, in
+  line with the placeholder. Tab or a click makes it the draft, Esc takes it
+  away, and typing hides it. Nothing is shown while it is being asked for or
+  when there is no guess. Settings → General turns it off.
 - **Tickets** — work an agent raised with `ginka_ticket_raise` for the shown
   workspace sits in one card above the queue: per ticket its title, its one-
   or two-sentence summary, a primary *Start* that runs the ticket's prompt in

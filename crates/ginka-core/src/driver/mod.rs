@@ -203,6 +203,10 @@ pub struct SessionSpec {
     /// of it: the first turn of a fork that shares the original's thread
     /// (only for a driver whose [`AgentDriver::branches_threads`] is true).
     pub fork_thread: bool,
+    /// One question with its whole context in the prompt: the vendor keeps no
+    /// record of it, and runs none of the user's hooks or servers for it,
+    /// where its CLI can be told so ([`AgentDriver::forgets_one_shots`]).
+    pub one_shot: bool,
 }
 
 impl SessionSpec {
@@ -225,7 +229,14 @@ impl SessionSpec {
             mcp_servers: Vec::new(),
             attachments: None,
             fork_thread: false,
+            one_shot: false,
         }
+    }
+
+    /// Make this [one question](SessionSpec::one_shot) and not a conversation.
+    pub fn as_one_shot(mut self) -> Self {
+        self.one_shot = true;
+        self
     }
 
     /// Say whether the model is one the user added
@@ -527,6 +538,13 @@ pub trait AgentDriver: Send + Sync + 'static {
         _state: &mut ParseState,
     ) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Whether a [one-shot question](SessionSpec::one_shot) leaves nothing in
+    /// the vendor's own list of conversations, so that one can be asked
+    /// without the reader having asked for it.
+    fn forgets_one_shots(&self) -> bool {
+        false
     }
 
     /// The command that continues the vendor session `vendor_session_id`.

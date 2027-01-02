@@ -1420,6 +1420,11 @@ impl DaemonLink {
         .await;
     }
 
+    /// Ask for the next prompt, which arrives as `DaemonEvent::PromptSuggested`.
+    pub async fn suggest_prompt(&self, session: SessionId) {
+        self.ask(Request::SuggestPrompt { session }).await;
+    }
+
     /// Stop the agent working in a session.
     pub async fn cancel_session(&self, session: &SessionId) {
         self.ask(Request::CancelSession {
