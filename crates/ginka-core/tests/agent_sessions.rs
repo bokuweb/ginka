@@ -729,6 +729,13 @@ fn side_questions_start_separate_sessions_and_btw_is_read_only() {
         other => panic!("expected a side session, got {other:?}"),
     };
     assert_ne!(side.id, main);
+    let of_main = |kind| {
+        Some(ginka_protocol::model::SideOf {
+            session: main.clone(),
+            kind,
+        })
+    };
+    assert_eq!(side.side_of, of_main(ginka_protocol::model::SideKind::Side));
     let side_answer = spoken(&fixture.wait_for_said(&side.id, "Could this use a tokenizer?"));
     assert!(
         side_answer.contains("Investigate the parser"),
@@ -762,6 +769,18 @@ fn side_questions_start_separate_sessions_and_btw_is_read_only() {
         other => panic!("expected a btw session, got {other:?}"),
     };
     assert_eq!(btw.access_mode, ginka_protocol::AccessMode::ReadOnly);
+    assert_eq!(btw.side_of, of_main(ginka_protocol::model::SideKind::Btw));
+    // Asked from the conversation, not instead of it: the workspace is still
+    // shown as what the reader was working on.
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces");
+    };
+    assert_eq!(
+        workspaces[0].session.as_ref().map(|shown| &shown.id),
+        Some(&main)
+    );
     let btw_answer = spoken(&fixture.wait_for_said(&btw.id, "What is a token?"));
     assert!(btw_answer.contains("--sandbox read-only"), "{btw_answer}");
     assert_eq!(fixture.transcript(&main), main_before);

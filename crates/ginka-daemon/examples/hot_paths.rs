@@ -73,6 +73,7 @@ fn stored(id: &str) -> Session {
         vendor_session_id: None,
         access_mode: AccessMode::Ask,
         origin: None,
+        side_of: None,
         created_at: 1,
         updated_at: 1,
     }

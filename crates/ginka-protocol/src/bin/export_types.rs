@@ -15,8 +15,8 @@ use ginka_protocol::handshake::Handshake;
 use ginka_protocol::ids::{AccountId, CheckpointId, ProjectName, SessionId, WorkspaceId};
 use ginka_protocol::model::{
     Account, BranchStatus, Checkpoint, ConnectorState, FileContent, FileImage, PlanSnapshot,
-    Project, ProjectKind, Session, SessionOrigin, SessionState, TranscriptEntry, TranscriptPayload,
-    WorkspaceSummary, Worktree,
+    Project, ProjectKind, Session, SessionOrigin, SessionState, SideKind, SideOf, TranscriptEntry,
+    TranscriptPayload, WorkspaceSummary, Worktree,
 };
 use ginka_protocol::rpc::{Request, Response};
 use ts_rs::{Config, TS};
@@ -48,6 +48,8 @@ fn main() {
         BranchStatus::export_all(&config),
         Session::export_all(&config),
         SessionOrigin::export_all(&config),
+        SideOf::export_all(&config),
+        SideKind::export_all(&config),
         ConnectorState::export_all(&config),
         SessionState::export_all(&config),
         TranscriptEntry::export_all(&config),
