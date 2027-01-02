@@ -13,7 +13,9 @@
 
 use ginka_protocol::model::{SessionState, TranscriptEntry, TranscriptPayload};
 use ginka_protocol::{AgentEvent, ContextUsage, SubagentStep, TaskItem, TaskStatus, Usage};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::terminal::{TerminalFileLink, file_links};
@@ -34,7 +36,7 @@ pub fn checkpoint_for_turn<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkedMarkdown {
     /// Markdown source containing internal `ginka-file:` links.
-    pub markdown: String,
+    pub markdown: gpui::SharedString,
     /// Targets addressed by the numeric suffix of each internal link.
     pub targets: Vec<TerminalFileLink>,
 }
@@ -121,8 +123,54 @@ pub fn link_file_locations(markdown: &str, worktree: &Path, others: &[PathBuf]) 
     }
 
     LinkedMarkdown {
-        markdown: output,
+        markdown: output.into(),
         targets,
+    }
+}
+
+/// The answers on screen with their file locations linked, kept between frames.
+///
+/// Every visible answer is drawn again on every frame while another is being
+/// written, and none of their text has changed. An entry is checked against the
+/// text it was made from, so nothing has to say when it is stale.
+#[derive(Debug, Default)]
+pub struct LinkedAnswers {
+    /// The worktree, then the other repositories its paths may be in.
+    roots: Vec<PathBuf>,
+    by_block: HashMap<usize, (String, Arc<LinkedMarkdown>)>,
+}
+
+impl LinkedAnswers {
+    /// Answers kept at most: several screens of them. Past that, all are
+    /// dropped and the ones on screen made again.
+    const KEPT: usize = 64;
+
+    /// `markdown`, block `index`'s text, linked as [`link_file_locations`]
+    /// links it in `worktree` and `others`.
+    pub fn linked(
+        &mut self,
+        index: usize,
+        markdown: &str,
+        worktree: &Path,
+        others: &[PathBuf],
+    ) -> Arc<LinkedMarkdown> {
+        let roots = || std::iter::once(worktree).chain(others.iter().map(PathBuf::as_path));
+        if !self.roots.iter().map(PathBuf::as_path).eq(roots()) {
+            self.by_block.clear();
+            self.roots = roots().map(Path::to_path_buf).collect();
+        }
+        if let Some((source, linked)) = self.by_block.get(&index)
+            && source == markdown
+        {
+            return linked.clone();
+        }
+        if self.by_block.len() >= Self::KEPT {
+            self.by_block.clear();
+        }
+        let linked = Arc::new(link_file_locations(markdown, worktree, others));
+        self.by_block
+            .insert(index, (markdown.to_string(), linked.clone()));
+        linked
     }
 }
 
@@ -297,6 +345,8 @@ pub struct Transcript {
     /// Drawable block for each stored sequence position. Hidden bookkeeping
     /// entries are `None`; positions are one-based while this vector is zero-based.
     positions: Vec<Option<usize>>,
+    /// The stored position each block was first folded from, by block.
+    started: Vec<u64>,
     /// Positions before the first one folded here: nonzero for a transcript
     /// that starts partway through its session.
     skipped: u64,
@@ -407,10 +457,7 @@ impl Transcript {
     /// where several entries folded into one. What an edit of a prompt names
     /// the prompt by.
     pub fn seq_for_block(&self, index: usize) -> Option<u64> {
-        self.positions
-            .iter()
-            .position(|block| *block == Some(index))
-            .map(|position| position as u64 + 1 + self.skipped)
+        self.started.get(index).copied()
     }
 
     /// Top-level prompts in reading order, paired with their drawable block.
@@ -564,6 +611,7 @@ impl Transcript {
         if let Some(index) = block {
             self.touch(index);
         }
+        self.started.resize(self.blocks.len(), entry.seq);
         self.positions.push(block);
         Applied::Added
     }
@@ -984,15 +1032,16 @@ pub fn prompt_outline_label(prompt: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let one_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= max_chars {
-        return one_line;
+    // Read no further than the label reaches: a prompt may be a pasted log.
+    let mut one_line = prompt
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(index, word)| (index > 0).then_some(' ').into_iter().chain(word.chars()));
+    let mut label: String = one_line.by_ref().take(max_chars).collect();
+    if one_line.next().is_some() {
+        label.pop();
+        label.push('…');
     }
-    let mut label = one_line
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .collect::<String>();
-    label.push('…');
     label
 }
 
@@ -1451,6 +1500,61 @@ mod tests {
         assert_eq!(transcript.seq_for_block(0), Some(1));
         assert_eq!(transcript.seq_for_block(1), Some(2));
         assert_eq!(transcript.seq_for_block(9), None);
+
+        // Entries that draw nothing or grow an earlier block start none.
+        let mut transcript = Transcript::starting_at(5);
+        let call = ActivityItem::from_tool(Some("c1".into()), "tool", &json!({}));
+        transcript.extend(&[
+            text(5, "one"),
+            text(6, " more"),
+            agent(
+                7,
+                AgentEvent::Usage {
+                    usage: Usage::default(),
+                },
+            ),
+            agent(8, AgentEvent::ToolCall { activity: call }),
+            text(9, "two"),
+            agent(
+                10,
+                AgentEvent::ToolResult {
+                    activity: completed("c1", "done", false),
+                },
+            ),
+            user(11, "next"),
+        ]);
+        assert_eq!(transcript.blocks().len(), 4);
+        let started: Vec<_> = (0..4)
+            .map(|index| transcript.seq_for_block(index))
+            .collect();
+        assert_eq!(started, [Some(5), Some(8), Some(9), Some(11)]);
+    }
+
+    #[test]
+    fn a_linked_answer_is_kept_until_its_text_or_worktree_changes() {
+        let mut answers = LinkedAnswers::default();
+        let (here, elsewhere) = (Path::new("/work/ginka"), Path::new("/work/other"));
+        let first = answers.linked(0, "see /work/ginka/a.rs:1", here, &[]);
+        assert_eq!(first.targets.len(), 1);
+        assert!(Arc::ptr_eq(
+            &first,
+            &answers.linked(0, "see /work/ginka/a.rs:1", here, &[])
+        ));
+        // The same block of another conversation, or of this one grown.
+        let grown = answers.linked(0, "see /work/ginka/a.rs:1 b.rs:2", here, &[]);
+        assert_eq!(grown.targets.len(), 2);
+        // Another worktree has other files inside it.
+        let moved = answers.linked(0, "see /work/ginka/a.rs:1", elsewhere, &[]);
+        assert!(moved.targets.is_empty());
+        // Until that one is a repository of the same workspace.
+        let others = [PathBuf::from("/work/ginka")];
+        let joined = answers.linked(0, "see /work/ginka/a.rs:1", elsewhere, &others);
+        assert_eq!(joined.targets.len(), 1);
+
+        for index in 0..LinkedAnswers::KEPT * 3 {
+            answers.linked(index, "a.rs:1", here, &[]);
+            assert!(answers.by_block.len() <= LinkedAnswers::KEPT);
+        }
     }
     use ginka_protocol::event::ActivityItem;
     use ginka_protocol::{SubagentStep, SubagentStepKind, SubagentStepStatus};

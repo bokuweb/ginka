@@ -231,12 +231,14 @@ impl Shared {
         label: &str,
         starts: &checkpoint::TurnStarts,
     ) {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(Some(stored)) = session::get(&conn, session) else {
+        let lock = || self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(Some(stored)) = session::get(&lock(), session) else {
             return;
         };
-        if let Err(error) = checkpoint::take_all(
-            &conn,
+        // Git runs with the database free: a snapshot takes as long as the
+        // repository is big, and every request and every other agent's output
+        // waits on this connection.
+        let taken = checkpoint::capture_all(
             workspace_path,
             checkpoint::TurnRef {
                 workspace: &stored.workspace,
@@ -246,7 +248,16 @@ impl Shared {
             label,
             starts,
             now(),
-        ) {
+        );
+        let stored_as = taken.and_then(|taken| {
+            let kept = checkpoint::store(&lock(), &taken);
+            if kept.is_err() {
+                // The session went while git ran, say.
+                checkpoint::discard(&taken);
+            }
+            kept
+        });
+        if let Err(error) = stored_as {
             tracing::warn!(%error, session = %session, turn, "could not take a checkpoint");
             return;
         }
@@ -258,7 +269,7 @@ impl Shared {
             .map(|(place, _)| place.path.clone())
             .collect();
         match checkpoint::prune(
-            &conn,
+            &self.conn,
             workspace_path,
             &stored.workspace,
             self.checkpoint_limit,
@@ -1750,6 +1761,8 @@ async fn pump(
     // What the agent last said, which is the useful label for the checkpoint
     // taken at the end of the turn.
     let mut last_text = String::new();
+    // The vendor's session id as this turn last stored it.
+    let mut stored_vendor: Option<String> = None;
 
     if let Some(stdout) = stdout {
         let mut lines = BufReader::new(stdout).lines();
@@ -1873,9 +1886,15 @@ async fn pump(
                     }
                 }
             }
-            if let Some(vendor) = parse.vendor_session_id.as_deref() {
+            // Once per id rather than once per line: an agent streams
+            // thousands of lines and names its conversation in the first.
+            if parse.vendor_session_id != stored_vendor
+                && let Some(vendor) = parse.vendor_session_id.as_deref()
+            {
                 let conn = context.conn.lock().unwrap_or_else(|e| e.into_inner());
-                session::set_vendor_session_id(&conn, session, vendor).ok();
+                if session::set_vendor_session_id(&conn, session, vendor).is_ok() {
+                    stored_vendor = Some(vendor.to_string());
+                }
             }
         }
     }
