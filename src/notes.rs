@@ -445,7 +445,12 @@ impl NotesView {
                     .text_color(tokens.colors().text_muted)
                     .child(heading),
             )
-            .child(div().px_3().pb_2().child(Input::new(&self.search)))
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .child(ginka_ui::field::input(&self.search).in_card()),
+            )
             .when(
                 !available_tags.is_empty() || self.selected_tag.is_some(),
                 |this| {
@@ -730,7 +735,7 @@ impl NotesView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(Input::new(&self.title).appearance(false)),
                             )
-                            .child(Input::new(&self.tags))
+                            .child(ginka_ui::field::input(&self.tags).in_card())
                             .when_some(self.image_error.clone(), |this, error| {
                                 this.child(div().text_color(tokens.colors().status_error).child(
                                     format!("{}: {error}", rust_i18n::t!("notes.image.error")),

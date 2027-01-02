@@ -5,7 +5,6 @@ use crate::file_tree::{FileTree, TREE_FILE_LIMIT, TreeNavigation, TreeRow, TreeR
 use ginka_protocol::model::FileEntry;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::list::ListItem;
 use gpui_component::{Icon, IconName, h_flex, v_flex};
 use std::time::Instant;
 
@@ -129,7 +128,7 @@ impl Focusable for FileExplorer {
 impl Render for FileExplorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::global(cx).clone();
-        let focused = self.focus.is_focused(window);
+        let focused = self.focus.is_focused(window) && window.last_input_was_keyboard();
         v_flex()
             .id("workspace-file-tree")
             .flex_1()
@@ -137,9 +136,9 @@ impl Render for FileExplorer {
             .track_focus(&self.focus)
             .tab_stop(true)
             .border_1()
-            // The row the keys act on carries the full accent; the tree around
-            // it only says that it has them.
-            .border_color(if focused {
+            // The row the keys act on says that the tree has them; the tree
+            // itself only while no row does.
+            .border_color(if focused && self.tree.selected().is_none() {
                 tokens.colors().accent.opacity(0.35)
             } else {
                 gpui::transparent_black()
@@ -170,7 +169,8 @@ impl Render for FileExplorer {
                         self.rows.len(),
                         cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
                             let tokens = Tokens::global(cx).clone();
-                            let focused = this.focus.is_focused(window);
+                            let focused =
+                                this.focus.is_focused(window) && window.last_input_was_keyboard();
                             range
                                 .map(|index| {
                                     let row = this.rows[index].clone();
@@ -182,12 +182,25 @@ impl Render for FileExplorer {
                                         (true, false) => IconName::Folder,
                                         (false, _) => IconName::File,
                                     };
-                                    ListItem::new(SharedString::from(format!("explorer:{}", row.path)))
+                                    div()
+                                        .id(SharedString::from(format!("explorer:{}", row.path)))
                                         .h(px(ROW_HEIGHT))
                                         .w_full()
-                                        .selected(selected)
-                                        .when(selected && focused, |item| {
-                                            item.border_1().border_color(tokens.colors().accent)
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .rounded(px(tokens.radius.control))
+                                        .border_1()
+                                        .border_color(if selected && focused {
+                                            tokens.colors().accent.opacity(0.55)
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .map(|this| match selected {
+                                            true => this.bg(tokens.colors().row_active()),
+                                            false => this
+                                                .hover(|this| this.bg(tokens.colors().row_hover())),
                                         })
                                         .child(
                                             h_flex()
@@ -229,6 +242,7 @@ impl Render for FileExplorer {
                         }),
                     )
                     .track_scroll(&self.scroll)
+                    .px_1()
                     .flex_1()
                     .min_h_0(),
                 )

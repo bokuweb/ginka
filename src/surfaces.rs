@@ -153,6 +153,8 @@ pub struct SurfacePanel {
     staged_changes: Option<Changes>,
     /// View-only path filter shared by current changes and the commit reader.
     diff_filter: DiffFilter,
+    /// The changed file's row the pointer is on.
+    hovered_file: Option<SharedString>,
     /// Explicit whole-file commit scope, independent of staging and filtering.
     commit_selection: CommitSelection,
     /// Surrounding lines requested for each displayed diff hunk.
@@ -324,8 +326,8 @@ pub enum CommitThen {
     PullRequest,
 }
 
-/// A changed file's row, which shows what can be done to it under the pointer.
-const FILE_ROW: &str = "changed-file";
+/// How many changed files there are before the list is worth filtering.
+const FILTERED_FROM: usize = 8;
 
 pub enum SurfaceEvent {
     /// Read the usage report again, for other models.
@@ -656,6 +658,7 @@ impl SurfacePanel {
             changes: None,
             staged_changes: None,
             diff_filter: DiffFilter::default(),
+            hovered_file: None,
             commit_selection: CommitSelection::default(),
             diff_context: 3,
             diff_finder,
@@ -2484,7 +2487,7 @@ impl SurfacePanel {
             .children(self.git_checks(cx))
             .when(self.history_open, |this| this.child(self.git_history(cx)))
             .when(self.turns_open, |this| this.child(self.git_turns(cx)))
-            .child(self.diff_filter_input(cx))
+            .children(self.diff_filter_input(files, cx))
             .child(
                 h_flex()
                     .w_full()
@@ -2508,18 +2511,7 @@ impl SurfacePanel {
                                 .to_string()
                             }),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.colors().status_done)
-                            .child(format!("+{added}")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.colors().status_error)
-                            .child(format!("-{removed}")),
-                    )
+                    .child(chrome::line_counts(added, removed, cx))
                     .child(self.diff_context_control(cx)),
             )
             .when(visible == 0, |this| {
@@ -2552,14 +2544,24 @@ impl SurfacePanel {
     }
 
     /// Filter the diff rows by path without changing daemon-owned review state.
-    fn diff_filter_input(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Absent from a short list, which is read faster than it is filtered.
+    fn diff_filter_input(
+        &self,
+        files: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if files < FILTERED_FROM && self.diff_filter.query.trim().is_empty() {
+            return None;
+        }
         let tokens = Tokens::global(cx).clone();
-        div()
-            .w_full()
-            .p_2()
-            .border_b_1()
-            .border_color(tokens.colors().border_subtle)
-            .child(ginka_ui::field::input(&self.diff_finder))
+        Some(
+            div()
+                .w_full()
+                .p_2()
+                .border_b_1()
+                .border_color(tokens.colors().border_subtle)
+                .child(ginka_ui::field::input(&self.diff_finder).in_card()),
+        )
     }
 
     /// Switch the number of context lines without changing Git's review state.
@@ -3237,6 +3239,10 @@ impl SurfacePanel {
                 changes.map(Ok),
             )
         };
+        let listed = changes
+            .as_ref()
+            .and_then(|changes| changes.as_ref().ok())
+            .map_or(0, |changes| changes.files.len());
         let tokens = Tokens::global(cx).clone();
         let head = v_flex()
             .w_full()
@@ -3279,7 +3285,7 @@ impl SurfacePanel {
                     .text_color(tokens.colors().text_muted)
                     .child(detail),
             )
-            .child(self.diff_filter_input(cx))
+            .children(self.diff_filter_input(listed, cx))
             .child(self.diff_context_control(cx));
         let body: Vec<AnyElement> = match changes {
             None => vec![
@@ -4024,18 +4030,7 @@ impl SurfacePanel {
                             .truncate()
                             .child(file.label()),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.colors().status_done)
-                            .child(format!("+{}", file.added)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.colors().status_error)
-                            .child(format!("-{}", file.removed)),
-                    ),
+                    .child(chrome::line_counts(file.added, file.removed, cx)),
             )
             .children(image_view)
             .when(expanded && !file.binary, |this| {
@@ -4103,6 +4098,9 @@ impl SurfacePanel {
         let mono = gpui_component::Theme::global(cx).mono_font_family.clone();
 
         let asking = self.reverting.as_deref() == Some(file.path.as_str());
+        let hover_key = SharedString::from(row_key.clone());
+        let hovered = self.hovered_file.as_ref() == Some(&hover_key);
+        let counts = chrome::line_counts(file.added, file.removed, cx);
         let selected_path = file.path.clone();
         let selection = Checkbox::new(SharedString::from(format!("commit-select:{row_key}")))
             .small()
@@ -4127,10 +4125,17 @@ impl SurfacePanel {
             .child(
                 h_flex()
                     .id(SharedString::from(format!("file:{row_key}")))
-                    .group(FILE_ROW)
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        if *over {
+                            this.hovered_file = Some(hover_key.clone());
+                        } else if this.hovered_file.as_ref() == Some(&hover_key) {
+                            this.hovered_file = None;
+                        }
+                        cx.notify();
+                    }))
                     .w_full()
                     .px_3()
-                    .py_1p5()
+                    .h(px(30.))
                     .gap_2()
                     .items_center()
                     .cursor_pointer()
@@ -4166,31 +4171,15 @@ impl SurfacePanel {
                             .truncate()
                             .child(file.label()),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.colors().status_done)
-                            .child(format!("+{}", file.added)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.colors().status_error)
-                            .child(format!("-{}", file.removed)),
-                    )
-                    .child(
-                        // Under the pointer only, unless it says something
-                        // about the file: two words on every row are most of
-                        // what there is to read.
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_2()
-                            .when(!staged && !asking, |this| {
-                                this.opacity(0.)
-                                    .group_hover(FILE_ROW, |this| this.opacity(1.))
-                            })
-                            .children(self.file_actions(file, staged, cx)),
-                    ),
+                    .map(|this| {
+                        // Under the pointer the counts make way for what can
+                        // be done, which two words on every row would drown.
+                        if staged || asking || hovered || expanded {
+                            this.children(self.file_actions(file, staged, cx))
+                        } else {
+                            this.child(counts)
+                        }
+                    }),
             )
             .when(expanded && file.binary, |this| {
                 let source = if staged {
@@ -4950,7 +4939,7 @@ impl SurfacePanel {
                             .child(
                                 div()
                                     .flex_1()
-                                    .child(ginka_ui::field::input(&self.skill_finder)),
+                                    .child(ginka_ui::field::input(&self.skill_finder).in_card()),
                             )
                             .child(
                                 Button::new("skill-new")
@@ -5100,8 +5089,8 @@ impl SurfacePanel {
             chrome::card(cx)
                 .p_2()
                 .gap_1p5()
-                .child(ginka_ui::field::input(&self.skill_name))
-                .child(ginka_ui::field::input(&self.skill_description))
+                .child(ginka_ui::field::input(&self.skill_name).in_card())
+                .child(ginka_ui::field::input(&self.skill_description).in_card())
                 .child(Textarea::new(&self.skill_body).h(px(96.)))
                 .child(
                     h_flex()
@@ -5168,7 +5157,7 @@ impl SurfacePanel {
                     .gap_1()
                     .border_b_1()
                     .border_color(tokens.colors().border_subtle)
-                    .child(ginka_ui::field::input(&self.finder))
+                    .child(ginka_ui::field::input(&self.finder).in_card())
                     .child(
                         h_flex().child(
                             chrome::segmented(cx).children(
@@ -5227,7 +5216,9 @@ impl SurfacePanel {
             .border_color(tokens.colors().border_subtle)
             .child(
                 Button::new("file-history-back")
-                    .label(rust_i18n::t!("surface.files.history.back").to_string())
+                    .icon(IconName::ArrowLeft)
+                    .tooltip(rust_i18n::t!("surface.files.history.back").to_string())
+                    .accessibility_label(rust_i18n::t!("surface.files.history.back").to_string())
                     .ghost()
                     .compact()
                     .small()
@@ -5236,7 +5227,9 @@ impl SurfacePanel {
             )
             .child(
                 Button::new("file-history-forward")
-                    .label(rust_i18n::t!("surface.files.history.forward").to_string())
+                    .icon(IconName::ArrowRight)
+                    .tooltip(rust_i18n::t!("surface.files.history.forward").to_string())
+                    .accessibility_label(rust_i18n::t!("surface.files.history.forward").to_string())
                     .ghost()
                     .compact()
                     .small()
@@ -5245,7 +5238,9 @@ impl SurfacePanel {
             )
             .child(
                 Button::new("browse-files")
-                    .label(rust_i18n::t!("surface.files.browse").to_string())
+                    .icon(IconName::Folder)
+                    .tooltip(rust_i18n::t!("surface.files.browse").to_string())
+                    .accessibility_label(rust_i18n::t!("surface.files.browse").to_string())
                     .ghost()
                     .compact()
                     .small()
@@ -5642,39 +5637,28 @@ impl SurfacePanel {
                     .border_color(tokens.colors().border_subtle)
                     .child(
                         div()
-                            .id("close-file")
-                            .px(px(7.))
-                            .py(px(2.))
-                            .rounded(px(tokens.radius.control))
-                            .text_xs()
-                            .text_color(tokens.colors().text_muted)
-                            .cursor_pointer()
-                            .hover(|this| this.bg(tokens.colors().row_hover()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.browse_files(cx);
-                            }))
-                            .child(rust_i18n::t!("surface.files.back").to_string()),
-                    )
-                    .child(
-                        div()
                             .flex_1()
                             .text_xs()
                             .text_color(tokens.colors().text_secondary)
+                            .min_w_0()
                             .truncate()
                             .child(buffer.heading()),
                     )
-                    .child(
+                    .children(save.map(|save| {
                         Button::new("save-file")
                             .label(rust_i18n::t!("surface.files.save").to_string())
                             .ghost()
                             .compact()
                             .small()
-                            .disabled(state != SaveState::Dirty)
-                            .when_some(save, |this, save| this.on_click(save)),
-                    )
+                            .on_click(save)
+                    }))
                     .children(external_editor.map(|open| {
                         Button::new("open-external-editor")
-                            .label(rust_i18n::t!("surface.files.open_external").to_string())
+                            .icon(IconName::ExternalLink)
+                            .tooltip(rust_i18n::t!("surface.files.open_external").to_string())
+                            .accessibility_label(
+                                rust_i18n::t!("surface.files.open_external").to_string(),
+                            )
                             .ghost()
                             .compact()
                             .small()
@@ -5684,7 +5668,13 @@ impl SurfacePanel {
                     .children(preview_toggle.map(|label| {
                         let place = buffer.place();
                         Button::new("toggle-file-preview")
-                            .label(label)
+                            .icon(if buffer.previewing {
+                                Icon::empty().path(ginka_ui::assets::icon::SQUARE_PEN)
+                            } else {
+                                Icon::new(IconName::Eye)
+                            })
+                            .tooltip(label.clone())
+                            .accessibility_label(label)
                             .ghost()
                             .compact()
                             .small()
@@ -5694,7 +5684,9 @@ impl SurfacePanel {
                     }))
                     .children((!buffer.previewing).then_some(find).flatten().map(|find| {
                         Button::new("find-in-file")
-                            .label(rust_i18n::t!("surface.files.find").to_string())
+                            .icon(IconName::Search)
+                            .tooltip(rust_i18n::t!("surface.files.find").to_string())
+                            .accessibility_label(rust_i18n::t!("surface.files.find").to_string())
                             .ghost()
                             .compact()
                             .small()
@@ -5706,7 +5698,11 @@ impl SurfacePanel {
                             .flatten()
                             .map(|replace| {
                                 Button::new("replace-in-file")
-                                    .label(rust_i18n::t!("surface.files.replace").to_string())
+                                    .icon(IconName::Replace)
+                                    .tooltip(rust_i18n::t!("surface.files.replace").to_string())
+                                    .accessibility_label(
+                                        rust_i18n::t!("surface.files.replace").to_string(),
+                                    )
                                     .ghost()
                                     .compact()
                                     .small()
@@ -5716,7 +5712,11 @@ impl SurfacePanel {
                     .children((!buffer.previewing).then_some(selection).flatten().map(
                         |(disabled, selection)| {
                             Button::new("add-file-selection")
-                                .label(rust_i18n::t!("surface.files.add_selection").to_string())
+                                .icon(Icon::empty().path(ginka_ui::assets::icon::QUOTE))
+                                .tooltip(rust_i18n::t!("surface.files.add_selection").to_string())
+                                .accessibility_label(
+                                    rust_i18n::t!("surface.files.add_selection").to_string(),
+                                )
                                 .ghost()
                                 .compact()
                                 .small()

@@ -627,16 +627,10 @@ impl Colors {
         )
     }
 
-    /// Opaque raised fill for content that floats above text.
+    /// The opaque fill of what floats over the window, a menu as much as a
+    /// dialog: as light as the lightest surface there is, so none of them
+    /// reads as a grey patch on the workspace.
     pub fn popover(&self) -> Hsla {
-        let mut color = self.bg_raised;
-        color.a = 1.0;
-        color
-    }
-
-    /// The fill of a dialog, which lies on the workspace: as light as the
-    /// lightest surface there is, so it does not read as a grey patch on it.
-    pub fn dialog(&self) -> Hsla {
         let mut color = self.lifted();
         color.a = 1.0;
         color

@@ -94,7 +94,12 @@ Notable changes, newest first.
 - Opening the terminal starts a shell at once.
 - Sidebar rows are one line each and stay put when one is selected.
 - Settings that are on or off are switches, and their fields have outlines.
-- *Stage* and *Undo* show on the changed file under the pointer.
+- *Stage* and *Undo* show on the changed file under the pointer, in place of its
+  line counts; the file filter appears once there are eight files to filter.
+- Menus are grouped, with deleting last and in red, and muting a project asks
+  for how long in a second step. In the light theme they are as white as the
+  dialogs.
+- An open file's tools are icons on one line that fits a narrow panel.
 - A terminal found running at launch is wrapped to its panel.
 - Corners are tighter and come in three sizes only, by what a thing is.
 - Creating a project asks for its name and then its source, with cloning a

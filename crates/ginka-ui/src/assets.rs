@@ -19,6 +19,14 @@ const ICONS: &[(&str, &str)] = &[
         include_str!("../../../assets/icons/git-branch.svg"),
     ),
     (
+        "icons/trash.svg",
+        include_str!("../../../assets/icons/trash.svg"),
+    ),
+    (
+        "icons/index.svg",
+        include_str!("../../../assets/icons/index.svg"),
+    ),
+    (
         "icons/folder-plus.svg",
         include_str!("../../../assets/icons/folder-plus.svg"),
     ),
@@ -160,6 +168,10 @@ const ICONS: &[(&str, &str)] = &[
 pub mod icon {
     /// A workspace's branch, beside its name.
     pub const GIT_BRANCH: &str = "icons/git-branch.svg";
+    /// Taking something away for good.
+    pub const TRASH: &str = "icons/trash.svg";
+    /// The index a workspace is searched by meaning with.
+    pub const INDEX: &str = "icons/index.svg";
     /// Adding a folder to a project.
     pub const FOLDER_PLUS: &str = "icons/folder-plus.svg";
     /// Attaching a file to the composer.
@@ -301,6 +313,8 @@ mod tests {
             icon::NOTEBOOK,
             icon::FILE_PLUS,
             icon::FOLDER_PLUS,
+            icon::INDEX,
+            icon::TRASH,
             icon::LOCK,
             icon::LOCK_OPEN,
             icon::QUOTE,

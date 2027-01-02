@@ -131,6 +131,29 @@ pub fn dotted(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
         .child(label.into())
 }
 
+/// How many lines were added and removed, leaving out the side that is zero.
+pub fn line_counts(added: u32, removed: u32, cx: &App) -> Div {
+    let colors = Tokens::global(cx).colors();
+    h_flex()
+        .flex_shrink_0()
+        .gap(px(6.))
+        .text_xs()
+        .when(added > 0, |this| {
+            this.child(
+                div()
+                    .text_color(colors.status_done)
+                    .child(format!("+{added}")),
+            )
+        })
+        .when(removed > 0, |this| {
+            this.child(
+                div()
+                    .text_color(colors.status_error)
+                    .child(format!("-{removed}")),
+            )
+        })
+}
+
 /// On or off, for a setting that is one or the other. `name` is the setting,
 /// for a screen reader.
 pub fn switch(
@@ -278,7 +301,7 @@ pub fn dialog(id: impl Into<ElementId>, width: f32, cx: &App) -> Stateful<Div> {
         .p_5()
         .gap_4()
         .rounded(px(tokens.radius.surface))
-        .bg(colors.dialog())
+        .bg(colors.popover())
         .border_1()
         .border_color(colors.border_subtle)
         .shadow(colors.float_shadow())

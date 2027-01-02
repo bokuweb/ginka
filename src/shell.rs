@@ -10743,12 +10743,10 @@ impl Shell {
                     .rounded(px(tokens.radius.control))
                     .text_xs()
                     .font_medium()
-                    .map(|this| match waiting {
-                        true => this
-                            .text_color(tokens.colors().text_primary)
-                            .bg(tokens.colors().lifted())
-                            .shadow(tokens.colors().lift_shadow()),
-                        false => this.text_color(tokens.colors().text_secondary),
+                    .text_color(if waiting {
+                        tokens.colors().text_primary
+                    } else {
+                        tokens.colors().text_secondary
                     })
                     .child(reason.action()),
             )
@@ -12277,16 +12275,7 @@ impl Shell {
                             .gap_2()
                             .text_xs()
                             .child(div().text_color(tokens.colors().text_muted).child(state))
-                            .child(
-                                div()
-                                    .text_color(tokens.colors().status_done)
-                                    .child(format!("+{}", entry.added)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(tokens.colors().status_error)
-                                    .child(format!("-{}", entry.removed)),
-                            ),
+                            .child(chrome::line_counts(entry.added, entry.removed, cx)),
                     )
                     .child(
                         h_flex()
@@ -16964,11 +16953,7 @@ impl Shell {
                         .child(
                             div()
                                 .text_size(px(12.))
-                                .text_color(access_colour(
-                                    mode,
-                                    tokens.colors().text_muted,
-                                    &tokens,
-                                ))
+                                .text_color(tokens.colors().text_muted)
                                 .child(access_note(mode)),
                         ),
                 )
@@ -19026,14 +19011,14 @@ impl Shell {
             .map(|session| session.branch.clone())
             .filter(|branch| !branch.is_empty());
         let indexed = self.session.as_ref().map(|session| session.indexed);
+        // In words while it starts and when it failed; the rest of the time a
+        // mark in its state's colour, and the tooltip.
         let index_label = if self.index_starting {
             rust_i18n::t!("composer.index.starting").to_string()
-        } else if indexed == Some(true) {
-            rust_i18n::t!("composer.index.ready").to_string()
         } else if self.index_error.is_some() {
             rust_i18n::t!("composer.index.failed").to_string()
         } else {
-            rust_i18n::t!("composer.index.action").to_string()
+            String::new()
         };
         let index_colour = if self.index_error.is_some() {
             tokens.colors().status_error
@@ -19149,7 +19134,28 @@ impl Shell {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.index_workspace(window, cx)),
                             )
-                            .child(div().text_size(px(11.)).child(index_label))
+                            .accessibility_label(
+                                rust_i18n::t!(if ready {
+                                    "composer.index.ready"
+                                } else {
+                                    "composer.index.action"
+                                })
+                                .to_string(),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .child(
+                                        Icon::empty()
+                                            .path(ginka_ui::assets::icon::INDEX)
+                                            .size(px(13.))
+                                            .text_color(index_colour),
+                                    )
+                                    .when(!index_label.is_empty(), |this| {
+                                        this.child(div().text_size(px(11.)).child(index_label))
+                                    }),
+                            )
                     }))
                     .children(branch.map(|branch| {
                         self.picker_host(

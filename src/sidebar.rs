@@ -298,6 +298,8 @@ pub struct SessionSidebar {
     snoozed_open: bool,
     /// Whether the open row menu is offering snooze times.
     snoozing: bool,
+    /// Whether the open project menu is choosing how long to mute for.
+    muting: bool,
     collapsed_folders: ginka_core::settings::CollapsedWorkspaceFolders,
     /// Projects closed to their heading, by name.
     collapsed_projects: std::collections::BTreeSet<String>,
@@ -379,6 +381,7 @@ impl SessionSidebar {
             archived_open: false,
             snoozed_open: false,
             snoozing: false,
+            muting: false,
             collapsed_folders: Default::default(),
             collapsed_projects: Default::default(),
             session_list: ListState::new(0, ListAlignment::Top, px(600.)),
@@ -990,6 +993,48 @@ impl SessionSidebar {
         }
         let menu_open = self.project_menu_for.as_ref() == Some(&project);
         let menu = menu_open.then(|| {
+            if self.muting {
+                let mut times = Vec::new();
+                for choice in ginka_ui::notify::MuteFor::CHOICES {
+                    let mute = project.clone();
+                    let label = match choice {
+                        ginka_ui::notify::MuteFor::Hours(hours) => {
+                            rust_i18n::t!("sidebar.action.mute_hours", hours = hours).to_string()
+                        }
+                        ginka_ui::notify::MuteFor::UntilResumed => {
+                            rust_i18n::t!("sidebar.action.mute_forever").to_string()
+                        }
+                    };
+                    times.push(
+                        menu_item(
+                            &tokens,
+                            format!("project-mute:{}:{choice:?}", project.0),
+                            Icon::new(IconName::Bell),
+                            label,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.project_menu_for = None;
+                            this.muting = false;
+                            cx.emit(SidebarEvent::MuteProject {
+                                project: mute.clone(),
+                                until: Some(choice.until(chrono::Utc::now().timestamp())),
+                            });
+                        })),
+                    );
+                }
+                return floating_menu(
+                    &tokens,
+                    vec![times],
+                    cx.listener(|this, _, _, cx| {
+                        this.project_menu_for = None;
+                        this.muting = false;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element();
+            }
+            let mut groups = Vec::new();
             let (rename, up, down) = (project.clone(), project.clone(), project.clone());
             let current = label.clone();
             let mut items = Vec::new();
@@ -1055,6 +1100,7 @@ impl SessionSidebar {
                     })),
                 );
             }
+            groups.push(std::mem::take(&mut items));
             if index > 0 {
                 items.push(
                     menu_item(
@@ -1091,8 +1137,10 @@ impl SessionSidebar {
                     })),
                 );
             }
-            // MonoCode's per-project mute: a choice of how long, or the way
-            // back once it is on.
+            groups.push(items);
+            // A project's mute: how long, chosen in the menu's place, or the
+            // way back once it is on.
+            let mut items = Vec::new();
             let now = chrono::Utc::now().timestamp();
             if ginka_ui::notify::muted(&self.muted, &project.0, now) {
                 let unmute = project.clone();
@@ -1113,44 +1161,31 @@ impl SessionSidebar {
                     })),
                 );
             } else {
-                for choice in ginka_ui::notify::MuteFor::CHOICES {
-                    let mute = project.clone();
-                    let label = match choice {
-                        ginka_ui::notify::MuteFor::Hours(hours) => {
-                            rust_i18n::t!("sidebar.action.mute_hours", hours = hours).to_string()
-                        }
-                        ginka_ui::notify::MuteFor::UntilResumed => {
-                            rust_i18n::t!("sidebar.action.mute_forever").to_string()
-                        }
-                    };
-                    items.push(
-                        menu_item(
-                            &tokens,
-                            format!("project-mute:{}:{choice:?}", project.0),
-                            Icon::new(IconName::Bell),
-                            label,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.project_menu_for = None;
-                            cx.emit(SidebarEvent::MuteProject {
-                                project: mute.clone(),
-                                until: Some(choice.until(chrono::Utc::now().timestamp())),
-                            });
-                        })),
-                    );
-                }
+                items.push(
+                    menu_item(
+                        &tokens,
+                        format!("project-mute:{}", project.0),
+                        Icon::new(IconName::Bell),
+                        rust_i18n::t!("sidebar.action.mute").to_string(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.muting = true;
+                        cx.notify();
+                    })),
+                );
             }
+            groups.push(items);
+            let mut items = Vec::new();
             // Forgetting is not deleting: the checkout stays, and adding the
             // folder again brings the project back. Still asked twice, since
             // its conversations go from the rail with it.
             let armed = self.removing == Some(Removal::Project(project.clone()));
             let remove = project.clone();
             items.push(
-                menu_item(
+                losing_item(
                     &tokens,
                     format!("project-remove:{}", project.0),
-                    Icon::new(IconName::Delete),
                     if armed {
                         rust_i18n::t!("sidebar.action.remove_project.confirm").to_string()
                     } else {
@@ -1171,9 +1206,10 @@ impl SessionSidebar {
                     cx.notify();
                 })),
             );
+            groups.push(items);
             floating_menu(
                 &tokens,
-                items,
+                groups,
                 cx.listener(|this, _, _, cx| {
                     this.project_menu_for = None;
                     this.removing = None;
@@ -1269,6 +1305,7 @@ impl SessionSidebar {
                     .hover(|this| this.bg(tokens.colors().row_active()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
+                        this.muting = false;
                         this.project_menu_for = if this.project_menu_for.as_ref() == Some(&toggle) {
                             None
                         } else {
@@ -2392,7 +2429,7 @@ impl SessionSidebar {
             });
             return floating_menu(
                 &tokens,
-                choices,
+                vec![choices.into_iter().collect()],
                 cx.listener(|this, _, _, cx| {
                     this.close_row_menu();
                     cx.notify();
@@ -2459,7 +2496,7 @@ impl SessionSidebar {
             menu_item(
                 &tokens,
                 format!("note:{key}"),
-                Icon::empty().path(ginka_ui::assets::icon::SQUARE_PEN),
+                Icon::empty().path(ginka_ui::assets::icon::NOTEBOOK),
                 rust_i18n::t!("sidebar.action.note").to_string(),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2607,10 +2644,9 @@ impl SessionSidebar {
         // and a running turn is stopped — so it asks twice.
         let forget = row.session.clone().map(|session| {
             let armed = self.removing == Some(Removal::Session(session.clone()));
-            menu_item(
+            losing_item(
                 &tokens,
                 format!("forget:{key}"),
-                Icon::new(IconName::Delete),
                 if armed {
                     rust_i18n::t!("sidebar.action.forget.confirm").to_string()
                 } else {
@@ -2633,16 +2669,14 @@ impl SessionSidebar {
         });
         floating_menu(
             &tokens,
-            resolve
-                .into_iter()
-                .chain(rename)
-                .chain([note, folder])
-                .chain(on_top)
-                .chain(relocate)
-                .chain(copy_id)
-                .chain(copy_link)
-                .chain([pin, snooze, archive])
-                .chain(forget),
+            vec![
+                resolve.into_iter().collect(),
+                rename.into_iter().chain([note, folder, pin]).collect(),
+                on_top.into_iter().chain(relocate).collect(),
+                copy_id.into_iter().chain(copy_link).collect(),
+                vec![snooze, archive],
+                forget.into_iter().collect(),
+            ],
             cx.listener(|this, _, _, cx| {
                 this.close_row_menu();
                 cx.notify();
@@ -3224,11 +3258,13 @@ impl Render for SessionSidebar {
 
 /// A menu of a row's actions, floating under the button that opened it.
 ///
+/// `groups` are set apart by a hairline, an empty one leaving none.
+///
 /// Drawn over the list rather than into it: a menu that pushed the rows
 /// below it down would move the row the pointer was about to click.
 fn floating_menu(
     tokens: &Tokens,
-    items: impl IntoIterator<Item = Stateful<Div>>,
+    groups: Vec<Vec<Stateful<Div>>>,
     dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> Deferred {
     deferred(
@@ -3248,7 +3284,24 @@ fn floating_menu(
                     .border_color(tokens.colors().border_strong)
                     .shadow(tokens.colors().float_shadow())
                     .on_mouse_down_out(dismiss)
-                    .children(items),
+                    .children(
+                        groups
+                            .into_iter()
+                            .filter(|group| !group.is_empty())
+                            .enumerate()
+                            .map(|(at, group)| {
+                                v_flex()
+                                    .w_full()
+                                    .gap_0p5()
+                                    .when(at > 0, |this| {
+                                        this.mt_1()
+                                            .pt_1()
+                                            .border_t_1()
+                                            .border_color(tokens.colors().border_subtle)
+                                    })
+                                    .children(group)
+                            }),
+                    ),
             )),
     )
     .with_priority(1)
@@ -3270,4 +3323,17 @@ fn menu_item(tokens: &Tokens, id: String, icon: Icon, label: String) -> Stateful
         .hover(|this| this.bg(tokens.colors().row_hover()))
         .child(icon.size_3p5().text_color(tokens.colors().text_muted))
         .child(label)
+}
+
+/// The [`menu_item`] that loses something: in the colour of a failure, and the
+/// last of its menu, in a group of its own.
+fn losing_item(tokens: &Tokens, id: String, label: String) -> Stateful<Div> {
+    let color = tokens.colors().status_error;
+    menu_item(
+        tokens,
+        id,
+        Icon::empty().path(ginka_ui::assets::icon::TRASH),
+        label,
+    )
+    .text_color(color)
 }
