@@ -943,3 +943,16 @@ The **silver flower** (銀花): six prompt chevrons (`❯`) pointing in at an op
 The mark is always one colour, all six chevrons alike: the theme's `text.primary`, `#F2F2F4` on dark and `#141416` on light. It never takes the accent, because colour here is information (§1) and a logo has none to give, and it is never rotated.
 
 `packaging/macos/AppIcon.icns` and `packaging/linux/ginka.png` (256 px) are rendered from `ginka-icon.svg`; render both again when it changes.
+
+## 9. Terminal client
+
+`ginka tui` draws the sidebar's session list, one conversation and a composer in a terminal (`crates/ginka-tui`).
+
+- **Layout.** From 80 columns the list (32 columns) sits beside the conversation; below that the two take turns, and Tab switches. Under 20×8 it only says the window is too small.
+- **Colour.** The tokens in §2 do not apply: text takes a role (`style.rs`) that maps to the terminal's own sixteen colours, so the reader's theme picks the shades. Every state also has a glyph or a word, and `NO_COLOR` leaves only weight.
+- **Keys.** Enter sends, Ctrl+J or Alt+Enter starts a line, Page Up/Down scrolls, Ctrl+X stops the agent, Ctrl+C leaves. Escape deliberately does nothing: over a slow link the escape that begins an arrow key can arrive alone.
+- **Questions.** Choices are numbered and picked by number or name; anything else is sent as typed. A plan is approved or turned down the same way, and several questions take a line each. The option picked is ticked.
+- **Another machine.** With `--host` its name stands beside the list's heading.
+- **Scrolling.** The view follows new text until the reader scrolls up, and then stays where they put it. Only blocks on screen are laid out.
+- **Untrusted text.** Everything from a transcript is stripped of escape sequences, control characters and bidirectional overrides before it is drawn.
+- **Mouse.** Not captured, so the terminal's own text selection keeps working.

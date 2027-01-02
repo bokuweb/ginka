@@ -1842,3 +1842,20 @@ fn a_stack_is_built_restacked_and_taken_apart_from_the_cli() {
             .success()
     );
 }
+
+#[test]
+fn the_terminal_client_refuses_to_draw_into_a_pipe() {
+    let home = Home::new();
+    let output = Command::new(CLI)
+        .arg("tui")
+        .env("GINKA_HOME", home.root())
+        .stdin(Stdio::null())
+        .output()
+        .expect("the CLI runs");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty(), "no escapes reach a pipe");
+    assert!(
+        !home.root().join("daemon.json").exists(),
+        "and no daemon is started to find that out"
+    );
+}

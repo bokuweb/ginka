@@ -1,0 +1,27 @@
+[package]
+name = "ginka-tui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "The `ginka tui` terminal client"
+
+[dependencies]
+ginka-client.workspace = true
+ginka-protocol.workspace = true
+ginka-view.workspace = true
+matcha.workspace = true
+anyhow.workspace = true
+async-trait = "0.1"
+futures-util.workspace = true
+rust-i18n.workspace = true
+# matcha's runtime. Confined to this crate: everything else stays on smol
+# (docs/roadmap.md decision log).
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -16,7 +16,7 @@ use ginka_protocol::{AgentEvent, ContextUsage, SubagentStep, TaskItem, TaskStatu
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::terminal::{TerminalFileLink, file_links};
+use crate::file_links::{TerminalFileLink, file_links};
 
 /// Resolve a completed turn inside its owning conversation. Workspace-wide
 /// checkpoint lists can contain the same turn number from several sessions.
@@ -217,7 +217,7 @@ pub enum Block {
         options: Vec<String>,
         /// The questions as the agent structured them, drawn as a form with
         /// descriptions, several picks and an *Other* field
-        /// ([`crate::question_form`]); empty for an approval or a plain
+        /// (`ginka_ui::question_form`); empty for an approval or a plain
         /// question.
         questions: Vec<ginka_protocol::question::Question>,
         /// Whether the reader has already replied to it.

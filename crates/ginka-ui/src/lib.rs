@@ -69,9 +69,12 @@ pub mod surface;
 pub mod tabs;
 pub mod terminal;
 pub mod theme;
-pub mod transcript;
 pub mod work;
 pub mod workspace;
+
+/// Folding a transcript, shared with the terminal client, which cannot link
+/// this crate's toolkit.
+pub use ginka_view::transcript;
 
 pub use assets::Assets;
 pub use layout::{Layout, Panel};
