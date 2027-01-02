@@ -46,7 +46,7 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 52 % of those opacities |
+| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 36 % of the dark opacity and 24 % of the light opacity |
 | `bg.sidebar` | `#FFFFFF` @ 4 % | sidebar tint base |
 | `bg.surface` | `#17171A` @ 69 % | cards, composer, fields |
 | `bg.raised` | `#222225` @ 78 % | raised surfaces |
@@ -70,10 +70,10 @@ keeps its own tint under the pointer. Rows are otherwise transparent — they ar
 the space between them, and a grey fill over a translucent window is what turns
 glass into cardboard.
 
-On macOS an active `NSVisualEffectView` with the menu material blends
+On macOS an active `NSVisualEffectView` with the sidebar material blends
 behind the window, underneath GPUI's transparent renderer. The renderer
 and backdrop share a layer-backed parent and resize together. Because the native material
-already has a tint, the window paint is reduced to 27 % dark and 33 % light.
+already has a tint, the window paint is reduced to 19 % dark and 15 % light.
 The sidebar highlight is cool in dark mode and neutral white in light mode.
 Other platforms use
 GPUI's blurred background, also the fallback if the native view is unavailable.
