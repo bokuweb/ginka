@@ -1174,6 +1174,10 @@ enum TicketsCommand {
 /// `ginka browser …`.
 #[derive(Subcommand)]
 enum BrowserCommand {
+    /// Ask the user to start a recording in the browser.
+    RequestRecording { workspace: String },
+    /// Stop recording and leave the result for user review.
+    StopRecording { workspace: String },
     /// Capture the visible page and remember it for comparison.
     Screenshot {
         /// The workspace id.
@@ -1349,6 +1353,8 @@ impl BrowserCommand {
     fn request(self) -> Request {
         use ginka_protocol::model::BrowserAction;
         let (workspace, action) = match self {
+            Self::RequestRecording { workspace } => (workspace, BrowserAction::RequestRecording),
+            Self::StopRecording { workspace } => (workspace, BrowserAction::StopRecording),
             Self::Screenshot { workspace } => (workspace, BrowserAction::Screenshot),
             Self::Compare { workspace } => (workspace, BrowserAction::Compare),
             Self::Console { workspace } => (workspace, BrowserAction::Console),

@@ -202,8 +202,7 @@ pub fn row_indices(entries: &[Entry]) -> Vec<usize> {
         .collect()
 }
 
-/// The run of items belonging to `project`, heading included: what the view
-/// draws one outline around. `None` when the project is not listed.
+/// The run of items belonging to `project`, heading included. `None` when the project is not listed.
 pub fn group_span(entries: &[Entry], project: &ProjectName) -> Option<Range<usize>> {
     let start = entries
         .iter()

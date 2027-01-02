@@ -188,6 +188,8 @@ Save an existing UTF-8 workspace file without overwriting a newer edit
 Each action takes a workspace ID first. The Ginka window asks for permission
 per origin. Reads and DOM actions return numbered page elements on macOS and Windows.
 
+- `ginka browser request-recording` — Ask the user to record the visible page on macOS
+- `ginka browser stop-recording` — End capture for local review without sending any files
 - `ginka browser tabs` — List tab numbers and mark the active one
 - `ginka browser new-tab` — Open an HTTP or HTTPS address in a new tab
 - `ginka browser switch-tab` — Activate a tab by number

@@ -115,8 +115,9 @@ toolkit thickens strokes by colour brightness whenever the setting is absent,
 which is how a Mac ships, and near-white text then reads as bold.
 
 A light theme ships with the same token names and WCAG AA contrast pairs.
-The light sidebar uses a white search field and a flat neutral selection over
-frosted glass. The project group keeps its inset without a second tint. On macOS the native glass and window controls
+The light sidebar uses a white search field. Both themes mark the current row
+with a flat neutral tint over glass (6 % light, 8 % dark). Hover uses half
+that tint. On macOS the native glass and window controls
 follow the selected theme. Choosing System clears the native override.
 The schema, 13 px toolkit base and 12 px mono base intentionally match e1;
 Kirikumo consumes the same token contract. Keeping these as serialized tokens,
@@ -248,9 +249,8 @@ the same glance.
   daemon's host.
 - **Project heading** — the project's mark and name, and **selectable**: a
   project is something the reader picks *before* there is a conversation, and
-  picking one shows the home screen aimed at it. The selected project and its
-  conversations lie in one tray, which says what the project is without a
-  border, and the row on screen is lifted off it. A chevron closes the group, and a closed group
+  picking one shows the home screen aimed at it. The selection stays on the heading until
+  a conversation opens, then moves to that row. The group keeps its spacing. A chevron closes the group, and a closed group
   shows how many conversations it holds; the choice is kept in `app.json`
   (`collapsed_projects`), and a search or a filter opens it for as long as it
   lasts. Projects stay in the order the reader put them in.
@@ -592,6 +592,10 @@ Dragging across the terminal grid selects exact character cells in either direct
 > are remembered while they are closed.
 
 ### 3.4 Right panel — "surfaces"
+
+The macOS browser tab bar offers Record. An inline row asks for consent,
+shows elapsed time during capture and offers local preview, discard and
+attachment after stopping. Adding the evidence leaves the draft editable.
 
 A dock area that hosts one or more surfaces: **Terminal** (the workspace's daemon terminals, the same ones the dock shows: while this tab is on screen they are drawn here instead of in the dock, sized to the tab, and every action that would open the dock uses the tab instead), **Git** (status + diff + commit + per-file staging and review comments), **Files** (show a directory-first expandable tree while the query is empty; typing switches to fuzzy path and full-text results; scope chips search either this workspace or every active workspace in its project, and a project hit switches workspace before opening; keep several independently editable `CodeEditor` tabs, move through file visits with back/forward, toggle a live-buffer Markdown preview, find/replace, save, add a saved selection's exact line location to chat, or paste the current selection into the active terminal; stale revisions stay in their tab with the refusal shown, and dirty tabs refuse to close), **Browser** (one page per workspace — Chromium drawn as a GPUI element on macOS, a WebView2 child window on Windows — with address, back/forward/reload-or-stop, find, page size, open outside and inspect controls; a strip under the toolbar offers the sizes, another asks once whether agents may use the browser, and a robot button stays in the toolbar while they may), **Reports** (usage by day, agent and account, with each account's rate-limit windows and the age of the reading), and **Skills** (the selected project's and user's agent skills, grouped by name with every install path and one all-copies enable/disable action). Sending a selection to the terminal opens the dock and a daemon-owned shell when necessary, preserves the selected text including its own newlines, and never appends an extra Return. The tree retains at most 2,000 files, says when it was truncated, and leaves search able to reach the complete daemon catalogue. Project search is globally bounded and excludes archived worktrees. The shared Skills catalogue accepts up to 5,000 names; its partial-scan warning covers name overflow and the separate 30,000-directory budget, which can also omit copies of a grouped skill. Skills search matches names, descriptions, provider roots and daemon-host paths; scope and grouped enablement facets compose with the query, keep the catalogue's stable order, and show the visible/total count. Each path has a copy action. Installed local language servers provide hover, diagnostics and definition jumps across workspace file tabs; targets outside the canonical worktree are not opened, and missing or failed servers leave the editor in syntax-only mode. An externally addressed daemon also stays syntax-only because its daemon-host worktree path is never handed to a client-host language-server process. Browser inspect mode highlights the hovered DOM element, intercepts one click, and presents bounded selector, HTML, curated computed style, accessibility, bounds and development source context for review before appending it to the composer; page-provided content is validated again in Rust. Markdown preview renders no repository-named image or raw HTML image. PNG, JPEG, GIF and WebP files recognized from their bytes render through a separate local preview, bounded to 4 MiB before base64 wire encoding; unsupported and oversized binaries remain explanatory empty states. On macOS, **Annotate** captures the visible browser tab and opens the editor at the viewport aspect ratio. Only attaching the marked PNG stores it in the draft. Cancel leaves the draft alone. An image attachment opens a full-size annotation dialog from its thumbnail. The dialog offers pen, highlight, arrow, rectangle, ellipse and text tools plus undo and clear; attaching replaces that draft item with a self-contained SVG containing the immutable source image and marks, uploaded through the ordinary daemon attachment path. Empty state is a centred title, one line of help, and a stacked list of large surface buttons; the toolbar plus returns to it, while `⌘⌥←/→` cycles directly and wraps at either end. Each surface is a tab of the right panel's dock area: tabs are reordered, grouped and split by dragging, and the arrangement persists per workspace. The dock's tab bar is ours (`src/surface_dock.rs`): the same rounded tab as the conversation strip, with its close control, on a clear strip with one hairline under it — no rules between tabs or before the toolbar. The panel header's right-hand controls fill the window with the panel (hiding the rail, session list and centre until pressed again; not persisted) and close the panel, as `⌘⌥B` does. A header strip's sun or moon beside Settings, and a palette entry, switch between the dark and light themes.
 

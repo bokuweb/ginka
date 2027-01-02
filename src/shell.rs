@@ -1447,6 +1447,26 @@ impl Shell {
                     this.add_browser_context(context, window, cx)
                 }
                 #[cfg(target_os = "macos")]
+                crate::surfaces::SurfaceEvent::BrowserRepro(pane, clip, ms) => {
+                    if !this.accepts_attachments() || this.image_markup.is_some() {
+                        this.show_notice(
+                            rust_i18n::t!("surface.browser.record_busy").to_string(),
+                            cx,
+                        );
+                        return;
+                    }
+                    let pane = pane.clone();
+                    let clip = clip.clone();
+                    this.attach_payloads(clip.export(*ms), window, cx, move |this, window, cx| {
+                        this.add_browser_context(
+                            &rust_i18n::t!("surface.browser.repro_prompt"),
+                            window,
+                            cx,
+                        );
+                        let _ = pane.update(cx, |pane, cx| pane.recording_attached(&clip, cx));
+                    });
+                }
+                #[cfg(target_os = "macos")]
                 crate::surfaces::SurfaceEvent::AnnotateBrowser(image, (width, height)) => {
                     if !this.accepts_attachments() || this.image_markup.is_some() {
                         this.show_notice(
@@ -2628,7 +2648,7 @@ impl Shell {
     /// This observes the same Paste action as the text area. Text-only paste
     /// remains entirely owned by the input, while image entries become
     /// ordinary daemon attachments.
-    fn paste_attachments(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste_attachments(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if !ginka_ui::composer::can_accept_attachments(
             self.attachment_busy,
             self.session_state == Some(SessionState::AwaitingInput),
@@ -2656,6 +2676,16 @@ impl Shell {
                 )
             })
             .collect::<Vec<_>>();
+        self.attach_payloads(payloads, window, cx, |_, _, _| {});
+    }
+
+    fn attach_payloads(
+        &mut self,
+        payloads: Vec<(String, Vec<u8>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_success: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         if payloads.is_empty() {
             return;
         }
@@ -2666,17 +2696,20 @@ impl Shell {
         let generation = self.attachment_generation;
         let link = self.link.clone();
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let uploaded = cx
                 .background_spawn(async move { upload_attachment_payloads(link, payloads).await })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if this.attachment_generation != generation {
                     return;
                 }
                 this.attachment_busy = false;
                 match uploaded {
-                    Ok(uploaded) => this.attachments.extend(uploaded),
+                    Ok(uploaded) => {
+                        this.attachments.extend(uploaded);
+                        on_success(this, window, cx);
+                    }
                     Err(error) => this.attachment_error = Some(error),
                 }
                 cx.notify();

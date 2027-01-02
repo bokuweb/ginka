@@ -482,9 +482,7 @@ impl Colors {
         color
     }
 
-    /// The fill of the sidebar row that is on screen. White is nearer than
-    /// any sidebar on the light theme; on the dark one the desktop can make
-    /// the glass lighter than a card, so the row lifts what is there.
+    /// The fill for a raised choice in a question.
     pub fn lit(&self) -> Hsla {
         if self.light() {
             self.lifted()
@@ -568,20 +566,14 @@ impl Colors {
 
     /// Leave the current row distinct when the pointer moves to its neighbour.
     pub fn sidebar_hover(&self) -> Hsla {
-        if self.light() {
-            self.text_primary.opacity(0.03)
-        } else {
-            self.row_hover()
-        }
+        self.text_primary
+            .opacity(if self.light() { 0.03 } else { 0.04 })
     }
 
-    /// Keep the light rail flat, with one neutral highlight for the current row.
+    /// A flat tint over glass, shared by navigation and note lists.
     pub fn sidebar_selection(&self) -> Hsla {
-        if self.light() {
-            self.text_primary.opacity(0.06)
-        } else {
-            self.lit()
-        }
+        self.text_primary
+            .opacity(if self.light() { 0.06 } else { 0.08 })
     }
 
     /// A subtle highlight near the window controls fading into the backdrop.
@@ -796,10 +788,19 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_selection_is_a_subtle_tint_distinct_from_hover() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let selection = colors.sidebar_selection();
+            assert!(selection.a >= 2. * colors.sidebar_hover().a);
+            assert!(selection.a < colors.row_active().a);
+        }
+    }
+
+    #[test]
     fn light_sidebar_keeps_secondary_labels_readable_on_frosted_glass() {
         let colors = Tokens::load(Mode::Light).colors;
         let glass: Hsla = gpui::rgb(0xe0e0e0).into();
-        assert!(colors.sidebar_selection().a >= 2. * colors.sidebar_hover().a);
         for tint in colors.sidebar_stops() {
             let sidebar = colors.window_tint(true);
             let rail = glass.blend(sidebar).blend(tint);

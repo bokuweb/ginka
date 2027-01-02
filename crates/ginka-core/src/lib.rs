@@ -57,6 +57,7 @@ pub mod project;
 pub mod quick_commands;
 pub mod registry;
 pub mod repositories;
+pub mod repro;
 pub mod review;
 pub mod service;
 pub mod session;

@@ -150,7 +150,7 @@ pub(super) struct Tools {
     _registration: Registration,
     host: BrowserHost,
     trace: Local<RefCell<Trace>>,
-    next: i32,
+
     baseline: Option<FileImage>,
 }
 
@@ -164,7 +164,7 @@ impl Tools {
             _registration: registration,
             host,
             trace,
-            next: 0,
+
             baseline: None,
         })
     }
@@ -179,8 +179,12 @@ impl Tools {
     }
 
     fn send(&mut self, method: &str, params: Json) -> Result<(), String> {
-        self.next += 1;
-        let bytes = json!({"id":self.next,"method":method,"params":params}).to_string();
+        static NEXT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if method == "Page.captureScreenshot" {
+            self.trace.borrow_mut().waiting = Some(id);
+        }
+        let bytes = json!({"id":id,"method":method,"params":params}).to_string();
         if self.host.send_dev_tools_message(Some(bytes.as_bytes())) == 0 {
             return Err(format!("Chromium refused {method}"));
         }
@@ -201,12 +205,51 @@ impl Tools {
         {
             let mut trace = self.trace.borrow_mut();
             trace.capture = None;
-            trace.waiting = Some(self.next + 1);
         }
         self.send(
             "Page.captureScreenshot",
             json!({"format":"jpeg","quality":85,"fromSurface":true,"captureBeyondViewport":false}),
         )
+    }
+
+    pub(super) fn collect_sample(
+        &mut self,
+        recording: &mut ginka_core::repro::Recording,
+        ms: u32,
+    ) -> Result<bool, String> {
+        {
+            let mut trace = self.trace.borrow_mut();
+            for line in trace.console.drain(..) {
+                recording.console(ms, &line);
+            }
+            for line in trace.network.drain(..) {
+                recording.network(ms, &line);
+            }
+            if let Some(data) = trace.capture.take()
+                && !recording.frame(ms, &data?)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn sample(
+        &mut self,
+        recording: &mut ginka_core::repro::Recording,
+        ms: u32,
+    ) -> Result<bool, String> {
+        if !self.collect_sample(recording, ms)? {
+            return Ok(false);
+        }
+        if self.trace.borrow().waiting.is_some() {
+            return Ok(true);
+        }
+        self.send(
+            "Page.captureScreenshot",
+            json!({"format":"jpeg","quality":60,"fromSurface":true,"captureBeyondViewport":false}),
+        )?;
+        Ok(true)
     }
 
     fn finish_capture(&mut self, compare: bool) -> Option<Result<Vec<FileImage>, String>> {
