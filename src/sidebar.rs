@@ -90,6 +90,10 @@ impl SelectItem for MoveOption {
 /// the sidebar is drawn.
 pub enum SidebarEvent {
     Selected,
+    /// A workspace was chosen that another window shows.
+    Elsewhere(WorkspaceId),
+    /// Give a workspace a window of its own.
+    PopOut(WorkspaceId),
     /// Switch between the dark and the light theme.
     ToggleAppearance,
     /// A project was picked, and no workspace under it. The centre column has
@@ -287,6 +291,8 @@ pub struct SessionSidebar {
     /// checks out something else inside the worktree must not move the
     /// selection out from under the reader mid-answer.
     selected: Option<WorkspaceId>,
+    /// Which workspaces this window shows itself.
+    holds: ginka_ui::popout::Holds,
     /// Which project the next chat belongs to. Set by picking a heading, and
     /// by picking a row under one.
     selected_project: Option<ProjectName>,
@@ -374,6 +380,7 @@ impl SessionSidebar {
             projects: Vec::new(),
             rows: rows.into(),
             selected: None,
+            holds: Default::default(),
             selected_project: None,
             unlisted: 0,
             archived_open: false,
@@ -524,6 +531,12 @@ impl SessionSidebar {
         {
             self.seen.mark_seen(row);
         }
+        // So is that of one in a window of its own.
+        for row in self.rows.iter() {
+            if !self.holds.here(&row.workspace) {
+                self.seen.mark_seen(row);
+            }
+        }
         match &self.selected {
             Some(selected) if !self.rows.iter().any(|row| &row.workspace == selected) => {
                 self.unlisted += 1;
@@ -534,6 +547,18 @@ impl SessionSidebar {
             }
             _ => self.unlisted = 0,
         }
+        cx.notify();
+    }
+
+    /// Which workspaces this window shows itself.
+    pub fn holds(&self) -> &ginka_ui::popout::Holds {
+        &self.holds
+    }
+
+    /// Say which workspaces this window shows itself. Choosing another is
+    /// announced as [`SidebarEvent::Elsewhere`] and selects nothing.
+    pub fn set_holds(&mut self, holds: ginka_ui::popout::Holds, cx: &mut Context<Self>) {
+        self.holds = holds;
         cx.notify();
     }
 
@@ -632,7 +657,7 @@ impl SessionSidebar {
         label: String,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         let on = self.place == place;
         h_flex()
             .id(SharedString::from(format!("place:{place:?}")))
@@ -678,6 +703,10 @@ impl SessionSidebar {
 
     /// Select a workspace by name, which is how the palette switches to one.
     pub fn select_workspace(&mut self, workspace: &WorkspaceId, cx: &mut Context<Self>) {
+        if !self.holds.here(workspace) {
+            cx.emit(SidebarEvent::Elsewhere(workspace.clone()));
+            return;
+        }
         self.batch.anchor(workspace);
         if self.selected.as_ref() == Some(workspace) && self.place == Place::Workspace {
             return;
@@ -693,7 +722,10 @@ impl SessionSidebar {
     /// Select the conversation after (or before) the selected one in the
     /// list as it is shown — filtered and sorted — wrapping at the ends.
     pub fn select_adjacent(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let visible = self.listing().live();
+        // One in another window is passed over: choosing it moves nothing
+        // here, so the next step would stop at it again.
+        let mut visible = self.listing().live();
+        visible.retain(|workspace| self.holds.here(workspace));
         if let Some(next) =
             ginka_ui::workspace::adjacent_session(&visible, self.selected.as_ref(), forward)
         {
@@ -779,7 +811,7 @@ impl SessionSidebar {
     /// windows onto the same project would otherwise look the same.
     fn host_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (name, trouble) = self.host.as_ref()?;
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         Some(
             v_flex()
                 .id("window-host")
@@ -819,7 +851,7 @@ impl SessionSidebar {
     }
 
     fn search_row(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx).clone();
+        let tokens = Tokens::sidebar(cx).clone();
         let focused = self
             .search
             .read(cx)
@@ -923,7 +955,7 @@ impl SessionSidebar {
 
     /// A small muted label over a run of rows.
     fn section(&self, label: String, cx: &App) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         bgpui_kit::section_label(label, &tokens.as_shared())
     }
 
@@ -933,7 +965,7 @@ impl SessionSidebar {
     /// one project registered wants the second one added from the same place,
     /// and an empty state is by definition not there any more once they do.
     fn projects_section(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         h_flex()
             .w_full()
             .items_center()
@@ -971,7 +1003,7 @@ impl SessionSidebar {
         sessions: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx).clone();
+        let tokens = Tokens::sidebar(cx).clone();
         // An open conversation takes the highlight from its project.
         let selected = self.place == Place::Workspace
             && self.selected.is_none()
@@ -1211,7 +1243,7 @@ impl SessionSidebar {
         menu: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx).clone();
+        let tokens = Tokens::sidebar(cx).clone();
         let menu_open = menu.is_some();
         let collapsed = self.listing().is_closed(&project.0);
         let narrowed = self.listing().is_narrowed();
@@ -1421,7 +1453,7 @@ impl SessionSidebar {
 
     /// The status pill, or the relative time when nothing is running.
     fn status(&self, row: &SessionRow, cx: &App) -> impl IntoElement {
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         h_flex()
             .flex_shrink_0()
             .gap_1p5()
@@ -1460,7 +1492,7 @@ impl SessionSidebar {
     ) -> Option<impl IntoElement + use<>> {
         let pull_request = row.pull_request.clone()?;
         let path = row.pull_request_icon()?;
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         let (color, label) = match pull_request.state {
             PullRequestState::Open => (
                 tokens.colors().status_done,
@@ -1508,7 +1540,7 @@ impl SessionSidebar {
         let menu_open = self.menu_for.as_ref() == Some(&row.workspace);
         let actions = menu_open.then(|| self.row_actions(row, cx));
         let folder_controls = self.folder_controls(row, cx);
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         // One thing is lit at a time: with a place on screen, the conversation
         // is not what the reader is looking at.
         let selected =
@@ -1658,6 +1690,13 @@ impl SessionSidebar {
                             )
                         })
                         .children(self.pull_request_mark(index, row, cx))
+                        .when(!self.holds.here(&row.workspace), |this| {
+                            this.child(
+                                Icon::new(IconName::ExternalLink)
+                                    .size_3()
+                                    .text_color(tokens.colors().text_muted),
+                            )
+                        })
                         .when(row.pinned, |this| {
                             this.child(
                                 Icon::new(IconName::StarFill)
@@ -2404,7 +2443,7 @@ impl SessionSidebar {
 
     /// The row's actions, under it while its menu is open.
     fn row_actions(&self, row: &SessionRow, cx: &mut Context<Self>) -> AnyElement {
-        let tokens = Tokens::global(cx).clone();
+        let tokens = Tokens::sidebar(cx).clone();
         let key = row.workspace.0.clone();
         // `None` while the menu is its usual self; the times to choose from
         // once Snooze was pressed.
@@ -2566,6 +2605,21 @@ impl SessionSidebar {
                 cx.notify();
             }))
         });
+        let pop_out = self.holds.here(&row.workspace).then(|| {
+            let workspace = row.workspace.clone();
+            menu_item(
+                &tokens,
+                format!("pop-out:{key}"),
+                Icon::new(IconName::ExternalLink),
+                rust_i18n::t!("sidebar.action.pop_out").to_string(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.menu_for = None;
+                cx.emit(SidebarEvent::PopOut(workspace.clone()));
+                cx.notify();
+            }))
+        });
         let copy_link = row.session.clone().map(|session| {
             menu_item(
                 &tokens,
@@ -2676,6 +2730,7 @@ impl SessionSidebar {
                 .chain([note, folder])
                 .chain(on_top)
                 .chain(relocate)
+                .chain(pop_out)
                 .chain(copy_id)
                 .chain(copy_link)
                 .chain([pin, snooze, archive])
@@ -2707,7 +2762,7 @@ impl SessionSidebar {
             .when(matches!(&entry, Entry::Project(..)), |row| row.pt_2());
         match entry {
             Entry::Empty => {
-                let tokens = Tokens::global(cx);
+                let tokens = Tokens::sidebar(cx);
                 item.child(
                     div()
                         .px_2p5()
@@ -2736,7 +2791,7 @@ impl SessionSidebar {
             Entry::Folder(project, name) => {
                 let collapsed = self.collapsed_folders.is_collapsed(&project, &name);
                 let searching = !self.search_query.trim().is_empty();
-                let tokens = Tokens::global(cx);
+                let tokens = Tokens::sidebar(cx);
                 item.child(
                     Button::new(SharedString::from(format!("folder:{}:{}", project.0, name)))
                         .ghost()
@@ -2853,7 +2908,7 @@ impl SessionSidebar {
 
     /// A section's heading, with the chevron that says whether it is open.
     fn section_header(&self, id: ElementId, label: String, open: bool, cx: &App) -> Stateful<Div> {
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         h_flex()
             .id(id)
             .w_full()
@@ -2959,7 +3014,7 @@ impl SessionSidebar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let folder_controls = self.folder_controls(row, cx);
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         let workspace = row.workspace.clone();
         let check_workspace = row.workspace.clone();
         let checked = self.batch.contains(&row.workspace);
@@ -3118,7 +3173,7 @@ impl SessionSidebar {
     /// A quiet line under the section heading. The adjacent plus is the one
     /// way into the modal, so this state does not repeat it as another button.
     fn no_projects(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = Tokens::global(cx);
+        let tokens = Tokens::sidebar(cx);
         div()
             .w_full()
             .px_3()
@@ -3130,7 +3185,7 @@ impl SessionSidebar {
 
     /// Keep global controls in the same place regardless of the active agent.
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx).clone();
+        let tokens = Tokens::sidebar(cx).clone();
         let light = tokens.colors().light();
         h_flex()
             .w_full()
@@ -3159,7 +3214,7 @@ impl SessionSidebar {
 
 impl Render for SessionSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = Tokens::global(cx).clone();
+        let tokens = Tokens::sidebar(cx).clone();
         let entries = self.listing().entries();
         if let Some(from) = ginka_ui::session_list::first_difference(&self.entries, &entries) {
             let old = self.entries.len();

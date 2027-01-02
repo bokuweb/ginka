@@ -1,8 +1,9 @@
 //! What `@` offers in the composer: the files of every repository of a
-//! workspace, and other conversations.
+//! workspace, other conversations, and the models installed agents run.
 
+use crate::models;
 use ginka_protocol::SessionId;
-use ginka_protocol::model::{FileEntry, Session};
+use ginka_protocol::model::{AgentStatus, FileEntry, Session};
 
 /// Something that can be mentioned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +23,17 @@ pub enum Mention {
         title: String,
         /// The workspace it is in, as its id reads.
         workspace: String,
+    },
+    /// A model, for the agent asked to hand something to.
+    Model {
+        /// The agent that runs it, by driver id.
+        agent: String,
+        /// What that agent is called.
+        agent_name: String,
+        /// The model's id.
+        model: String,
+        /// What the model is called.
+        label: String,
     },
 }
 
@@ -51,6 +63,7 @@ impl Mention {
         let (repository, file) = match self {
             Self::File { repository, file } => (repository, file),
             Self::Conversation { session, title, .. } => return citation(session, title, None),
+            Self::Model { agent, model, .. } => return format!("\"model:{agent}/{model}\""),
         };
         let Some(repository) = repository else {
             return file.path.clone();
@@ -67,6 +80,7 @@ impl Mention {
         match self {
             Self::File { file, .. } => file.name.clone(),
             Self::Conversation { title, .. } => title.clone(),
+            Self::Model { label, .. } => label.clone(),
         }
     }
 
@@ -75,6 +89,7 @@ impl Mention {
         let (repository, file) = match self {
             Self::File { repository, file } => (repository, file),
             Self::Conversation { workspace, .. } => return Some(workspace.clone()),
+            Self::Model { agent_name, .. } => return Some(agent_name.clone()),
         };
         let folder = file.path.rsplit_once('/').map(|(folder, _)| folder);
         match (repository, folder) {
@@ -144,6 +159,71 @@ pub fn with_conversations(
     };
     files.splice(at..at, conversations);
     files
+}
+
+/// The models of `agents` that `query` names, and whether only they are
+/// wanted: `model:gpt`, or `model` alone.
+///
+/// Without that, a model has to have what was typed in its name as it is, and
+/// few are offered: most mentions are of a file.
+pub fn models_named(agents: &[AgentStatus], query: &str) -> (Vec<Mention>, bool) {
+    const BESIDE_FILES: usize = 3;
+    const SHORTEST: usize = 2;
+    let installed: Vec<&AgentStatus> = models::available_providers(agents)
+        .into_iter()
+        .filter(|agent| !models::signed_out(agent))
+        .collect();
+    let mention = |agent: &AgentStatus, model: &ginka_protocol::provider::ProviderModel| {
+        // It is written between quotes.
+        (!model.id.contains('"')).then(|| Mention::Model {
+            agent: agent.id.clone(),
+            agent_name: agent.display_name.clone(),
+            model: model.id.clone(),
+            label: model.label.clone(),
+        })
+    };
+    let all = |matches: &dyn Fn(&AgentStatus, &ginka_protocol::provider::ProviderModel) -> bool| {
+        let mut found: Vec<_> = installed
+            .iter()
+            .flat_map(|agent| agent.models.iter().map(move |model| (*agent, model)))
+            .filter(|(agent, model)| matches(agent, model))
+            .collect();
+        found.sort_by_key(|(_, model)| !model.favorite);
+        found
+            .into_iter()
+            .filter_map(|(agent, model)| mention(agent, model))
+            .collect::<Vec<_>>()
+    };
+    let has = |text: &str, part: &str| text.to_lowercase().contains(&part.to_lowercase());
+    if let Some(part) = query
+        .strip_prefix("model:")
+        .or((query == "model").then_some(""))
+    {
+        let found = all(&|agent, model| {
+            has(&model.id, part) || has(&model.label, part) || has(&agent.display_name, part)
+        });
+        return (found, true);
+    }
+    if query.chars().count() < SHORTEST {
+        return (Vec::new(), false);
+    }
+    let mut found = all(&|_, model| has(&model.id, query) || has(&model.label, query));
+    found.truncate(BESIDE_FILES);
+    (found, false)
+}
+
+/// Put `models` among what else is `offered`: after the best files, or before
+/// all when only models are wanted.
+pub fn with_models(mut offered: Vec<Mention>, models: Vec<Mention>, wanted: bool) -> Vec<Mention> {
+    const FILES_FIRST: usize = 3;
+    let files = offered
+        .iter()
+        .take(FILES_FIRST)
+        .take_while(|mention| matches!(mention, Mention::File { .. }))
+        .count();
+    let at = if wanted { 0 } else { files };
+    offered.splice(at..at, models);
+    offered
 }
 
 /// Put what each repository answered in one list, best first. `found` is in
@@ -249,6 +329,60 @@ mod tests {
         assert_eq!(conversation_query("cha"), ("cha", false));
         let offered = with_conversations(files(), sessions(), true, None);
         assert!(matches!(offered[1], Mention::Conversation { .. }));
+    }
+
+    #[test]
+    fn a_model_is_offered_by_name_or_alone_and_only_where_it_runs() {
+        let agent = |id: &str, name: &str, installed: bool, models: &[(&str, &str, bool)]| {
+            let models: Vec<_> = models
+                .iter()
+                .map(|(id, label, favorite)| {
+                    serde_json::json!({
+                        "id": id, "label": label, "is_default": false, "favorite": favorite,
+                        "reasoning_efforts": [], "service_tiers": [],
+                    })
+                })
+                .collect();
+            serde_json::from_value::<AgentStatus>(serde_json::json!({
+                "id": id, "display_name": name, "program": id, "installed": installed,
+                "version": null, "authenticated": null, "detail": null, "models": models,
+            }))
+            .unwrap()
+        };
+        let agents = [
+            agent(
+                "claude",
+                "Claude Code",
+                true,
+                &[("opus", "Opus", false), ("haiku", "Haiku", true)],
+            ),
+            agent("codex", "Codex", true, &[("gpt-5.5", "GPT-5.5", false)]),
+            agent("gemini", "Gemini", false, &[("gpt-x", "X", false)]),
+        ];
+        let texts = |query: &str| -> Vec<String> {
+            let (found, _) = models_named(&agents, query);
+            found.iter().map(Mention::text).collect()
+        };
+        assert_eq!(texts("gPt"), ["\"model:codex/gpt-5.5\""]);
+        assert!(texts("").is_empty() && texts("g").is_empty() && texts("main.rs").is_empty());
+        assert_eq!(texts("model").len(), 3);
+        assert_eq!(
+            texts("model:claude"),
+            ["\"model:claude/haiku\"", "\"model:claude/opus\""]
+        );
+
+        let (found, wanted) = models_named(&agents, "gpt");
+        assert!(!wanted);
+        assert_eq!(found[0].place().as_deref(), Some("Codex"));
+        let files = ranked(vec![(
+            None,
+            false,
+            (0..9).map(|n| file("a.rs", n)).collect(),
+        )]);
+        let offered = with_models(files.clone(), found.clone(), false);
+        assert_eq!(offered[3], found[0]);
+        assert_eq!(with_models(files, found.clone(), true)[0], found[0]);
+        assert_eq!(with_models(Vec::new(), found.clone(), false), found);
     }
 
     #[test]

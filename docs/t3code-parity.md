@@ -60,14 +60,14 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | `/clear` | **Done**, *new*. |
 | Edit an earlier prompt | **Done.** |
 | Attach files; paste images; `@` paths | **Done.** |
-| `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: conversations and single messages, in any project, *new*; quoting a selection; `#` for a pull request, *new*, which puts its number in the prompt where T3 Code sends its title and description along. No `@` for a model. |
+| `@` a thread or a model; `#` a pull request; cite a reply | **Done**: conversations and single messages, in any project, *new*; a model, *new*, which the agent asked can start a conversation on; quoting a selection; `#` for a pull request, *new*, which puts its number in the prompt where T3 Code sends its title and description along. |
 | Prompt stash; recall sent prompts with Up | **Done**, *new*. |
 | Search by meaning | **Done**, *new*: `similar_search`, off by default, and `ginka similar`. Conversations and files of every project, with a model on this machine. |
 | Suggested next prompt | **Done**, *new*, for every agent: `suggest_prompts`, off by default, and `session suggest`. Only for the conversation that is open. |
 | Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |
 | An approval remembered for the project, and taken back | **Done** for Claude and Codex, *new*, and wider: an exact command as well as Ginka's own tools. |
 | Questions, approvals and plans as cards | **Done.** No files on an answer. |
-| Activity log with diffs, zen mode, LaTeX | **Partial**: activity and diffs. |
+| Activity log with diffs, zen mode, LaTeX | **Done.** Steps hidden while a turn runs, *new*; formulas, *new*: those in a sentence are shown in Unicode characters, or as TeX where there are none. |
 | HTML visuals and MCP apps inline | **Missing.** |
 | Voice input, read aloud | **Missing.** |
 | Prompt links and thread links | **Done**, *new*, as `ginka://` links: prompt, repository, agent, model, pull request, and a conversation. T3 Code's go through its own site, which makes them clickable where only `https` is; Ginka has none. A pull request without a workspace opens a prompt that names it rather than a worktree on its branch. |
@@ -81,7 +81,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Snooze, woken early by a question, an error or a message | **Done**, *new*: for an hour, three, until tomorrow, next Monday or woken; the CLI takes any length. |
 | Settle, by hand and by rule | **Done** as archiving; the rules are *new*: idle for a number of days, or its pull request merged or closed. Off until turned on, where T3 Code's are on. No exception per thread other than a pin. |
 | Move a thread to another project | **Done**, *new*, to any workspace or a new worktree. Files stay. |
-| Side-by-side threads, pop-out windows | **Partial**: compare view; no pop-out. |
+| Side-by-side threads, pop-out windows | **Done**: compare view; *new*: a window of its own, which leaves the main window until it is closed. |
 | Subagents shown and steered | **Partial**: Claude's are shown. |
 | Agents starting and steering other threads over MCP | **Done.** |
 | Scheduled tasks, run now, history | **Done.** |

@@ -5,7 +5,8 @@
 //! another ecosystem, or the agent has no way to be told — the instructions
 //! go with the prompt, so a skill works with every agent. Only the agent sees
 //! them: the transcript keeps what was typed. Files of the workspace's other
-//! repositories are filled in at the same point ([`crate::file_mentions`]).
+//! repositories are filled in at the same point ([`crate::file_mentions`]), and
+//! named models explained ([`crate::model_mentions`]).
 
 use crate::driver::AgentDriver;
 use crate::skills::{self, Skill, SkillInstall, SkillRoot, SkillScope};
@@ -45,7 +46,9 @@ impl SkillCalls {
             .as_ref()
             .map(|citations| citations.cited(prompt))
             .unwrap_or_default();
-        self.resolve_calls(driver, prompt, opening) + &cited
+        self.resolve_calls(driver, prompt, opening)
+            + &crate::model_mentions::explained(prompt)
+            + &cited
     }
 
     fn resolve_calls(&self, driver: &dyn AgentDriver, prompt: &str, opening: bool) -> String {
@@ -281,6 +284,16 @@ mod tests {
             calls.resolve(&codex, "then $lint. all", false),
             "then $lint. all"
         );
+    }
+
+    #[test]
+    fn a_named_model_is_explained_after_the_prompt() {
+        let prompt = "Have @\"model:codex/gpt-5.5\" review this";
+        let sent = Fixture::new()
+            .calls()
+            .resolve(&ClaudeDriver::default(), prompt, true);
+        assert!(sent.starts_with(prompt), "{sent}");
+        assert!(sent.contains("agent `codex`, model `gpt-5.5`"), "{sent}");
     }
 
     #[test]

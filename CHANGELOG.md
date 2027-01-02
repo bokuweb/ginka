@@ -4,6 +4,23 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Conversation
+- Settings → General → *Steps while an agent works* shows all of them, only
+  those that failed, or only the answer. What is left out is one line that
+  opens it.
+- Formulas in answers, notes and previews are drawn: `$$…$$`, `\[…\]`, and
+  `$…$` or `\(…\)` in a sentence. Prices and shell variables are left alone.
+- A conversation can have a window of its own: *Open in its own window* in its
+  ⋯ menu, or the palette. Choosing it in the main window brings that window
+  forward, and closing it puts the conversation back.
+- *Show only the conversation* in the palette closes every panel and brings
+  them back.
+- Fixed: a `ginka://` link could show another conversation of its workspace:
+  when the one it names had just been started, or from Settings, Notes, the
+  inbox or the board.
+- Fixed: installing an agent from the registry could fail on Linux with "Text
+  file busy" when something else was started at the same moment.
+
 ### Search
 - *Search everywhere* (⌘⇧F) can also find conversations and files that mean the
   same in other words, in every project, in Japanese and English. Turn it on
@@ -24,6 +41,9 @@ Notable changes, newest first.
 - `#` in the composer finds a pull request by number, title, branch or author
   and puts its number in the prompt. `ginka prs` and the MCP tool
   `ginka_pull_requests` search the same way. Needs the GitHub CLI.
+- `@` in the composer offers the models your agents run, and `@model:` only
+  them. Naming one leaves the conversation on its own model; the agent is told
+  how to start one there, for "have that one review it".
 - `ginka://` links open a conversation, or a new one with a prompt, repository,
   agent and model filled in. Nothing is sent until you send it. Copy one from a
   row's menu, the palette or `ginka link`; agents have `ginka_link`.
