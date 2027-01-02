@@ -53,6 +53,11 @@ impl Paths {
         Self::with_root(self.root.join("hosts").join(name))
     }
 
+    /// The reader's own themes, one file each (`ginka_ui::themes`).
+    pub fn themes(&self) -> PathBuf {
+        self.root.join("themes")
+    }
+
     /// UI-owned settings: window state, theme choice, last workspace.
     pub fn app_settings(&self) -> PathBuf {
         self.root.join("app.json")

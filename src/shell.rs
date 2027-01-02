@@ -9,6 +9,7 @@
 
 mod popout;
 mod side_chat;
+mod themes;
 
 use crate::daemon::{DaemonLink, SessionLaunch};
 use crate::sidebar::{SessionSidebar, SidebarEvent};
@@ -774,6 +775,8 @@ pub struct Shell {
     places: Places,
     /// The main window, when this one is a workspace's own.
     home: Option<popout::Home>,
+    /// The reader's themes.
+    themes: themes::Themes,
     /// The windows this one gave a workspace to.
     popouts: Vec<popout::Popout>,
     /// Where `app.json` lives, so a toggle can be written straight back.
@@ -1189,10 +1192,8 @@ impl Shell {
         ginka_ui::math::set_drawn(settings.math);
         // The window knows the real system appearance; the App-level default
         // applied at startup was a guess made before any window existed.
-        apply_theme(
-            ginka_ui::Mode::resolve(settings.appearance, window.appearance()),
-            cx,
-        );
+        themes::paint(&reopened.home, &settings, window.appearance(), cx);
+        Self::follow_theme(window, cx);
 
         // The choice is read when the system changes rather than captured now:
         // the settings page can change it while the window is open.
@@ -1207,11 +1208,7 @@ impl Shell {
         })
         .detach();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
-            apply_theme(
-                ginka_ui::Mode::resolve(this.settings.appearance, window.appearance()),
-                cx,
-            );
-            window.refresh();
+            this.repaint(window, cx);
         });
         let notes = cx.new(|cx| crate::notes::NotesView::new(link.clone(), window, cx));
         let quick_form = QuickForm {
@@ -2490,6 +2487,7 @@ impl Shell {
         .detach();
         Self {
             places: reopened,
+            themes: Default::default(),
             home: None,
             popouts: Vec::new(),
             layout: Layout::from_settings(&settings),
@@ -7288,6 +7286,7 @@ impl Shell {
                 self.hosts.update(cx, |hosts, cx| hosts.reload(cx));
                 self.login_armed = None;
                 self.refresh_mcp_servers(cx);
+                self.refresh_themes(cx);
             }
             Place::Workspace | Place::Board => {}
         }
@@ -7497,6 +7496,7 @@ impl Shell {
         let quick_section = self.quick_settings(cx);
         let logins_section = self.logins_settings(cx);
         let added_models_section = self.added_models_settings(cx);
+        let themes_section = self.themes_settings(cx);
         let prices_section = self.prices_settings(cx);
         let approvals_section = self.approvals_settings(cx);
         let cron_section = self.cron_settings(cx);
@@ -8041,6 +8041,7 @@ impl Shell {
                         .into_any_element(),
                 ),
             ),
+            ("settings.themes", Some(themes_section)),
             ("settings.quick", Some(quick_section.into_any_element())),
             (
                 "settings.providers",
@@ -9520,6 +9521,7 @@ impl Shell {
             self.close_palette(window, cx);
             return;
         }
+        self.refresh_themes(cx);
         let returns_to = window.focused(cx);
         let query = cx.new(|cx| {
             InputState::new(window, cx)
@@ -9613,6 +9615,7 @@ impl Shell {
                 command: ginka_ui::palette::Command::SwitchConversation(session.id.clone()),
             }
         }));
+        entries.extend(ginka_ui::themes::entries(&self.themes.listed));
         if self.session.is_some() {
             entries.push(ginka_ui::popout::entry(self.is_popout()));
         }
@@ -9672,6 +9675,7 @@ impl Shell {
             Command::RunQuick(command) => self.run_quick(command, window, cx),
             Command::ToggleAppearance => self.toggle_appearance(window, cx),
             Command::ShowSteps(steps) => self.show_steps(steps, cx),
+            Command::Theme(id, appearance) => self.choose_theme(id, appearance, window, cx),
             Command::ConversationAlone => self.toggle_conversation_alone(cx),
             Command::PopOut => self.on_pop_out(&PopOut, window, cx),
             Command::OpenHost(name) => {
@@ -20896,6 +20900,7 @@ fn palette_icon(command: &ginka_ui::palette::Command) -> Icon {
         }
         Command::ToggleAppearance => Icon::new(IconName::Sun),
         Command::ShowSteps(_) => Icon::new(IconName::Eye),
+        Command::Theme(..) => Icon::new(IconName::Palette),
         Command::ConversationAlone => Icon::new(IconName::Maximize),
         Command::PopOut => Icon::new(IconName::ExternalLink),
         Command::OpenHost(_) => Icon::new(IconName::Globe),
@@ -21313,8 +21318,7 @@ impl Shell {
     ) {
         self.change_settings(move |settings| settings.appearance = appearance, cx);
         sync_native_appearance(appearance, cx);
-        apply_theme(ginka_ui::Mode::resolve(appearance, window.appearance()), cx);
-        window.refresh();
+        self.repaint(window, cx);
     }
 
     /// Show this much of a turn that is still going, from now on.
@@ -21347,18 +21351,6 @@ fn sync_native_appearance(choice: settings::Appearance, cx: &App) {
         settings::Appearance::Light => Some(gpui::WindowAppearance::Light),
         settings::Appearance::Dark => Some(gpui::WindowAppearance::Dark),
     });
-}
-
-fn apply_theme(mode: ginka_ui::Mode, cx: &mut App) {
-    ginka_ui::theme::apply(mode, cx);
-    #[cfg(feature = "github")]
-    e1_ui::Tokens::install(
-        match mode {
-            ginka_ui::Mode::Dark => e1_ui::Mode::Dark,
-            ginka_ui::Mode::Light => e1_ui::Mode::Light,
-        },
-        cx,
-    );
 }
 
 /// What the Git surface asks of the workspace's remote.

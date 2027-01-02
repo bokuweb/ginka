@@ -4,6 +4,11 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Themes
+- Themes of your own, one for dark and one for light: Settings → Themes, or the
+  palette. A theme is a small file that says only what it changes, and an edit
+  to it shows at once. VS Code color themes can be imported.
+
 ### Conversation
 - Settings → General → *Steps while an agent works* shows all of them, only
   those that failed, or only the answer. What is left out is one line that
