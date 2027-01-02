@@ -1842,6 +1842,10 @@ pub struct VisitedPage {
 pub enum BrowserAction {
     /// Capture the visible page and remember it for comparison.
     Screenshot,
+    /// Ask the user to record a local reproduction.
+    RequestRecording,
+    /// Stop without granting the agent access to the recording.
+    StopRecording,
     /// Return the last screenshot and a new one, in that order.
     Compare,
     /// Recent console messages and exceptions for this page.

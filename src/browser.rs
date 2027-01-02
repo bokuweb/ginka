@@ -4,6 +4,14 @@
 
 #[cfg(target_os = "macos")]
 mod devtools;
+#[cfg(target_os = "macos")]
+mod recording;
+#[cfg(target_os = "windows")]
+impl BrowserPane {
+    fn recording_strip(&self, _: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+}
 mod tabs;
 use std::collections::{BTreeMap, HashSet};
 
@@ -26,6 +34,9 @@ pub enum BrowserEvent {
     /// A user-initiated local capture, separate from agent access.
     #[cfg(target_os = "macos")]
     Annotate(std::sync::Arc<Image>, (u32, u32)),
+    /// A local recording the user wants in their draft.
+    #[cfg(target_os = "macos")]
+    Repro(std::rc::Rc<ginka_core::repro::Recording>, u32),
     /// A page finished loading: history for the address bar.
     Visited { url: String, title: Option<String> },
     /// The address bar's text changed: time to offer pages from history.
@@ -66,6 +77,8 @@ pub struct BrowserPane {
     generation: u64,
     #[cfg(target_os = "macos")]
     tools: Option<devtools::Tools>,
+    #[cfg(target_os = "macos")]
+    recorder: recording::Recorder,
     address: Entity<InputState>,
     /// The page's address as the address bar last took it over.
     shown_url: String,
@@ -206,6 +219,8 @@ impl BrowserPane {
                 generation: 0,
                 #[cfg(target_os = "macos")]
                 tools: None,
+                #[cfg(target_os = "macos")]
+                recorder: Default::default(),
                 address,
                 shown_url: String::new(),
                 typing: false,
@@ -239,6 +254,8 @@ impl BrowserPane {
             view.eval("window.__ginkaSetInspect && window.__ginkaSetInspect(true)");
         }
         let url = view.url();
+        #[cfg(target_os = "macos")]
+        self.recorder.loaded(view, &url);
         let title = view.title();
         if url.starts_with("http://") || url.starts_with("https://") {
             cx.emit(BrowserEvent::Visited {
@@ -251,6 +268,11 @@ impl BrowserPane {
     /// Something the page posted: an agent's answer or an inspection, if it is
     /// one.
     fn receive(&mut self, body: &str, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(data) = body.strip_prefix("record:") {
+            self.recorder.receive(data);
+            return;
+        }
         if let Some(reply) = ginka_ui::browser::AgentReply::read(body) {
             if self.acting && reply.call == self.calls.to_string() {
                 self.reply = Some(reply);
@@ -283,6 +305,8 @@ impl BrowserPane {
         }
         self.visible = visible;
         if !visible {
+            #[cfg(target_os = "macos")]
+            self.stop_recording(cx);
             self.inspecting = false;
         }
         #[cfg(target_os = "windows")]
@@ -805,6 +829,27 @@ async fn perform(
     cx: &mut AsyncApp,
 ) -> Result<BrowserPage, String> {
     match &action {
+        BrowserAction::RequestRecording | BrowserAction::StopRecording => {
+            #[cfg(target_os = "macos")]
+            return pane
+                .update(cx, |this, cx| {
+                    this.check_access(cx)?;
+                    let message = if matches!(action, BrowserAction::RequestRecording) {
+                        this.request_recording(cx)?;
+                        "Waiting for the user to start recording. Only the user can attach it."
+                    } else {
+                        this.stop_recording(cx);
+                        "Recording stopped. Any clip stays local until the user attaches it."
+                    };
+                    Ok(BrowserPage {
+                        value: Some(message.into()),
+                        ..Default::default()
+                    })
+                })
+                .map_err(gone)?;
+            #[cfg(not(target_os = "macos"))]
+            return Err("recording needs Chromium on macOS".into());
+        }
         BrowserAction::Handoff => {
             pane.update(cx, |this, cx| this.let_agents(AgentUse::Off, cx))
                 .map_err(gone)?;
@@ -1174,6 +1219,7 @@ impl Render for BrowserPane {
                     ),
             )
             .child(self.tab_bar(cx))
+            .children(self.recording_strip(cx))
             .children(self.agent_strip(cx))
             .children(self.viewport_strip(cx))
             .children(self.import_strip(cx))

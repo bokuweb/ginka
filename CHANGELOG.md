@@ -10,6 +10,8 @@ Notable changes, newest first.
   The composer still shows the agent and its usage.
 
 ### Workspace browser
+- On macOS, record and preview a browser bug. Add the silent clip, last frame,
+  action log and Playwright test draft to a message for the agent.
 - On macOS, choose Annotate to mark up a screenshot and attach the PNG to the current draft.
 - Agents can switch tabs, work inside same-origin frames and open shadow roots,
   and hand control back to you. The window asks before granting access to each site.
