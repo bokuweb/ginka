@@ -2903,7 +2903,17 @@ fn the_daemons_settings_are_shown_without_secrets_and_changed_by_key() {
         key: "agents".into(),
         value: r#"{"claude": {"env": {"ANTHROPIC_API_KEY": "sk-secret"}}}"#.into(),
     });
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "tools".into(),
+        value: r#"{"servers": {"far": {"url": "https://far.example/mcp?key=sk-secret",
+            "headers": {"Authorization": "Bearer sk-secret"}}}}"#
+            .into(),
+    });
     let now = shown(&mut fixture);
+    assert_eq!(
+        now["tools"]["servers"]["far"],
+        serde_json::json!({"url": "https://far.example/mcp?…", "headers": {"Authorization": "[set]"}})
+    );
     assert_eq!(now["keep_awake"], false);
     assert_eq!(
         now["agents"]["claude"]["env"]["ANTHROPIC_API_KEY"], "[set]",
@@ -2932,6 +2942,58 @@ fn the_daemons_settings_are_shown_without_secrets_and_changed_by_key() {
         false,
         "a refusal changes nothing"
     );
+}
+
+#[test]
+fn an_mcp_server_for_every_agent_is_added_listed_and_removed() {
+    use ginka_protocol::model::{ApiKey, EVERY_AGENT, McpScope, McpServerSpec, McpTarget};
+    let mut fixture = Fixture::new();
+    let add = Request::AddMcpServer {
+        workspace: None,
+        spec: McpServerSpec {
+            name: "far".into(),
+            provider: EVERY_AGENT.into(),
+            scope: McpScope::User,
+            target: McpTarget::Url {
+                url: "https://far.example/mcp".into(),
+                headers: [("X-Key".to_string(), ApiKey::new("sk-secret"))].into(),
+            },
+        },
+    };
+    let ours =
+        |fixture: &mut Fixture| match fixture.ask(Request::ListMcpServers { workspace: None }) {
+            Response::McpServers { servers } => servers
+                .into_iter()
+                .filter(|server| server.provider == EVERY_AGENT)
+                .collect::<Vec<_>>(),
+            other => panic!("expected servers, got {other:?}"),
+        };
+    fixture.ask(add.clone());
+    let listed = ours(&mut fixture);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].target.as_deref(), Some("https://far.example/mcp"));
+    assert!(!format!("{listed:?}").contains("sk-secret"));
+    assert!(fixture.service.handle(add).is_err(), "the name is taken");
+
+    // What was written by hand meanwhile stays.
+    let path = fixture.service.paths().daemon_settings();
+    let mut file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        file["tools"]["servers"]["far"]["headers"]["X-Key"],
+        "sk-secret"
+    );
+    file["tools"]["servers"]["near"] = serde_json::json!({"command": "near"});
+    std::fs::write(&path, file.to_string()).unwrap();
+    fixture.ask(Request::RemoveMcpServer {
+        workspace: None,
+        provider: EVERY_AGENT.into(),
+        name: "far".into(),
+        scope: Some(McpScope::User),
+    });
+    let listed = ours(&mut fixture);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "near");
 }
 
 #[test]

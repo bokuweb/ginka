@@ -10,7 +10,7 @@ Notable changes, newest first.
 - On macOS, each workspace starts with its own Chromium profile. Sign in again
   or import Chrome cookies into the workspaces that need them. Agents can compare
   screenshots, move the pointer, drag, and inspect console and HTTP activity.
-  Update the window, CLI and daemon together for protocol 53.
+  Update the window, CLI and daemon together for protocol 54.
 
 ### Agents
 - Ginka comes with an agent of its own, for an OpenAI API key and no other CLI.
@@ -21,8 +21,11 @@ Notable changes, newest first.
   worktree, and reads what you send while it works.
 - What you send while Codex works goes into the running turn instead of waiting
   for the next one. It is read after the current step.
-- MCP servers over HTTP can be given to every agent, the built-in one included:
-  a `url`, and `headers` for a key, in `settings.json` → `tools.servers`.
+- An MCP server can be given to every agent at once, the built-in one included:
+  in Settings → MCP servers, or with `ginka mcp-servers add all`. It is a
+  command, or an address with a key if it wants one.
+- `ginka settings show` no longer prints an MCP server's `headers` or a key in
+  its address, and `settings.json` is written for you alone to read.
 - A message sent to the built-in agent right after its turn ended could be
   refused with "another turn of this conversation is running"; and an MCP server
   was not always told that a call was cancelled.

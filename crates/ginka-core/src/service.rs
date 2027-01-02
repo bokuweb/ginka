@@ -22,8 +22,8 @@ use ginka_protocol::event::{AgentEvent, DaemonEvent};
 use ginka_protocol::ids::slugify;
 use ginka_protocol::model::TranscriptPayload;
 use ginka_protocol::model::{
-    AgentStatus, ChangeSource, Changes, Project, ProjectKind, Session, SessionOrigin, SessionState,
-    WorkspaceSummary, Worktree,
+    AgentStatus, ChangeSource, Changes, EVERY_AGENT, Project, ProjectKind, Session, SessionOrigin,
+    SessionState, WorkspaceSummary, Worktree,
 };
 use ginka_protocol::provider::{AccessMode, OptionOutcome, ProviderKind, SessionOptions};
 use ginka_protocol::rpc::{ProviderSetting, Request, Response};
@@ -2012,7 +2012,7 @@ impl Service {
             }
             Request::DaemonSettings => {
                 let mut value = serde_json::to_value(&self.settings).map_err(failed)?;
-                redact_env(&mut value);
+                redact_secrets(&mut value);
                 Ok(Response::DaemonSettings {
                     json: serde_json::to_string_pretty(&value).map_err(failed)?,
                 })
@@ -2529,10 +2529,15 @@ impl Service {
                 };
                 let home = dirs::home_dir()
                     .ok_or_else(|| RpcError::failed("there is no home directory to read"))?;
-                Ok(Response::McpServers {
-                    servers: crate::mcp_inventory::discover(&home, project.as_deref()),
-                })
+                let mut servers = crate::mcp_inventory::for_every_agent(&self.settings.tools);
+                servers.extend(crate::mcp_inventory::discover(&home, project.as_deref()));
+                Ok(Response::McpServers { servers })
             }
+            Request::AddMcpServer { spec, .. } if spec.provider == EVERY_AGENT => {
+                self.change_tools(|tools| crate::mcp_inventory::add_for_every_agent(tools, &spec))
+            }
+            Request::RemoveMcpServer { provider, name, .. } if provider == EVERY_AGENT => self
+                .change_tools(|tools| crate::mcp_inventory::remove_for_every_agent(tools, &name)),
             Request::AddMcpServer { workspace, spec } => {
                 let args = crate::mcp_inventory::add_args(&spec).map_err(RpcError::failed)?;
                 self.run_vendor_mcp(&spec.provider, workspace.as_ref(), spec.scope, &args)?;
@@ -3167,6 +3172,20 @@ impl Service {
             _ => None,
         };
         Ok(Response::ResetCredit { outcome, snapshot })
+    }
+
+    /// Change what agents are handed, from the settings as the file has them:
+    /// it may have been edited since it was last looked at.
+    fn change_tools(
+        &mut self,
+        change: impl FnOnce(&mut crate::tools::ToolSettings) -> Result<(), String>,
+    ) -> Result<Response, RpcError> {
+        self.reload_settings_if_changed();
+        let mut settings = self.settings.clone();
+        change(&mut settings.tools).map_err(RpcError::failed)?;
+        crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+        self.take_settings(settings);
+        Ok(Response::Ack)
     }
 
     /// Write the settings back, so a change made through a request survives
@@ -6105,24 +6124,28 @@ fn failed(error: impl std::fmt::Display) -> RpcError {
     RpcError::failed(error.to_string())
 }
 
-/// Replace every value in an `env` map with `[set]`: which variables an agent
-/// is given is the reader's to see; what they hold — keys, tokens — is not
-/// for the wire (`docs/accounts.md` §10).
-fn redact_env(value: &mut serde_json::Value) {
+/// Replace every value in an `env` or `headers` map with `[set]`, and what
+/// could be a key in a `url` with `…`: which variables an agent is given is
+/// the reader's to see; what they hold — keys, tokens — is not for the wire
+/// (`docs/accounts.md` §10).
+fn redact_secrets(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(fields) => {
             for (key, field) in fields.iter_mut() {
                 match field {
-                    serde_json::Value::Object(env) if key == "env" => {
-                        for secret in env.values_mut() {
+                    serde_json::Value::Object(secrets) if key == "env" || key == "headers" => {
+                        for secret in secrets.values_mut() {
                             *secret = serde_json::Value::String("[set]".into());
                         }
                     }
-                    other => redact_env(other),
+                    serde_json::Value::String(url) if key == "url" => {
+                        *url = crate::mcp_inventory::redact(url);
+                    }
+                    other => redact_secrets(other),
                 }
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_env),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_secrets),
         _ => {}
     }
 }

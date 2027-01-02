@@ -744,7 +744,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "ginka_mcp_servers",
-            description: "The MCP servers Claude Code and Codex are configured with outside Ginka — user-wide, and with `workspace` that repository's .mcp.json and that project's own — by name, provider, scope and command or URL. Read-only; arguments and environments are never shown.",
+            description: "The MCP servers Ginka hands to every agent (provider `all`), and those Claude Code and Codex are configured with outside Ginka — user-wide, and with `workspace` that repository's .mcp.json and that project's own — by name, provider, scope and command or URL. Read-only; arguments and environments are never shown.",
             schema: json!({
                 "type": "object",
                 "properties": {"workspace": workspace},

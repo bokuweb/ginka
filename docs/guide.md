@@ -254,31 +254,44 @@ agents, following a session, using a terminal or the browser and running a revie
 all through the `ginka` command. Agents Ginka starts are also given Ginka's
 MCP server.
 
-**Settings → MCP servers** lists the servers Claude Code and Codex are
-configured with, and adds or removes them through their own CLIs
-(`ginka mcp-servers`). To give a server to every agent Ginka starts, the
-built-in one included, put it in `settings.json` in `~/.ginka`:
+**Settings → MCP servers** lists the servers your agents have, and adds or
+removes them. One for *every agent* is handed to each agent Ginka starts from
+then on, the built-in one included. One for Claude Code or Codex goes into that
+CLI's own configuration, through the CLI. From a terminal:
+
+```bash
+ginka mcp-servers add all docs -- npx -y docs-mcp
+```
+
+```bash
+ginka mcp-servers add all tickets --url https://tickets.example/mcp --key
+```
+
+`--key` asks for the key and sends it as a bearer token; `--key-header
+X-Api-Key` sends it in another header. Do not put a key in the address: an
+address is on the command line of Claude Code and Codex, where other users of
+the machine can see it, and a header is not. The servers for every agent are in
+`settings.json` in `~/.ginka`, keys included, and only you can read that file.
+A program you run yourself can too, a command you let an agent run among them.
+Environment variables for a server that is started are set there:
 
 ```json
 {
   "tools": {
     "servers": {
-      "docs": { "command": "npx", "args": ["-y", "docs-mcp"] },
-      "tickets": {
-        "url": "https://tickets.example/mcp",
-        "headers": { "Authorization": "Bearer …" }
-      }
+      "docs": { "command": "npx", "args": ["-y", "docs-mcp"], "env": { "DOCS_ROOT": "/srv/docs" } }
     }
   }
 }
 ```
 
-A `url` is a server over streamable HTTP. Put a key in `headers`, not in the
-address: an address is on the command line of Claude Code and Codex, where
-other users of the machine can see it, and a header is not. Servers that want
-you to sign in through a browser do not work from here; add those to the
-agent's own configuration. Other agents are given such a server if they say
-that they take one.
+With Claude Code and Codex, those variables are on the command line, so a key is
+better kept in the server's own configuration.
+
+An address is that of a server over streamable HTTP. Servers that want you to
+sign in through a browser do not work for every agent; add those to the agent's
+own configuration. Agents other than Claude Code, Codex and the built-in one are
+given a server with an address if they say that they take one.
 
 *Check for updates* asks npm whether a newer agent CLI
 is out and shows the command that updates it — nothing is installed for you.

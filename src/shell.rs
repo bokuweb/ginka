@@ -13,7 +13,9 @@ use crate::surfaces::SurfacePanel;
 use ginka_core::Paths;
 use ginka_core::settings::{self, AppSettings};
 use ginka_protocol::event::DaemonEvent;
-use ginka_protocol::model::{AgentStatus, Attachment, Checkpoint, SessionState, TranscriptEntry};
+use ginka_protocol::model::{
+    AgentStatus, Attachment, Checkpoint, EVERY_AGENT, SessionState, TranscriptEntry,
+};
 use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::{ProjectName, SessionId, SubagentStepStatus, TaskStatus, WorkspaceId};
 use ginka_ui::Tokens;
@@ -174,6 +176,8 @@ struct McpForm {
     name: Entity<InputState>,
     /// A URL, or a command line split the way a shell would.
     target: Entity<InputState>,
+    /// What the server wants to be sent, for one with an address.
+    key: Entity<InputState>,
     provider: &'static str,
     scope: ginka_protocol::model::McpScope,
     /// The `(provider, name, scope)` armed for removal.
@@ -1112,7 +1116,12 @@ impl Shell {
                 InputState::new(window, cx)
                     .placeholder(rust_i18n::t!("settings.mcp_servers.target").to_string())
             }),
-            provider: "claude",
+            key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder(rust_i18n::t!("settings.mcp_servers.key").to_string())
+            }),
+            provider: EVERY_AGENT,
             scope: ginka_protocol::model::McpScope::User,
             removing: None,
             error: None,
@@ -6285,7 +6294,12 @@ impl Shell {
     fn add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.mcp_form.name.read(cx).value().trim().to_string();
         let target = self.mcp_form.target.read(cx).value().trim().to_string();
-        let target = ginka_ui::mcp_servers::target(&target);
+        // A key typed before the form was turned to a CLI is not for it.
+        let key = match self.mcp_form.provider == EVERY_AGENT {
+            true => self.mcp_form.key.read(cx).value().to_string(),
+            false => String::new(),
+        };
+        let target = ginka_ui::mcp_servers::target(&target, &key);
         let spec = ginka_protocol::model::McpServerSpec {
             name,
             provider: self.mcp_form.provider.to_string(),
@@ -6294,7 +6308,8 @@ impl Shell {
         };
         let workspace = self.session.as_ref().map(|row| row.workspace.clone());
         let link = self.link.clone();
-        let (name_field, target_field) = (self.mcp_form.name.clone(), self.mcp_form.target.clone());
+        let form = &self.mcp_form;
+        let fields = [&form.name, &form.target, &form.key].map(Entity::clone);
         cx.spawn_in(window, async move |this, cx| {
             let added = cx
                 .background_spawn(async move { link.add_mcp_server(workspace, spec).await })
@@ -6303,7 +6318,7 @@ impl Shell {
                 match added {
                     Ok(()) => {
                         this.mcp_form.error = None;
-                        for field in [&name_field, &target_field] {
+                        for field in &fields {
                             field.update(cx, |state, cx| state.set_value("", window, cx));
                         }
                     }
@@ -6370,7 +6385,8 @@ impl Shell {
         .detach();
     }
 
-    /// Read the MCP servers the agent CLIs are configured with, for the
+    /// Read the MCP servers every agent is handed and those the agent CLIs
+    /// are configured with, for the
     /// settings page: the user's, and the workspace on screen's project's.
     fn refresh_mcp_servers(&mut self, cx: &mut Context<Self>) {
         let link = self.link.clone();
@@ -6530,12 +6546,18 @@ impl Shell {
                 }))
             }))
             .into_any_element();
-        // MonoCode's Settings → MCP, read-only: what each agent CLI is
-        // configured with beside what Ginka hands it.
+        // MonoCode's Settings → MCP: what Ginka hands to every agent, beside
+        // what each agent CLI is configured with.
         let mcp_section = v_flex()
             .w_full()
             .py_2()
             .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.mcp_servers.about").to_string()),
+            )
             .when(self.mcp_servers.is_empty(), |this| {
                 this.child(
                     div()
@@ -6576,7 +6598,11 @@ impl Shell {
                             .w(px(150.))
                             .text_xs()
                             .text_color(tokens.colors().text_secondary)
-                            .child(format!("{} · {scope}", server.provider)),
+                            .child(if server.provider == EVERY_AGENT {
+                                rust_i18n::t!("settings.mcp_servers.every_agent").to_string()
+                            } else {
+                                format!("{} · {scope}", server.provider)
+                            }),
                     )
                     .child(
                         div()
@@ -7024,20 +7050,22 @@ impl Shell {
             )
     }
 
-    /// The form under the MCP server list: which agent, which scope, a name
-    /// and a URL or command line. Environment variables are left to the
-    /// vendor's own CLI, because that is where tokens go.
+    /// The form under the MCP server list: every agent or one CLI, which
+    /// scope, a name and a URL or command line. A key can only be given to a
+    /// server for every agent: a CLI would be told it on its command line.
     fn mcp_add_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let chip = |id: String, label: String, on: bool| {
             chrome::segment(SharedString::from(id), label, on, cx)
         };
         use ginka_protocol::model::McpScope;
-        let scopes: &[McpScope] = if self.mcp_form.provider == "codex" {
-            &[McpScope::User]
-        } else {
-            &[McpScope::User, McpScope::Project, McpScope::Local]
+        let scopes: &[McpScope] = match self.mcp_form.provider {
+            EVERY_AGENT => &[],
+            "codex" => &[McpScope::User],
+            _ => &[McpScope::User, McpScope::Project, McpScope::Local],
         };
+        let takes_key = self.mcp_form.provider == EVERY_AGENT
+            && ginka_ui::mcp_servers::is_url(&self.mcp_form.target.read(cx).value());
         v_flex()
             .w_full()
             .pt_2()
@@ -7045,20 +7073,32 @@ impl Shell {
             .child(
                 h_flex()
                     .gap_1()
-                    .children(["claude", "codex"].into_iter().map(|provider| {
-                        chip(
-                            format!("mcp-provider:{provider}"),
-                            provider.to_string(),
-                            self.mcp_form.provider == provider,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mcp_form.provider = provider;
-                            if provider == "codex" {
-                                this.mcp_form.scope = McpScope::User;
-                            }
-                            cx.notify();
-                        }))
-                    }))
+                    .children(
+                        [EVERY_AGENT, "claude", "codex"]
+                            .into_iter()
+                            .map(|provider| {
+                                chip(
+                                    format!("mcp-provider:{provider}"),
+                                    match provider {
+                                        EVERY_AGENT => {
+                                            rust_i18n::t!("settings.mcp_servers.every_agent")
+                                                .to_string()
+                                        }
+                                        cli => cli.to_string(),
+                                    },
+                                    self.mcp_form.provider == provider,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.mcp_form.provider = provider;
+                                        if provider != "claude" {
+                                            this.mcp_form.scope = McpScope::User;
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    )
                     .child(div().w(px(12.)))
                     .children(scopes.iter().map(|scope| {
                         let scope = *scope;
@@ -7103,6 +7143,27 @@ impl Shell {
                             ),
                     ),
             )
+            .when(takes_key, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(260.))
+                                .child(ginka_ui::field::input(&self.mcp_form.key)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(tokens.colors().text_muted)
+                                .child(rust_i18n::t!("settings.mcp_servers.key.about").to_string()),
+                        ),
+                )
+            })
             .children(self.mcp_form.error.clone().map(|error| {
                 div()
                     .text_xs()
