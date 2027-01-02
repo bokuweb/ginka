@@ -70,6 +70,9 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Set a goal** with `/goal <what you want>`: the agent goes on, turn after
   turn, until it says the goal is met or asks for you, for at most twenty turns.
   Stop or `/goal pause` holds it, `/goal resume` goes on, `/goal done` forgets it.
+- **Type `/`** for everything a command can reach: `/review` the uncommitted
+  changes, `/compact` the context, choose the `/model` or `/permissions`, show
+  the `/diff` or `/usage`, and your own command files and skills.
 - **Ask aside** with `/btw <question>`: it is answered in a card over the
   conversation, read-only, while the agent goes on with its work. `/side` does
   the same with the conversation's own access mode, and may wait for the

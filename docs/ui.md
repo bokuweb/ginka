@@ -513,6 +513,18 @@ the same glance.
   act on it, and Stop pauses it too,
   `/side` opens a related conversation, and `/btw` opens a read-only aside.
   `/clear` keeps the conversation and starts the agent afresh.
+  `/review` reads the uncommitted changes and reports, `/init` has `AGENTS.md`
+  written and `/compact` makes room in the agent's context.
+  The `/` menu (`ginka_ui::slash`, `src/shell/slash.rs`) is as wide as the
+  composer and grouped under quiet headings: *Add*, *Your commands*,
+  *Conversation*, *Runs with*, *Open*, the agent's own and *Skills*. A row is a
+  mark, a title, what it does, and what is typed for it. Typing drops the
+  headings and puts the best match first, on the name, the title or what it
+  does. A row that is the window's to carry out (`/model`, `/diff`, `/usage`)
+  is done at once; one that takes more is put in the prompt, and one typed in
+  full is sent by the same Return. Only what would do something where the
+  reader is gets a row, and a command file of the user's own wins over an action
+  of its name.
   An aside is read in a card above the composer (`src/shell/side_chat.rs`), and
   the conversation it was asked from stays on screen and keeps working. The
   card holds the questions and answers, a field to go on asking, *Stop* while it

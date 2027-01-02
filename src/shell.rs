@@ -9,6 +9,7 @@
 
 mod popout;
 mod side_chat;
+mod slash;
 
 use crate::daemon::{DaemonLink, SessionLaunch};
 use crate::sidebar::{SessionSidebar, SidebarEvent};
@@ -898,7 +899,9 @@ pub struct Shell {
     /// The files offered for the mention being typed, if one is.
     mentions: Vec<ginka_ui::mentions::Mention>,
     /// The commands offered for the `/` being typed, if one is.
-    commands: Vec<ginka_protocol::model::SlashCommand>,
+    slash: slash::SlashMenu,
+    /// How wide the composer was last drawn, which the menu over it takes.
+    composer_width: gpui::Pixels,
     /// Follow-ups waiting behind the selected session's active turn.
     queued_messages: Vec<ginka_protocol::model::QueuedMessage>,
     /// Whether the active transport can accept a waiting prompt immediately.
@@ -2534,7 +2537,8 @@ impl Shell {
             settings_scroll: ScrollHandle::new(),
             settings_picked: None,
             mentions: Vec::new(),
-            commands: Vec::new(),
+            slash: Default::default(),
+            composer_width: px(COLUMN_MEASURE),
             queued_messages: Vec::new(),
             queue_can_send_now: false,
             queue_paused: false,
@@ -3342,7 +3346,7 @@ impl Shell {
         self.start_fresh = true;
         self.picker = None;
         self.mentions.clear();
-        self.commands.clear();
+        self.forget_commands();
         self.queued_messages.clear();
         self.queue_can_send_now = false;
         self.editing_queued_message = None;
@@ -6729,6 +6733,9 @@ impl Shell {
             if !draft.is_empty() {
                 self.resend_edited(session, seq, draft, window, cx);
             }
+            return;
+        }
+        if self.sends_action(&draft, window, cx) {
             return;
         }
         if self.session_state == Some(SessionState::AwaitingInput)
@@ -14143,6 +14150,12 @@ impl Shell {
             .pb_3()
             .gap_2()
             .relative()
+            .on_prepaint({
+                let shell = cx.entity();
+                move |bounds, _, cx| {
+                    shell.update(cx, |this, _| this.composer_width = bounds.size.width);
+                }
+            })
             .children(completions)
             .children(setup_panel)
             .children(ticket_panel)
@@ -14456,6 +14469,8 @@ impl Shell {
             Picker::Account | Picker::Agent | Picker::ServiceTier | Picker::Branch => {
                 row_flyout(card)
             }
+            // Over the composer's card, which is inset in its column.
+            Picker::Command => chip_flyout(card).left_4(),
             _ => chip_flyout(card),
         })
     }
@@ -14554,50 +14569,7 @@ impl Shell {
             // unnecessary (`docs/accounts.md` §7).
             Picker::Account => self.account_rows(cx),
             Picker::Access => unreachable!("the access card floats from its chip"),
-            Picker::Command => self
-                .commands
-                .iter()
-                .enumerate()
-                .map(|(at, command)| {
-                    let name = command.name.clone();
-                    let description = match command.name.as_str() {
-                        "goal" if command.scope == ginka_protocol::model::CommandScope::BuiltIn => {
-                            rust_i18n::t!("composer.command.goal.description").to_string()
-                        }
-                        "side" if command.scope == ginka_protocol::model::CommandScope::BuiltIn => {
-                            rust_i18n::t!("composer.command.side.description").to_string()
-                        }
-                        "btw" if command.scope == ginka_protocol::model::CommandScope::BuiltIn => {
-                            rust_i18n::t!("composer.command.btw.description").to_string()
-                        }
-                        "plan" if command.scope == ginka_protocol::model::CommandScope::BuiltIn => {
-                            rust_i18n::t!("composer.command.plan.description").to_string()
-                        }
-                        "fork" if command.scope == ginka_protocol::model::CommandScope::BuiltIn => {
-                            rust_i18n::t!("composer.command.fork.description").to_string()
-                        }
-                        "clear"
-                            if command.scope == ginka_protocol::model::CommandScope::BuiltIn =>
-                        {
-                            rust_i18n::t!("composer.command.clear.description").to_string()
-                        }
-                        _ => command.description.clone(),
-                    };
-                    self.picker_row(
-                        SharedString::from(format!("command:{}", command.name)),
-                        format!("/{}", command.name),
-                        Some(match &command.argument_hint {
-                            Some(hint) => format!("{hint} · {description}"),
-                            None => description,
-                        }),
-                        at == self.picker_at,
-                        cx.listener(move |this, _, window, cx| {
-                            this.choose_command(&name.clone(), window, cx)
-                        }),
-                        cx,
-                    )
-                })
-                .collect(),
+            Picker::Command => return self.slash_panel(cx),
             Picker::Skill => self
                 .skills
                 .iter()
@@ -14755,7 +14727,7 @@ impl Shell {
                 .when(
                     matches!(
                         picker,
-                        Picker::Command | Picker::Mention | Picker::Skill | Picker::PullRequest
+                        Picker::Mention | Picker::Skill | Picker::PullRequest
                     ),
                     |list| list.track_scroll(&self.picker_scroll),
                 )
@@ -16039,40 +16011,16 @@ impl Shell {
         if self.offer_skills(&text, cx) || self.offer_pull_requests(&text, cx) {
             return self.save_composer_draft(text, cx);
         }
+        // A command takes the whole prompt, so it is asked about before files.
+        if self.offer_commands(&text, cx) {
+            return self.save_composer_draft(text, cx);
+        }
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
             // Nothing to look for files in yet, but other conversations can
             // be cited from the first message on.
             return self.offer_mentions(&text, None, cx);
         };
         self.save_composer_draft(text.clone(), cx);
-        // A command takes the whole prompt, so it is asked about first.
-        if let Some(query) = ginka_ui::transcript::command_being_typed(&text) {
-            let query = query.to_string();
-            let link = self.link.clone();
-            let for_commands = workspace.clone();
-            cx.spawn(async move |this, cx| {
-                let found = cx
-                    .background_spawn(async move { link.commands(&for_commands, &query).await })
-                    .await;
-                this.update(cx, |this, cx| {
-                    let still =
-                        ginka_ui::transcript::command_being_typed(&this.composer.read(cx).value())
-                            .is_some();
-                    this.commands = found;
-                    this.highlight(0);
-                    this.picker = (still && !this.commands.is_empty()).then_some(Picker::Command);
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-            return;
-        }
-        if self.picker == Some(Picker::Command) {
-            self.picker = None;
-            self.commands.clear();
-        }
-
         self.offer_mentions(&text, Some(workspace), cx);
     }
 
@@ -16603,16 +16551,6 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Put a chosen command into the prompt in place of what was typed.
-    fn choose_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.composer.read(cx).value().to_string();
-        let completed = ginka_ui::transcript::complete_command(&text, name);
-        self.fill_composer(completed, window, cx);
-        self.picker = None;
-        self.commands.clear();
-        cx.notify();
-    }
-
     /// Put a chosen skill into the prompt in place of what was typed.
     fn choose_skill(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
@@ -16641,13 +16579,16 @@ impl Shell {
     /// Make row `at` of the open picker the one Return takes.
     fn highlight(&mut self, at: usize) {
         self.picker_at = at;
-        self.picker_scroll.scroll_to_item(at);
+        self.picker_scroll.scroll_to_item(match self.picker {
+            Some(Picker::Command) => self.slash.child_index(at),
+            _ => at,
+        });
     }
 
     /// Move the highlighted row, if a picker with one is open.
     fn move_highlight(&mut self, up: bool, cx: &mut Context<Self>) -> bool {
         let rows = match self.picker {
-            Some(Picker::Command) => self.commands.len(),
+            Some(Picker::Command) => self.slash.shown.len(),
             Some(Picker::Mention) => self.mentions.len(),
             Some(Picker::Skill) => self.skills.len(),
             Some(Picker::PullRequest) => self.named_pull_requests.len(),
@@ -16664,11 +16605,7 @@ impl Shell {
     fn take_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.picker_at;
         match self.picker {
-            Some(Picker::Command) => {
-                if let Some(name) = self.commands.get(at).map(|command| command.name.clone()) {
-                    self.choose_command(&name, window, cx);
-                }
-            }
+            Some(Picker::Command) => self.take_command(at, window, cx),
             Some(Picker::Mention) => {
                 if let Some(path) = self.mentions.get(at).map(ginka_ui::mentions::Mention::text) {
                     self.choose_mention(&path, window, cx);

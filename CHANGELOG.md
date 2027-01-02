@@ -32,6 +32,21 @@ Notable changes, newest first.
   when it was longer than 400 entries.
 
 ### Composer
+- `/` opens a grouped menu as wide as the composer: working toward a goal,
+  planning, reviewing and attaching files; your own commands; what can be done
+  with the conversation; what the next turn runs with; what the window can
+  show; the agent's own commands; and your skills. It opens before the first
+  message too, and finds a row by its name or by what it does.
+- New commands: `/review` reviews the uncommitted changes, or what you name,
+  without changing anything; `/init` has the agent write `AGENTS.md`;
+  `/compact` makes room in the agent's context. They work from the CLI and MCP
+  as well.
+- New commands the window carries out at once: `/attach`, `/new`, `/rename`,
+  `/find`, `/undo`, `/resume`, `/model`, `/effort`, `/agent`, `/permissions`,
+  `/diff`, `/files`, `/terminal`, `/browser`, `/usage`, `/skills`, `/search` and
+  `/settings`.
+- Command files in `.claude/commands` now work with every agent: one that does
+  not read them, such as Codex, is told what the file says.
 - The next prompt can be suggested: when a turn ends in the conversation you
   have open, the empty composer offers what you might say next. Tab or Right
   puts it in, Esc dismisses it, and nothing is sent by itself. Turn it on under

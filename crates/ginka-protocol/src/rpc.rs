@@ -1130,6 +1130,9 @@ pub enum Request {
     SlashCommands {
         /// The workspace whose commands to list.
         workspace: WorkspaceId,
+        /// The conversation whose agent's own commands to add; the one the
+        /// workspace shows when absent.
+        session: Option<SessionId>,
         /// Filter on the name, typed after the slash.
         query: Option<String>,
     },

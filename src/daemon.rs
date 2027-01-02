@@ -1343,11 +1343,16 @@ impl DaemonLink {
     }
 
     /// The commands this workspace offers after `/`.
-    pub async fn commands(&self, workspace: &WorkspaceId, query: &str) -> Vec<SlashCommand> {
+    pub async fn commands(
+        &self,
+        workspace: &WorkspaceId,
+        session: Option<SessionId>,
+    ) -> Vec<SlashCommand> {
         match self
             .ask(Request::SlashCommands {
                 workspace: workspace.clone(),
-                query: Some(query.to_string()),
+                session,
+                query: None,
             })
             .await
         {

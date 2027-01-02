@@ -2706,11 +2706,12 @@ impl Service {
                 Ok(Response::Ack)
             }
             Request::MessageSession { from, to, text } => self.message_session(&from, &to, &text),
-            Request::SlashCommands { workspace, query } => {
-                let worktree = self.worktree(&workspace)?;
-                // The user's own commands live in their home, which is theirs
-                // rather than Ginka's `GINKA_HOME`.
-                let found = crate::commands::discover(&worktree.path, dirs::home_dir().as_deref());
+            Request::SlashCommands {
+                workspace,
+                session,
+                query,
+            } => {
+                let found = self.slash_commands(&workspace, session.as_ref())?;
                 Ok(Response::Commands {
                     commands: crate::commands::search(&found, query.as_deref().unwrap_or_default()),
                 })
@@ -3740,20 +3741,35 @@ impl Service {
         access_mode: AccessMode,
         origin: Option<SessionOrigin>,
     ) -> Result<Response, RpcError> {
-        use crate::conversation_commands::Command;
+        use crate::conversation_commands::{self as conversation, Command};
         self.wake_workspace(&workspace);
         // `/plan` on a new conversation: the conversation keeps the mode it
         // was asked for, and only this first turn runs read-only.
         let mut first_turn = None;
         let mut prompt = prompt;
-        let goal = match crate::conversation_commands::parse(&prompt) {
+        let worktree = self.worktree(&workspace)?.path;
+        let mut instruction = None;
+        let goal = match self.own_command(&worktree, &prompt) {
             Some(Command::Plan(request)) => {
                 if request.is_empty() {
                     return Err(RpcError::failed("/plan needs something to plan"));
                 }
                 prompt = request.to_owned();
                 first_turn = Some(AccessMode::ReadOnly);
+                instruction = Some(conversation::PLAN_INSTRUCTION.to_string());
                 None
+            }
+            Some(Command::Review(_)) => {
+                first_turn = Some(AccessMode::ReadOnly);
+                instruction = Some(conversation::REVIEW_INSTRUCTION.to_string());
+                None
+            }
+            Some(Command::Init(_)) => {
+                instruction = Some(conversation::INIT_INSTRUCTION.to_string());
+                None
+            }
+            Some(Command::Compact) => {
+                return Err(RpcError::failed("/compact needs an existing conversation"));
             }
             Some(Command::Goal(objective)) if !objective.is_empty() => Some(objective.to_owned()),
             Some(Command::Side(_) | Command::Btw(_)) => {
@@ -3773,13 +3789,15 @@ impl Service {
                 ));
             }
             Some(Command::Goal(_)) => return Err(RpcError::failed("/goal needs an objective")),
-            None => None,
+            None => {
+                instruction = self.command_file_instruction(&worktree, agent, &prompt);
+                None
+            }
         };
         let prompt = goal.clone().unwrap_or(prompt);
-        let preamble = match (&goal, first_turn) {
-            (Some(objective), _) => Some(crate::conversation_commands::goal_preamble(objective)),
-            (None, Some(_)) => Some(crate::conversation_commands::PLAN_INSTRUCTION.to_string()),
-            (None, None) => None,
+        let preamble = match &goal {
+            Some(objective) => Some(conversation::goal_preamble(objective)),
+            None => instruction,
         };
         self.start_session_with_context(
             workspace,
@@ -4815,11 +4833,74 @@ impl Service {
         Ok(Response::Session { session: fork })
     }
 
+    /// Every command a workspace offers, with those the agent of `session`
+    /// (the workspace's own, when none is named) has for itself.
+    fn slash_commands(
+        &self,
+        workspace: &WorkspaceId,
+        session: Option<&SessionId>,
+    ) -> Result<Vec<ginka_protocol::model::SlashCommand>, RpcError> {
+        let worktree = self.worktree(workspace)?;
+        // The user's own commands live in their home, which is theirs rather
+        // than Ginka's `GINKA_HOME`.
+        let mut found = crate::commands::discover(&worktree.path, dirs::home_dir().as_deref());
+        let session = match session {
+            Some(id) => Some(self.session(id)?),
+            None => session::latest_for_workspace(&self.conn(), workspace).map_err(failed)?,
+        };
+        let mut compacts = false;
+        if let Some(session) = session {
+            let reported = session::reported_commands(&self.conn(), &session.id).map_err(failed)?;
+            compacts = reported.iter().any(|name| name == "compact")
+                || self.driver(&session.agent).is_ok_and(|driver| {
+                    driver
+                        .compaction(&SessionSpec::new(&worktree.path, ""), "thread")
+                        .is_some()
+                });
+            found = crate::commands::with_reported(found, &reported);
+        }
+        // Not offered where nothing would run it.
+        found.retain(|command| compacts || command.name != "compact");
+        Ok(found)
+    }
+
+    /// The command of Ginka's that `text` runs in `worktree`: none when a
+    /// command file of the user's has taken its name.
+    fn own_command<'a>(
+        &self,
+        worktree: &std::path::Path,
+        text: &'a str,
+    ) -> Option<crate::conversation_commands::Command<'a>> {
+        let command = crate::conversation_commands::parse(text)?;
+        let replaced = crate::commands::name_of(text)
+            .is_some_and(|name| crate::commands::REPLACEABLE.contains(&name))
+            && crate::commands::file_of(worktree, dirs::home_dir().as_deref(), text).is_some();
+        (!replaced).then_some(command)
+    }
+
+    /// What an agent that does not read command files itself is told about
+    /// the one `text` runs.
+    fn command_file_instruction(
+        &self,
+        worktree: &std::path::Path,
+        agent: &str,
+        text: &str,
+    ) -> Option<String> {
+        if agent == "claude" {
+            return None;
+        }
+        let body = crate::commands::expand(worktree, dirs::home_dir().as_deref(), text)?;
+        Some(format!(
+            "The message below runs a command the user saved. Do what the command says:\n\n{body}"
+        ))
+    }
+
     /// Send a follow-up to a session, queued if its agent is still working.
     fn send_message(&mut self, id: &SessionId, text: String) -> Result<Response, RpcError> {
         use crate::conversation_commands::{self as conversation, Command};
         let stored = self.session(id)?;
-        let command = conversation::parse(&text);
+        let worktree = self.worktree(&stored.workspace)?.path;
+        let command = self.own_command(&worktree, &text);
         match command {
             Some(Command::ClearGoal) => {
                 conversation::set_goal(&self.conn(), id, None).map_err(failed)?;
@@ -4886,6 +4967,28 @@ impl Service {
                     Some(AccessMode::ReadOnly),
                     Some(conversation::PLAN_INSTRUCTION),
                 );
+            }
+            Some(Command::Review(_)) => {
+                return self.send_turn(
+                    id,
+                    text.trim().to_owned(),
+                    stored,
+                    Some(AccessMode::ReadOnly),
+                    Some(conversation::REVIEW_INSTRUCTION),
+                );
+            }
+            Some(Command::Init(_)) => {
+                let text = text.trim().to_owned();
+                let instruction = Some(conversation::INIT_INSTRUCTION);
+                return self.send_turn(id, text, stored, None, instruction);
+            }
+            Some(Command::Compact) => {
+                // An agent with a `/compact` of its own is sent it below, with
+                // whatever it is to keep in mind.
+                let reported = session::reported_commands(&self.conn(), id).map_err(failed)?;
+                if !reported.iter().any(|name| name == "compact") {
+                    return self.compact_session(id);
+                }
             }
             // Claude Code's /fork: the whole conversation, carried on in a
             // new one; what follows the command is the branch's first
@@ -4978,7 +5081,8 @@ impl Service {
             }
             None => {}
         }
-        self.send_plain_message(id, text, stored)
+        let instruction = self.command_file_instruction(&worktree, &stored.agent, &text);
+        self.send_turn(id, text, stored, None, instruction.as_deref())
     }
 
     /// Send ordinary text after any Ginka-owned command has been handled.
@@ -5021,7 +5125,18 @@ impl Service {
             None => session::handoff(&self.conn(), id).map_err(failed)?,
             Some(_) => None,
         };
-        if let Some(objective) = conversation::goal(&self.conn(), id).map_err(failed)? {
+        // An agent runs its own command only when the message opens with it.
+        let runs_its_own = match crate::commands::name_of(&text) {
+            Some(name) => session::reported_commands(&self.conn(), id)
+                .map_err(failed)?
+                .iter()
+                .any(|reported| reported == name),
+            None => false,
+        };
+        if let Some(objective) = conversation::goal(&self.conn(), id)
+            .map_err(failed)?
+            .filter(|_| !runs_its_own)
+        {
             let instruction = conversation::goal_preamble(&objective);
             preamble = Some(match preamble {
                 Some(prior) => format!("{prior}\n\n{instruction}"),

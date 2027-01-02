@@ -3799,3 +3799,169 @@ side_chat.failed:
 side_chat.placeholder:
   en: "Ask aside…"
   ja: "ここで続けて質問…"
+
+slash.group.add:
+  en: "Add"
+  ja: "追加"
+slash.group.yours:
+  en: "Your commands"
+  ja: "自分のコマンド"
+slash.group.conversation:
+  en: "Conversation"
+  ja: "会話"
+slash.group.run:
+  en: "Runs with"
+  ja: "実行の設定"
+slash.group.open:
+  en: "Open"
+  ja: "開く"
+slash.group.agent:
+  en: "The agent's own"
+  ja: "エージェントのコマンド"
+slash.group.skills:
+  en: "Skills"
+  ja: "スキル"
+slash.attach.title:
+  en: "Files"
+  ja: "ファイル"
+slash.attach.note:
+  en: "Add files to this prompt"
+  ja: "このプロンプトにファイルを添付"
+slash.new.title:
+  en: "New conversation"
+  ja: "新しい会話"
+slash.new.note:
+  en: "Start from an empty one"
+  ja: "空の会話を始める"
+slash.rename.title:
+  en: "Rename"
+  ja: "名前を変更"
+slash.rename.note:
+  en: "Give this conversation another title"
+  ja: "この会話の題名を変える"
+slash.find.title:
+  en: "Find"
+  ja: "検索"
+slash.find.note:
+  en: "Find text in this conversation"
+  ja: "この会話の中を検索"
+slash.undo.title:
+  en: "Undo"
+  ja: "元に戻す"
+slash.undo.note:
+  en: "Put back the files the last turn changed"
+  ja: "直前のターンが変えたファイルを戻す"
+slash.resume.title:
+  en: "Resume from the CLI"
+  ja: "CLI から再開"
+slash.resume.note:
+  en: "Bring in a conversation from an agent's own CLI"
+  ja: "エージェントの CLI で始めた会話を取り込む"
+slash.model.title:
+  en: "Model"
+  ja: "モデル"
+slash.model.note:
+  en: "Choose the model"
+  ja: "使うモデルを選ぶ"
+slash.effort.title:
+  en: "Effort"
+  ja: "思考の深さ"
+slash.effort.note:
+  en: "Choose how hard the model thinks"
+  ja: "モデルがどれだけ考えるかを選ぶ"
+slash.agent.title:
+  en: "Agent"
+  ja: "エージェント"
+slash.agent.note:
+  en: "Choose who answers"
+  ja: "答えるエージェントを選ぶ"
+slash.permissions.title:
+  en: "Permissions"
+  ja: "権限"
+slash.permissions.note:
+  en: "Choose what the agent may touch"
+  ja: "エージェントに許す操作を選ぶ"
+slash.diff.title:
+  en: "Changes"
+  ja: "変更"
+slash.diff.note:
+  en: "Show the diff, commits and pull request"
+  ja: "差分・コミット・プルリクエストを表示"
+slash.files.title:
+  en: "File tree"
+  ja: "ファイル一覧"
+slash.files.note:
+  en: "Browse and edit the files"
+  ja: "ファイルを見て編集する"
+slash.terminal.title:
+  en: "Terminal"
+  ja: "ターミナル"
+slash.terminal.note:
+  en: "Show the terminals"
+  ja: "ターミナルを表示"
+slash.browser.title:
+  en: "Browser"
+  ja: "ブラウザ"
+slash.browser.note:
+  en: "Show the built-in browser"
+  ja: "内蔵ブラウザを表示"
+slash.usage.title:
+  en: "Usage"
+  ja: "使用量"
+slash.usage.note:
+  en: "What the work cost and what each login has left"
+  ja: "費用と各アカウントの残りを表示"
+slash.skills.title:
+  en: "Skills"
+  ja: "スキル一覧"
+slash.skills.note:
+  en: "Show the installed skills"
+  ja: "入っているスキルを表示"
+slash.search.title:
+  en: "Search everywhere"
+  ja: "すべてを検索"
+slash.search.note:
+  en: "Search every conversation and file"
+  ja: "すべての会話とファイルを検索"
+slash.settings.title:
+  en: "Settings"
+  ja: "設定"
+slash.settings.note:
+  en: "Open the settings"
+  ja: "設定を開く"
+composer.command.goal.title:
+  en: "Goal"
+  ja: "ゴール"
+composer.command.plan.title:
+  en: "Plan"
+  ja: "プラン"
+composer.command.review.title:
+  en: "Review"
+  ja: "レビュー"
+composer.command.init.title:
+  en: "Write AGENTS.md"
+  ja: "AGENTS.md を作成"
+composer.command.btw.title:
+  en: "Quick question"
+  ja: "ちょっと質問"
+composer.command.side.title:
+  en: "Side chat"
+  ja: "サイドチャット"
+composer.command.fork.title:
+  en: "Fork"
+  ja: "分岐"
+composer.command.compact.title:
+  en: "Compact"
+  ja: "コンテキストを圧縮"
+composer.command.clear.title:
+  en: "Start afresh"
+  ja: "文脈をリセット"
+composer.command.review.description:
+  en: "Review the uncommitted changes, or what you name, without changing anything"
+  ja: "未コミットの変更か指定したものを、何も変更せずにレビュー"
+composer.command.init.description:
+  en: "Write or improve the instructions agents read here"
+  ja: "エージェント向けの説明書を作成・改善"
+composer.command.compact.description:
+  en: "Summarize the agent's context to make room in it"
+  ja: "エージェントの文脈を要約して空きを作る"
