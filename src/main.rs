@@ -28,6 +28,13 @@ mod shell;
 mod sidebar;
 mod surface_dock;
 mod surfaces;
+#[cfg(all(unix, feature = "ui-debug"))]
+mod ui_debug;
+
+// The socket accepts any input on the user's behalf, so it must not be
+// possible to ship it by leaving a feature on.
+#[cfg(all(feature = "ui-debug", not(debug_assertions)))]
+compile_error!("the `ui-debug` feature is for development builds only");
 
 use anyhow::Result;
 use ginka_core::{Paths, settings};
@@ -63,6 +70,8 @@ fn main() -> Result<()> {
     let app_settings: settings::AppSettings = settings::load(&paths.app_settings());
     let locale = ginka_core::i18n::init(app_settings.locale.as_deref());
     tracing::info!(%locale, "language");
+    #[cfg(all(unix, feature = "ui-debug"))]
+    let debug_paths = paths.clone();
     let places = shell::Places {
         home: home.clone(),
         view: paths.clone(),
@@ -181,6 +190,8 @@ fn main() -> Result<()> {
                 // daemon answers: starting one takes long enough that waiting
                 // for it here would show a blank screen instead of a window.
                 let shell = cx.new(|cx| shell::Shell::new(places, app_settings, window, cx));
+                #[cfg(all(unix, feature = "ui-debug"))]
+                ui_debug::start(&debug_paths, &shell, window, cx);
                 cx.new(|cx| Root::new(shell, window, cx))
             })
             .expect("failed to open the main window");

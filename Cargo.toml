@@ -140,6 +140,17 @@ default = []
 # The GitHub client mounted as the Inbox (`docs/ui.md` §3.5). Without it the
 # Inbox says how to build it in.
 github = ["dep:e1-github", "dep:e1-ui", "dep:e1-views"]
+# A local socket that reads and drives the window (`docs/ui-debug.md`).
+# Development only: a release build with it on does not compile.
+ui-debug = [
+    "gpui_platform/test-support",
+    "objc2-app-kit/NSAccessibility",
+    "objc2-app-kit/NSAccessibilityConstants",
+    "objc2-app-kit/NSAccessibilityElement",
+    "objc2-app-kit/NSAccessibilityProtocols",
+    "objc2-foundation/NSArray",
+    "objc2-foundation/NSGeometry",
+]
 
 [dependencies]
 bgpui-kit.workspace = true
