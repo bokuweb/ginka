@@ -2760,7 +2760,7 @@ impl Shell {
                             .items_center()
                             .justify_center()
                             .gap_2()
-                            .rounded(px(tokens.radius.card))
+                            .rounded(px(tokens.radius.surface))
                             .border_2()
                             .border_color(tokens.colors().accent)
                             .bg(tokens.colors().bg_surface.opacity(0.85))
@@ -7935,7 +7935,7 @@ impl Shell {
                     .w_full()
                     .px_2p5()
                     .py_1p5()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .text_size(px(12.5))
@@ -9591,13 +9591,12 @@ impl Shell {
         } else {
             tokens.colors().text_muted
         };
-        let radius = px(tokens.radius.row);
         let hover_bg = tokens.colors().bg_raised;
 
         div()
             .id(SharedString::from(format!("toggle-{}", panel.label())))
             .p_1()
-            .rounded(radius)
+            .rounded(px(tokens.radius.control))
             .hover(move |this| this.bg(hover_bg))
             .child(
                 Icon::new(if open { open_icon } else { closed_icon })
@@ -9750,7 +9749,7 @@ impl Shell {
         let new_chat = div()
             .id("header-new-chat")
             .p_1()
-            .rounded(px(tokens.radius.row))
+            .rounded(px(tokens.radius.control))
             .cursor_pointer()
             .hover(|this| this.bg(tokens.colors().bg_raised))
             .child(Icon::new(IconName::Plus).size_4().text_color(secondary))
@@ -9963,7 +9962,7 @@ impl Shell {
                         px(20.)
                     })
                     .when(hit == Some(index), |this| {
-                        this.rounded(px(tokens.radius.card))
+                        this.rounded(px(tokens.radius.surface))
                             .bg(tokens.colors().row_active())
                     })
                     .children(heading)
@@ -10381,7 +10380,7 @@ impl Shell {
                         .w_full()
                         .p_4()
                         .gap_2()
-                        .rounded(px(tokens.radius.card))
+                        .rounded(px(tokens.radius.surface))
                         .bg(tokens.colors().bg_surface)
                         .border_1()
                         .border_color(tokens.colors().border_subtle)
@@ -10659,7 +10658,7 @@ impl Shell {
                     .h(px(26.))
                     .flex()
                     .items_center()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .text_xs()
                     .font_medium()
                     .map(|this| match waiting {
@@ -10696,7 +10695,7 @@ impl Shell {
                         .px(px(DRAFT_INSET))
                         .gap(px(10.))
                         .items_center()
-                        .rounded(px(tokens.radius.row))
+                        .rounded(px(tokens.radius.control))
                         .cursor_pointer()
                         .text_color(tokens.colors().text_secondary)
                         .hover(|this| {
@@ -10829,7 +10828,7 @@ impl Shell {
                             .id(SharedString::from(format!("ask-{index}-{at}")))
                             .px(px(10.))
                             .py_1()
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .bg(match (answered, picked) {
                                 (false, _) => tokens.colors().lit(),
                                 // What was chosen stays marked in the record.
@@ -11058,7 +11057,7 @@ impl Shell {
                     .py_2()
                     .gap_3()
                     .items_start()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .when(picked, |this| this.bg(tokens.colors().row_active()))
                     .cursor_pointer()
                     .hover(|this| this.bg(tokens.colors().row_hover()))
@@ -11118,7 +11117,7 @@ impl Shell {
                         .children(question.header.clone().map(|header| {
                             div()
                                 .px_1p5()
-                                .rounded(px(tokens.radius.control()))
+                                .rounded(px(tokens.radius.mark))
                                 .bg(tokens.colors().row_active())
                                 .text_xs()
                                 .text_color(tokens.colors().text_secondary)
@@ -11410,7 +11409,7 @@ impl Shell {
                         .pr(px(12.))
                         .gap_2()
                         .items_center()
-                        .rounded_full()
+                        .rounded(px(tokens.radius.control))
                         .bg(tokens.colors().lifted())
                         .shadow(tokens.colors().lift_shadow())
                         .child(
@@ -11451,7 +11450,7 @@ impl Shell {
                             .max_w(px(TRANSCRIPT_MEASURE * 0.8))
                             .px(px(13.))
                             .py(px(9.))
-                            .rounded(px(tokens.radius.card))
+                            .rounded(px(tokens.radius.surface))
                             // A quiet lift of the surface: its place on the
                             // right already says whose words these are.
                             .bg(tokens.colors().row_active())
@@ -11689,7 +11688,7 @@ impl Shell {
                         .px_3()
                         .py_2()
                         .gap_2()
-                        .rounded(px(tokens.radius.row))
+                        .rounded(px(tokens.radius.control))
                         .bg(tokens.colors().bg_surface)
                         .border_1()
                         .border_color(colour.opacity(0.4))
@@ -11832,7 +11831,7 @@ impl Shell {
                 .px_3()
                 .py_2()
                 .gap_1()
-                .rounded(px(tokens.radius.card))
+                .rounded(px(tokens.radius.surface))
                 .bg(tokens.colors().menu_gradient())
                 .shadow(tokens.colors().float_shadow())
                 .border_1()
@@ -12169,7 +12168,7 @@ impl Shell {
                     .h_full()
                     .p_3()
                     .gap_2()
-                    .rounded(px(tokens.radius.panel))
+                    .rounded(px(tokens.radius.surface))
                     .bg(tokens.colors().bg_surface)
                     .border_1()
                     .border_color(tokens.colors().border_subtle)
@@ -12481,7 +12480,7 @@ impl Shell {
                 .disabled(fork_busy)
                 .px(px(7.))
                 .py(px(2.))
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .text_xs()
                 .text_color(tokens.colors().text_primary)
                 .when(!fork_busy, |this| {
@@ -12524,7 +12523,7 @@ impl Shell {
                         .disabled(fork_busy)
                         .px(px(7.))
                         .py(px(2.))
-                        .rounded(px(tokens.radius.row))
+                        .rounded(px(tokens.radius.control))
                         .text_xs()
                         .text_color(tokens.colors().text_secondary)
                         .when(!fork_busy, |this| {
@@ -12549,7 +12548,7 @@ impl Shell {
                 .disabled(fork_busy)
                 .px(px(7.))
                 .py(px(2.))
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .text_xs()
                 .text_color(tokens.colors().text_primary)
                 .when(!fork_busy, |this| {
@@ -12576,7 +12575,7 @@ impl Shell {
                             .id(SharedString::from(format!("turn-{turn}")))
                             .px(px(7.))
                             .py(px(2.))
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .text_xs()
                             .text_color(if asking {
                                 tokens.colors().text_primary
@@ -12608,7 +12607,7 @@ impl Shell {
                                     .id(SharedString::from(format!("rewind-{turn}")))
                                     .px(px(7.))
                                     .py(px(2.))
-                                    .rounded(px(tokens.radius.row))
+                                    .rounded(px(tokens.radius.control))
                                     .bg(tokens.colors().row_active())
                                     .text_xs()
                                     .text_color(tokens.colors().text_primary)
@@ -12623,7 +12622,7 @@ impl Shell {
                                     .id(SharedString::from(format!("keep-{turn}")))
                                     .px(px(7.))
                                     .py(px(2.))
-                                    .rounded(px(tokens.radius.row))
+                                    .rounded(px(tokens.radius.control))
                                     .text_xs()
                                     .text_color(tokens.colors().text_muted)
                                     .cursor_pointer()
@@ -12643,7 +12642,7 @@ impl Shell {
                     .disabled(self.undoing.is_some())
                     .px(px(7.))
                     .py(px(2.))
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .text_xs()
                     .tooltip(rust_i18n::t!("transcript.undo.hint").to_string())
                     .on_click(cx.listener(move |this, _, _, cx| this.undo_turn(id.clone(), cx)))
@@ -12672,7 +12671,7 @@ impl Shell {
                             .disabled(fork_busy)
                             .px(px(7.))
                             .py(px(2.))
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .text_xs()
                             .text_color(if fork_open {
                                 tokens.colors().text_primary
@@ -12805,7 +12804,7 @@ impl Shell {
             .h(px(32.))
             .ml(px(-6.))
             .px(px(6.))
-            .rounded(px(tokens.radius.row))
+            .rounded(px(tokens.radius.control))
             .on_click(cx.listener(move |this, _, _, cx| {
                 match heading {
                     Heading::Work { turn, .. } => {
@@ -12974,7 +12973,7 @@ impl Shell {
                     .ml(px(-6.))
                     .px(px(6.))
                     .justify_start()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.work_opened.steps.remove(&index) {
                             this.work_opened.steps.insert(index);
@@ -13071,7 +13070,7 @@ impl Shell {
                             .h(px(28.))
                             .px(px(8.))
                             .justify_start()
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_file(path.clone(), window, cx)
                             }))
@@ -13450,7 +13449,7 @@ impl Shell {
                 .px_3()
                 .py_2()
                 .gap_2()
-                .rounded(px(tokens.radius.card))
+                .rounded(px(tokens.radius.surface))
                 .bg(tokens.colors().bg_surface)
                 .border_1()
                 .border_color(tokens.colors().border_subtle)
@@ -13497,7 +13496,7 @@ impl Shell {
                 .py_2()
                 .gap_2()
                 .items_center()
-                .rounded(px(tokens.radius.card))
+                .rounded(px(tokens.radius.surface))
                 .bg(colors.bg_surface)
                 .border_1()
                 .border_color(colors.border_subtle)
@@ -13668,7 +13667,7 @@ impl Shell {
                 .px_3()
                 .py_2()
                 .gap_1()
-                .rounded(px(tokens.radius.card))
+                .rounded(px(tokens.radius.surface))
                 .bg(tokens.colors().bg_surface)
                 .border_1()
                 .border_color(tokens.colors().border_subtle)
@@ -13692,7 +13691,7 @@ impl Shell {
                             this.child(
                                 div()
                                     .px_1p5()
-                                    .rounded(px(tokens.radius.control()))
+                                    .rounded(px(tokens.radius.mark))
                                     .bg(tokens.colors().status_attention.opacity(0.18))
                                     .text_xs()
                                     .text_color(tokens.colors().status_attention)
@@ -13874,7 +13873,7 @@ impl Shell {
                     .children(attachment.preview.clone().map(|preview| {
                         div()
                             .size(px(36.))
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .overflow_hidden()
                             .child(img(preview).size_full().object_fit(ObjectFit::Cover))
                     }))
@@ -13896,7 +13895,7 @@ impl Shell {
                 };
                 h_flex()
                     .items_center()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .bg(tokens.colors().row_hover())
                     .child(content)
                     .child(
@@ -14521,7 +14520,7 @@ impl Shell {
                 }))
                 .p_1()
                 .gap_0p5()
-                .rounded(px(tokens.radius.card))
+                .rounded(px(tokens.radius.surface))
                 .bg(tokens.colors().menu_gradient())
                 .shadow(tokens.colors().float_shadow())
                 .border_1()
@@ -14562,7 +14561,7 @@ impl Shell {
             div()
                 .id("model-provider:favorites")
                 .size(px(32.))
-                .rounded(px(tokens.radius.control()))
+                .rounded(px(tokens.radius.mark))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -14621,7 +14620,7 @@ impl Shell {
                     .id(SharedString::from(format!("model-provider:{id}")))
                     .size(px(32.))
                     .flex_none()
-                    .rounded(px(tokens.radius.control()))
+                    .rounded(px(tokens.radius.mark))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -14675,7 +14674,7 @@ impl Shell {
                 .py(px(8.))
                 .gap(px(8.))
                 .items_start()
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .bg(tokens.colors().row_hover())
                 .child(
                     Icon::new(IconName::TriangleAlert)
@@ -14780,7 +14779,7 @@ impl Shell {
                 // under the pointer that is choosing on it.
                 .h(px(320.))
                 .items_stretch()
-                .rounded(px(tokens.radius.card))
+                .rounded(px(tokens.radius.surface))
                 .bg(tokens.colors().menu_gradient())
                 .border_1()
                 .border_color(tokens.colors().border_strong)
@@ -14977,7 +14976,7 @@ impl Shell {
         div()
             .id(SharedString::from(format!("model-favorite:{agent}:{id}")))
             .p(px(3.))
-            .rounded(px(tokens.radius.row))
+            .rounded(px(tokens.radius.control))
             .hover(|this| this.bg(tokens.colors().row_hover()))
             .tooltip(move |window, cx| Tooltip::new(tip.to_string()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -15053,7 +15052,7 @@ impl Shell {
             .px(px(10.))
             .gap(px(8.))
             .items_center()
-            .rounded(px(tokens.radius.row))
+            .rounded(px(tokens.radius.control))
             .cursor_pointer()
             .when(highlighted, |this| this.bg(tokens.colors().row_hover()))
             .hover(|this| this.bg(tokens.colors().row_active()))
@@ -15234,7 +15233,7 @@ impl Shell {
                             .px(px(9.))
                             .gap(px(8.))
                             .items_center()
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .child(
                                 div()
                                     .flex_1()
@@ -15300,7 +15299,7 @@ impl Shell {
             v_flex()
                 .w(px(380.))
                 .max_h(px(320.))
-                .rounded(px(tokens.radius.card))
+                .rounded(px(tokens.radius.surface))
                 .bg(tokens.colors().menu_gradient())
                 .border_1()
                 .border_color(tokens.colors().border_strong)
@@ -15442,7 +15441,7 @@ impl Shell {
             .px(px(9.))
             .gap(px(8.))
             .items_center()
-            .rounded(px(tokens.radius.row))
+            .rounded(px(tokens.radius.control))
             .cursor_pointer()
             .when(chosen, |this| this.bg(tokens.colors().row_active()))
             .hover(|this| this.bg(tokens.colors().row_hover()))
@@ -16804,7 +16803,7 @@ impl Shell {
                     .px(px(9.))
                     .gap(px(6.))
                     .items_center()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .when(open, |this| this.bg(tokens.colors().row_active()))
                     .cursor_pointer()
                     .hover(|this| this.bg(tokens.colors().row_hover()))
@@ -16857,7 +16856,7 @@ impl Shell {
                 .py(px(8.))
                 .gap(px(10.))
                 .items_center()
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .cursor_pointer()
                 .hover(|this| this.bg(tokens.colors().row_active()))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -16903,7 +16902,7 @@ impl Shell {
             .w(px(380.))
             .p_1()
             .gap_0p5()
-            .rounded(px(tokens.radius.card))
+            .rounded(px(tokens.radius.surface))
             .bg(tokens.colors().menu_gradient())
             .border_1()
             .border_color(tokens.colors().border_strong)
@@ -16939,7 +16938,7 @@ impl Shell {
     fn agent_chip_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx);
         div()
-            .rounded(px(tokens.radius.row))
+            .rounded(px(tokens.radius.control))
             .id("agent-chip")
             .role(gpui::Role::Button)
             .aria_label(rust_i18n::t!("composer.agent.pick").to_string())
@@ -17097,7 +17096,7 @@ impl Shell {
                 .px(px(9.))
                 .gap(px(6.))
                 .items_center()
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .cursor_pointer()
                 .hover(|this| this.bg(tokens.colors().row_hover()))
                 .tooltip(|window, cx| {
@@ -17184,7 +17183,7 @@ impl Shell {
                 .px(px(9.))
                 .gap(px(6.))
                 .items_center()
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .text_size(px(12.))
                 .text_color(if exhausted {
                     tokens.colors().status_attention
@@ -17560,7 +17559,7 @@ impl Shell {
                         .max_w_full()
                         .p_4()
                         .gap_3()
-                        .rounded(px(tokens.radius.card))
+                        .rounded(px(tokens.radius.surface))
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
@@ -17644,7 +17643,7 @@ impl Shell {
                                     None => canvas.w_full().h(px(500.)),
                                 })
                                 .overflow_hidden()
-                                .rounded(px(tokens.radius.row))
+                                .rounded(px(tokens.radius.control))
                                 .bg(tokens.colors().bg_window)
                                 .cursor_crosshair()
                                 .child(
@@ -17735,9 +17734,9 @@ impl Shell {
 
     /// The project dialog: what it is made from, and what it is called.
     ///
-    /// One card of rows per choice, as in Settings, rather than a stack of
-    /// outlined boxes: the folders are the objects here and the fields are
-    /// lines of text beside their names.
+    /// The name, then the source, each under its label. Where the source comes
+    /// from is a menu inside the empty box, and beside the label once the box
+    /// has something in it.
     fn add_project_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.add_project.as_ref()?;
         let tokens = Tokens::global(cx).clone();
@@ -17762,57 +17761,75 @@ impl Shell {
                 .text_size(px(13.))
         };
         let ruled = |row: gpui::Div| row.border_t_1().border_color(colors.border_subtle);
-        let named = |label: &str| {
-            line().child(
-                div()
-                    .w(px(84.))
-                    .flex_shrink_0()
-                    .text_color(colors.text_muted)
-                    .child(rust_i18n::t!(label).to_string()),
-            )
-        };
-        let typed = |field: &Entity<InputState>| {
-            div().flex_1().min_w_0().child(
-                Input::new(field)
-                    .appearance(false)
-                    .focus_bordered(false)
-                    .disabled(dialog.busy)
-                    .px_0()
-                    .text_size(px(13.)),
-            )
-        };
-
         let several = !dialog.folders.others().is_empty();
+        // Nothing chosen, and this machine's picker to choose with.
+        let bare = !cloning && dialog.folders.main().is_none() && dialog.typed.is_none();
         let sources = if cloning {
             let into = dialog.into.as_ref().map_or_else(
                 || rust_i18n::t!("project.add.url.into.own").to_string(),
                 |path| short_path(path, home.as_deref()),
             );
-            chrome::card(cx)
-                .child(named("project.add.url.label").child(typed(&dialog.url)))
+            v_flex()
+                .w_full()
+                .gap_4()
                 .child(
-                    ruled(named("project.add.url.into"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(colors.text_secondary)
-                                .child(into),
-                        )
-                        // Nobody can point at a folder of another machine.
-                        .when(self.local_paths, |this| {
-                            this.child(
-                                Button::new("choose-clone-folder")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(rust_i18n::t!("project.add.url.choose").to_string())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_project_folders(window, cx)
-                                    })),
-                            )
-                        }),
+                    ginka_ui::field::input(&dialog.url)
+                        .in_dialog()
+                        .leading(Icon::new(IconName::Globe))
+                        .disabled(dialog.busy),
                 )
+                .child(chrome::labelled(
+                    rust_i18n::t!("project.add.url.into").to_string(),
+                    ginka_ui::field::boxed(false, cx).child(
+                        line()
+                            .min_h(px(34.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(colors.text_secondary)
+                                    .child(into),
+                            )
+                            // Nobody can point at a folder of another machine.
+                            .when(self.local_paths, |this| {
+                                this.child(
+                                    Button::new("choose-clone-folder")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(rust_i18n::t!("project.add.url.choose").to_string())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.choose_project_folders(window, cx)
+                                        })),
+                                )
+                            }),
+                    ),
+                    cx,
+                ))
+        } else if bare {
+            v_flex().child(
+                ginka_ui::field::boxed(false, cx)
+                    .py_5()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.))
+                    .children(self.project_source_menu(cx))
+                    .child(
+                        Button::new("choose-project-folders")
+                            .small()
+                            .ghost()
+                            .bg(colors.row_active())
+                            .icon(Icon::empty().path(ginka_ui::assets::icon::FOLDER_PLUS))
+                            .label(rust_i18n::t!("project.add.folders.choose").to_string())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                // Return in a field submits; here it opens the picker.
+                                cx.stop_propagation();
+                                this.choose_project_folders(window, cx)
+                            })),
+                    ),
+            )
         } else {
             let mut rows: Vec<AnyElement> = Vec::new();
             for (index, path) in dialog.folders.paths().iter().enumerate() {
@@ -17903,29 +17920,37 @@ impl Shell {
             let add = if empty { line() } else { ruled(line()) };
             if let Some(field) = &dialog.typed {
                 rows.push(
-                    add.child(typed(field))
-                        .child(
-                            Button::new("add-typed-folder")
-                                .ghost()
-                                .xsmall()
-                                .label(rust_i18n::t!("project.add.folders.add").to_string())
-                                .disabled(dialog.typed_folder(cx).is_none())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(dialog) = this.add_project.as_mut() {
-                                        dialog.add_typed(window, cx);
-                                        this.project_sources_changed(window, cx);
-                                    }
-                                })),
-                        )
-                        .into_any_element(),
+                    add.child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(field)
+                                .appearance(false)
+                                .focus_bordered(false)
+                                .disabled(dialog.busy)
+                                .px_0()
+                                .text_size(px(13.)),
+                        ),
+                    )
+                    .child(
+                        Button::new("add-typed-folder")
+                            .ghost()
+                            .xsmall()
+                            .label(rust_i18n::t!("project.add.folders.add").to_string())
+                            .disabled(dialog.typed_folder(cx).is_none())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(dialog) = this.add_project.as_mut() {
+                                    dialog.add_typed(window, cx);
+                                    this.project_sources_changed(window, cx);
+                                }
+                            })),
+                    )
+                    .into_any_element(),
                 );
             } else {
                 rows.push(
-                    // The card rounds its corners but does not clip to them.
+                    // The box rounds its corners but does not clip to them.
                     add.id("choose-project-folders")
-                        .rounded_b(px(tokens.radius.card))
-                        .when(empty, |this| this.rounded(px(tokens.radius.card)))
+                        .rounded_b(px(tokens.radius.control))
                         .tab_index(0)
                         .focus_visible(move |this| this.bg(ring.opacity(0.2)))
                         .cursor_pointer()
@@ -17943,30 +17968,21 @@ impl Shell {
                                 .justify_center()
                                 .child(Icon::new(IconName::Plus).with_size(px(14.))),
                         )
-                        .child(
-                            rust_i18n::t!(if empty {
-                                "project.add.folders.choose"
-                            } else {
-                                "project.add.folders.add"
-                            })
-                            .to_string(),
-                        )
+                        .child(rust_i18n::t!("project.add.folders.add").to_string())
                         .into_any_element(),
                 );
             }
-            chrome::card(cx).overflow_hidden().child(
-                v_flex()
-                    .id("project-folders")
-                    .max_h(px(246.))
-                    .overflow_y_scroll()
-                    .children(rows),
+            v_flex().child(
+                ginka_ui::field::boxed(false, cx).overflow_hidden().child(
+                    v_flex()
+                        .id("project-folders")
+                        .max_h(px(246.))
+                        .overflow_y_scroll()
+                        .children(rows),
+                ),
             )
         };
 
-        let close = |this: &mut Self, cx: &mut Context<Self>| {
-            this.add_project = None;
-            cx.notify();
-        };
         let hint = (!cloning).then(|| {
             rust_i18n::t!(if several {
                 "project.add.folders.hint.several"
@@ -17975,138 +17991,156 @@ impl Shell {
             })
             .to_string()
         });
-        let choice = |id: &'static str, label: &str, clone: bool, cx: &mut Context<Self>| {
-            chrome::segment(id, rust_i18n::t!(label).to_string(), cloning == clone, cx).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    if let Some(dialog) = this.add_project.as_mut().filter(|dialog| !dialog.busy) {
-                        dialog.cloning = clone;
-                        dialog.error = None;
-                        let field = if clone { &dialog.url } else { &dialog.name };
-                        field.read(cx).focus_handle(cx).focus(window, cx);
-                        this.project_sources_changed(window, cx);
-                    }
-                }),
+        let source_label = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                rust_i18n::t!(if cloning {
+                    "project.add.url.label"
+                } else {
+                    "project.add.folders.label"
+                })
+                .to_string(),
             )
+            .children((!bare).then(|| self.project_source_menu(cx)).flatten());
+        Some(
+            chrome::dialog_over(
+                chrome::dialog("add-project-dialog", 480., cx)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        this.add_project_key(event, window, cx)
+                    }))
+                    .child(chrome::dialog_head(
+                        rust_i18n::t!(if editing {
+                            "project.add.title.edit"
+                        } else {
+                            "project.add.title"
+                        })
+                        .to_string(),
+                        cx.listener(|this, _, _, cx| {
+                            this.add_project = None;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(chrome::labelled(
+                        rust_i18n::t!("project.add.name.label").to_string(),
+                        ginka_ui::field::input(&dialog.name)
+                            .in_dialog()
+                            .leading(Icon::new(IconName::Folder))
+                            .disabled(dialog.busy),
+                        cx,
+                    ))
+                    .child(chrome::labelled(source_label, sources, cx))
+                    .children(hint.map(|hint| chrome::dialog_note(hint, colors.text_muted)))
+                    .children(
+                        dialog
+                            .error
+                            .clone()
+                            .map(|error| chrome::dialog_note(error, colors.status_error)),
+                    )
+                    .child(
+                        chrome::dialog_foot().child(
+                            Button::new("add-project-submit")
+                                .primary()
+                                .disabled(!ready)
+                                .label(
+                                    rust_i18n::t!(match (cloning, dialog.busy) {
+                                        (true, true) => "project.add.url.working",
+                                        (true, false) => "project.add.url.submit",
+                                        _ if editing => "project.add.submit.edit",
+                                        _ => "project.add.submit",
+                                    })
+                                    .to_string(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.submit_add_project(window, cx)
+                                })),
+                        ),
+                    ),
+                cx,
+            )
+            .into_any_element(),
+        )
+    }
+
+    /// Where a new project's source comes from: folders that are here, or a
+    /// repository to clone. A project that exists has its source.
+    fn project_source_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self
+            .add_project
+            .as_ref()
+            .filter(|dialog| dialog.editing.is_none())?;
+        let folders = if self.local_paths {
+            "project.add.from.here"
+        } else {
+            "project.add.from.there"
         };
+        let cloning = dialog.cloning;
+        let label = if cloning {
+            "project.add.from.clone"
+        } else {
+            folders
+        };
+        let shell = cx.entity();
         Some(
             div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .justify_center()
-                .items_start()
-                .occlude()
-                .bg(colors.bg_window.opacity(0.5))
+                // Return here opens the menu; in the dialog it submits.
+                .on_key_down(|event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "enter" {
+                        cx.stop_propagation();
+                    }
+                })
                 .child(
-                    v_flex()
-                        .id("add-project-dialog")
-                        .occlude()
-                        .mt(px(120.))
-                        .w(px(480.))
-                        .p_4()
-                        .gap_3()
-                        .rounded(px(tokens.radius.card + 4.))
-                        .bg(colors.popover())
-                        .border_1()
-                        .border_color(colors.border_strong)
-                        .shadow(colors.float_shadow())
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                            this.add_project_key(event, window, cx)
-                        }))
+                    Button::new("project-source")
+                        .ghost()
+                        .compact()
+                        .small()
+                        .disabled(dialog.busy)
                         .child(
                             h_flex()
-                                .w_full()
-                                .min_h(px(28.))
+                                .gap_1()
                                 .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(colors.text_primary)
-                                        .child(
-                                            rust_i18n::t!(if editing {
-                                                "project.add.title.edit"
-                                            } else {
-                                                "project.add.title"
-                                            })
-                                            .to_string(),
-                                        ),
-                                )
-                                .when(!editing, |this| {
-                                    let folders = choice(
-                                        "project-from-folders",
-                                        "project.add.from.folders",
-                                        false,
-                                        cx,
-                                    );
-                                    let clone = choice(
-                                        "project-from-clone",
-                                        "project.add.from.clone",
-                                        true,
-                                        cx,
-                                    );
-                                    this.child(chrome::segmented(cx).child(folders).child(clone))
-                                }),
+                                .text_size(px(12.5))
+                                .child(rust_i18n::t!(label).to_string())
+                                .child(Icon::new(IconName::ChevronDown).with_size(px(13.))),
                         )
-                        .child(sources)
-                        .child(
-                            chrome::card(cx)
-                                .child(named("project.add.name.label").child(typed(&dialog.name))),
-                        )
-                        .children(hint.map(|hint| {
-                            div()
-                                .px(px(2.))
-                                .text_xs()
-                                .text_color(colors.text_muted)
-                                .child(hint)
-                        }))
-                        .children(dialog.error.clone().map(|error| {
-                            div()
-                                .px(px(2.))
-                                .text_xs()
-                                .text_color(colors.status_error)
-                                .child(error)
-                        }))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .pt_1()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new("add-project-cancel")
-                                        .ghost()
-                                        .compact()
-                                        .label(rust_i18n::t!("project.add.cancel").to_string())
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| close(this, cx)),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("add-project-submit")
-                                        .primary()
-                                        .compact()
-                                        .disabled(!ready)
-                                        .label(
-                                            rust_i18n::t!(match (cloning, dialog.busy) {
-                                                (true, true) => "project.add.url.working",
-                                                (true, false) => "project.add.url.submit",
-                                                _ if editing => "project.add.submit.edit",
-                                                _ => "project.add.submit",
-                                            })
-                                            .to_string(),
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_add_project(window, cx)
-                                        })),
-                                ),
-                        ),
+                        .dropdown_menu(move |menu, _, _| {
+                            [(folders, false), ("project.add.from.clone", true)]
+                                .into_iter()
+                                .fold(menu, |menu, (label, clone)| {
+                                    let shell = shell.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(rust_i18n::t!(label).to_string())
+                                            .checked(cloning == clone)
+                                            .on_click(move |_, window, _| {
+                                                // Once the menu has gone and given
+                                                // the focus back.
+                                                let shell = shell.clone();
+                                                window.on_next_frame(move |window, cx| {
+                                                    shell.update(cx, |this, cx| {
+                                                        this.set_project_source(clone, window, cx)
+                                                    })
+                                                });
+                                            }),
+                                    )
+                                })
+                        }),
                 )
                 .into_any_element(),
         )
+    }
+
+    fn set_project_source(&mut self, clone: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.add_project.as_mut().filter(|dialog| !dialog.busy) else {
+            return;
+        };
+        dialog.cloning = clone;
+        dialog.error = None;
+        let field = if clone { &dialog.url } else { &dialog.name };
+        field.read(cx).focus_handle(cx).focus(window, cx);
+        self.project_sources_changed(window, cx);
     }
 
     /// The setup dialog: what runs in a new worktree and which files come
@@ -18118,29 +18152,18 @@ impl Shell {
         let tokens = Tokens::global(cx).clone();
         let colors = tokens.colors();
         let submit = form.submit(cx);
-        let note = |text: String, color: gpui::Hsla| {
-            div().px(px(2.)).text_xs().text_color(color).child(text)
-        };
         let field = |label: &str, state: &Entity<TextareaState>| {
-            v_flex()
-                .w_full()
-                .gap_1()
-                .child(
-                    div()
-                        .px(px(2.))
-                        .text_xs()
-                        .text_color(colors.text_secondary)
-                        .child(rust_i18n::t!(label).to_string()),
-                )
-                .child(
-                    chrome::card(cx).px(px(10.)).py(px(4.)).child(
-                        Textarea::new(state)
-                            .appearance(false)
-                            .disabled(dialog.busy || form.shown.problem.is_some())
-                            .font_family(cx.theme_mono_font())
-                            .text_size(px(12.5)),
-                    ),
-                )
+            chrome::labelled(
+                rust_i18n::t!(label).to_string(),
+                ginka_ui::field::boxed(false, cx).py(px(4.)).child(
+                    Textarea::new(state)
+                        .appearance(false)
+                        .disabled(dialog.busy || form.shown.problem.is_some())
+                        .font_family(cx.theme_mono_font())
+                        .text_size(px(12.5)),
+                ),
+                cx,
+            )
         };
         let repositories = (dialog.forms.len() > 1).then(|| {
             h_flex().w_full().child(chrome::segmented(cx).children(
@@ -18165,105 +18188,68 @@ impl Shell {
             ))
         });
         Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .justify_center()
-                .items_start()
-                .occlude()
-                .bg(colors.bg_window.opacity(0.5))
-                .child(
-                    v_flex()
-                        .id("setup-dialog")
-                        .occlude()
-                        .mt(px(120.))
-                        .w(px(520.))
-                        .p_4()
-                        .gap_3()
-                        .rounded(px(tokens.radius.card + 4.))
-                        .bg(colors.popover())
-                        .border_1()
-                        .border_color(colors.border_strong)
-                        .shadow(colors.float_shadow())
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if event.keystroke.key == "escape" {
-                                this.setup_dialog = None;
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(colors.text_primary)
-                                .child(rust_i18n::t!("setup.title").to_string()),
-                        )
-                        .children(repositories)
-                        .when(
-                            !form.shown.allowed && form.shown.problem.is_none(),
-                            |this| {
-                                this.child(note(
-                                    rust_i18n::t!("setup.ask").to_string(),
-                                    colors.text_primary,
-                                ))
-                            },
-                        )
-                        .child(field("setup.commands", &form.commands))
-                        .child(field("setup.copy", &form.copy))
-                        .child(note(
-                            rust_i18n::t!("setup.hint").to_string(),
-                            colors.text_muted,
-                        ))
-                        .children(
-                            form.shown
-                                .problem
-                                .clone()
-                                .or_else(|| dialog.error.clone())
-                                .map(|error| note(error, colors.status_error)),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .pt_1()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new("setup-cancel")
-                                        .ghost()
-                                        .compact()
-                                        .label(rust_i18n::t!("project.add.cancel").to_string())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.setup_dialog = None;
-                                            cx.notify();
-                                        })),
+            chrome::dialog_over(
+                chrome::dialog("setup-dialog", 520., cx)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.setup_dialog = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child(chrome::dialog_head(
+                        rust_i18n::t!("setup.title").to_string(),
+                        cx.listener(|this, _, _, cx| {
+                            this.setup_dialog = None;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .children(repositories)
+                    .when(
+                        !form.shown.allowed && form.shown.problem.is_none(),
+                        |this| {
+                            this.child(chrome::dialog_note(
+                                rust_i18n::t!("setup.ask").to_string(),
+                                colors.text_primary,
+                            ))
+                        },
+                    )
+                    .child(field("setup.commands", &form.commands))
+                    .child(field("setup.copy", &form.copy))
+                    .child(chrome::dialog_note(
+                        rust_i18n::t!("setup.hint").to_string(),
+                        colors.text_muted,
+                    ))
+                    .children(
+                        form.shown
+                            .problem
+                            .clone()
+                            .or_else(|| dialog.error.clone())
+                            .map(|error| chrome::dialog_note(error, colors.status_error)),
+                    )
+                    .child(
+                        chrome::dialog_foot().child(
+                            Button::new("setup-submit")
+                                .primary()
+                                .disabled(dialog.busy || submit == Submit::Nothing)
+                                .label(
+                                    rust_i18n::t!(match (submit, form.shown.waiting.is_empty()) {
+                                        (Submit::Allow, true) => "setup.allow",
+                                        (Submit::Allow, false) => "setup.allow.run",
+                                        (_, false) => "setup.save.run",
+                                        _ => "project.add.submit.edit",
+                                    })
+                                    .to_string(),
                                 )
-                                .child(
-                                    Button::new("setup-submit")
-                                        .primary()
-                                        .compact()
-                                        .disabled(dialog.busy || submit == Submit::Nothing)
-                                        .label(
-                                            rust_i18n::t!(match (
-                                                submit,
-                                                form.shown.waiting.is_empty()
-                                            ) {
-                                                (Submit::Allow, true) => "setup.allow",
-                                                (Submit::Allow, false) => "setup.allow.run",
-                                                (_, false) => "setup.save.run",
-                                                _ => "project.add.submit.edit",
-                                            })
-                                            .to_string(),
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_setup(window, cx)
-                                        })),
-                                ),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.submit_setup(window, cx)
+                                })),
                         ),
-                )
-                .into_any_element(),
+                    ),
+                cx,
+            )
+            .into_any_element(),
         )
     }
 
@@ -18361,104 +18347,71 @@ impl Shell {
                 || dialog.account.0.clone(),
                 |agent| agent.display_name.clone(),
             );
-        let note = |text: String, color| div().text_xs().text_color(color).child(text);
         let login = self.login_label(&dialog.account);
         Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .justify_center()
-                .items_start()
-                .child(
-                    v_flex()
-                        .id("login-key")
-                        .mt(px(120.))
-                        .w(px(460.))
-                        .p_4()
-                        .gap_3()
-                        .rounded(px(tokens.radius.card))
-                        .bg(tokens.colors().popover())
-                        .border_1()
-                        .border_color(tokens.colors().border_strong)
-                        .shadow_lg()
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            match event.keystroke.key.as_str() {
-                                "escape" => {
-                                    this.login_key = None;
-                                    cx.notify();
-                                }
-                                "enter" => this.submit_login_key(cx),
-                                _ => {}
+            chrome::dialog_over(
+                chrome::dialog("login-key", 460., cx)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        match event.keystroke.key.as_str() {
+                            "escape" => {
+                                this.login_key = None;
+                                cx.notify();
                             }
-                        }))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(tokens.colors().text_primary)
-                                .child(
-                                    rust_i18n::t!("settings.logins.key.title", login = login)
-                                        .to_string(),
-                                ),
-                        )
-                        .child(ginka_ui::field::input(&dialog.key).disabled(dialog.busy))
-                        .child(note(
-                            rust_i18n::t!("settings.logins.key.hint", agent = agent).to_string(),
-                            tokens.colors().text_muted,
+                            "enter" => this.submit_login_key(cx),
+                            _ => {}
+                        }
+                    }))
+                    .child(chrome::dialog_head(
+                        rust_i18n::t!("settings.logins.key.title", login = login).to_string(),
+                        cx.listener(|this, _, _, cx| {
+                            this.login_key = None;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(
+                        ginka_ui::field::input(&dialog.key)
+                            .in_dialog()
+                            .disabled(dialog.busy),
+                    )
+                    .child(chrome::dialog_note(
+                        rust_i18n::t!("settings.logins.key.hint", agent = agent).to_string(),
+                        tokens.colors().text_muted,
+                    ))
+                    .when(dialog.replaces, |this| {
+                        this.child(chrome::dialog_note(
+                            rust_i18n::t!("settings.logins.key.replaces").to_string(),
+                            tokens.colors().text_primary,
                         ))
-                        .when(dialog.replaces, |this| {
-                            this.child(note(
-                                rust_i18n::t!("settings.logins.key.replaces").to_string(),
-                                tokens.colors().text_primary,
-                            ))
-                        })
-                        .children(
-                            dialog
-                                .error
-                                .clone()
-                                .map(|error| note(error, tokens.colors().status_error)),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new("login-key-cancel")
-                                        .ghost()
-                                        .compact()
-                                        .label(
-                                            rust_i18n::t!("composer.account.add.cancel")
-                                                .to_string(),
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.login_key = None;
-                                            cx.notify();
-                                        })),
+                    })
+                    .children(
+                        dialog
+                            .error
+                            .clone()
+                            .map(|error| chrome::dialog_note(error, tokens.colors().status_error)),
+                    )
+                    .child(
+                        chrome::dialog_foot().child(
+                            Button::new("login-key-submit")
+                                .primary()
+                                .disabled(dialog.busy)
+                                .label(
+                                    if dialog.replaces {
+                                        rust_i18n::t!("settings.logins.key.submit_replace")
+                                    } else {
+                                        rust_i18n::t!("settings.logins.key.submit")
+                                    }
+                                    .to_string(),
                                 )
-                                .child(
-                                    Button::new("login-key-submit")
-                                        .primary()
-                                        .compact()
-                                        .disabled(dialog.busy)
-                                        .label(
-                                            if dialog.replaces {
-                                                rust_i18n::t!("settings.logins.key.submit_replace")
-                                            } else {
-                                                rust_i18n::t!("settings.logins.key.submit")
-                                            }
-                                            .to_string(),
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.submit_login_key(cx)),
-                                        ),
-                                ),
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.submit_login_key(cx)
+                                })),
                         ),
-                )
-                .into_any_element(),
+                    ),
+                cx,
+            )
+            .into_any_element(),
         )
     }
 
@@ -18475,124 +18428,66 @@ impl Shell {
         let busy = dialog.busy;
 
         Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .flex()
-                .justify_center()
-                .items_start()
-                .child(
-                    v_flex()
-                        .id("add-account")
-                        .mt(px(120.))
-                        .w(px(460.))
-                        .p_4()
-                        .gap_3()
-                        .rounded(px(tokens.radius.card))
-                        .bg(tokens.colors().popover())
-                        .border_1()
-                        .border_color(tokens.colors().border_strong)
-                        .shadow(tokens.colors().float_shadow())
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            this.add_account_key(event, cx)
-                        }))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(tokens.colors().text_primary)
-                                .child(
-                                    rust_i18n::t!("composer.account.add.title", agent = display)
-                                        .to_string(),
-                                ),
-                        )
-                        .child(ginka_ui::field::input(&dialog.id))
-                        .child(ginka_ui::field::input(&dialog.label))
-                        .child(ginka_ui::field::input(&dialog.home))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(tokens.colors().text_muted)
-                                .child(rust_i18n::t!("composer.account.add.hint").to_string()),
-                        )
-                        .child(
-                            Checkbox::new("add-account-share")
-                                .checked(dialog.shared)
-                                .label(rust_i18n::t!("composer.account.add.share").to_string())
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    if let Some(dialog) = this.add_account.as_mut() {
-                                        dialog.shared = *checked;
-                                        cx.notify();
-                                    }
+            chrome::dialog_over(
+                chrome::dialog("add-account", 460., cx)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        this.add_account_key(event, cx)
+                    }))
+                    .child(chrome::dialog_head(
+                        rust_i18n::t!("composer.account.add.title", agent = display).to_string(),
+                        cx.listener(|this, _, _, cx| {
+                            this.add_account = None;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(ginka_ui::field::input(&dialog.id).in_dialog())
+                    .child(ginka_ui::field::input(&dialog.label).in_dialog())
+                    .child(ginka_ui::field::input(&dialog.home).in_dialog())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(rust_i18n::t!("composer.account.add.hint").to_string()),
+                    )
+                    .child(
+                        Checkbox::new("add-account-share")
+                            .checked(dialog.shared)
+                            .label(rust_i18n::t!("composer.account.add.share").to_string())
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Some(dialog) = this.add_account.as_mut() {
+                                    dialog.shared = *checked;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(rust_i18n::t!("composer.account.add.share.hint").to_string()),
+                    )
+                    .children(dialog.error.clone().map(|error| {
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().status_error)
+                            .child(error)
+                    }))
+                    .child(
+                        chrome::dialog_foot().child(
+                            Button::new("add-account-submit")
+                                .primary()
+                                .disabled(busy)
+                                .label(rust_i18n::t!("composer.account.add.submit").to_string())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.submit_add_account(cx)
                                 })),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(tokens.colors().text_muted)
-                                .child(
-                                    rust_i18n::t!("composer.account.add.share.hint").to_string(),
-                                ),
-                        )
-                        .children(dialog.error.clone().map(|error| {
-                            div()
-                                .text_xs()
-                                .text_color(tokens.colors().status_error)
-                                .child(error)
-                        }))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .id("add-account-cancel")
-                                        .px(px(9.))
-                                        .py(px(5.))
-                                        .rounded(px(tokens.radius.row))
-                                        .text_size(px(12.))
-                                        .text_color(tokens.colors().text_secondary)
-                                        .cursor_pointer()
-                                        .hover(|this| this.bg(tokens.colors().row_hover()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.add_account = None;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            rust_i18n::t!("composer.account.add.cancel")
-                                                .to_string(),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id("add-account-submit")
-                                        .px(px(9.))
-                                        .py(px(5.))
-                                        .rounded(px(tokens.radius.row))
-                                        .bg(tokens.colors().accent.opacity(if busy {
-                                            0.3
-                                        } else {
-                                            0.6
-                                        }))
-                                        .text_size(px(12.))
-                                        .text_color(tokens.colors().text_primary)
-                                        .cursor_pointer()
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.submit_add_account(cx)
-                                            }),
-                                        )
-                                        .child(
-                                            rust_i18n::t!("composer.account.add.submit")
-                                                .to_string(),
-                                        ),
-                                ),
                         ),
-                )
-                .into_any_element(),
+                    ),
+                cx,
+            )
+            .into_any_element(),
         )
     }
 
@@ -18650,7 +18545,7 @@ impl Shell {
                     .px(px(9.))
                     .gap(px(6.))
                     .items_center()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .cursor_pointer()
                     .hover(|this| this.bg(tokens.colors().row_hover()))
                     .when(open, |this| this.bg(tokens.colors().row_active()))
@@ -18809,7 +18704,7 @@ impl Shell {
                 .w(px(264.))
                 .p_3()
                 .gap_1()
-                .rounded(px(tokens.radius.card))
+                .rounded(px(tokens.radius.surface))
                 .bg(colors.menu_gradient())
                 .border_1()
                 .border_color(colors.border_strong)
@@ -18851,7 +18746,7 @@ impl Shell {
                         .justify_center()
                         .items_center()
                         .gap_1()
-                        .rounded(px(tokens.radius.row))
+                        .rounded(px(tokens.radius.control))
                         .py_1()
                         .cursor_pointer()
                         .hover(|style| style.bg(tokens.colors().row_hover()))
@@ -18901,7 +18796,7 @@ impl Shell {
                 .px(px(9.))
                 .gap(px(6.))
                 .items_center()
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .cursor_pointer()
                 .hover(|this| this.bg(tokens.colors().row_hover()))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Picker::ServiceTier, cx)))
@@ -18970,7 +18865,7 @@ impl Shell {
             .px(px(9.))
             .gap(px(6.))
             .items_center()
-            .rounded(px(tokens.radius.row))
+            .rounded(px(tokens.radius.control))
             .hover(|this| this.bg(tokens.colors().row_hover()))
             .children(
                 self.session
@@ -19002,7 +18897,7 @@ impl Shell {
                 .px(px(7.))
                 .gap(px(5.))
                 .items_center()
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .cursor_pointer()
                 .when(self.start_fresh, |this| {
                     this.bg(tokens.colors().row_active())
@@ -19089,7 +18984,7 @@ impl Shell {
                         .px(px(6.))
                         .gap(px(5.))
                         .items_center()
-                        .rounded(px(tokens.radius.row))
+                        .rounded(px(tokens.radius.control))
                         .cursor_pointer()
                         .when(self.picker == Some(Picker::Project), |this| {
                             this.bg(tokens.colors().row_active())
@@ -19155,7 +19050,7 @@ impl Shell {
                             .disabled(self.index_starting)
                             .h(px(22.))
                             .px(px(6.))
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .xsmall()
                             .text_color(index_colour)
                             .tooltip(self.index_error.clone().map_or_else(
@@ -19185,7 +19080,7 @@ impl Shell {
                                 .px(px(6.))
                                 .gap(px(5.))
                                 .items_center()
-                                .rounded(px(tokens.radius.row))
+                                .rounded(px(tokens.radius.control))
                                 .when(self.picker == Some(Picker::Branch), |this| {
                                     this.bg(tokens.colors().row_active())
                                 })
@@ -19589,7 +19484,7 @@ impl Shell {
                 .id("open-terminal")
                 .px_3()
                 .py_1p5()
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .bg(tokens.colors().bg_surface)
                 .border_1()
                 .border_color(tokens.colors().border_subtle)
@@ -20604,7 +20499,7 @@ impl Shell {
                         .mt(px(120.))
                         .w(px(560.))
                         .max_h(px(420.))
-                        .rounded(px(tokens.radius.card))
+                        .rounded(px(tokens.radius.surface))
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
@@ -20666,7 +20561,7 @@ impl Shell {
                                         .w_full()
                                         .px_2p5()
                                         .py_1p5()
-                                        .rounded(px(tokens.radius.row))
+                                        .rounded(px(tokens.radius.control))
                                         .gap_2()
                                         .items_center()
                                         .when(index == chosen, |this| {
@@ -21332,7 +21227,7 @@ impl Shell {
                     div()
                         .px_3()
                         .py_1p5()
-                        .rounded(px(tokens.radius.panel))
+                        .rounded(px(tokens.radius.surface))
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
@@ -21574,7 +21469,7 @@ impl Shell {
                     .py_1p5()
                     .gap_2()
                     .items_center()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .when(index == chosen, |this| {
                         this.bg(tokens.colors().row_active())
                     })
@@ -21627,7 +21522,7 @@ impl Shell {
                         .w(px(640.))
                         .max_h(px(480.))
                         .overflow_hidden()
-                        .rounded(px(tokens.radius.card))
+                        .rounded(px(tokens.radius.surface))
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
@@ -21890,7 +21785,7 @@ impl Shell {
                     .px_3()
                     .py_1p5()
                     .gap_0p5()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .when(index == chosen, |this| {
                         this.bg(tokens.colors().row_active())
                     })
@@ -21931,7 +21826,7 @@ impl Shell {
                         .id("resume")
                         .mt(px(110.))
                         .w(px(560.))
-                        .rounded(px(tokens.radius.card))
+                        .rounded(px(tokens.radius.surface))
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)
@@ -22542,7 +22437,7 @@ impl Shell {
                     .px_3()
                     .py_1p5()
                     .gap_0p5()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .when(index == chosen, |this| {
                         this.bg(tokens.colors().row_active())
                     })
@@ -22583,7 +22478,7 @@ impl Shell {
                         .id("import")
                         .mt(px(110.))
                         .w(px(560.))
-                        .rounded(px(tokens.radius.card))
+                        .rounded(px(tokens.radius.surface))
                         .bg(tokens.colors().popover())
                         .border_1()
                         .border_color(tokens.colors().border_strong)

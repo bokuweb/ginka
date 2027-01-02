@@ -130,15 +130,25 @@ crate later without rewriting their views.
 
 ### Geometry
 
-4 px spacing grid. Radii are concentric, each corner sitting inside the one
-around it: window 12 (the platform's), **tray 14** (`radius.card`, also a
-message of the reader's), **card 10** (`radius.panel`: 14 less the tray's 4 px
-margin), row 8, control 5. A test holds the order.
-Chips are rows, not pills: 28 px tall, 8 px radius, 12 px type, and no fill
+4 px spacing grid. There are three corner radii inside the window's own 12 px
+(the platform's), and what a thing is decides which it takes:
+
+| Token | Size | For |
+| --- | --- | --- |
+| `radius.surface` | 10 | What holds other things: a dialog, a menu, the palette, the composer, a tray, a message of the reader's |
+| `radius.control` | 6 | What is pressed, typed in or chosen, and what lies in a surface: a button, a field, a row, a chip, a tab, a card in a tray, a segmented track |
+| `radius.mark` | 4 | What sits inside a control: a count, a key, a status word, a segment, a tab's close |
+
+Nothing else: no arithmetic on a radius to fit one corner around another, no
+number in a view. Only what is round by nature takes `rounded_full`: a dot, the
+composer's Send and Stop, a progress or slider track. A test
+(`no_view_makes_up_a_corner`) reads every crate's views and fails on anything
+off the scale, glyphs drawn by hand (under 3 px) aside.
+
+Chips are rows, not pills: 28 px tall, 12 px type, and no fill
 until the pointer is on them or their picker is open — a row of filled chips
 competes with the one action beside it. Buttons follow
-the chips: toolkit buttons and fields take the row radius (control 5 is for
-marks inside a row). The composer's Send/Stop is the one circle, 28 px,
+the chips: toolkit buttons and fields take `radius.control`. The composer's Send/Stop is the one circle, 28 px,
 because it is the one thing on the surface that starts an agent; a primary
 action (Send, Commit, Approve) is `text.primary` with the opaque window
 colour on it, lit slightly from above (`Colors::primary_gradient`). A choice
@@ -152,6 +162,16 @@ last, down to 360 px: with both panels at their narrowest that is exactly the
 880 px minimum window, and a test in `ginka_ui::layout` holds the sum. Rows of
 buttons and chips wrap at that width. Terminal dock default 30 % of the centre
 column height.
+
+**Dialogs** are put together from `ginka_ui::chrome`: `dialog_over` dims the
+window, `dialog` is as light as the lightest surface, `dialog_head` has the
+title and the cross, `labelled` puts a name over each thing asked, and
+`dialog_foot` has the one button, which says what the title says. There is no
+Cancel: the cross and Escape close it. Fields in one are outlined
+(`field::input(..).in_dialog()`), because they lie on the dialog itself. The
+project dialog asks for the name, then the source: an empty box with a menu of
+where it comes from (folders, or a repository to clone) over an *Add* button,
+which becomes the list of folders once there are any.
 
 ## 3. Regions
 
@@ -257,7 +277,7 @@ the same glance.
 - **Nothing registered** — one muted line under the section label. The adjacent
   `+` remains the single visual way into project registration; the CLI remains
   available without being repeated in the empty list.
-- **Workspace row** (8 px radius, selected = `Colors::lit` with a small shadow):
+- **Workspace row** (`radius.control`, selected = `Colors::lit` with a small shadow):
   1. Session title, the pull request mark when the branch has one, a ring when
      there is uncommitted work, then how long ago the conversation moved
      (`now`, `46m`, `4h`) **or** a status (a dot or a spinner, and a word), and

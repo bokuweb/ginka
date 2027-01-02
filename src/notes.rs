@@ -427,7 +427,7 @@ impl NotesView {
                         div()
                             .id("note-new")
                             .p_1()
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .cursor_pointer()
                             .hover(|this| this.bg(tokens.colors().bg_raised))
                             .tooltip(|window, cx| {
@@ -526,7 +526,7 @@ impl NotesView {
                             .px_3()
                             .py_2()
                             .gap_0p5()
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .cursor_pointer()
                             .when(chosen, |this| this.bg(tokens.colors().sidebar_selection()))
                             .when(!chosen, |this| {
@@ -623,7 +623,7 @@ impl NotesView {
                         .id("note-new-centre")
                         .px_3()
                         .py_1p5()
-                        .rounded(px(tokens.radius.control()))
+                        .rounded(px(tokens.radius.mark))
                         .bg(tokens.colors().row_active())
                         .text_size(px(12.5))
                         .text_color(tokens.colors().text_primary)
@@ -696,7 +696,7 @@ impl NotesView {
                             .id("note-remove")
                             .px_2()
                             .py_0p5()
-                            .rounded(px(tokens.radius.control()))
+                            .rounded(px(tokens.radius.mark))
                             .text_size(px(11.5))
                             .cursor_pointer()
                             .when(self.removing, |this| {

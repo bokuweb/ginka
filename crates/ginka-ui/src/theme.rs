@@ -147,28 +147,26 @@ pub struct Colors {
     pub code_bg: Hsla,
 }
 
-/// Corner radii, in pixels, from largest object to smallest.
+/// Corner radii, in pixels: one per kind of object, and no others.
+///
+/// A corner follows from what a thing is, never from arithmetic on another
+/// corner: that is how nested ones used to grow past the window's own. A test
+/// reads the views and refuses anything else (`docs/ui.md` § Geometry).
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 pub struct Radii {
-    /// The window's own corners.
+    /// The window's own corners, which are the platform's.
     pub window: f32,
-    /// The composer and other cards that hold a group of controls. Larger than
-    /// a panel on purpose: a card is an object on the surface, and the corner
-    /// is what says so.
-    pub card: f32,
-    /// Panels and popovers; smaller than a card.
-    pub panel: f32,
-    /// List rows, chips and toolkit buttons and fields.
-    pub row: f32,
-}
-
-impl Radii {
-    /// A control sits one radius step inside a row or card.
-    pub fn control(&self) -> f32 {
-        (self.row - 3.).max(2.)
-    }
+    /// What holds other things: a dialog, a menu, the composer, a tray, a
+    /// message of the reader's.
+    pub surface: f32,
+    /// What is pressed, typed in or chosen, and what lies in a surface: a
+    /// button, a field, a row, a tab, a chip, a card in a tray.
+    pub control: f32,
+    /// What sits inside a control: a count, a key, a status word, a segment,
+    /// a tab's close.
+    pub mark: f32,
 }
 
 /// Motion durations. `docs/ui.md` §1: ~260 ms for layout, ~120 ms for feedback.
@@ -234,9 +232,9 @@ impl Tokens {
             },
             radius: bgpui_kit::Radii {
                 window: self.radius.window,
-                card: self.radius.card,
-                panel: self.radius.panel,
-                row: self.radius.row,
+                card: self.radius.surface,
+                panel: self.radius.surface,
+                row: self.radius.control,
             },
             duration_ms: bgpui_kit::Durations {
                 quick: self.duration_ms.quick,
@@ -327,7 +325,9 @@ pub fn apply(mode: Mode, cx: &mut App) {
     theme.colors.background = tokens.window_tint(cfg!(target_os = "macos"));
     theme.colors.foreground = tokens.text_primary;
     theme.colors.muted = tokens.bg_surface;
-    theme.colors.muted_foreground = tokens.text_secondary;
+    // Placeholders and the like: a shade off what has been typed, or a
+    // suggestion reads as an answer.
+    theme.colors.muted_foreground = tokens.text_muted;
     theme.colors.border = tokens.border_subtle;
     theme.colors.accent = tokens.row_active();
     theme.colors.accent_foreground = tokens.text_primary;
@@ -429,8 +429,8 @@ pub fn apply(mode: Mode, cx: &mut App) {
     // A toolkit button or field is a chip-sized object and takes a row's
     // corner, so it matches the chips and hand-drawn buttons beside it.
     // `docs/ui.md` § Geometry.
-    theme.radius = gpui::px(radii.row);
-    theme.radius_lg = gpui::px(radii.panel);
+    theme.radius = gpui::px(radii.control);
+    theme.radius_lg = gpui::px(radii.surface);
     theme.font_size = gpui::px(13.);
     theme.mono_font_size = gpui::px(12.);
     theme.highlight_theme = match mode {
@@ -626,6 +626,15 @@ impl Colors {
         color.a = 1.0;
         color
     }
+
+    /// The fill of a dialog, which lies on the workspace: as light as the
+    /// lightest surface there is, so it does not read as a grey patch on it.
+    pub fn dialog(&self) -> Hsla {
+        let mut color = self.lifted();
+        color.a = 1.0;
+        color
+    }
+
     /// The fill of a primary action — Send, Commit, Approve: the text colour,
     /// just short of full strength so hovering it has somewhere to go. The
     /// surface has no hue of its own, so the strongest thing on it is light.
@@ -749,17 +758,99 @@ mod tests {
     }
 
     #[test]
-    fn each_corner_sits_inside_the_one_around_it() {
-        // A card in a tray, a row in a card, a mark in a row: each is a step
-        // tighter than what holds it, so nested corners stay concentric. The
-        // window's own corner is the platform's and stays as it is.
+    fn there_are_three_corners_inside_the_window() {
         for mode in [Mode::Dark, Mode::Light] {
             let radius = Tokens::load(mode).radius;
             assert_eq!(
-                (radius.card, radius.panel, radius.row, radius.control()),
-                (14.0, 10.0, 8.0, 5.0)
+                (radius.window, radius.surface, radius.control, radius.mark),
+                (12.0, 10.0, 6.0, 4.0)
             );
         }
+    }
+
+    /// Every `.rounded…(…)` in `source` that is not one of the three corners,
+    /// a circle, none at all, or a glyph drawn by hand (under 3 px).
+    fn corners_off_the_scale(source: &str) -> Vec<String> {
+        source
+            .match_indices(".rounded")
+            .filter_map(|(at, _)| {
+                let call = &source[at..];
+                let open = call.find('(')?;
+                let mut depth = 0;
+                let close = call[open..].find(|letter| {
+                    depth += match letter {
+                        '(' => 1,
+                        ')' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                })?;
+                let name = &call[..open];
+                let size: String = call[open + 1..open + close]
+                    .split_whitespace()
+                    .collect::<String>()
+                    .trim_end_matches(',')
+                    .to_string();
+                let side = name.strip_prefix(".rounded").unwrap_or_default();
+                let on_scale = match side {
+                    "_full" => size.is_empty(),
+                    "" | "_t" | "_b" | "_l" | "_r" | "_tl" | "_tr" | "_bl" | "_br" => {
+                        ["surface", "control", "mark"]
+                            .iter()
+                            .any(|kind| size == format!("px(tokens.radius.{kind})"))
+                            || size
+                                .strip_prefix("px(")
+                                .and_then(|size| size.strip_suffix(')'))
+                                .and_then(|size| size.parse::<f32>().ok())
+                                .is_some_and(|size| size < 3.)
+                    }
+                    _ => false,
+                };
+                (!on_scale).then(|| format!("{name}({size})"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_view_makes_up_a_corner() {
+        fn rust_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, found);
+                } else if path.extension().is_some_and(|kind| kind == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        assert_eq!(
+            corners_off_the_scale(concat!(
+                ".rounded",
+                "(px(tokens.radius.surface + 4.)) .rounded",
+                "_lg() .rounded",
+                "(px(tokens.radius.mark))"
+            )),
+            [
+                concat!(".rounded", "(px(tokens.radius.surface+4.))"),
+                concat!(".rounded", "_lg()")
+            ]
+        );
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&here.join("../../src"), &mut files);
+        rust_files(&here.join(".."), &mut files);
+        assert!(files.len() > 20);
+        let found: Vec<String> = files
+            .iter()
+            // This file holds the rule, and what breaks it, as text.
+            .filter(|path| !path.ends_with("theme.rs"))
+            .flat_map(|path| {
+                corners_off_the_scale(&std::fs::read_to_string(path).unwrap())
+                    .into_iter()
+                    .map(|call| format!("{}: {call}", path.display()))
+            })
+            .collect();
+        assert!(found.is_empty(), "{found:#?}");
     }
 
     #[test]

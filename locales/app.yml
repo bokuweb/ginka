@@ -131,20 +131,29 @@ setup.skip:
   en: "Work without it"
   ja: "準備せずに使う"
 project.add.title:
-  en: "New project"
-  ja: "新しいプロジェクト"
+  en: "Create project"
+  ja: "プロジェクトを作成"
 project.add.title.edit:
   en: "Edit project"
   ja: "プロジェクトを編集"
-project.add.from.folders:
-  en: "Folders"
-  ja: "フォルダー"
+dialog.close:
+  en: "Close"
+  ja: "閉じる"
+project.add.folders.label:
+  en: "Source folders"
+  ja: "ソースフォルダー"
+project.add.from.here:
+  en: "Folders on this computer"
+  ja: "このコンピューターのフォルダー"
+project.add.from.there:
+  en: "Folders on that machine"
+  ja: "そのマシンのフォルダー"
 project.add.from.clone:
-  en: "Clone"
-  ja: "クローン"
+  en: "Clone a Git repository"
+  ja: "Git リポジトリーをクローン"
 project.add.name.label:
-  en: "Name"
-  ja: "名前"
+  en: "Project name"
+  ja: "プロジェクト名"
 project.add.name.optional:
   en: "Same as the folder"
   ja: "フォルダー名と同じ"
@@ -152,8 +161,8 @@ project.add.folders.add:
   en: "Add folders…"
   ja: "フォルダーを追加…"
 project.add.folders.choose:
-  en: "Choose folders…"
-  ja: "フォルダーを選択…"
+  en: "Add"
+  ja: "追加"
 project.add.folders.pick:
   en: "Choose"
   ja: "選択"
@@ -175,12 +184,9 @@ project.add.folders.hint.several:
 project.add.source.required:
   en: "Choose a folder"
   ja: "フォルダーを選択してください"
-project.add.cancel:
-  en: "Cancel"
-  ja: "キャンセル"
 project.add.submit:
-  en: "Create"
-  ja: "作成"
+  en: "Create project"
+  ja: "プロジェクトを作成"
 project.add.submit.edit:
   en: "Save"
   ja: "保存"
@@ -520,12 +526,69 @@ composer.account.add.no_provider:
 composer.account.add.submit:
   en: Add
   ja: 追加
-composer.account.add.cancel:
-  en: Cancel
-  ja: キャンセル
 daemon.unreachable:
   en: "The daemon could not be reached."
   ja: "デーモンに接続できません。"
+
+# The terminal client (`ginka tui`).
+tui.sessions:
+  en: "Sessions"
+  ja: "セッション"
+tui.placeholder:
+  en: "Message the agent…"
+  ja: "エージェントへのメッセージ…"
+tui.loading:
+  en: "Reading the conversation…"
+  ja: "会話を読み込んでいます…"
+tui.awaiting:
+  en: "Waiting for your answer"
+  ja: "回答を待っています"
+tui.answer_each:
+  en: "Answer all %{count} questions, one line each (Ctrl+J starts a line)"
+  ja: "%{count} 件の質問に1行ずつ答えてください（Ctrl+J で改行）"
+tui.scrolled:
+  en: "Page Down for newer"
+  ja: "PageDown で新しい方へ"
+tui.queued:
+  en: "queued: %{text}"
+  ja: "待機中: %{text}"
+tui.queued_more:
+  en: "… %{count} more queued"
+  ja: "… 他 %{count} 件が待機中"
+tui.plan:
+  en: "Proposed plan"
+  ja: "提案された計画"
+tui.connecting:
+  en: "Connecting to the daemon…"
+  ja: "デーモンに接続しています…"
+tui.lost:
+  en: "Connection to the daemon lost; reconnecting…"
+  ja: "デーモンとの接続が切れました。再接続しています…"
+tui.stopped:
+  en: "The daemon was stopped. `ginka daemon start` brings it back."
+  ja: "デーモンは停止しました。`ginka daemon start` で再開できます。"
+tui.not_sent:
+  en: "Not connected to the daemon"
+  ja: "デーモンに接続していません"
+tui.unexpected:
+  en: "The daemon gave an answer this build does not understand"
+  ja: "デーモンの応答をこのビルドは理解できません"
+tui.no_such_session:
+  en: "No session with id %{id}"
+  ja: "ID %{id} のセッションはありません"
+tui.no_terminal:
+  en: "`ginka tui` needs a terminal; `ginka session` works without one"
+  ja: "`ginka tui` には端末が必要です。端末なしでは `ginka session` を使ってください"
+tui.too_small:
+  en: "Window too small"
+  ja: "画面が小さすぎます"
+tui.help.list:
+  en: "↑↓ select · Enter open · Tab message · PgUp/PgDn scroll · Ctrl+X stop · q quit"
+  ja: "↑↓ 選択 · Enter 開く · Tab 入力欄 · PgUp/PgDn スクロール · Ctrl+X 停止 · q 終了"
+tui.help.composer:
+  en: "Enter send · Ctrl+J newline · Tab sessions · PgUp/PgDn scroll · Ctrl+X stop · Ctrl+C quit"
+  ja: "Enter 送信 · Ctrl+J 改行 · Tab 一覧 · PgUp/PgDn スクロール · Ctrl+X 停止 · Ctrl+C 終了"
+
 surface.browser.pending:
   en: The embedded browser is available on macOS and Windows.
   ja: 組み込みブラウザは macOS と Windows で利用できます。
@@ -3612,65 +3675,6 @@ surface.git.restack_tooltip:
 sidebar.action.stack:
   en: New worktree on top…
   ja: この上に新しいワークツリー…
-
-# The terminal client (`ginka tui`).
-tui.sessions:
-  en: "Sessions"
-  ja: "セッション"
-tui.placeholder:
-  en: "Message the agent…"
-  ja: "エージェントへのメッセージ…"
-tui.loading:
-  en: "Reading the conversation…"
-  ja: "会話を読み込んでいます…"
-tui.awaiting:
-  en: "Waiting for your answer"
-  ja: "回答を待っています"
-tui.answer_each:
-  en: "Answer all %{count} questions, one line each (Ctrl+J starts a line)"
-  ja: "%{count} 件の質問に1行ずつ答えてください（Ctrl+J で改行）"
-tui.scrolled:
-  en: "Page Down for newer"
-  ja: "PageDown で新しい方へ"
-tui.queued:
-  en: "queued: %{text}"
-  ja: "待機中: %{text}"
-tui.queued_more:
-  en: "… %{count} more queued"
-  ja: "… 他 %{count} 件が待機中"
-tui.plan:
-  en: "Proposed plan"
-  ja: "提案された計画"
-tui.connecting:
-  en: "Connecting to the daemon…"
-  ja: "デーモンに接続しています…"
-tui.lost:
-  en: "Connection to the daemon lost; reconnecting…"
-  ja: "デーモンとの接続が切れました。再接続しています…"
-tui.stopped:
-  en: "The daemon was stopped. `ginka daemon start` brings it back."
-  ja: "デーモンは停止しました。`ginka daemon start` で再開できます。"
-tui.not_sent:
-  en: "Not connected to the daemon"
-  ja: "デーモンに接続していません"
-tui.unexpected:
-  en: "The daemon gave an answer this build does not understand"
-  ja: "デーモンの応答をこのビルドは理解できません"
-tui.no_such_session:
-  en: "No session with id %{id}"
-  ja: "ID %{id} のセッションはありません"
-tui.no_terminal:
-  en: "`ginka tui` needs a terminal; `ginka session` works without one"
-  ja: "`ginka tui` には端末が必要です。端末なしでは `ginka session` を使ってください"
-tui.too_small:
-  en: "Window too small"
-  ja: "画面が小さすぎます"
-tui.help.list:
-  en: "↑↓ select · Enter open · Tab message · PgUp/PgDn scroll · Ctrl+X stop · q quit"
-  ja: "↑↓ 選択 · Enter 開く · Tab 入力欄 · PgUp/PgDn スクロール · Ctrl+X 停止 · q 終了"
-tui.help.composer:
-  en: "Enter send · Ctrl+J newline · Tab sessions · PgUp/PgDn scroll · Ctrl+X stop · Ctrl+C quit"
-  ja: "Enter 送信 · Ctrl+J 改行 · Tab 一覧 · PgUp/PgDn スクロール · Ctrl+X 停止 · Ctrl+C 終了"
 
 side_chat.side:
   en: "Side chat"
