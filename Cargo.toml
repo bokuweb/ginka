@@ -17,6 +17,7 @@ members = [
     "crates/ginka-cli",
     "crates/ginka-core",
     "crates/ginka-daemon",
+    "crates/ginka-embed",
     "crates/ginka-protocol",
     "crates/ginka-tui",
     "crates/ginka-ui",
@@ -40,6 +41,7 @@ aws-views = { path = "crates/aws-views" }
 shlex = "1.3"
 ginka-agent = { path = "crates/ginka-agent" }
 ginka-client = { path = "crates/ginka-client" }
+ginka-embed = { path = "crates/ginka-embed" }
 ginka-core = { path = "crates/ginka-core" }
 ginka-protocol = { path = "crates/ginka-protocol" }
 ginka-tui = { path = "crates/ginka-tui" }
@@ -74,6 +76,9 @@ alacritty_terminal = "0.26"
 anyhow = "1"
 # `.worktreeinclude` patterns, read the way gitignore reads them. Already in
 # the graph through the toolkit's `ignore`, at the version it locks.
+# Products of matrices, for the model behind similarity search. Each text is
+# one thread's work, so its own thread pool is left out.
+gemm = { version = "0.19", default-features = false, features = ["std"] }
 globset = "0.4"
 async-channel = "2"
 async-net = "2"
@@ -194,6 +199,10 @@ workspace = true
 # crates stay at opt-level 0 so incremental rebuilds stay fast and debuggable.
 [profile.dev.package."*"]
 opt-level = 2
+
+# A model is arithmetic from end to end, and unusable without this.
+[profile.dev.package.ginka-embed]
+opt-level = 3
 
 # bgpui-kit depends on the unpinned gpui-component Git URL. Keep it on the
 # same revision as the workspace so both apps use one GPUI type universe.

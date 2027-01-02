@@ -1,0 +1,14 @@
+[package]
+name = "ginka-embed"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Texts as vectors: the ruri-v3 embedding model, run on the CPU"
+
+[dependencies]
+anyhow.workspace = true
+gemm.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -184,6 +184,26 @@ async fn scan_vendor_logs(service: &Arc<Mutex<Service>>) {
     .await;
 }
 
+/// Bring similarity search up to date where that is due, on a thread of its
+/// own: the first time takes minutes, and the service is held only to ask
+/// where the projects are.
+fn tend_similar(service: &Arc<Mutex<Service>>) {
+    let similar = service.lock().unwrap_or_else(|e| e.into_inner()).similar();
+    if !similar.due() {
+        return;
+    }
+    let service = service.clone();
+    smol::unblock(move || {
+        similar.tend(|| {
+            service
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .similar_roots()
+        });
+    })
+    .detach();
+}
+
 /// Unix seconds now.
 fn chrono_now() -> i64 {
     std::time::SystemTime::now()
@@ -343,6 +363,10 @@ impl Daemon {
                 let cleanup_every = std::time::Duration::from_secs(3_600);
                 let mut next_cleanup =
                     std::time::Instant::now() + std::time::Duration::from_secs(300);
+                // Only asks whether there is something to read; how often that
+                // is, similarity search says itself.
+                let similar_every = std::time::Duration::from_secs(10);
+                let mut next_similar = std::time::Instant::now() + similar_every;
                 loop {
                     let now = std::time::Instant::now();
                     let wake = next_sync
@@ -351,7 +375,8 @@ impl Daemon {
                         .min(next_rates)
                         .min(next_scan)
                         .min(next_pulls)
-                        .min(next_cleanup);
+                        .min(next_cleanup)
+                        .min(next_similar);
                     if wake > now {
                         smol::Timer::at(wake).await;
                     }
@@ -375,6 +400,10 @@ impl Daemon {
                             ginka_core::service::clean_up_shared(&service, chrono_now());
                         })
                         .detach();
+                    }
+                    if now >= next_similar {
+                        next_similar = now + similar_every;
+                        tend_similar(&service);
                     }
                     if now >= next_pulls {
                         next_pulls = now + pulls_every;

@@ -324,7 +324,7 @@ fn remembers(hello: &Value) -> bool {
 }
 
 /// Open `url` for reading. Only over TLS, or from this machine.
-fn open(url: &str) -> Result<Box<dyn Read>> {
+pub(crate) fn open(url: &str) -> Result<Box<dyn Read>> {
     let parsed = url::Url::parse(url).with_context(|| format!("{url} is not an address"))?;
     let here = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     ensure!(
