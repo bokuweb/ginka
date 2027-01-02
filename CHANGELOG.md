@@ -16,7 +16,12 @@ Notable changes, newest first.
 - On macOS, each workspace starts with its own Chromium profile. Sign in again
   or import Chrome cookies into the workspaces that need them. Agents can compare
   screenshots, move the pointer, drag, and inspect console and HTTP activity.
-  Update the window, CLI and daemon together for protocol 55.
+  Update the window, CLI and daemon together for protocol 56.
+
+### Terminals
+- Reopening a workspace with a terminal area of another width no longer loses
+  characters where a long command line had wrapped, and the shell is told the
+  new width.
 
 ### Agents
 - Ginka comes with an agent of its own, for an OpenAI API key and no other CLI.
