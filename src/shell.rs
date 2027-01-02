@@ -19977,10 +19977,7 @@ impl Render for Shell {
                                             div()
                                                 .size_full()
                                                 .overflow_hidden()
-                                                // Text is read here, so the glass
-                                                // gets a second coat: the desktop
-                                                // still colours it, but no longer
-                                                // moves under the words.
+                                                // Every place shares the same opaque base.
                                                 .bg(tokens.colors().reading())
                                                 .child(main),
                                         ),
