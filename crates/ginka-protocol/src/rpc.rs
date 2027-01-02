@@ -9,9 +9,9 @@ use crate::ids::{AccountId, CheckpointId, ProjectName, SessionId, TerminalId, Wo
 use crate::model::{
     Account, AgentStatus, Attachment, BranchInfo, ChangeSource, Changes, Checkpoint,
     CleanupCandidate, ConnectorState, ContentMatch, DiffSide, FileContent, FileEntry, GitCommit,
-    Note, PlanSnapshot, Project, ReviewComment, Session, SessionMatch, SessionOrigin, Skill,
-    SlashCommand, TerminalInfo, TerminalSizeMark, TranscriptEntry, UsageRow, WorkspaceContentMatch,
-    WorkspaceFileMatch, WorkspaceFolder, WorkspaceSummary,
+    MachineInfo, Note, PlanSnapshot, Project, ReviewComment, Session, SessionMatch, SessionOrigin,
+    Skill, SlashCommand, TerminalInfo, TerminalSizeMark, TranscriptEntry, UsageRow,
+    WorkspaceContentMatch, WorkspaceFileMatch, WorkspaceFolder, WorkspaceSummary,
 };
 use crate::provider::{AccessMode, ProviderKind};
 use serde::{Deserialize, Serialize};
@@ -235,6 +235,10 @@ pub enum Request {
     /// Probing runs each vendor's CLI, so this is a request rather than
     /// something a client can work out for itself.
     ListAgents,
+    /// What the daemon's machine has to work with: platform, processors,
+    /// memory and GPUs. How a client with several daemons to ask picks the one
+    /// a job belongs on (`docs/hosts.md`).
+    Machine,
     /// Every login of every provider, the defaults first, with what the last
     /// probe said about each (`docs/accounts.md` §8).
     Accounts,
@@ -1639,6 +1643,11 @@ pub enum Response {
     Agents {
         /// One row per known driver, whether installed or not.
         agents: Vec<AgentStatus>,
+    },
+    /// Answers [`Request::Machine`].
+    Machine {
+        /// The machine the daemon runs on.
+        machine: MachineInfo,
     },
     /// Answers [`Request::Accounts`].
     Accounts {

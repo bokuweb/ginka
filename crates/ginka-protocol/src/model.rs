@@ -440,6 +440,55 @@ pub struct TranscriptEntry {
     pub payload: TranscriptPayload,
 }
 
+/// What the machine a daemon runs on has to work with.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineInfo {
+    /// Its host name.
+    pub name: String,
+    /// `macos`, `linux`, `windows`.
+    pub os: String,
+    /// `aarch64`, `x86_64`.
+    pub arch: String,
+    /// Logical processors; zero when the system would not say.
+    pub cpus: u32,
+    /// Physical memory in MiB.
+    pub memory_mb: Option<u64>,
+    /// The GPUs found. Empty also when there was no way to look, which on
+    /// Linux and Windows means anything but an NVIDIA card.
+    pub gpus: Vec<Gpu>,
+    /// The daemon's build version.
+    pub version: String,
+}
+
+/// One GPU of a [`MachineInfo`].
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gpu {
+    /// The card as its driver names it.
+    pub name: String,
+    /// Its own memory in MiB; absent when it shares the machine's.
+    pub memory_mb: Option<u64>,
+}
+
+impl MachineInfo {
+    /// The machine on one line, with what a job would need of it:
+    /// `linux x86_64, 32 CPUs, 64 GB, RTX 4090 (24 GB)`.
+    pub fn summary(&self) -> String {
+        let gigabytes = |mb: u64| format!("{} GB", mb.div_ceil(1024));
+        let mut parts = vec![format!("{} {}", self.os, self.arch)];
+        if self.cpus > 0 {
+            parts.push(format!("{} CPUs", self.cpus));
+        }
+        parts.extend(self.memory_mb.map(gigabytes));
+        parts.extend(self.gpus.iter().map(|gpu| match gpu.memory_mb {
+            Some(memory) => format!("{} ({})", gpu.name, gigabytes(memory)),
+            None => gpu.name.clone(),
+        }));
+        parts.join(", ")
+    }
+}
+
 /// What a [`StandingApproval`] lets an agent do.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1603,6 +1652,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_machine_is_summed_up_by_what_a_job_would_need() {
+        let machine = MachineInfo {
+            name: "gaming-pc".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            cpus: 32,
+            memory_mb: Some(64_000),
+            gpus: vec![Gpu {
+                name: "RTX 4090".into(),
+                memory_mb: Some(24_564),
+            }],
+            version: "0.2.0".into(),
+        };
+        assert_eq!(
+            machine.summary(),
+            "linux x86_64, 32 CPUs, 63 GB, RTX 4090 (24 GB)"
+        );
+    }
+
+    #[test]
     fn a_resume_command_is_a_line_a_shell_reads_back() {
         let command = ResumeCommand {
             program: "claude".into(),
@@ -1857,6 +1926,10 @@ pub struct VisitedPage {
 pub enum BrowserAction {
     /// Capture the visible page and remember it for comparison.
     Screenshot,
+    /// Ask the user to record a local reproduction.
+    RequestRecording,
+    /// Stop without granting the agent access to the recording.
+    StopRecording,
     /// Return the last screenshot and a new one, in that order.
     Compare,
     /// Recent console messages and exceptions for this page.

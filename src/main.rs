@@ -18,6 +18,7 @@ mod backdrop;
 mod browser;
 mod daemon;
 mod dock;
+mod hosts;
 mod inbox;
 mod lsp;
 mod notes;
@@ -35,14 +36,26 @@ use gpui::{
 use gpui_component::Root;
 
 fn main() -> Result<()> {
-    let paths = Paths::from_env()?;
-    paths.ensure()?;
+    let home = Paths::from_env()?;
+    home.ensure()?;
+    // A window on another machine is this same app with its own view state.
+    let host = ginka_ui::hosts::requested(std::env::args().skip(1))
+        .map(|name| hosts::find(&home, &name))
+        .transpose()?;
+    let paths = match &host {
+        Some(host) => hosts::view_state(&home, &host.name)?,
+        None => home.clone(),
+    };
     let _log_guard = ginka_core::logging::init(&paths, "app")?;
     ginka_core::crash::install(paths.logs(), "app");
     let app_settings: settings::AppSettings = settings::load(&paths.app_settings());
     let locale = ginka_core::i18n::init(app_settings.locale.as_deref());
     tracing::info!(%locale, "language");
-    let shell_paths = paths.clone();
+    let places = shell::Places {
+        home: home.clone(),
+        view: paths.clone(),
+        host,
+    };
 
     #[cfg(target_os = "macos")]
     draw_text_unthickened();
@@ -83,7 +96,7 @@ fn main() -> Result<()> {
         shell::init(cx);
         // The reader's own shortcuts, over the defaults; a file that cannot
         // be used whole is not used at all, and says why in the log.
-        match std::fs::read_to_string(paths.root().join("keymap.json")) {
+        match std::fs::read_to_string(home.root().join("keymap.json")) {
             Ok(text) => match ginka_ui::keymap::parse(&text) {
                 Ok(overrides) => shell::apply_keymap(cx, &overrides),
                 Err(error) => tracing::warn!(%error, "keymap.json was not applied"),
@@ -147,7 +160,7 @@ fn main() -> Result<()> {
                 // The window opens with no rows and fills in as soon as the
                 // daemon answers: starting one takes long enough that waiting
                 // for it here would show a blank screen instead of a window.
-                let shell = cx.new(|cx| shell::Shell::new(shell_paths, app_settings, window, cx));
+                let shell = cx.new(|cx| shell::Shell::new(places, app_settings, window, cx));
                 cx.new(|cx| Root::new(shell, window, cx))
             })
             .expect("failed to open the main window");

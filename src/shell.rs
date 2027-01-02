@@ -783,6 +783,8 @@ pub struct Shell {
     provider_settings: Vec<ginka_protocol::rpc::ProviderSetting>,
     /// The MCP servers the agent CLIs are configured with, for Settings.
     mcp_servers: Vec<ginka_protocol::model::McpServerEntry>,
+    /// The other machines there are, and the settings that list them.
+    hosts: Entity<crate::hosts::HostsView>,
     /// The daemon's on/off settings the page offers, as last read.
     daemon_toggles: Vec<(&'static str, bool)>,
     /// After how many idle days the daemon archives a workspace, and the
@@ -1036,16 +1038,38 @@ pub struct Shell {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Where a window reads and keeps things.
+pub struct Places {
+    /// This machine's Ginka directory.
+    pub home: Paths,
+    /// Where this window's own view state is kept: `home`, unless the window
+    /// is for another machine.
+    pub view: Paths,
+    /// The other machine the window is for.
+    pub host: Option<ginka_client::SshHost>,
+}
+
 impl Shell {
     pub fn new(
-        paths: Paths,
+        places: Places,
         settings: AppSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let rows: Vec<SessionRow> = Vec::new();
-        let link = crate::daemon::DaemonLink::new(&paths);
+        let Places {
+            home,
+            view: paths,
+            host,
+        } = places;
+        let host_name = host.as_ref().map(|host| host.name.clone());
+        if let Some(name) = &host_name {
+            // For a task switcher; the window itself says it in the sidebar.
+            window.set_window_title(&format!("{name} — Ginka"));
+        }
+        let link = crate::daemon::DaemonLink::new(&home, host);
         let local_paths = link.allows_local_paths();
+        let hosts = cx.new(|cx| crate::hosts::HostsView::new(home, host_name.clone(), window, cx));
         sync_native_appearance(settings.appearance, cx);
         // The window knows the real system appearance; the App-level default
         // applied at startup was a guess made before any window existed.
@@ -1156,7 +1180,7 @@ impl Shell {
         let collapsed_folders = settings.collapsed_workspace_folders.clone();
         let collapsed_projects = settings.collapsed_projects.clone();
         let sidebar = cx.new(|cx| {
-            let mut sidebar = SessionSidebar::new(rows, sidebar_search.clone(), local_paths);
+            let mut sidebar = SessionSidebar::new(rows, sidebar_search.clone(), host_name);
             sidebar.set_muted(muted, cx);
             sidebar.set_collapsed_folders(collapsed_folders, cx);
             sidebar.set_collapsed_projects(collapsed_projects, cx);
@@ -1426,6 +1450,26 @@ impl Shell {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 crate::surfaces::SurfaceEvent::AddBrowserContext(context) => {
                     this.add_browser_context(context, window, cx)
+                }
+                #[cfg(target_os = "macos")]
+                crate::surfaces::SurfaceEvent::BrowserRepro(pane, clip, ms) => {
+                    if !this.accepts_attachments() || this.image_markup.is_some() {
+                        this.show_notice(
+                            rust_i18n::t!("surface.browser.record_busy").to_string(),
+                            cx,
+                        );
+                        return;
+                    }
+                    let pane = pane.clone();
+                    let clip = clip.clone();
+                    this.attach_payloads(clip.export(*ms), window, cx, move |this, window, cx| {
+                        this.add_browser_context(
+                            &rust_i18n::t!("surface.browser.repro_prompt"),
+                            window,
+                            cx,
+                        );
+                        let _ = pane.update(cx, |pane, cx| pane.recording_attached(&clip, cx));
+                    });
                 }
                 #[cfg(target_os = "macos")]
                 crate::surfaces::SurfaceEvent::AnnotateBrowser(image, (width, height)) => {
@@ -1955,6 +1999,11 @@ impl Shell {
                         // No daemon, or it stopped. Wait rather than spinning
                         // on a socket that is not there; the tick reconnects.
                         cx.background_executor().timer(RECONNECT_DELAY).await;
+                        // Another machine comes and goes; this one's daemon
+                        // is started by whoever asks first.
+                        if link.host().is_some() && pull_rows(&this, &link, cx).await.is_err() {
+                            return;
+                        }
                         continue;
                     };
 
@@ -2348,6 +2397,7 @@ impl Shell {
             cron_history: None,
             cron_form,
             mcp_form,
+            hosts,
             #[cfg(feature = "github")]
             inbox: None,
             _subscriptions: vec![
@@ -2366,14 +2416,16 @@ impl Shell {
     ///
     /// The window's own way in. The CLI remains available separately, but a
     /// reader who has just opened the app should not have to leave it to put
-    /// something in it. The path is one
-    /// this window picked, so it is a path on *this* machine — only the same
-    /// thing as a daemon-host path while the daemon was discovered or spawned locally
-    /// (`docs/roadmap.md` §4.1), which is why the picker is offered only then.
+    /// something in it. The platform's picker names a folder on *this*
+    /// machine, which is a daemon-host path only while the daemon is here
+    /// (`docs/roadmap.md` §4.1); for one elsewhere the path is typed.
     fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.local_paths {
-            return;
-        }
+        let typed = (!self.local_paths).then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(rust_i18n::t!("project.add.source.typed").to_string())
+            })
+        });
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("project.add.name.placeholder").to_string())
@@ -2387,6 +2439,18 @@ impl Shell {
         self.add_project = Some(AddProject {
             name,
             path: None,
+            _path_changed: typed.as_ref().map(|typed| {
+                cx.subscribe(typed, |this, field, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change)
+                        && let Some(dialog) = this.add_project.as_mut()
+                    {
+                        let path = field.read(cx).value().trim().to_string();
+                        dialog.path = (!path.is_empty()).then(|| PathBuf::from(path));
+                        cx.notify();
+                    }
+                })
+            }),
+            typed,
             error: None,
             busy: false,
             _name_changed: name_changed,
@@ -2593,7 +2657,7 @@ impl Shell {
     /// This observes the same Paste action as the text area. Text-only paste
     /// remains entirely owned by the input, while image entries become
     /// ordinary daemon attachments.
-    fn paste_attachments(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+    fn paste_attachments(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if !ginka_ui::composer::can_accept_attachments(
             self.attachment_busy,
             self.session_state == Some(SessionState::AwaitingInput),
@@ -2621,6 +2685,16 @@ impl Shell {
                 )
             })
             .collect::<Vec<_>>();
+        self.attach_payloads(payloads, window, cx, |_, _, _| {});
+    }
+
+    fn attach_payloads(
+        &mut self,
+        payloads: Vec<(String, Vec<u8>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_success: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         if payloads.is_empty() {
             return;
         }
@@ -2631,17 +2705,20 @@ impl Shell {
         let generation = self.attachment_generation;
         let link = self.link.clone();
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let uploaded = cx
                 .background_spawn(async move { upload_attachment_payloads(link, payloads).await })
                 .await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 if this.attachment_generation != generation {
                     return;
                 }
                 this.attachment_busy = false;
                 match uploaded {
-                    Ok(uploaded) => this.attachments.extend(uploaded),
+                    Ok(uploaded) => {
+                        this.attachments.extend(uploaded);
+                        on_success(this, window, cx);
+                    }
                     Err(error) => this.attachment_error = Some(error),
                 }
                 cx.notify();
@@ -2876,14 +2953,18 @@ impl Shell {
                     async move { link.add_project(draft.path, Some(draft.label)).await },
                 )
                 .await;
-            this.update_in(cx, |this, window, cx| {
-                if let Some(project) = added {
+            this.update_in(cx, |this, window, cx| match added {
+                Ok(project) => {
                     this.add_project = None;
                     this.start_new_chat(Some(project.name), window, cx);
-                } else if let Some(dialog) = this.add_project.as_mut() {
-                    dialog.busy = false;
-                    dialog.error = Some(rust_i18n::t!("project.add.failed").to_string());
-                    cx.notify();
+                }
+                Err(why) => {
+                    if let Some(dialog) = this.add_project.as_mut() {
+                        dialog.busy = false;
+                        dialog.error =
+                            Some(format!("{}: {why}", rust_i18n::t!("project.add.failed")));
+                        cx.notify();
+                    }
                 }
             })
             .ok();
@@ -6373,6 +6454,7 @@ impl Shell {
                 }
             }
             Place::Settings => {
+                self.hosts.update(cx, |hosts, cx| hosts.reload(cx));
                 self.login_armed = None;
                 self.refresh_mcp_servers(cx);
             }
@@ -7088,6 +7170,10 @@ impl Shell {
             ("settings.prices", Some(prices_section.into_any_element())),
             ("settings.daemon", Some(daemon_section.into_any_element())),
             ("settings.mcp_servers", Some(mcp_section.into_any_element())),
+            (
+                "settings.hosts",
+                Some(self.hosts.clone().into_any_element()),
+            ),
             ("settings.cron", Some(cron_section.into_any_element())),
         ]
         .into_iter()
@@ -8536,6 +8622,7 @@ impl Shell {
             }
         })
         .detach();
+        self.hosts.update(cx, |hosts, cx| hosts.reload(cx));
         self.palette = Some(Palette {
             query,
             typed: String::new(),
@@ -8573,6 +8660,10 @@ impl Shell {
         entries.extend(ginka_ui::palette::quick_command_entries(
             &self.quick_commands,
             self.session.is_some(),
+        ));
+        entries.extend(ginka_ui::palette::host_entries(
+            &self.hosts.read(cx).names(),
+            self.link.host(),
         ));
         let active = self.terminals.active();
         entries.extend(ginka_ui::palette::terminal_entries(
@@ -8647,6 +8738,11 @@ impl Shell {
             Command::ShowSurface(surface) => self.show_surface(surface, cx),
             Command::RunQuick(command) => self.run_quick(command, window, cx),
             Command::ToggleAppearance => self.toggle_appearance(window, cx),
+            Command::OpenHost(name) => {
+                if let Err(error) = crate::hosts::open_window(&name) {
+                    self.show_notice(format!("{error:#}"), cx);
+                }
+            }
             Command::SearchEverywhere => self.on_search_everywhere(&SearchEverywhere, window, cx),
             Command::ResumeFromCli => self.open_resume(window, cx),
             Command::ImportFromCli => self.open_import(window, cx),
@@ -13352,19 +13448,17 @@ impl Shell {
                         )
                     })
                     .collect();
-                if self.local_paths {
-                    rows.push(self.picker_row(
-                        SharedString::from("project-option:new"),
-                        rust_i18n::t!("composer.project.new").to_string(),
-                        None,
-                        false,
-                        cx.listener(|this, _, window, cx| {
-                            this.picker = None;
-                            this.open_add_project(window, cx);
-                        }),
-                        cx,
-                    ));
-                }
+                rows.push(self.picker_row(
+                    SharedString::from("project-option:new"),
+                    rust_i18n::t!("composer.project.new").to_string(),
+                    None,
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.picker = None;
+                        this.open_add_project(window, cx);
+                    }),
+                    cx,
+                ));
                 rows.push(self.picker_row(
                     SharedString::from("project-option:none"),
                     rust_i18n::t!("composer.project.none").to_string(),
@@ -16456,8 +16550,9 @@ impl Shell {
                                 .text_color(tokens.colors().text_secondary)
                                 .child(rust_i18n::t!("project.add.source.label").to_string()),
                         )
-                        .child(
-                            v_flex()
+                        .child(match &dialog.typed {
+                            Some(typed) => ginka_ui::field::input(typed).into_any_element(),
+                            None => v_flex()
                                 .id("choose-project-folder")
                                 .w_full()
                                 .h(px(118.))
@@ -16491,8 +16586,9 @@ impl Shell {
                                         .child(
                                             rust_i18n::t!("project.add.source.hint").to_string(),
                                         ),
-                                ),
-                        )
+                                )
+                                .into_any_element(),
+                        })
                         .children(dialog.error.clone().map(|error| {
                             div()
                                 .text_xs()
@@ -18274,6 +18370,18 @@ async fn pull_rows(
             )
         })
         .await;
+    // A machine that went to sleep answers with nothing, which is not the same
+    // as having nothing: keep what was there, and say why it is not moving.
+    if link.host().is_some() && !link.is_connected() {
+        let trouble = link.trouble();
+        return this
+            .update(cx, |this, cx| {
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.set_trouble(trouble, cx));
+                this.session.as_ref().and_then(|row| row.session.clone())
+            })
+            .map_err(|_| ());
+    }
     tracing::debug!(
         rows = rows.len(),
         agents = agents.len(),
@@ -18297,10 +18405,13 @@ async fn pull_rows(
             this.surfaces
                 .update(cx, |surfaces, cx| surfaces.set_usage(usage, cx));
         }
+        let trouble = this.link.trouble();
         this.projects = projects.iter().map(ProjectRow::from_project).collect();
         let listed = this.projects.clone();
-        this.sidebar
-            .update(cx, |sidebar, cx| sidebar.set_projects(listed, cx));
+        this.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_projects(listed, cx);
+            sidebar.set_trouble(trouble, cx);
+        });
         if wants_changes {
             this.surfaces.update(cx, |surfaces, cx| {
                 if surfaces.diff_context() != context_lines {
@@ -18896,8 +19007,13 @@ struct LoginKey {
 struct AddProject {
     /// Reader-facing name stored separately from the stable path-derived key.
     name: Entity<InputState>,
-    /// Source folder selected through the platform picker.
+    /// Source folder, chosen through the platform picker or typed.
     path: Option<PathBuf>,
+    /// Where it is typed, for a daemon on another machine: this one's picker
+    /// cannot see the folders there.
+    typed: Option<Entity<InputState>>,
+    /// Keeps the typed path and `path` the same thing.
+    _path_changed: Option<Subscription>,
     /// What validation or the daemon refused.
     error: Option<String>,
     /// Set while the daemon is being asked, so Return twice is one request.
@@ -20289,12 +20405,7 @@ impl Shell {
                 .background_spawn(async move {
                     let project = match directory.project {
                         Some(project) => project,
-                        None => {
-                            link.add_project(directory.path.clone(), None)
-                                .await
-                                .ok_or_else(|| rust_i18n::t!("import.refused").to_string())?
-                                .name
-                        }
+                        None => link.add_project(directory.path.clone(), None).await?.name,
                     };
                     link.import_cli_sessions(&project).await
                 })

@@ -19,6 +19,8 @@ const CLI: &str = env!("CARGO_BIN_EXE_ginka-cli");
 struct Home {
     dir: tempfile::TempDir,
     work: tempfile::TempDir,
+    /// The `ssh` its commands are given, when it has other machines.
+    ssh: Option<PathBuf>,
 }
 
 impl Home {
@@ -26,7 +28,68 @@ impl Home {
         Self {
             dir: tempfile::tempdir().unwrap(),
             work: tempfile::tempdir().unwrap(),
+            ssh: None,
         }
+    }
+
+    /// A machine from which `far` is reached by `ssh pc`; any other
+    /// destination is switched off.
+    ///
+    /// The stand-in does what sshd does with a command, which is to hand it to
+    /// a shell on the other side, where everything about the machine differs:
+    /// its home, and so its daemon.
+    fn linked_to(far: &Home) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let mut home = Self::new();
+        let ssh = home.work.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\n\
+                 while [ \"$1\" != -- ]; do shift; done\n\
+                 [ \"$2\" = pc ] || {{ echo \"ssh: connect to host $2: No route to host\" >&2; exit 255; }}\n\
+                 echo 'Welcome to pc'\n\
+                 unset GINKA_SSH GINKA_SESSION\n\
+                 GINKA_HOME='{}' HOME='{}' exec sh -c \"$3\"\n",
+                far.root().display(),
+                far.dir.path().display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        home.ssh = Some(ssh);
+        home
+    }
+
+    /// The CLI with this machine's environment.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(CLI);
+        command
+            .args(args)
+            .env("GINKA_HOME", self.root())
+            // The agents' CLIs keep their state under the home directory,
+            // and a login added here is linked to it.
+            .env("HOME", self.dir.path())
+            .env_remove("CLAUDE_CONFIG_DIR");
+        if let Some(ssh) = &self.ssh {
+            command.env("GINKA_SSH", ssh);
+        }
+        command
+    }
+
+    /// Call one MCP tool and return what the agent is shown, and whether it
+    /// was told the call failed.
+    fn tool(&self, name: &str, arguments: serde_json::Value) -> (String, bool) {
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        });
+        let replies = self.mcp(&[&call.to_string()]);
+        let result = &replies[0]["result"];
+        (
+            result["content"][0]["text"].as_str().unwrap().to_string(),
+            result["isError"] == true,
+        )
     }
 
     fn root(&self) -> PathBuf {
@@ -34,15 +97,7 @@ impl Home {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(CLI)
-            .args(args)
-            .env("GINKA_HOME", self.root())
-            // The agents' CLIs keep their state under the home directory,
-            // and a login added here is linked to it.
-            .env("HOME", self.dir.path())
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .output()
-            .expect("the CLI runs")
+        self.command(args).output().expect("the CLI runs")
     }
 
     /// Run and return stdout, asserting the command succeeded.
@@ -59,13 +114,8 @@ impl Home {
     /// Drive the MCP bridge with a line-delimited conversation, and read the
     /// replies back.
     fn mcp(&self, messages: &[&str]) -> Vec<serde_json::Value> {
-        let mut child = Command::new(CLI)
-            .arg("mcp")
-            .env("GINKA_HOME", self.root())
-            // The agents' CLIs keep their state under the home directory,
-            // and a login added here is linked to it.
-            .env("HOME", self.dir.path())
-            .env_remove("CLAUDE_CONFIG_DIR")
+        let mut child = self
+            .command(&["mcp"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1380,4 +1430,188 @@ fn conversations_from_the_agents_own_cli_are_listed_imported_and_resumable() {
             .next()
             .is_some()
     );
+}
+
+#[test]
+fn another_machines_daemon_is_used_as_if_it_were_here() {
+    let pc = Home::new();
+    let repository = pc.repository("comet");
+    let desk = Home::linked_to(&pc);
+
+    // Adding it starts the daemon there and says what the machine has.
+    let added = desk.ok(&["host", "add", "gaming", "pc", "--ginka", CLI]);
+    assert!(added.contains("CPUs"), "{added}");
+    assert!(desk.ok(&["host", "list"]).contains("gaming\tpc"));
+
+    let path = repository.to_str().unwrap();
+    desk.ok(&["--host", "gaming", "project", "add", path]);
+    desk.ok(&["--host", "gaming", "workspace", "new", "comet", "harbor"]);
+    assert!(pc.ok(&["workspace", "list"]).contains("comet/harbor"));
+    assert!(
+        !desk.ok(&["workspace", "list"]).contains("harbor"),
+        "this machine's own daemon has nothing to do with it"
+    );
+
+    // "." is this directory, which means nothing there.
+    let bare = desk.run(&["--host", "gaming", "project", "add"]);
+    assert!(!bare.status.success());
+
+    // What is done in the terminal is done in a terminal there.
+    let report = desk.ok(&["--host", "gaming", "doctor"]);
+    assert!(
+        report.contains(&pc.root().display().to_string()),
+        "{report}"
+    );
+
+    desk.ok(&["host", "remove", "gaming"]);
+    assert!(!desk.run(&["--host", "gaming", "status"]).status.success());
+}
+
+#[test]
+fn a_machine_that_is_off_is_registered_and_says_what_ssh_said() {
+    let pc = Home::new();
+    let desk = Home::linked_to(&pc);
+    let added = desk.ok(&["host", "add", "asleep"]);
+    assert!(added.contains("No route to host"), "{added}");
+    assert!(desk.ok(&["host", "list"]).contains("asleep"));
+    assert!(!desk.run(&["host", "check", "asleep"]).status.success());
+    // One that could be read as an option to ssh never becomes a destination.
+    assert!(
+        !desk
+            .run(&["host", "add", "x", "--", "-oProxyCommand=touch /tmp/x"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn an_agent_hands_work_to_another_machine_by_way_of_git() {
+    let pc = Home::new();
+    let desk = Home::linked_to(&pc);
+    // One repository, cloned on both machines, as in life.
+    let here = desk.repository("comet");
+    let hub = desk.work.path().join("hub.git");
+    git(
+        &here,
+        &[
+            "clone",
+            "--bare",
+            here.to_str().unwrap(),
+            hub.to_str().unwrap(),
+        ],
+    );
+    git(&here, &["remote", "add", "origin", hub.to_str().unwrap()]);
+    let there = pc.work.path().join("comet");
+    git(
+        &here,
+        &["clone", hub.to_str().unwrap(), there.to_str().unwrap()],
+    );
+    desk.ok(&["host", "add", "gaming", "pc", "--ginka", CLI]);
+    desk.ok(&["host", "add", "asleep"]);
+    desk.ok(&[
+        "host",
+        "add",
+        "private",
+        "pc",
+        "--ginka",
+        CLI,
+        "--no-agents",
+    ]);
+    pc.ok(&["project", "add", there.to_str().unwrap()]);
+    // Never a real agent in a test: this one exits at once.
+    pc.ok(&["settings", "provider", "claude", "--program", "/bin/false"]);
+
+    let listed = desk.mcp(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    ]);
+    let told = listed[0].to_string();
+    assert!(
+        told.contains("gaming") && !told.contains("private"),
+        "{told}"
+    );
+    assert!(!listed[1].to_string().contains("private"));
+
+    // The one that is off does not keep the other from answering.
+    let (hosts, failed) = desk.tool("ginka_hosts", serde_json::json!({}));
+    assert!(!failed && hosts.contains("gaming") && hosts.contains("No route"));
+    assert!(!hosts.contains("private"), "{hosts}");
+
+    // Work pushed after the other clone was made.
+    git(&here, &["switch", "-c", "kernel"]);
+    std::fs::write(here.join("train.py"), "print('cuda')").unwrap();
+    git(&here, &["add", "."]);
+    git(&here, &["commit", "-m", "training"]);
+    git(&here, &["push", "origin", "kernel"]);
+
+    let (made, failed) = desk.tool(
+        "ginka_workspace_create",
+        serde_json::json!({
+            "host": "gaming", "project": "comet",
+            "branch": "kernel-gpu", "base": "origin/kernel",
+        }),
+    );
+    assert!(!failed, "{made}");
+    let (read, failed) = desk.tool(
+        "ginka_read_file",
+        serde_json::json!({
+            "host": "gaming", "workspace": "comet/kernel-gpu", "path": "train.py",
+        }),
+    );
+    assert!(!failed && read.contains("cuda"), "{read}");
+
+    let (started, failed) = desk.tool(
+        "ginka_session_start",
+        serde_json::json!({
+            "host": "gaming", "workspace": "comet/kernel-gpu",
+            "agent": "claude", "prompt": "train it",
+        }),
+    );
+    assert!(!failed, "{started}");
+    let sessions: serde_json::Value =
+        serde_json::from_str(&pc.ok(&["--json", "session", "list"])).unwrap();
+    let session = sessions["sessions"][0]["id"].as_str().unwrap();
+    let (waited, failed) = desk.tool(
+        "ginka_session_wait",
+        serde_json::json!({"host": "gaming", "session": session, "timeout_seconds": 30}),
+    );
+    assert!(!failed, "{waited}");
+    let waited: serde_json::Value = serde_json::from_str(&waited).unwrap();
+    assert_eq!(waited["done"], true);
+
+    // A machine kept from agents stays so, and nothing meant for elsewhere
+    // happens here instead.
+    for (tool, host) in [
+        ("ginka_projects", "private"),
+        ("ginka_projects", "nowhere"),
+        ("ginka_restore", "gaming"),
+    ] {
+        let (said, failed) = desk.tool(tool, serde_json::json!({"host": host}));
+        assert!(failed, "{tool} on {host}: {said}");
+    }
+}
+
+#[test]
+fn a_session_can_be_waited_for_from_a_script() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    home.ok(&["workspace", "new", "comet", "harbor"]);
+    home.ok(&["settings", "provider", "claude", "--program", "/bin/false"]);
+    home.ok(&[
+        "session",
+        "start",
+        "comet/harbor",
+        "hello",
+        "--agent",
+        "claude",
+    ]);
+    let sessions: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "session", "list"])).unwrap();
+    let session = sessions["sessions"][0]["id"].as_str().unwrap();
+    let waited: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "session", "wait", session, "--timeout", "30"]))
+            .unwrap();
+    assert_eq!(waited["done"], true, "{waited}");
+    assert!(!home.run(&["session", "wait", "nobody"]).status.success());
 }

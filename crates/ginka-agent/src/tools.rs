@@ -99,6 +99,9 @@ pub struct Shown {
     pub change: Option<String>,
     /// The server and the tool, for one of an MCP server's.
     pub tool: Option<(String, String)>,
+    /// The machine one of Ginka's own tools is to run on, as the call names
+    /// it; absent for this one. An approval is remembered per machine.
+    pub host: Option<Value>,
 }
 
 /// The client at the other end, as the tools need it.
@@ -661,6 +664,7 @@ impl Tools {
             command: (call.name == RUN).then(|| text(&call.arguments, "command").to_string()),
             change,
             tool: None,
+            host: None,
         }
     }
 
@@ -754,6 +758,7 @@ impl Tools {
             command: None,
             change: (!change.is_empty()).then_some(change),
             tool: Some((tool.server.clone(), tool.name.clone())),
+            host: call.arguments.get("host").cloned(),
         };
         self.client.started(&shown);
         let free = match self.access {

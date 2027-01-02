@@ -46,7 +46,7 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 52 % of those opacities |
+| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 36 % of the dark opacity and 24 % of the light opacity |
 | `bg.sidebar` | `#FFFFFF` @ 4 % | sidebar tint base |
 | `bg.surface` | `#17171A` @ 69 % | cards, composer, fields |
 | `bg.raised` | `#222225` @ 78 % | raised surfaces |
@@ -70,10 +70,10 @@ keeps its own tint under the pointer. Rows are otherwise transparent — they ar
 the space between them, and a grey fill over a translucent window is what turns
 glass into cardboard.
 
-On macOS an active `NSVisualEffectView` with the menu material blends
+On macOS an active `NSVisualEffectView` with the sidebar material blends
 behind the window, underneath GPUI's transparent renderer. The renderer
 and backdrop share a layer-backed parent and resize together. Because the native material
-already has a tint, the window paint is reduced to 27 % dark and 33 % light.
+already has a tint, the window paint is reduced to 19 % dark and 15 % light.
 The sidebar highlight is cool in dark mode and neutral white in light mode.
 Other platforms use
 GPUI's blurred background, also the fallback if the native view is unavailable.
@@ -115,8 +115,9 @@ toolkit thickens strokes by colour brightness whenever the setting is absent,
 which is how a Mac ships, and near-white text then reads as bold.
 
 A light theme ships with the same token names and WCAG AA contrast pairs.
-The light sidebar uses a white search field and a flat neutral selection over
-frosted glass. The project group keeps its inset without a second tint. On macOS the native glass and window controls
+The light sidebar uses a white search field. Both themes mark the current row
+with a flat neutral tint over glass (6 % light, 8 % dark). Hover uses half
+that tint. On macOS the native glass and window controls
 follow the selected theme. Choosing System clears the native override.
 The schema, 13 px toolkit base and 12 px mono base intentionally match e1;
 Kirikumo consumes the same token contract. Keeping these as serialized tokens,
@@ -245,9 +246,8 @@ the same glance.
   daemon's host.
 - **Project heading** — the project's mark and name, and **selectable**: a
   project is something the reader picks *before* there is a conversation, and
-  picking one shows the home screen aimed at it. The selected project and its
-  conversations lie in one tray, which says what the project is without a
-  border, and the row on screen is lifted off it. A chevron closes the group, and a closed group
+  picking one shows the home screen aimed at it. The selection stays on the heading until
+  a conversation opens, then moves to that row. The group keeps its spacing. A chevron closes the group, and a closed group
   shows how many conversations it holds; the choice is kept in `app.json`
   (`collapsed_projects`), and a search or a filter opens it for as long as it
   lasts. Projects stay in the order the reader put them in.
@@ -590,6 +590,10 @@ Dragging across the terminal grid selects exact character cells in either direct
 
 ### 3.4 Right panel — "surfaces"
 
+The macOS browser tab bar offers Record. An inline row asks for consent,
+shows elapsed time during capture and offers local preview, discard and
+attachment after stopping. Adding the evidence leaves the draft editable.
+
 A dock area that hosts one or more surfaces: **Terminal** (the workspace's daemon terminals, the same ones the dock shows: while this tab is on screen they are drawn here instead of in the dock, sized to the tab, and every action that would open the dock uses the tab instead), **Git** (status + diff + commit + per-file staging and review comments), **Files** (show a directory-first expandable tree while the query is empty; typing switches to fuzzy path and full-text results; scope chips search either this workspace or every active workspace in its project, and a project hit switches workspace before opening; keep several independently editable `CodeEditor` tabs, move through file visits with back/forward, toggle a live-buffer Markdown preview, find/replace, save, add a saved selection's exact line location to chat, or paste the current selection into the active terminal; stale revisions stay in their tab with the refusal shown, and dirty tabs refuse to close), **Browser** (one page per workspace — Chromium drawn as a GPUI element on macOS, a WebView2 child window on Windows — with address, back/forward/reload-or-stop, find, page size, open outside and inspect controls; a strip under the toolbar offers the sizes, another asks once whether agents may use the browser, and a robot button stays in the toolbar while they may), **Reports** (usage by day, agent and account, with each account's rate-limit windows and the age of the reading), and **Skills** (the selected project's and user's agent skills, grouped by name with every install path and one all-copies enable/disable action). Sending a selection to the terminal opens the dock and a daemon-owned shell when necessary, preserves the selected text including its own newlines, and never appends an extra Return. The tree retains at most 2,000 files, says when it was truncated, and leaves search able to reach the complete daemon catalogue. Project search is globally bounded and excludes archived worktrees. The shared Skills catalogue accepts up to 5,000 names; its partial-scan warning covers name overflow and the separate 30,000-directory budget, which can also omit copies of a grouped skill. Skills search matches names, descriptions, provider roots and daemon-host paths; scope and grouped enablement facets compose with the query, keep the catalogue's stable order, and show the visible/total count. Each path has a copy action. Installed local language servers provide hover, diagnostics and definition jumps across workspace file tabs; targets outside the canonical worktree are not opened, and missing or failed servers leave the editor in syntax-only mode. An externally addressed daemon also stays syntax-only because its daemon-host worktree path is never handed to a client-host language-server process. Browser inspect mode highlights the hovered DOM element, intercepts one click, and presents bounded selector, HTML, curated computed style, accessibility, bounds and development source context for review before appending it to the composer; page-provided content is validated again in Rust. Markdown preview renders no repository-named image or raw HTML image. PNG, JPEG, GIF and WebP files recognized from their bytes render through a separate local preview, bounded to 4 MiB before base64 wire encoding; unsupported and oversized binaries remain explanatory empty states. On macOS, **Annotate** captures the visible browser tab and opens the editor at the viewport aspect ratio. Only attaching the marked PNG stores it in the draft. Cancel leaves the draft alone. An image attachment opens a full-size annotation dialog from its thumbnail. The dialog offers pen, highlight, arrow, rectangle, ellipse and text tools plus undo and clear; attaching replaces that draft item with a self-contained SVG containing the immutable source image and marks, uploaded through the ordinary daemon attachment path. Empty state is a centred title, one line of help, and a stacked list of large surface buttons; the toolbar plus returns to it, while `⌘⌥←/→` cycles directly and wraps at either end. Each surface is a tab of the right panel's dock area: tabs are reordered, grouped and split by dragging, and the arrangement persists per workspace. The dock's tab bar is ours (`src/surface_dock.rs`): the same rounded tab as the conversation strip, with its close control, on a clear strip with one hairline under it — no rules between tabs or before the toolbar. The panel header's right-hand controls fill the window with the panel (hiding the rail, session list and centre until pressed again; not persisted) and close the panel, as `⌘⌥B` does. A header strip's sun or moon beside Settings, and a palette entry, switch between the dark and light themes.
 
 The Files tree uses `uniform_list` and toolkit `ListItem` rows with a visible selected row and accent focus outline. Tab reaches the tree; Up/Down, Home/End and Page Up/Down move the selection, Right expands or enters a directory, Left collapses or selects its parent, and Enter/Space opens a pinned file tab or toggles a directory. Typing while the tree is focused selects a Unicode filename prefix; repeating a letter cycles matching names. A one-second pause starts a fresh prefix. Expansion and selection are keyed by path, with a collapsed ancestor selected when the former row becomes hidden. Typing in the finder retains path/content search.
@@ -693,6 +697,16 @@ to the workspace, where the vendor's command runs in the terminal dock. Use API
 key opens a dialog with one masked field; on a login that is signed in it says
 that the key takes the place of the sign-in, and its button says *Replace the
 sign-in*. What the CLI said when it refused stays in the dialog.
+The Machines section lists the other computers with Ginka on them
+([`hosts.md`](hosts.md)): name and ssh destination, whether agents may use it,
+*Check*, which says on a second line what the machine has or why it did not
+answer, *Open window* and *Remove*, which acts on the second press. Under it, a
+name, a destination and optionally the path of `ginka` there. A window on
+another machine is a window like any other, except that the sidebar begins with
+the machine's name, in the window title too. When the connection is lost the
+rows stay and the reason stands under the name. Adding a project there takes a
+typed path, since the folder picker sees only this machine. The palette offers
+*Open a window on …* for each.
 The Daemon section offers the daemon's own switches — keep the Mac awake while
 an agent works, resume after a usage limit resets, fetch the public rate table,
 count agents run outside Ginka — each an on/off control with a line saying what

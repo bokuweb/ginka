@@ -105,7 +105,7 @@ pub fn standing(card: &str) -> Option<Subject> {
     }
     let tool = card.get("tool")?.as_str()?;
     if let Some(own) = tool.strip_prefix("mcp__ginka__") {
-        return Subject::own_tool(own);
+        return Subject::own_tool(own, card.pointer("/input/host"));
     }
     if tool != "Bash" {
         return None;
@@ -233,6 +233,11 @@ mod tests {
         assert_eq!(
             standing_for("mcp__ginka__ginka_session_start", json!({"prompt": "x"})).as_deref(),
             Some("ginka_session_start")
+        );
+        // Allowed here is not allowed on another machine.
+        assert_ne!(
+            standing_for("mcp__ginka__ginka_session_start", json!({"host": "pc"})),
+            standing_for("mcp__ginka__ginka_session_start", json!({})),
         );
         for (tool, input) in [
             (

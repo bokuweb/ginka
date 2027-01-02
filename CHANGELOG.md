@@ -5,18 +5,23 @@ Notable changes, newest first.
 ## Unreleased
 
 ### Window
+- The macOS sidebar uses a more transparent native sidebar material.
 - Drag the window from the top of any pane, including empty space in Notes.
   The sidebar footer now keeps Settings and the theme switch in one row.
   The composer still shows the agent and its usage.
 
 ### Workspace browser
+- On macOS, record and preview a browser bug. Add the silent clip, last frame,
+  action log and Playwright test draft to a message for the agent. Check the
+  action count and replay at full panel size before sending. Unchanged frames
+  share storage while retaining their original timing.
 - On macOS, choose Annotate to mark up a screenshot and attach the PNG to the current draft.
 - Agents can switch tabs, work inside same-origin frames and open shadow roots,
   and hand control back to you. The window asks before granting access to each site.
 - On macOS, each workspace starts with its own Chromium profile. Sign in again
   or import Chrome cookies into the workspaces that need them. Agents can compare
   screenshots, move the pointer, drag, and inspect console and HTTP activity.
-  Update the window, CLI and daemon together for protocol 56.
+  Update the window, CLI and daemon together for protocol 58.
 
 ### Terminals
 - Reopening a workspace with a terminal area of another width no longer loses

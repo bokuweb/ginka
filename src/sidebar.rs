@@ -9,9 +9,8 @@
 //! second line when it says something the title does not — which is when an
 //! agent has checked out something else inside the worktree.
 //!
-//! One column holds all of it. The project the next chat belongs to is
-//! lies in a tray with its rows, so "where am I" is answered by a shape under
-//! a group rather than by a second list beside the first.
+//! A single flat highlight marks the current place, project or conversation.
+//! All rows keep the same inset when the selection changes.
 //!
 //! The headings are themselves selectable, because a project is something the
 //! reader picks *before* there is a conversation: choosing one and then "new
@@ -283,7 +282,8 @@ pub struct SessionSidebar {
     search: Entity<InputState>,
     search_query: String,
     /// Whether a locally picked project path names the daemon's filesystem.
-    local_paths: bool,
+    /// The other machine this window is for, and why it cannot be reached.
+    host: Option<(String, Option<String>)>,
     /// Which place the window is showing.
     place: Place,
     /// Whether the inbox has something unread. Known only once the GitHub
@@ -322,7 +322,7 @@ pub struct SessionSidebar {
 }
 
 impl SessionSidebar {
-    pub fn new(rows: Vec<SessionRow>, search: Entity<InputState>, local_paths: bool) -> Self {
+    pub fn new(rows: Vec<SessionRow>, search: Entity<InputState>, host: Option<String>) -> Self {
         Self {
             projects: Vec::new(),
             rows,
@@ -344,7 +344,7 @@ impl SessionSidebar {
             moves: 0,
             search,
             search_query: String::new(),
-            local_paths,
+            host: host.map(|name| (name, None)),
             place: Place::Workspace,
             inbox_unread: false,
             seen: ginka_ui::seen::Seen::default(),
@@ -500,6 +500,16 @@ impl SessionSidebar {
         }
     }
 
+    /// Say why the other machine cannot be reached, or that it can.
+    pub fn set_trouble(&mut self, trouble: Option<String>, cx: &mut Context<Self>) {
+        if let Some((_, said)) = &mut self.host
+            && *said != trouble
+        {
+            *said = trouble;
+            cx.notify();
+        }
+    }
+
     /// Replace the projects after a refresh.
     pub fn set_projects(&mut self, projects: Vec<ProjectRow>, cx: &mut Context<Self>) {
         // A project removed — here or from another window — is no longer
@@ -584,12 +594,7 @@ impl SessionSidebar {
             .items_center()
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
-            .when(on, |this| {
-                this.bg(tokens.colors().sidebar_selection())
-                    .when(!tokens.colors().light(), |row| {
-                        row.shadow(tokens.colors().lift_shadow())
-                    })
-            })
+            .when(on, |this| this.bg(tokens.colors().sidebar_selection()))
             .when(!on, |this| {
                 this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
             })
@@ -713,6 +718,49 @@ impl SessionSidebar {
     /// It is the first thing in the column because a new conversation is the
     /// first thing a reader does here, and a control they have to find inside
     /// the last conversation is a control they do not find.
+    /// Which machine this window is for. Nothing else in it says so, and two
+    /// windows onto the same project would otherwise look the same.
+    fn host_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (name, trouble) = self.host.as_ref()?;
+        let tokens = Tokens::global(cx);
+        Some(
+            v_flex()
+                .id("window-host")
+                .mx_2()
+                .mb_1()
+                .px_2()
+                .py_1()
+                .gap_0p5()
+                .rounded(px(tokens.radius.row))
+                .bg(tokens.colors().tray())
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::Globe)
+                                .size_3p5()
+                                .text_color(tokens.colors().accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(tokens.colors().text_primary)
+                                .child(rust_i18n::t!("sidebar.host", name = name).to_string()),
+                        ),
+                )
+                .children(trouble.clone().map(|why| {
+                    div()
+                        .text_xs()
+                        .text_color(tokens.colors().status_error)
+                        .child(why)
+                })),
+        )
+    }
+
     fn search_row(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
         let focused = self
@@ -837,24 +885,22 @@ impl SessionSidebar {
                     .flex_1()
                     .child(self.section(rust_i18n::t!("sidebar.projects").to_string(), cx)),
             )
-            .when(self.local_paths, |this| {
-                this.child(
-                    div()
-                        .id("add-project")
-                        .px_2()
-                        .pt_3()
-                        .pb_1()
-                        .cursor_pointer()
-                        .child(
-                            Icon::new(IconName::Plus)
-                                .size_3p5()
-                                .text_color(tokens.colors().text_muted),
-                        )
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(SidebarEvent::AddProjectRequested);
-                        })),
-                )
-            })
+            .child(
+                div()
+                    .id("add-project")
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .cursor_pointer()
+                    .child(
+                        Icon::new(IconName::Plus)
+                            .size_3p5()
+                            .text_color(tokens.colors().text_muted),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(SidebarEvent::AddProjectRequested);
+                    })),
+            )
     }
 
     /// The heading a project's workspaces hang under, and the way to aim a new
@@ -869,9 +915,7 @@ impl SessionSidebar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
-        // Lit only while the project itself is what is on screen. With one of
-        // its conversations open the row is lit instead, and the tray
-        // around the group says which project that is.
+        // An open conversation takes the highlight from its project.
         let selected = self.place == Place::Workspace
             && self.selected.is_none()
             && self.selected_project.as_ref() == Some(&project);
@@ -1095,9 +1139,6 @@ impl SessionSidebar {
             .cursor_pointer()
             .when(selected, |this| {
                 this.bg(tokens.colors().sidebar_selection())
-                    .when(!tokens.colors().light(), |row| {
-                        row.shadow(tokens.colors().lift_shadow())
-                    })
             })
             .when(!selected, |this| {
                 this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
@@ -1409,9 +1450,6 @@ impl SessionSidebar {
                 .rounded(px(tokens.radius.row))
                 .when(selected, |this| {
                     this.bg(tokens.colors().sidebar_selection())
-                        .when(!tokens.colors().light(), |row| {
-                            row.shadow(tokens.colors().lift_shadow())
-                        })
                 })
                 .when(checked && !selected, |this| {
                     this.bg(tokens.colors().row_active())
@@ -2432,60 +2470,16 @@ impl SessionSidebar {
         self.snoozing = false;
     }
 
-    /// One item in its place: a group's rows share an inset, and the selected
-    /// project's run lies in one tray. Each item draws its own
-    /// slice of that tray, so a virtualized list can show any part of it.
-    fn framed_entry(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let item = self.session_entry(index, cx);
-        let tokens = Tokens::global(cx);
-        // Concentric with the rows inside it.
-        let radius = px(tokens.radius.row + chrome::TRAY_INSET);
-        let tray = tokens.colors().tray();
-        let lying = self
-            .selected_project
-            .as_ref()
-            .and_then(|project| ginka_ui::session_list::group_span(&self.entries, project))
-            .filter(|span| span.contains(&index));
-        let heading = matches!(
-            self.entries.get(index),
-            Some(ginka_ui::session_list::Entry::Project(..))
-        );
-        let Some(span) = lying else {
-            return div()
-                .w_full()
-                // The tray's own margin, kept clear, so selecting a project
-                // does not move a single row sideways.
-                .px(px(chrome::TRAY_INSET))
-                .when(heading, |this| this.pt_2())
-                .child(item)
-                .into_any_element();
-        };
-        div()
-            .w_full()
-            .when(index == span.start, |this| this.pt_2())
-            .child(
-                div()
-                    .w_full()
-                    .px(px(chrome::TRAY_INSET))
-                    .when(!tokens.colors().light(), |group| group.bg(tray))
-                    .when(index == span.start, |this| {
-                        this.pt(px(chrome::TRAY_INSET)).rounded_t(radius)
-                    })
-                    .when(index + 1 == span.end, |this| {
-                        this.pb(px(2.)).rounded_b(radius)
-                    })
-                    .child(item),
-            )
-            .into_any_element()
-    }
-
     /// One item of the session list (`ginka_ui::session_list::Entry`).
     fn session_entry(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         use ginka_ui::session_list::Entry;
         let Some(entry) = self.entries.get(index).cloned() else {
             return div().into_any_element();
         };
-        let item = div().w_full().pb_0p5();
+        let item = div()
+            .w_full()
+            .pb_0p5()
+            .when(matches!(&entry, Entry::Project(..)), |row| row.pt_2());
         match entry {
             Entry::Empty => {
                 let tokens = Tokens::global(cx);
@@ -2984,6 +2978,7 @@ impl Render for SessionSidebar {
             .bg(tokens.colors().sidebar_glass())
             .border_r_1()
             .border_color(tokens.colors().border_subtle)
+            .children(self.host_row(cx))
             .child(self.search_row(window, cx))
             .child(v_flex().px_2().pt_1().gap_0p5().children(places))
             .child(div().px_2().child(self.projects_section(cx)))
@@ -3000,20 +2995,15 @@ impl Render for SessionSidebar {
                 )
             })
             .child(
-                div()
-                    .id("session-list")
-                    .flex_1()
-                    .min_h_0()
-                    .px(px(3.))
-                    .child(
-                        list(
-                            self.session_list.clone(),
-                            cx.processor(|this, index: usize, _window, cx| {
-                                this.framed_entry(index, cx)
-                            }),
-                        )
-                        .size_full(),
-                    ),
+                div().id("session-list").flex_1().min_h_0().px_2().child(
+                    list(
+                        self.session_list.clone(),
+                        cx.processor(|this, index: usize, _window, cx| {
+                            this.session_entry(index, cx)
+                        }),
+                    )
+                    .size_full(),
+                ),
             )
             .child(self.footer(cx))
     }

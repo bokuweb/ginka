@@ -146,6 +146,26 @@ into the branch your project is on first.
   completion and find in page; **Inspect** sends a page element to the
   composer, and the frame button shows the page at a phone's or a tablet's
   size.
+- On macOS, select **Record → Start** to demonstrate a browser bug. Use test
+  data. The silent video includes everything visible in the page, including
+  private information. Stop within 60 seconds. Capture also ends on tab or
+  origin changes, hiding the browser, a frame size change or 20 MiB of JPEGs.
+  Check the action count after stopping. **Preview** plays the clip over
+  the visible page. Still frames hold their original duration without
+  storing duplicate images. **Discard** drops the in-memory copy.
+  **Add to draft** attaches a MOV, the last frame, a timestamped JSON log and
+  a Playwright test draft. Describe the expected result before sending.
+  The agent can use the log and JPEG even without video support.
+  The log records top-level clicks, drags, edits, selections, some keys,
+  scrolling, navigations, console severity and HTTP routes/status. Paths
+  and element IDs may identify data. Input values, URL queries and fragments,
+  headers, request bodies and console text are omitted from the log.
+  Review the generated selectors, redirects, iframe interactions and setup.
+  Set `GINKA_REPRO_URL` to the full local test page, provide synthetic
+  `GINKA_INPUT_1` etc. and set `GINKA_EXPECT_TEXT` to the expected visible
+  text or replace the assertion. The draft restricts requests to the local
+  test origin. Review any additional origins before allowing them. Run in
+  the project's Playwright suite.
 - On macOS, select **Annotate** in the tab strip to capture the visible page.
   Draw or add text, then choose **Attach annotation** to put one PNG in the
   draft. Describe the change you want and send when ready. Cancel discards
@@ -311,6 +331,21 @@ is out and shows the command that updates it — nothing is installed for you.
 - `.worktreeinclude` lists ignored files (`.env`) copied into each new
   worktree; `.worktreeshare` lists heavy ignored directories (`node_modules`)
   linked into each instead of copied.
+
+## On another machine
+
+With Ginka on a second computer you can log in to over ssh, link it:
+
+```bash
+ginka host add gaming-pc me@192.168.1.20
+```
+
+**Settings → Machines** opens a window on it, where the projects, agents and
+terminals are that machine's. Agents here are told about it too, so asking for
+something that needs its GPU lets them start an agent there and bring the
+result back by way of git. `ginka --host gaming-pc …` runs any command there.
+[`hosts.md`](hosts.md) has the details, including how to keep a machine from
+agents.
 
 ## Where things are
 
