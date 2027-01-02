@@ -15,6 +15,8 @@ Notable changes, newest first.
 - Fixed: a `ginka://` link could show another conversation of its workspace:
   when the one it names had just been started, or from Settings, Notes, the
   inbox or the board.
+- Fixed: installing an agent from the registry could fail on Linux with "Text
+  file busy" when something else was started at the same moment.
 
 ### Composer
 - The next prompt can be suggested: when a turn ends in the conversation you
