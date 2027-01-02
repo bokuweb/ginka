@@ -7,7 +7,8 @@
 
 use anyhow::Result;
 use ginka_protocol::model::{
-    Session, SessionMatch, SessionOrigin, SessionState, TranscriptEntry, TranscriptPayload,
+    Session, SessionMatch, SessionOrigin, SessionState, SideKind, SideOf, TranscriptEntry,
+    TranscriptPayload,
 };
 use ginka_protocol::provider::AccessMode;
 use ginka_protocol::{SessionId, WorkspaceId};
@@ -47,6 +48,9 @@ pub fn insert(conn: &Connection, session: &Session) -> Result<()> {
             session.origin.as_ref().map(|origin| origin.thread.clone()),
         ],
     )?;
+    if let Some(side) = &session.side_of {
+        crate::conversation_commands::link_side(conn, &session.id, side)?;
+    }
     Ok(())
 }
 
@@ -253,9 +257,14 @@ pub fn find_by_title(conn: &Connection, query: &str, limit: u32) -> Result<Vec<S
 }
 
 /// The session a workspace's sidebar row should show, if it has one.
+///
+/// An aside is newer than the conversation it was asked from and must not take
+/// its place, so one is only shown where nothing else is left.
 pub fn latest_for_workspace(conn: &Connection, workspace: &WorkspaceId) -> Result<Option<Session>> {
     let mut statement = conn.prepare(&format!(
-        "{SELECT_ALL} WHERE workspace_id = ?1 ORDER BY created_at DESC, updated_at DESC LIMIT 1"
+        "{SELECT_ALL} WHERE workspace_id = ?1
+          ORDER BY id IN (SELECT session_id FROM side_sessions), created_at DESC, updated_at DESC
+          LIMIT 1"
     ))?;
     let mut rows = statement.query_map([&workspace.0], read)?;
     Ok(rows.next().transpose()?)
@@ -743,12 +752,16 @@ pub fn mark_orphans_failed(conn: &Connection, now: i64) -> Result<usize> {
 const SELECT_ALL: &str = "SELECT id, workspace_id, provider, model, reasoning_effort, service_tier, state, \
      COALESCE(user_title, agent_title), summary, \
      vendor_session_id, created_at, updated_at, account_id, access_mode, \
-     origin_connector, origin_channel, origin_thread FROM sessions";
+     origin_connector, origin_channel, origin_thread, \
+     (SELECT parent_session_id FROM side_sessions WHERE session_id = sessions.id), \
+     (SELECT kind FROM side_sessions WHERE session_id = sessions.id) FROM sessions";
 const ORDER: &str = "ORDER BY updated_at DESC, created_at DESC";
 const SELECT: &str = "SELECT id, workspace_id, provider, model, reasoning_effort, service_tier, state, \
      COALESCE(user_title, agent_title), summary, \
      vendor_session_id, created_at, updated_at, account_id, access_mode, \
-     origin_connector, origin_channel, origin_thread FROM sessions WHERE id = ?1";
+     origin_connector, origin_channel, origin_thread, \
+     (SELECT parent_session_id FROM side_sessions WHERE session_id = sessions.id), \
+     (SELECT kind FROM side_sessions WHERE session_id = sessions.id) FROM sessions WHERE id = ?1";
 
 fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     let origin = match row.get::<_, Option<String>>(14)? {
@@ -759,6 +772,18 @@ fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         }),
         None => None,
     };
+    let side_of = row
+        .get::<_, Option<String>>(17)?
+        .map(|parent| {
+            Ok::<_, rusqlite::Error>(SideOf {
+                session: SessionId(parent),
+                kind: match row.get::<_, String>(18)?.as_str() {
+                    "btw" => SideKind::Btw,
+                    _ => SideKind::Side,
+                },
+            })
+        })
+        .transpose()?;
     Ok(Session {
         id: SessionId(row.get(0)?),
         workspace: WorkspaceId(row.get(1)?),
@@ -773,6 +798,7 @@ fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         vendor_session_id: row.get(9)?,
         access_mode: parse_access_mode(&row.get::<_, String>(13)?),
         origin,
+        side_of,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
     })
@@ -800,6 +826,7 @@ mod tests {
             vendor_session_id: None,
             access_mode: AccessMode::Ask,
             origin: None,
+            side_of: None,
             created_at: at,
             updated_at: at,
         }
@@ -876,6 +903,23 @@ mod tests {
                 .0,
             "new"
         );
+    }
+
+    #[test]
+    fn an_aside_never_takes_the_place_of_its_conversation() {
+        let conn = db::open_in_memory().unwrap();
+        let workspace = WorkspaceId("comet/harbor".into());
+        insert(&conn, &session("main", "comet/harbor", 100)).unwrap();
+        let mut aside = session("aside", "comet/harbor", 200);
+        aside.side_of = Some(SideOf {
+            session: SessionId("main".into()),
+            kind: SideKind::Btw,
+        });
+        insert(&conn, &aside).unwrap();
+
+        assert_eq!(get(&conn, &aside.id).unwrap(), Some(aside));
+        let shown = latest_for_workspace(&conn, &workspace).unwrap().unwrap();
+        assert_eq!(shown.id.0, "main");
     }
 
     #[test]

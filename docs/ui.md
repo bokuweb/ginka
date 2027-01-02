@@ -480,7 +480,14 @@ the same glance.
   act on it, and Stop pauses it too,
   `/side` opens a related conversation, and `/btw` opens a read-only aside.
   `/clear` keeps the conversation and starts the agent afresh.
-  Both aside commands select their new conversation after sending. `↩`
+  An aside is read in a card above the composer (`src/shell/side_chat.rs`), and
+  the conversation it was asked from stays on screen and keeps working. The
+  card holds the questions and answers, a field to go on asking, *Stop* while it
+  works, *Add to chat*, which cites it in the prompt, *Open*, which goes to it
+  whole, and close. *Conversations* lists asides as such and reopens the card;
+  one opened whole says what it belongs to over the composer, with the way back.
+  An aside can be asked while the agent works or waits for an answer, and never
+  becomes what the workspace's row shows. `↩`
   sends, `⇧↩` is a newline; sending while busy enqueues when steering is not
   available. Those pending prompts appear as one compact card immediately
   above the composer, in dispatch order. Each row has a stable daemon-owned

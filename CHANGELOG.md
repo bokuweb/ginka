@@ -38,6 +38,13 @@ Notable changes, newest first.
   in Claude Code's or Codex's own list, and runs on Haiku with Claude Code,
   which had been running it on Sonnet.
 
+### Conversations
+- `/btw` and `/side` are answered in a card over the conversation instead of
+  replacing it on screen. Go on asking there, add the answer to your prompt, or
+  open it whole, with a way back. They can be asked while the agent waits for
+  your answer, too, and no longer take the workspace's place in the sidebar.
+- A prompt the daemon refuses is put back in the composer with the reason.
+
 ### Agents
 - Agents from the public ACP registry, such as Cursor, Cline, Goose, Junie and
   Kiro, can be installed, updated, signed in to and removed from Settings →
