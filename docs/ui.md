@@ -28,14 +28,15 @@ conversation itself, and a right panel that is there when it is wanted.
 └────────────────────┴───────────────────────────────┴─────────────────────┘
 ```
 
-Six properties define the look:
+Seven properties define the look:
 
 1. **Glass over the desktop.** The window is translucent with a vibrancy blur; the user's wallpaper shows through at low contrast. Rounded window corners, no native title bar.
 2. **Chromeless.** Borders are 6–8 % white hairlines, never solid lines. Panels are separated by tone, not by rules.
 3. **Density with air.** The sidebar is dense (one line per row, two for the row you are on), the transcript is generous (22 px lines, a 720 px measure).
 4. **Status is ambient.** Agent state appears as a small animated glyph and a coloured word, never as a modal or a toast.
 5. **Motion is short and consistent.** ~260 ms ease-out for list reordering; 200 ms for a panel coming in (fade, and a 14 px slide from its own edge) or going (the reverse, drawn until it has gone); 140 ms for a dialog to fade in and for a menu or picker card to fade and rise into place; a right-panel tab fades in as it comes to the front; ~120 ms for hover/press. Nothing bounces (`ginka_ui::motion`).
-6. **Colour is information.** Surfaces, rows and primary buttons have no hue. What is coloured is a status, a link or focus, a project's mark, or a vendor's.
+6. **A group is a tray with a card in it.** What belongs together lies in a soft tray, and what is read or answered is a card lifted off it by a hairline and a small shadow. The heading and the foot sit in the tray's own margin. Depth says what belongs to what, so nothing needs a heavier border or a second heading.
+7. **Colour is information.** Surfaces, rows and primary buttons have no hue. What is coloured is a status, a link or focus, a project's mark, or a vendor's.
 
 ## 2. Design tokens
 
@@ -83,6 +84,20 @@ opacity in dark mode and 92 % in light mode (`Colors::reading`). Tests keep
 at least a third of the blurred backdrop visible through the sidebar and
 hold paragraph text to AA over a white and over a black desktop.
 
+Depth is derived too, never stored (`Colors::{tray, lifted, tile, lit, wash,
+lift_shadow, float_shadow}`). A tray is a 3.5 % (dark) or 5 % (light) tint of
+`text.primary`. A card is `bg.raised` on the dark theme and `bg.surface` on
+the light one, the lightest each has, at 94 % because its own shadow lies under
+it. Anything that floats, such as a menu, a picker or the palette, casts one
+wide soft shadow. The pieces are in `ginka_ui::chrome`: `tray`, `tray_head`,
+`card`, `section`, `segmented`/`segment`, `pill`, `count`, `key_cap`,
+`icon_tile`. Use those before drawing another.
+
+A status word is a **pill**: the word in its status colour on a wash of the
+same colour. Only what waits, works or failed gets one on the home screen and
+in the sidebar; finished work is plain text, since a list of green badges says
+nothing. Tests hold the words to AA on their wash, on a tray and on a card.
+
 A project's mark is its two-letter monogram in a hue derived from its name
 (`Colors::project_tint`): nobody chooses it, and it is the same every launch.
 
@@ -110,18 +125,20 @@ crate later without rewriting their views.
 
 ### Geometry
 
-4 px spacing grid. Radii: window 12 (the platform's), **card 12** (the composer,
-a message of the reader's, and anything else holding a group of controls — a card is an object on the
-surface and the corner is what says so), panel 7, row 6, control 3. Tight on
-purpose: softer corners at this density read as a toy rather than a tool.
-Chips are rows, not pills: 28 px tall, 6 px radius, 12 px type, and no fill
+4 px spacing grid. Radii are concentric, each corner sitting inside the one
+around it: window 12 (the platform's), **tray 14** (`radius.card`, also a
+message of the reader's), **card 10** (`radius.panel`: 14 less the tray's 4 px
+margin), row 8, control 5. A test holds the order.
+Chips are rows, not pills: 28 px tall, 8 px radius, 12 px type, and no fill
 until the pointer is on them or their picker is open — a row of filled chips
 competes with the one action beside it. Buttons follow
-the chips: toolkit buttons and fields take the row radius (control 3 is for
+the chips: toolkit buttons and fields take the row radius (control 5 is for
 marks inside a row). The composer's Send/Stop is the one circle, 28 px,
 because it is the one thing on the surface that starts an agent; a primary
-action (Send, Commit, Approve) is `text.primary` at 90 % with the opaque window
-colour on it. Markdown tables are ruled, not boxed: a hairline under each row,
+action (Send, Commit, Approve) is `text.primary` with the opaque window
+colour on it, lit slightly from above (`Colors::primary_gradient`). A choice
+between a few values is a segmented control, its current value a card lifted
+off the track; on and off are written out rather than left to a tick. Markdown tables are ruled, not boxed: a hairline under each row,
 no outline, no column lines, no fill (`chrome::answer_style`). The sidebar is
 288 px (resizable 240–400); a width saved by the earlier two-column navigator
 falls back to the default. Right panel
@@ -187,6 +204,12 @@ the same glance.
   offer *Restore* and *Delete*, which asks again before removing the worktree
   and is refused while it has uncommitted work. A change the daemon refuses
   says why in a notice at the foot of the window. A row with prompts waiting says how many.
+- **Row mark** — each row leads with what it is: the worktree mark for a linked
+  worktree, a folder for the project's own checkout or a plain folder
+  (`ginka_ui::workspace::Checkout`), with the kind and path in its tooltip. A
+  row with no conversation says so on a second line, because its title is only
+  the worktree's name made readable and would otherwise pass for a
+  conversation's.
 - **Status filter** — the filter icon cycles *All*, *Working*, *Needs you* and
   *Done* across every project, and is lit while it is not *All*.
 - **Conversation search** — filters as the reader types, with an explicit clear
@@ -209,15 +232,22 @@ the same glance.
 - **Project heading** — the project's mark and name, and **selectable**: a
   project is something the reader picks *before* there is a conversation, and
   picking one shows the home screen aimed at it. The selected project and its
-  conversations sit inside one hairline rounded outline, which says what the
-  project is without filling it. A chevron closes the group, and a closed group
+  conversations lie in one tray, which says what the project is without a
+  border, and the row on screen is lifted off it. A chevron closes the group, and a closed group
   shows how many conversations it holds; the choice is kept in `app.json`
   (`collapsed_projects`), and a search or a filter opens it for as long as it
   lasts. Projects stay in the order the reader put them in.
+- **New worktree** — a `+` on each git project's heading, always drawn, and
+  *New worktree…* in its `…` menu and the palette. It opens a field under the
+  heading for the branch; ↩ cuts it from the project's default branch and opens
+  the new row ready for a first message, unless the reader has moved to another
+  conversation meanwhile. Spaces become hyphens, leaving the field cancels, and
+  a name git refuses is explained in the notice. *New chat* still never cuts a
+  branch.
 - **Nothing registered** — one muted line under the section label. The adjacent
   `+` remains the single visual way into project registration; the CLI remains
   available without being repeated in the empty list.
-- **Workspace row** (6 px radius, selected = `row.active`):
+- **Workspace row** (8 px radius, selected = `Colors::lit` with a small shadow):
   1. Session title, the pull request mark when the branch has one, a ring when
      there is uncommitted work, then how long ago the conversation moved
      (`now`, `46m`, `4h`) **or** a status (a dot or a spinner, and a word), and
@@ -306,7 +336,10 @@ the same glance.
   change question and ⌘↩ sends. While editing Other, number and arrow keys
   belong to the input; ⌘↩ still sends a complete form. The form takes keyboard
   focus when it appears only if the composer is empty. The card left in the transcript
-  keeps the questions and says where to answer, then *Answered*. The reader's own words are a tinted
+  keeps the questions and says where to answer, then *Answered*; it is quiet, since the form is what asks.
+  A turn's heading shows a tile for each kind of step it took, overlapping,
+  then how long and how many, and a *failed* pill if any did; an opened
+  step shows its output in a card with a copy button. The reader's own words are a tinted
   bubble, right-aligned within the column. User messages and visible answers
   carry compact copy and quote actions. Quote prefers an exact non-blank text
   selection, falling back to the complete visible message, and normalizes it
@@ -321,9 +354,9 @@ the same glance.
   regardless of provider. Later snapshots replace that turn's card in place;
   the provider's internal todo tool row stays hidden. Each visible row carries
   a status mark as well as colour, and the header counts completed actionable
-  work while leaving cancelled rows visible but out of the denominator. A turn that
+  work, with a thin progress bar, while leaving cancelled rows visible but out of the denominator. A turn that
   succeeded prints no outcome of its own, because being
-  answered is how a turn says it worked. A delegated agent is one bordered
+  answered is how a turn says it worked. A delegated agent is one
   parent card rather than a second conversation: its reasoning, messages and
   tool lifecycle sit beneath the original brief, with explicit working,
   completed and failed words and glyphs. The fold retains at most 300 steps;
@@ -444,7 +477,7 @@ the same glance.
   button that dismisses it. The card follows `tickets_changed` pushes, so a
   ticket appears while the agent that raised it is still working, and a
   ticket started or dismissed from another window or `ginka tickets` leaves.
-- **Context bar** — a hairline strip under the composer: the project chip on
+- **Context bar** — the foot of the composer's tray, under the card that is typed in: the project chip on
   the left, branch chip on the right. When a workspace has several conversations,
   a conversation chip opens a picker for them; the command palette has the same
   choices. The project is a chip rather than a label
@@ -578,8 +611,9 @@ A place in the sidebar above Inbox: every workspace's agent, across projects,
 in four columns by what it needs from the reader — *Needs you* (a question,
 a permission, a failed turn, a worktree stopped on conflicts), *Working* (a
 running turn, or a queue holding work), *To review* (a finished turn that
-left changes or unpushed commits) and *Idle*. Archived workspaces are left
-out. The header's scope chips narrow it to the project on screen. A card is
+left changes or unpushed commits) and *Idle*. Each column is a tray with its
+count, and a card in it is one agent. Archived workspaces are left
+out. The header's segmented control narrows it to the project on screen. A card is
 the project's mark and the conversation's title, the agent's status line in
 italics, and a last line with why it is there in words (*Asked you a
 question*, *Run failed*), the project's name as the reader has it, its age and
