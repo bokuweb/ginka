@@ -295,6 +295,10 @@ fn render(transcript: &Transcript, index: usize, limit: usize) -> Vec<String> {
         Block::Assistant { text } => prose(text, limit),
         Block::Reasoning { text } => {
             let text = sanitize(text);
+            // Claude may say that it thought without saying what.
+            if text.trim().is_empty() {
+                return Vec::new();
+            }
             prefixed(
                 "· ",
                 &head_of(text.trim(), REASONING_LINES),
@@ -545,6 +549,13 @@ mod tests {
         assert_eq!(conversation.visible(10), there);
         conversation.scroll_up(1000, 10);
         assert!(plain(conversation.visible(10)).starts_with("› m1\n"));
+    }
+
+    #[test]
+    fn reasoning_without_words_takes_no_row() {
+        let mut conversation = numbered(1);
+        conversation.absorb(&[agent(2, AgentEvent::Reasoning { text: "\n".into() })]);
+        assert!(!plain(conversation.visible(10)).contains('·'));
     }
 
     #[test]
