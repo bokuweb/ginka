@@ -454,6 +454,17 @@ the same glance.
   notes, plans and markdown previews, and a setting turns it off.
 - **The conversation alone** — a palette command, and `conversation_alone` in
   the keymap, closes every panel and brings the same ones back.
+- **A window of its own** — *Open in its own window* in a row's menu, *Open
+  this conversation in a window of its own* in the palette, and `pop_out` in
+  the keymap. The window holds one workspace: its conversations, panels and
+  terminals, with no sidebar, no tabs and no way to another workspace. Its
+  header has a button back to the main window where that has *New chat*. The
+  main window lets go of the workspace meanwhile: its row carries an arrow,
+  next and previous pass over it, and choosing it from anywhere, a `ginka://`
+  link included, brings its window forward. New chat, settings and the agents
+  board open in the main window. A theme, the steps shown and the last model
+  chosen hold in every window. Closing the window, or archiving the workspace,
+  gives it back; closing the main window closes the others.
 - **End of a turn** — when its edits name files, a card counts them, lists up
   to five that open in the Files editor, and offers *Review changes*, which
   brings up the Git surface. Under it one left-aligned line holds the answer's

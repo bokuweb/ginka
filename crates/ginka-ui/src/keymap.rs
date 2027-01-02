@@ -20,6 +20,7 @@ use serde::Deserialize;
 pub const ACTIONS: &[&str] = &[
     "toggle_sidebar",
     "conversation_alone",
+    "pop_out",
     "toggle_right_panel",
     "toggle_terminal_dock",
     "toggle_palette",

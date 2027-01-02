@@ -10,6 +10,9 @@ Notable changes, newest first.
   opens it.
 - Formulas in answers, notes and previews are drawn: `$$…$$`, `\[…\]`, and
   `$…$` or `\(…\)` in a sentence. Prices and shell variables are left alone.
+- A conversation can have a window of its own: *Open in its own window* in its
+  ⋯ menu, or the palette. Choosing it in the main window brings that window
+  forward, and closing it puts the conversation back.
 - *Show only the conversation* in the palette closes every panel and brings
   them back.
 - Fixed: a `ginka://` link could show another conversation of its workspace:

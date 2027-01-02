@@ -2596,6 +2596,14 @@ impl DaemonLink {
         self.lock().clone().filter(|client| !client.is_closed())
     }
 
+    /// End the connection of a window that has closed. Waiting for the next
+    /// push would otherwise keep it open.
+    pub fn close(&self) {
+        if let Some(client) = self.lock().take() {
+            client.close();
+        }
+    }
+
     fn forget(&self) {
         *self.lock() = None;
     }

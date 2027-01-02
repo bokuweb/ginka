@@ -182,6 +182,41 @@ fn a_mutation_by_one_client_is_pushed_to_another() {
 }
 
 #[test]
+fn closing_a_client_ends_a_wait_for_the_next_push() {
+    let fixture = Fixture::start();
+    smol::block_on(async {
+        let client = std::sync::Arc::new(fixture.client().await);
+        let waiting = client.clone();
+        let wait = smol::spawn(async move { waiting.next_event().await });
+        smol::Timer::after(std::time::Duration::from_millis(50)).await;
+
+        // What was asked before the close is still carried out.
+        let repository = fixture.repository("comet");
+        let asking = client.clone();
+        let asked = smol::spawn(async move {
+            let (path, label) = (repository, None);
+            asking.request(Request::AddProject { path, label }).await
+        });
+        smol::Timer::after(std::time::Duration::from_millis(50)).await;
+        client.close();
+
+        assert!(client.is_closed());
+        let over = async {
+            asked.await.ok();
+            wait.await;
+            while client.next_event().await.is_some() {}
+            true
+        };
+        let late = async {
+            smol::Timer::after(std::time::Duration::from_secs(10)).await;
+            false
+        };
+        assert!(smol::future::or(over, late).await, "someone still waits");
+        assert!(client.request(Request::ListProjects).await.is_err());
+    });
+}
+
+#[test]
 fn a_reconnecting_client_is_given_the_events_it_missed() {
     let fixture = Fixture::start();
     let repository = fixture.repository("comet");

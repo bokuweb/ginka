@@ -52,6 +52,7 @@ pub mod navigation;
 pub mod notes;
 pub mod notify;
 pub mod palette;
+pub mod popout;
 pub mod provider_settings;
 pub mod pull_request_mentions;
 pub mod question_form;

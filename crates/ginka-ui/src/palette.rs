@@ -35,6 +35,9 @@ pub enum Command {
     TogglePanel(Panel),
     /// Put every panel away, or bring them back.
     ConversationAlone,
+    /// Give the workspace on screen a window of its own, or take it back to the
+    /// main one.
+    PopOut,
     /// Show this much of a turn still going.
     ShowSteps(ginka_core::settings::Steps),
     /// Show a surface in the right panel, opening it if it is closed.
@@ -536,6 +539,7 @@ impl Command {
             | Self::ImportFromCli
             | Self::ToggleAppearance
             | Self::ConversationAlone
+            | Self::PopOut
             | Self::ShowSteps(_)
             | Self::OpenHost(_) => Group::Window,
             Self::Row(_)

@@ -370,6 +370,11 @@ is out and shows the command that updates it — nothing is installed for you.
   the failed ones, or nothing but the answer. The palette has the same three,
   and *Show only the conversation*, which puts every panel away until you ask
   again.
+- *Open in its own window*, in a conversation's ⋯ menu or the palette, takes
+  it out of the main window. Its panels, terminals and draft go with it, and
+  the list marks it with an arrow. Close the window, or press the button in its
+  header, to put it back. Closing the main window closes them all, and they are
+  not reopened with Ginka.
 - Formulas in answers are drawn. Write `\$` for a dollar sign that is taken
   for one, or turn *Formulas* off in the same place.
 - A project's ⋯ menu mutes its notifications for a few hours, or until you

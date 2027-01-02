@@ -7,6 +7,7 @@
 //! already running there, and the transcript is folded from the daemon's event
 //! stream. The terminal is still a placeholder (M3).
 
+mod popout;
 mod side_chat;
 
 use crate::daemon::{DaemonLink, SessionLaunch};
@@ -65,6 +66,7 @@ actions!(
     [
         ToggleSidebar,
         ConversationAlone,
+        PopOut,
         ToggleRightPanel,
         ToggleTerminalDock,
         TogglePalette,
@@ -208,6 +210,7 @@ pub fn apply_keymap(cx: &mut App, overrides: &[ginka_ui::keymap::Override]) {
                 None => KeyBinding::new(keys, gpui::NoAction, context),
                 Some("toggle_sidebar") => KeyBinding::new(keys, ToggleSidebar, context),
                 Some("conversation_alone") => KeyBinding::new(keys, ConversationAlone, context),
+                Some("pop_out") => KeyBinding::new(keys, PopOut, context),
                 Some("toggle_right_panel") => KeyBinding::new(keys, ToggleRightPanel, context),
                 Some("toggle_terminal_dock") => KeyBinding::new(keys, ToggleTerminalDock, context),
                 Some("toggle_palette") => KeyBinding::new(keys, TogglePalette, context),
@@ -767,6 +770,12 @@ fn markup_tool_label(tool: ginka_ui::markup::MarkupTool) -> String {
 }
 
 pub struct Shell {
+    /// What this window was opened with, for opening another.
+    places: Places,
+    /// The main window, when this one is a workspace's own.
+    home: Option<popout::Home>,
+    /// The windows this one gave a workspace to.
+    popouts: Vec<popout::Popout>,
     /// Where `app.json` lives, so a toggle can be written straight back.
     paths: Paths,
     /// Whether daemon-host paths are paths on this window's machine too.
@@ -1113,6 +1122,7 @@ pub struct Shell {
 }
 
 /// Where a window reads and keeps things.
+#[derive(Clone)]
 pub struct Places {
     /// This machine's Ginka directory.
     pub home: Paths,
@@ -1133,6 +1143,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let rows: Vec<SessionRow> = Vec::new();
+        let reopened = Places {
+            // Links are the main window's to take.
+            links: async_channel::bounded(1).1,
+            ..places.clone()
+        };
         let Places {
             home,
             view: paths,
@@ -1881,6 +1896,8 @@ impl Shell {
                         let project = sidebar.read(cx).selected_project().cloned();
                         this.start_new_chat(project, window, cx);
                     }
+                    SidebarEvent::Elsewhere(workspace) => this.show_elsewhere(workspace, cx),
+                    SidebarEvent::PopOut(workspace) => this.pop_out(workspace, window, cx),
                     SidebarEvent::Selected => {
                         let selected = sidebar.read(cx).selected_row().cloned();
                         let changed_workspace = this.session.as_ref().map(|row| &row.workspace)
@@ -2145,6 +2162,9 @@ impl Shell {
                         // No daemon, or it stopped. Wait rather than spinning
                         // on a socket that is not there; the tick reconnects.
                         cx.background_executor().timer(RECONNECT_DELAY).await;
+                        if this.upgrade().is_none() {
+                            return;
+                        }
                         // Another machine comes and goes; this one's daemon
                         // is started by whoever asks first.
                         if link.host().is_some() && pull_rows(&this, &link, cx).await.is_err() {
@@ -2197,7 +2217,8 @@ impl Shell {
                                 this.ask_for_suggestion(&session, before, state, cx);
                                 this.side_chat_state(&session, state, cx);
                                 if this.settings.notifications
-                                    && !this.window_active
+                                    && !this.is_popout()
+                                    && !this.is_watched(cx)
                                     && let Some(notable) = ginka_ui::notify::notable(before, state)
                                 {
                                     this.notify_desktop(&session, notable, cx);
@@ -2228,11 +2249,16 @@ impl Shell {
                         // CLI; what was said is pushed back entry by entry.
                         DaemonEvent::CliSessionClosed { session } => {
                             let link = link.clone();
-                            cx.background_spawn(
-                                async move { link.sync_cli_session(&session).await },
-                            )
-                            .detach();
-                            Ok(())
+                            this.update(cx, |this, cx| {
+                                // Once, whatever the number of windows.
+                                if !this.is_popout() {
+                                    cx.background_spawn(async move {
+                                        link.sync_cli_session(&session).await
+                                    })
+                                    .detach();
+                                }
+                            })
+                            .map_err(|_| ())
                         }
                         // A card came or went: re-read them if they are
                         // the shown workspace's.
@@ -2455,7 +2481,15 @@ impl Shell {
             this.refresh_tickets(cx);
         });
         let terminal_input = terminal_input_queue(link.clone(), cx);
+        cx.on_release(|this, cx| {
+            this.close_popouts(cx);
+            this.link.close();
+        })
+        .detach();
         Self {
+            places: reopened,
+            home: None,
+            popouts: Vec::new(),
             layout: Layout::from_settings(&settings),
             link,
             transcript: Transcript::new(),
@@ -3277,6 +3311,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let asked = project.clone();
+        if self.in_main_window(true, cx, move |main, window, cx| {
+            main.start_new_chat(asked, window, cx)
+        }) {
+            return;
+        }
         self.navigation
             .visit(NavigationTarget::Home(project.clone()));
         self.tabs.open(ginka_ui::tabs::Tab::New);
@@ -3342,6 +3382,7 @@ impl Shell {
     /// where the prompt is about to go, and waiting a tick to admit it exists
     /// would leave the reader watching an empty window.
     fn adopt(&mut self, row: SessionRow, cx: &mut Context<Self>) {
+        self.reclaim(&row.workspace, cx);
         let changed_workspace =
             self.session.as_ref().map(|current| &current.workspace) != Some(&row.workspace);
         if changed_workspace {
@@ -3920,6 +3961,9 @@ impl Shell {
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_popout() {
+            return window.remove_window();
+        }
         if let Some(index) = self.tabs.active_index() {
             self.close_tab(index, window, cx);
         }
@@ -3927,6 +3971,9 @@ impl Shell {
 
     /// Close every conversation tab and show the home screen.
     fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_popout() {
+            return;
+        }
         if self.tabs.close_all() > 0 {
             self.show_tab(None, window, cx);
         }
@@ -3934,6 +3981,9 @@ impl Shell {
 
     /// Bring up the agents board, as its rail row does.
     fn open_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_main_window(true, cx, |main, window, cx| main.open_board(window, cx)) {
+            return;
+        }
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_place(crate::sidebar::Place::Board, cx)
         });
@@ -6937,6 +6987,9 @@ impl Shell {
     }
 
     fn toggle(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        if panel == Panel::Sidebar && self.is_popout() {
+            return;
+        }
         self.layout.toggle(panel);
         let opening = self.layout.is_open(panel);
         // A panel that fills the window and then closes leaves the window
@@ -7215,6 +7268,11 @@ impl Shell {
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_main_window(true, cx, |main, window, cx| {
+            main.on_open_settings(&OpenSettings, window, cx)
+        }) {
+            return;
+        }
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_place(crate::sidebar::Place::Settings, cx)
         });
@@ -8985,6 +9043,11 @@ impl Shell {
     }
 
     fn save_settings(&self) {
+        // The main window keeps the file, and is told what it should know
+        // (`popout`).
+        if self.is_popout() {
+            return;
+        }
         if let Err(error) = settings::save(&self.paths.app_settings(), &self.settings) {
             tracing::warn!(%error, "could not persist the panel layout");
         }
@@ -9522,6 +9585,12 @@ impl Shell {
                 command: ginka_ui::palette::Command::SwitchConversation(session.id.clone()),
             }
         }));
+        if self.session.is_some() {
+            entries.push(ginka_ui::popout::entry(self.is_popout()));
+        }
+        if self.is_popout() {
+            entries.retain(|entry| ginka_ui::popout::offers(&entry.command));
+        }
         ginka_ui::palette::filter(entries, &palette.typed)
     }
 
@@ -9576,6 +9645,7 @@ impl Shell {
             Command::ToggleAppearance => self.toggle_appearance(window, cx),
             Command::ShowSteps(steps) => self.show_steps(steps, cx),
             Command::ConversationAlone => self.toggle_conversation_alone(cx),
+            Command::PopOut => self.on_pop_out(&PopOut, window, cx),
             Command::OpenHost(name) => {
                 if let Err(error) = crate::hosts::open_window(&name) {
                     self.show_notice(format!("{error:#}"), cx);
@@ -9838,7 +9908,7 @@ impl Shell {
         };
         // Only when the centre column is the leading one, which is the one
         // arrangement where the traffic lights sit over it.
-        let sidebar_toggle = leading.then(|| {
+        let sidebar_toggle = (leading && !self.is_popout()).then(|| {
             self.panel_toggle(
                 Panel::Sidebar,
                 IconName::PanelLeftClose,
@@ -9871,7 +9941,7 @@ impl Shell {
         );
         // One conversation is named by the breadcrumb; a strip earns its place
         // when there is a second one to switch to.
-        let has_tabs = self.tabs.tabs().len() > 1;
+        let has_tabs = self.tabs.tabs().len() > 1 && !self.is_popout();
         let attempts = self.session.as_ref().map_or(0, |row| {
             ginka_ui::fan_out::siblings(self.sidebar.read(cx).rows(), row).len()
         });
@@ -9938,7 +10008,8 @@ impl Shell {
                     .gap_1()
                     .items_center()
                     .children(compare_chip)
-                    .child(new_chat)
+                    .children((!self.is_popout()).then_some(new_chat))
+                    .children(self.return_button(cx))
                     .child(dock_toggle)
                     .child(right_toggle),
             )
@@ -15757,14 +15828,21 @@ impl Shell {
                     }
                 }
                 if let Some((agent, model, effort, tier)) = accepted {
-                    match model {
-                        Some(model) => {
-                            this.settings.remember_model(&agent, &model);
-                            this.settings
-                                .remember_model_options(&agent, &model, effort, tier);
-                        }
-                        None => this.settings.forget_model(&agent),
-                    }
+                    this.change_settings(
+                        move |settings| match &model {
+                            Some(model) => {
+                                settings.remember_model(&agent, model);
+                                settings.remember_model_options(
+                                    &agent,
+                                    model,
+                                    effort.clone(),
+                                    tier.clone(),
+                                );
+                            }
+                            None => settings.forget_model(&agent),
+                        },
+                        cx,
+                    );
                     this.persist();
                 }
                 cx.notify();
@@ -16653,6 +16731,7 @@ impl Shell {
     /// goes into the composer and no further, and never over a draft.
     fn open_link(&mut self, link: String, window: &mut Window, cx: &mut Context<Self>) {
         let daemon = self.link.clone();
+        let again = link.clone();
         cx.spawn_in(window, async move |this, cx| {
             let asking = daemon.clone();
             let found = cx
@@ -16672,6 +16751,12 @@ impl Shell {
                 .ok();
                 return;
             };
+            if this
+                .update(cx, |this, cx| this.link_to_popout(&workspace, again, cx))
+                .unwrap_or(true)
+            {
+                return;
+            }
             // The draft is the workspace's and the daemon's, so the prompt is
             // put there first and read with the workspace.
             let shown = this
@@ -20137,9 +20222,11 @@ async fn pull_rows(
                 surfaces.set_history(history, cx);
             });
         }
-        crate::dock::set_badge(ginka_ui::notify::badge(
-            rows.iter().filter(|row| !row.archived).map(|row| row.state),
-        ));
+        if !this.is_popout() {
+            crate::dock::set_badge(ginka_ui::notify::badge(
+                rows.iter().filter(|row| !row.archived).map(|row| row.state),
+            ));
+        }
         // The first time there are rows to choose from, open where the
         // window was left (`ginka_ui::tabs::restore_selection`).
         let restore = (!this.selection_restored && !rows.is_empty())
@@ -20169,6 +20256,7 @@ async fn pull_rows(
         this.refresh_quick_commands(cx);
         this.refresh_setups(cx);
         this.refresh_cron_jobs(cx);
+        this.close_if_gone(cx);
         match this.sidebar.read(cx).selected_row().cloned() {
             Some(mut row) => {
                 // The row a window opens on arrives here rather than through a
@@ -20331,6 +20419,7 @@ impl Render for Shell {
         self.write_a_little_more(window);
         self.sync_question_form(window, cx);
         self.sync_placeholder(window, cx);
+        self.sync_window_title(window);
         if let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) {
             // Whether the branch has an open pull request whose checks the
             // Git surface can offer to fix.
@@ -20464,6 +20553,7 @@ impl Render for Shell {
             .child(div().absolute().track_focus(&self.resting_focus))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_conversation_alone))
+            .on_action(cx.listener(Self::on_pop_out))
             .on_action(cx.listener(Self::on_toggle_right_panel))
             .on_action(cx.listener(Self::on_toggle_terminal_dock))
             .on_action(cx.listener(Self::on_toggle_palette))
@@ -20776,6 +20866,7 @@ fn palette_icon(command: &ginka_ui::palette::Command) -> Icon {
         Command::ToggleAppearance => Icon::new(IconName::Sun),
         Command::ShowSteps(_) => Icon::new(IconName::Eye),
         Command::ConversationAlone => Icon::new(IconName::Maximize),
+        Command::PopOut => Icon::new(IconName::ExternalLink),
         Command::OpenHost(_) => Icon::new(IconName::Globe),
         Command::AttachFiles => path(ginka_ui::assets::icon::PAPERCLIP),
         Command::CopyConversationLink | Command::CopyPromptLink(_) => {
@@ -21189,8 +21280,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings.appearance = appearance;
-        self.save_settings();
+        self.change_settings(move |settings| settings.appearance = appearance, cx);
         sync_native_appearance(appearance, cx);
         apply_theme(ginka_ui::Mode::resolve(appearance, window.appearance()), cx);
         window.refresh();
@@ -21198,10 +21288,7 @@ impl Shell {
 
     /// Show this much of a turn that is still going, from now on.
     fn show_steps(&mut self, steps: settings::Steps, cx: &mut Context<Self>) {
-        self.settings.steps = steps;
-        self.save_settings();
-        self.work_stale = true;
-        cx.notify();
+        self.change_settings(move |settings| settings.steps = steps, cx);
     }
 
     /// Leave only the conversation in the window, or bring back the panels
@@ -21293,6 +21380,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.sidebar.read(cx).holds().here(&workspace) {
+            return;
+        }
         let Some(needs_leave) = self.surfaces.update(cx, |surfaces, cx| {
             surfaces.browser_for_agent(&action, &workspace, window, cx)
         }) else {

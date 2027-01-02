@@ -80,7 +80,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Snooze, woken early by a question, an error or a message | **Done**, *new*: for an hour, three, until tomorrow, next Monday or woken; the CLI takes any length. |
 | Settle, by hand and by rule | **Done** as archiving; the rules are *new*: idle for a number of days, or its pull request merged or closed. Off until turned on, where T3 Code's are on. No exception per thread other than a pin. |
 | Move a thread to another project | **Done**, *new*, to any workspace or a new worktree. Files stay. |
-| Side-by-side threads, pop-out windows | **Partial**: compare view; no pop-out. |
+| Side-by-side threads, pop-out windows | **Done**: compare view; *new*: a window of its own, which leaves the main window until it is closed. |
 | Subagents shown and steered | **Partial**: Claude's are shown. |
 | Agents starting and steering other threads over MCP | **Done.** |
 | Scheduled tasks, run now, history | **Done.** |

@@ -1995,6 +1995,12 @@ settings.math.note:
 palette.conversation_alone:
   en: Show only the conversation, or bring the panels back
   ja: 会話だけを表示・パネルを戻す
+palette.popout.open:
+  en: Open this conversation in a window of its own
+  ja: この会話を別ウィンドウで開く
+palette.popout.back:
+  en: Back to the main window
+  ja: メインウィンドウへ戻す
 palette.steps.all:
   en: "Steps while an agent works: show all"
   ja: "作業中の手順: すべて表示"
@@ -2973,6 +2979,9 @@ palette.session.previous:
 palette.tabs.close_all:
   en: Close all tabs
   ja: すべてのタブを閉じる
+sidebar.action.pop_out:
+  en: Open in its own window
+  ja: 別ウィンドウで開く
 sidebar.action.copy_link:
   en: Copy link
   ja: リンクをコピー
