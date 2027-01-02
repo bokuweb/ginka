@@ -56,7 +56,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | --- | --- |
 | `$` for a skill, anywhere in a prompt | **Done**, *new*, and for every agent: one that does not find the skill itself is sent its instructions. |
 | Queue or steer, edit, remove, send now, resume after a restart | **Done.** |
-| `/compact`, `/fork`, `/goal`, side chats (`/side`, `/btw`) | **Done**; compaction is Codex only. `/goal` keeps working until it is met, with pause and resume, *new*. |
+| `/compact`, `/fork`, `/goal`, side chats (`/side`, `/btw`) | **Done**; compaction is Codex only. `/goal` keeps working until it is met, with pause and resume, *new*. A side chat opens in a card over its conversation and can be added to the prompt, *new*; there is no *Ask in side chat* on selected text, and archiving is per workspace. |
 | `/clear` | **Done**, *new*. |
 | Edit an earlier prompt | **Done.** |
 | Attach files; paste images; `@` paths | **Done.** |
