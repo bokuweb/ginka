@@ -540,25 +540,6 @@ fn origin(address: &str) -> Option<String> {
     matches!(url.scheme(), "http" | "https").then(|| url.origin().ascii_serialization())
 }
 
-#[cfg(test)]
-mod origin_tests {
-    use super::origin;
-    #[test]
-    fn grants_are_exact_origins() {
-        assert_eq!(
-            origin("https://example.com:443/x?q=1").as_deref(),
-            Some("https://example.com")
-        );
-        assert_ne!(
-            origin("http://localhost:3000"),
-            origin("http://localhost:3001")
-        );
-        assert_ne!(origin("https://a.test"), origin("https://a.test@b.test"));
-        assert!(origin("file:///tmp/foo").is_none());
-        assert!(origin("data:text/html,x").is_none());
-    }
-}
-
 /// What agents do here.
 impl BrowserPane {
     /// Whether the requested origin still needs approval.
@@ -1358,3 +1339,22 @@ const INSPECT_SCRIPT: &str = r#"
   };
 })();
 "#;
+
+#[cfg(test)]
+mod origin_tests {
+    use super::origin;
+    #[test]
+    fn grants_are_exact_origins() {
+        assert_eq!(
+            origin("https://example.com:443/x?q=1").as_deref(),
+            Some("https://example.com")
+        );
+        assert_ne!(
+            origin("http://localhost:3000"),
+            origin("http://localhost:3001")
+        );
+        assert_ne!(origin("https://a.test"), origin("https://a.test@b.test"));
+        assert!(origin("file:///tmp/foo").is_none());
+        assert!(origin("data:text/html,x").is_none());
+    }
+}
