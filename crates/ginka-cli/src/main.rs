@@ -1508,6 +1508,14 @@ enum SessionCommand {
         #[arg(long, default_value_t = 600)]
         timeout: u64,
     },
+    /// Print what you might say next, as the session's agent sees it.
+    ///
+    /// Asks a cheap model once, on the session's login. Prints nothing when
+    /// nothing clearly follows, and sends nothing.
+    Suggest {
+        /// The session's id, as shown by `session list`.
+        session: String,
+    },
     /// List sessions, most recently active first.
     List {
         /// Limit to one workspace, by id.
@@ -1957,6 +1965,9 @@ fn main() -> Result<()> {
         Command::Host(command) => hosts::run(&paths, command, cli.json),
         Command::Session(SessionCommand::Wait { session, timeout }) => {
             session_wait(&at, &session, timeout, cli.json)
+        }
+        Command::Session(SessionCommand::Suggest { session }) => {
+            session_suggest(&at, &session, cli.json)
         }
         Command::Account(AccountCommand::Login { id }) => account_login(&at, &id),
         Command::Account(AccountCommand::ApiKey { id, replace }) => {
@@ -3208,6 +3219,7 @@ fn request_for(command: Command) -> Result<Request> {
         | Command::Mcp
         | Command::Host(_)
         | Command::Session(SessionCommand::Wait { .. })
+        | Command::Session(SessionCommand::Suggest { .. })
         | Command::Workspace(WorkspaceCommand::Index { .. }) => unreachable!("handled in main"),
     })
 }
@@ -3663,6 +3675,22 @@ fn session_wait(daemon: &Discovery, session: &str, timeout: u64, json: bool) -> 
     }
     if !outcome.done {
         anyhow::bail!("{}", rust_i18n::t!("cli.session.still_working"));
+    }
+    Ok(())
+}
+
+/// Print what the user might say next in a session.
+fn session_suggest(daemon: &Discovery, session: &str, json: bool) -> Result<()> {
+    let text = smol::block_on(async {
+        connect(daemon)
+            .await?
+            .suggest_prompt(SessionId(session.to_string()))
+            .await
+    })?;
+    if json {
+        println!("{}", serde_json::json!({ "text": text }));
+    } else if let Some(text) = text {
+        println!("{text}");
     }
     Ok(())
 }

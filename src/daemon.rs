@@ -212,6 +212,17 @@ impl DaemonLink {
         }
     }
 
+    /// Ask what the user might say next in `session`, when the daemon's
+    /// `suggest_prompts` setting is on. The answer arrives as
+    /// `DaemonEvent::PromptSuggested`.
+    pub async fn suggest_prompt(&self, session: SessionId) {
+        let on = ginka_ui::daemon_settings::toggles(&self.daemon_settings().await)
+            .contains(&("suggest_prompts", true));
+        if on {
+            self.ask(Request::SuggestPrompt { session }).await;
+        }
+    }
+
     /// Change one daemon setting to a JSON value; the refusal is the
     /// daemon's own words.
     pub async fn update_daemon_setting(&self, key: &str, value: String) -> Result<(), String> {

@@ -1066,6 +1066,11 @@ pub struct Shell {
     /// Which sent prompt the composer is showing, counted back from the
     /// newest, and its text: once edited, it is a draft like any other.
     recalled: Option<(usize, String)>,
+    /// What the agent thinks the user might say next, and in which
+    /// conversation. Shown in the composer while it is empty.
+    suggested: Option<(SessionId, String)>,
+    /// What the composer's placeholder was last set to.
+    placeholder: String,
     /// The scheduled jobs of the project on screen.
     cron_jobs: Vec<ginka_protocol::model::CronJob>,
     /// The job whose run history is open, and its firings, newest first.
@@ -2122,6 +2127,7 @@ impl Shell {
                         DaemonEvent::SessionStateChanged { session, state } => this
                             .update(cx, |this, cx| {
                                 let before = this.session_states.insert(session.clone(), state);
+                                this.ask_for_suggestion(&session, before, state, cx);
                                 if this.settings.notifications
                                     && !this.window_active
                                     && let Some(notable) = ginka_ui::notify::notable(before, state)
@@ -2226,6 +2232,23 @@ impl Shell {
                                     this.surfaces.update(cx, |surfaces, cx| {
                                         surfaces.set_pull_request(result, cx)
                                     });
+                                }
+                            })
+                            .map_err(|_| ()),
+                        DaemonEvent::PromptSuggested {
+                            session,
+                            text,
+                            error,
+                        } => this
+                            .update(cx, |this, cx| {
+                                // An extra, so its failure is not put in
+                                // front of the reader.
+                                if let Some(error) = error {
+                                    tracing::info!(%error, "no next prompt was suggested");
+                                }
+                                if this.shown_session() == Some(&session) {
+                                    this.suggested = text.map(|text| (session, text));
+                                    cx.notify();
                                 }
                             })
                             .map_err(|_| ()),
@@ -2472,6 +2495,8 @@ impl Shell {
             model_prices: Vec::new(),
             approvals: Vec::new(),
             recalled: None,
+            suggested: None,
+            placeholder: rust_i18n::t!("composer.placeholder").to_string(),
             cron_jobs: Vec::new(),
             cron_history: None,
             cron_form,
@@ -13717,8 +13742,22 @@ impl Shell {
                                 },
                             ))
                             .capture_action(cx.listener(
+                                |this, _: &gpui_component::input::IndentInline, window, cx| {
+                                    this.take_suggestion(window, cx);
+                                },
+                            ))
+                            .capture_action(cx.listener(
+                                |this, _: &gpui_component::input::MoveRight, window, cx| {
+                                    this.take_suggestion(window, cx);
+                                },
+                            ))
+                            .capture_action(cx.listener(
                                 |this, _: &gpui_component::input::Escape, window, cx| {
-                                    if this.picker.is_some() {
+                                    if this.suggestion(cx).is_some() {
+                                        this.suggested = None;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    } else if this.picker.is_some() {
                                         this.picker = None;
                                         this.composer.read(cx).focus_handle(cx).focus(window, cx);
                                         cx.stop_propagation();
@@ -15539,6 +15578,76 @@ impl Shell {
                     cx.notify();
                 }
             }
+        }
+    }
+
+    /// The conversation on screen.
+    fn shown_session(&self) -> Option<&SessionId> {
+        self.session.as_ref().and_then(|row| row.session.as_ref())
+    }
+
+    /// A conversation moved from `before` to `now`: forget what was suggested
+    /// for where it stood, and ask again when it is the one on screen, its
+    /// turn has ended and nothing is waiting to be sent or being written.
+    fn ask_for_suggestion(
+        &mut self,
+        session: &SessionId,
+        before: Option<SessionState>,
+        now: SessionState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.suggested.as_ref().is_some_and(|(of, _)| of == session) {
+            self.suggested = None;
+        }
+        if !ginka_ui::composer::turn_ended(before, now)
+            || self.shown_session() != Some(session)
+            || !self.queued_messages.is_empty()
+            || !self.composer.read(cx).value().is_empty()
+        {
+            return;
+        }
+        let link = self.link.clone();
+        let session = session.clone();
+        cx.background_spawn(async move { link.suggest_prompt(session).await })
+            .detach();
+    }
+
+    /// The suggestion the composer is showing, if it is.
+    fn suggestion(&self, cx: &App) -> Option<&str> {
+        let (session, text) = self.suggested.as_ref()?;
+        let showing = self.shown_session() == Some(session)
+            && self.session_state != Some(SessionState::AwaitingInput)
+            && self.picker.is_none()
+            && self.attachments.is_empty()
+            && self.editing_prompt.is_none()
+            && self.editing_queued_message.is_none()
+            && self.composer.read(cx).value().is_empty();
+        showing.then_some(text.as_str())
+    }
+
+    /// Put the suggestion in the composer, to be changed or sent. Answers
+    /// whether there was one.
+    fn take_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.suggestion(cx).map(str::to_string) else {
+            return false;
+        };
+        self.suggested = None;
+        self.fill_composer(text, window, cx);
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    /// Say in the empty composer what it is for, or what is suggested.
+    fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = match self.suggestion(cx) {
+            Some(text) => rust_i18n::t!("composer.suggestion", text = text).to_string(),
+            None => rust_i18n::t!("composer.placeholder").to_string(),
+        };
+        if self.placeholder != wanted {
+            self.placeholder = wanted.clone();
+            self.composer
+                .update(cx, |state, cx| state.set_placeholder(wanted, window, cx));
         }
     }
 
@@ -19626,6 +19735,7 @@ impl Render for Shell {
         // reveal has walked out so far.
         self.write_a_little_more(window);
         self.sync_question_form(window, cx);
+        self.sync_placeholder(window, cx);
         if let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) {
             // Whether the branch has an open pull request whose checks the
             // Git surface can offer to fix.

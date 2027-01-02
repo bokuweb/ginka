@@ -1105,6 +1105,15 @@ pub enum Request {
         #[serde(default)]
         paths: Vec<String>,
     },
+    /// Ask the conversation's agent, on a cheap model, what the user might say
+    /// next in it. Answers `Ack` at once; the suggestion arrives as
+    /// `DaemonEvent::PromptSuggested`. Refused while the agent is working.
+    /// One already made for where the conversation stands is given again
+    /// without asking a model.
+    SuggestPrompt {
+        /// The conversation.
+        session: SessionId,
+    },
     /// Have an agent write a pull request's title and description from the
     /// branch's commits and its diff against the project's default branch,
     /// then push and open it with them (Orca's AI pull request details).

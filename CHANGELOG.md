@@ -4,6 +4,19 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Composer
+- The next prompt can be suggested: when a turn ends in the conversation you
+  have open, the empty composer offers what you might say next. Tab or Right
+  puts it in, Esc dismisses it, and nothing is sent by itself. Turn it on under
+  Settings → Daemon or with `ginka settings set suggest_prompts true`; it is
+  off by default because each one is a small request on your plan.
+  `ginka session suggest <session>` asks for one.
+- Fixed: a commit message or pull request text written by Codex, Ginka's own
+  agent or any agent over ACP always failed.
+- Asking an agent for a commit message no longer leaves a conversation behind
+  in Claude Code's or Codex's own list, and runs on Haiku with Claude Code,
+  which had been running it on Sonnet.
+
 ### Pull requests and repositories
 - A pull request can be watched: *Watch PR* in the Git surface,
   `ginka watch-pr <workspace>`, or an agent asking with `ginka_watch_pr`. When

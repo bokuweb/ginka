@@ -467,6 +467,41 @@ impl Client {
         }
     }
 
+    /// Ask what the user might say next in `session`, and wait for it. `None`
+    /// when nothing clearly follows.
+    ///
+    /// Use a dedicated connection without another event reader: this consumes
+    /// its push stream.
+    pub async fn suggest_prompt(
+        &self,
+        session: ginka_protocol::SessionId,
+    ) -> Result<Option<String>> {
+        let events = self.events();
+        self.request(Request::SuggestPrompt {
+            session: session.clone(),
+        })
+        .await
+        .map_err(|error| anyhow!("{error}"))?;
+        loop {
+            let event = events
+                .recv()
+                .await
+                .context("the daemon closed the connection before suggesting a prompt")?;
+            if let DaemonEvent::PromptSuggested {
+                session: done,
+                text,
+                error,
+            } = event.payload
+                && done == session
+            {
+                return match error {
+                    Some(error) => Err(anyhow!(error)),
+                    None => Ok(text),
+                };
+            }
+        }
+    }
+
     /// The next push, waiting for one if none has arrived.
     pub async fn next_event(&self) -> Option<Event> {
         self.events.recv().await.ok()

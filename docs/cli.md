@@ -112,6 +112,7 @@ Start and steer agent sessions
 - `ginka session list` — List sessions, most recently active first
 - `ginka session start` — Start an agent in a workspace (`ginka session start <WORKSPACE> <PROMPT>`)
 - `ginka session wait` — Wait until the agent stops working, then print the last thing it said. Fails if it is still working after `--timeout` seconds (`ginka session wait <SESSION>`)
+- `ginka session suggest` — Print what you might say next, as the session's agent sees it. Asks a cheap model once, and sends nothing (`ginka session suggest <SESSION>`)
 - `ginka session send` — Send a follow-up. Queued if the agent is still working. With `--from <SESSION>` it is sent as that session, and the receiver is told who sent it and how to answer (`ginka session send <SESSION> <TEXT>`)
 - `ginka session queue` — List follow-ups waiting behind the active turn (`ginka session queue <SESSION>`)
 - `ginka session queue-edit` — Replace one queued follow-up without moving it (`ginka session queue-edit <SESSION> <ID> <TEXT>`)

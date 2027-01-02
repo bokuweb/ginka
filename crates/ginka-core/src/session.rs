@@ -140,6 +140,17 @@ pub fn last_entry_at(conn: &Connection, id: &SessionId) -> Result<Option<i64>> {
     )?)
 }
 
+/// The position of the last prompt in a session, and 0 before any. What an
+/// agent does after it, and what is recorded about its turn, does not move it.
+pub fn last_prompt_at(conn: &Connection, id: &SessionId) -> Result<u64> {
+    Ok(conn.query_row(
+        "SELECT coalesce(max(seq), 0) FROM session_events
+          WHERE session_id = ?1 AND json_extract(payload, '$.source') = 'user'",
+        [&id.0],
+        |row| row.get(0),
+    )?)
+}
+
 /// The session still answering a thread, if any.
 ///
 /// Only an *active* origin counts: a thread told to start fresh keeps its

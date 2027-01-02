@@ -256,6 +256,9 @@ status.attention:
 composer.placeholder:
   en: Describe a task — / for commands, $ for skills, @ for files and chats
   ja: 作業内容を入力 — / でコマンド、$ でスキル、@ でファイルと会話
+composer.suggestion:
+  en: "%{text}  — Tab to use, Esc to dismiss"
+  ja: "%{text}  — Tab で入力、Esc で消す"
 composer.send:
   en: Send
   ja: 送信
@@ -2979,6 +2982,12 @@ settings.daemon.keep_awake:
 settings.daemon.keep_awake.help:
   en: Lets the machine sleep again once the agent has finished. macOS only.
   ja: エージェントが終わると再びスリープできます。macOS のみ。
+settings.daemon.suggest_prompts:
+  en: Suggest the next prompt
+  ja: 次の指示を提案する
+settings.daemon.suggest_prompts.help:
+  en: When a turn ends in the conversation you have open, a cheap model is asked what you might say next. Uses your plan.
+  ja: 開いている会話でエージェントの作業が終わるたびに、次に言いそうなことを安価なモデルに聞きます。プランの利用枠を使います。
 settings.daemon.resume_after_limit:
   en: Resume after a usage limit resets
   ja: 利用上限がリセットされたら再開する

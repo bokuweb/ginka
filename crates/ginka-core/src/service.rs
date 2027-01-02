@@ -39,6 +39,10 @@ mod pr_watch;
 pub use cleanup::clean_up_shared;
 pub use pr_watch::{WatchPlan, poll_watches_shared};
 
+/// The last prompt's position when a next one was asked for, and the answer once
+/// there is one, which may be that nothing follows.
+type Suggestion = (u64, Option<Option<String>>);
+
 /// Where the service announces things that happened.
 ///
 /// Every mutation is pushed as well as answered, because a second window and
@@ -182,6 +186,10 @@ pub struct Service {
     /// Sessions being carried on in the vendor's own CLI, in one of those
     /// terminals. That process has the thread until it exits.
     in_cli: Arc<Mutex<std::collections::HashSet<SessionId>>>,
+    /// The suggested next prompt of each conversation that was asked for one
+    /// (`suggestion`), with the last prompt's position when it was asked for; `None` while it
+    /// is being written. Not stored: one lost to a restart is asked for again.
+    suggestions: Arc<Mutex<HashMap<SessionId, Suggestion>>>,
     /// What each workspace's git status was the last time it was polled.
     ///
     /// Kept so the poller can push only what changed: a client redrawing its
@@ -290,6 +298,7 @@ impl Service {
             paths,
             terminals: crate::terminal::Terminals::new(events.clone()),
             in_cli: Arc::default(),
+            suggestions: Arc::default(),
             conn,
             events,
             drivers: Arc::new(Registry::with_defaults()),
@@ -1916,6 +1925,7 @@ impl Service {
                 if !session::remove(&self.conn(), &session).map_err(failed)? {
                     return Err(RpcError::not_found(format!("no session with id {session}")));
                 }
+                self.forget_suggestion(&session);
                 self.events.emit(DaemonEvent::SessionStateChanged {
                     session,
                     state: SessionState::Cancelled,
@@ -2477,6 +2487,7 @@ impl Service {
                 staged,
                 paths,
             ),
+            Request::SuggestPrompt { session } => self.suggest_prompt(session),
             Request::CreateGeneratedPullRequest {
                 workspace,
                 draft,
@@ -5026,6 +5037,91 @@ impl Service {
                 Ok(Response::Ack)
             })
         })))
+    }
+
+    /// Ask what the user might say next in `id`, on a thread of its own, and
+    /// push it when it lands.
+    fn suggest_prompt(&mut self, id: SessionId) -> Result<Response, RpcError> {
+        let session = self.session(&id)?;
+        if matches!(
+            session.state,
+            SessionState::Starting | SessionState::Running | SessionState::AwaitingInput
+        ) {
+            return Err(RpcError::failed("the agent is still working"));
+        }
+        let entries =
+            session::transcript_tail(&self.conn(), &id, None, crate::suggestion::MAX_ENTRIES)
+                .map_err(failed)?;
+        let at = session::last_prompt_at(&self.conn(), &id).map_err(failed)?;
+        {
+            let mut known = self.suggestions.lock().unwrap_or_else(|e| e.into_inner());
+            match known.get(&id) {
+                // Being asked already: that answer goes to everyone.
+                Some((seq, None)) if *seq == at => return Ok(Response::Ack),
+                Some((seq, Some(text))) if *seq == at => {
+                    self.events.emit(DaemonEvent::PromptSuggested {
+                        session: id,
+                        text: text.clone(),
+                        error: None,
+                    });
+                    return Ok(Response::Ack);
+                }
+                _ => {}
+            }
+            known.insert(id.clone(), (at, None));
+        }
+        let asked = (|| {
+            let driver = self.driver(&session.agent)?;
+            let env = self.account_layer(driver.as_ref(), &session.account)?;
+            let worktree = self.worktree(&session.workspace)?;
+            Ok((driver, env, worktree))
+        })();
+        let (driver, env, worktree) = match asked {
+            Ok(asked) => asked,
+            Err(error) => {
+                self.forget_suggestion(&id);
+                return Err(error);
+            }
+        };
+        let events = self.events.clone();
+        let known = self.suggestions.clone();
+        let conn = self.conn.clone();
+        std::thread::spawn(move || {
+            let outcome =
+                crate::suggestion::generate(driver.as_ref(), &worktree.path, &env, &entries);
+            // What was said since makes it a suggestion for an older moment.
+            let now = session::last_prompt_at(&conn.lock().unwrap_or_else(|e| e.into_inner()), &id)
+                .unwrap_or(0);
+            let (text, error) = match outcome {
+                Ok(text) => (text.filter(|_| now == at), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+            {
+                let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+                // Not where a later question has taken the place.
+                if known.get(&id).is_some_and(|(seq, _)| *seq == at) {
+                    if error.is_some() || now != at {
+                        known.remove(&id);
+                    } else {
+                        known.insert(id.clone(), (at, Some(text.clone())));
+                    }
+                }
+            }
+            events.emit(DaemonEvent::PromptSuggested {
+                session: id,
+                text,
+                error,
+            });
+        });
+        Ok(Response::Ack)
+    }
+
+    /// Let go of the suggestion made for `id`, or of its place.
+    fn forget_suggestion(&self, id: &SessionId) {
+        self.suggestions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 
     /// Write a pull request's details on a cheap model and open it with them,
