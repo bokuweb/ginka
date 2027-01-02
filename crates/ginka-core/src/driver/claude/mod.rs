@@ -86,6 +86,10 @@ impl ClaudeDriver {
             args.push("--model".to_string());
             args.push(model.clone());
         }
+        if let Some(effort) = &spec.reasoning_effort {
+            args.push("--effort".to_string());
+            args.push(effort.clone());
+        }
         // The mode is the whole of what the agent may do without asking
         // (§3.3 N2) — passed always, because the vendor's own default is
         // not ours. What it would ask about is asked over the same pipes
@@ -404,6 +408,9 @@ impl ClaudeDriver {
         if let Some(model) = &spec.options.model {
             command.args(["--model", model]);
         }
+        if let Some(effort) = &spec.options.reasoning_effort {
+            command.args(["--effort", effort]);
+        }
         if let Some(session) = &spec.resume {
             command.args(["--resume", session]);
         }
@@ -589,6 +596,28 @@ mod tests {
                 .map(|line| line.contains("write the test first")),
             Some(true)
         );
+    }
+
+    #[test]
+    fn a_chosen_effort_reaches_fresh_and_resumed_turns() {
+        let driver = ClaudeDriver::default();
+        let spec =
+            SessionSpec::new("/tmp/wt", "hello").with_reasoning_effort(Some("high".to_string()));
+        for command in [
+            driver.start_command(&spec),
+            driver.resume_command(&spec, "abc-123"),
+        ] {
+            assert!(
+                command
+                    .args
+                    .windows(2)
+                    .any(|pair| pair == ["--effort", "high"]),
+                "{:?}",
+                command.args
+            );
+        }
+        let bare = driver.start_command(&SessionSpec::new("/tmp/wt", "hello"));
+        assert!(!bare.args.iter().any(|arg| arg == "--effort"));
     }
 
     #[test]

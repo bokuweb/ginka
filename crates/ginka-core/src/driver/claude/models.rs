@@ -7,7 +7,7 @@
 //! The shapes are Claude Code 2.1's. An answer without a list leaves the
 //! driver's static aliases in place.
 
-use ginka_protocol::provider::ProviderModel;
+use ginka_protocol::provider::{ProviderModel, ProviderOption};
 use serde_json::{Value, json};
 
 /// The id the answer to the request carries.
@@ -36,7 +36,16 @@ pub fn answer(line: &str) -> Option<Vec<ProviderModel>> {
         rows.iter()
             .filter_map(|row| {
                 let id = row["value"].as_str().filter(|id| *id != "default")?;
-                Some(ProviderModel::new(id, label(row).unwrap_or(id)))
+                let efforts = row["supportedEffortLevels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|level| ProviderOption::new(level, level));
+                Some(
+                    ProviderModel::new(id, label(row).unwrap_or(id))
+                        .with_reasoning_efforts(efforts),
+                )
             })
             .collect(),
     )
@@ -83,6 +92,17 @@ mod tests {
                 ("haiku".into(), "Haiku 4.5".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_model_offers_only_the_reasoning_levels_the_cli_lists_for_it() {
+        let line = r#"{"type":"control_response","response":{"request_id":"models","response":{"models":[
+            {"value":"opus","displayName":"Opus","supportedEffortLevels":["low","max"]},
+            {"value":"haiku","displayName":"Haiku"}]}}}"#;
+        let models = answer(line).unwrap();
+        assert!(models[0].supports_reasoning_effort("max"));
+        assert!(!models[0].supports_reasoning_effort("high"));
+        assert!(models[1].reasoning_efforts.is_empty());
     }
 
     #[test]
