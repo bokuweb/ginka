@@ -45,9 +45,10 @@ pub fn set_drawn(drawn: bool) {
     DRAWN.store(drawn, Ordering::Relaxed);
 }
 
-/// Whether formulas are drawn now.
-pub fn are_drawn() -> bool {
-    DRAWN.load(Ordering::Relaxed)
+/// What writes formulas as [`extensions`] draws them, if the reader wants them
+/// drawn.
+pub fn writer() -> Option<ginka_view::transcript::Formulas> {
+    DRAWN.load(Ordering::Relaxed).then_some(prepared)
 }
 
 /// A view of `markdown` with its formulas drawn, if the reader wants them.
@@ -59,10 +60,7 @@ pub fn view(id: impl Into<ElementId>, markdown: &str) -> TextView {
 /// `markdown` with its formulas as [`extensions`] draws them, if the reader
 /// wants them drawn.
 pub fn shown(markdown: &str) -> Cow<'_, str> {
-    match are_drawn() {
-        true => prepared(markdown),
-        false => Cow::Borrowed(markdown),
-    }
+    writer().map_or(Cow::Borrowed(markdown), |write| write(markdown))
 }
 
 /// `markdown` with its formulas as the view can show them. Code is left alone.

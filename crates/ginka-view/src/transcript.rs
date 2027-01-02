@@ -129,6 +129,10 @@ pub fn link_file_locations(markdown: &str, worktree: &Path, others: &[PathBuf]) 
     }
 }
 
+/// Writes an answer's formulas as the client shows them. Typesetting belongs to
+/// a toolkit, so this crate is handed it.
+pub type Formulas = for<'a> fn(&'a str) -> std::borrow::Cow<'a, str>;
+
 /// The answers on screen with their file locations linked, kept between frames.
 ///
 /// Every visible answer is drawn again on every frame while another is being
@@ -148,25 +152,25 @@ impl LinkedAnswers {
     /// dropped and the ones on screen made again.
     const KEPT: usize = 64;
 
-    /// `markdown`, block `index`'s text, with its formulas as they are shown
-    /// ([`crate::math::shown`]) and linked as [`link_file_locations`]
-    /// links it in `worktree` and `others`.
+    /// `markdown`, block `index`'s text, with its formulas written by `formulas`,
+    /// if they are drawn, and linked as [`link_file_locations`] links it in
+    /// `worktree` and `others`.
     pub fn linked(
         &mut self,
         index: usize,
         markdown: &str,
         worktree: &Path,
         others: &[PathBuf],
+        formulas: Option<Formulas>,
     ) -> Arc<LinkedMarkdown> {
         let roots = || std::iter::once(worktree).chain(others.iter().map(PathBuf::as_path));
         if !self.roots.iter().map(PathBuf::as_path).eq(roots()) {
             self.by_block.clear();
             self.roots = roots().map(Path::to_path_buf).collect();
         }
-        let formulas = crate::math::are_drawn();
-        if self.formulas != formulas {
+        if self.formulas != formulas.is_some() {
             self.by_block.clear();
-            self.formulas = formulas;
+            self.formulas = formulas.is_some();
         }
         if let Some((source, linked)) = self.by_block.get(&index)
             && source == markdown
@@ -176,11 +180,9 @@ impl LinkedAnswers {
         if self.by_block.len() >= Self::KEPT {
             self.by_block.clear();
         }
-        let linked = Arc::new(link_file_locations(
-            &crate::math::shown(markdown),
-            worktree,
-            others,
-        ));
+        let shown = formulas.map(|write| write(markdown));
+        let shown = shown.as_deref().unwrap_or(markdown);
+        let linked = Arc::new(link_file_locations(shown, worktree, others));
         self.by_block
             .insert(index, (markdown.to_string(), linked.clone()));
         linked
@@ -1547,25 +1549,33 @@ mod tests {
     fn a_linked_answer_is_kept_until_its_text_or_worktree_changes() {
         let mut answers = LinkedAnswers::default();
         let (here, elsewhere) = (Path::new("/work/ginka"), Path::new("/work/other"));
-        let first = answers.linked(0, "see /work/ginka/a.rs:1", here, &[]);
+        let first = answers.linked(0, "see /work/ginka/a.rs:1", here, &[], None);
         assert_eq!(first.targets.len(), 1);
         assert!(Arc::ptr_eq(
             &first,
-            &answers.linked(0, "see /work/ginka/a.rs:1", here, &[])
+            &answers.linked(0, "see /work/ginka/a.rs:1", here, &[], None)
         ));
         // The same block of another conversation, or of this one grown.
-        let grown = answers.linked(0, "see /work/ginka/a.rs:1 b.rs:2", here, &[]);
+        let grown = answers.linked(0, "see /work/ginka/a.rs:1 b.rs:2", here, &[], None);
         assert_eq!(grown.targets.len(), 2);
         // Another worktree has other files inside it.
-        let moved = answers.linked(0, "see /work/ginka/a.rs:1", elsewhere, &[]);
+        let moved = answers.linked(0, "see /work/ginka/a.rs:1", elsewhere, &[], None);
         assert!(moved.targets.is_empty());
         // Until that one is a repository of the same workspace.
         let others = [PathBuf::from("/work/ginka")];
-        let joined = answers.linked(0, "see /work/ginka/a.rs:1", elsewhere, &others);
+        let joined = answers.linked(0, "see /work/ginka/a.rs:1", elsewhere, &others, None);
         assert_eq!(joined.targets.len(), 1);
 
+        let drawn = answers.linked(0, "a.rs:1 x", here, &[], Some(|_| "b.rs:1".into()));
+        assert!(!drawn.markdown.contains('x'), "formulas were written first");
+        let plain = answers.linked(0, "a.rs:1 x", here, &[], None);
+        assert!(
+            plain.markdown.contains('x'),
+            "and the setting was turned off"
+        );
+
         for index in 0..LinkedAnswers::KEPT * 3 {
-            answers.linked(index, "a.rs:1", here, &[]);
+            answers.linked(index, "a.rs:1", here, &[], None);
             assert!(answers.by_block.len() <= LinkedAnswers::KEPT);
         }
     }

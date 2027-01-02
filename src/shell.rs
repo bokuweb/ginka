@@ -11657,6 +11657,7 @@ impl Shell {
                         formatted,
                         &row.path,
                         &other_roots(row),
+                        ginka_ui::math::writer(),
                     ),
                     None => Arc::new(ginka_ui::transcript::LinkedMarkdown {
                         markdown: ginka_ui::math::shown(formatted).into_owned().into(),
