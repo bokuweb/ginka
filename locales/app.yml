@@ -2919,8 +2919,11 @@ transcript.step.search:
 transcript.step.thought:
   en: "Thought"
   ja: "思考"
+transcript.step.copy:
+  en: Copy output
+  ja: 出力をコピー
 transcript.step.failed:
-  en: "failed"
+  en: "Failed"
   ja: "失敗"
 transcript.files.one:
   en: "1 file changed"
