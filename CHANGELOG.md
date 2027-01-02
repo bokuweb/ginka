@@ -5,11 +5,14 @@ Notable changes, newest first.
 ## Unreleased
 
 ### Agents
-- Codex no longer asks about every step: in *Edit* it works freely inside the
+- Codex no longer asks about every step: in *Ask for approval*,
+  which was *Edit*, it works freely inside the
   worktree's sandbox and asks only to leave it. *Allow for this session* now
   holds for the whole conversation rather than one turn.
 - A *Full access* mode (`--access full`) never asks and has no sandbox. What
   was called *Full* is now *Auto*, and keeps Codex in its sandbox.
+- The access mode picked is kept for the next conversation and the next
+  launch; full access is coloured while it is on.
 - A permission that was given leaves the transcript, and the card asking for
   one is smaller and names files from the worktree.
 - GitHub Copilot, Grok, Kimi Code and Qwen Code can be used, over the Agent

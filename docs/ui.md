@@ -322,7 +322,10 @@ the same glance.
   ask-user cards with inline buttons. A permission card is set at the step
   size, names files from the worktree, and leaves the transcript once given:
   the step it let run says what was done. One refused stays, with the choice
-  marked. Structured questions (Claude's
+  marked. The access picker is a titled list of modes, each with what it
+  allows; the choice is kept in `app.json` for the next conversation, and full
+  access is set in `status.attention` in the list and on the chip. Structured
+  questions (Claude's
   `AskUserQuestion`, Codex's `requestUserInput`) are answered in a form
   pinned above the composer, showing one question at a time: choices are
   numbered rows with descriptions, *pick any* where several are allowed,

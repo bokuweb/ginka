@@ -322,6 +322,9 @@ composer.markup.attach:
 composer.access.pick:
   en: Choose what the agent may touch
   ja: エージェントに許す操作を選ぶ
+composer.access.title:
+  en: How the agent's actions are approved
+  ja: エージェントの操作の承認方法
 composer.access.read_only:
   en: Read-only
   ja: 読み取りのみ
@@ -329,11 +332,11 @@ composer.access.read_only.note:
   en: Reads and proposes; changes nothing.
   ja: 読んで提案するだけで、何も変更しません。
 composer.access.ask:
-  en: Edit
-  ja: 編集
+  en: Ask for approval
+  ja: 承認を求める
 composer.access.ask.note:
-  en: Edits the worktree, and asks before going outside it.
-  ja: worktree を編集します。その外に出る操作は確認します。
+  en: Works in the worktree, and asks before going outside it.
+  ja: worktree 内で作業し、その外に出る操作は確認を求めます。
 composer.access.auto:
   en: Auto
   ja: 自動
@@ -344,8 +347,8 @@ composer.access.full:
   en: Full access
   ja: フルアクセス
 composer.access.full.note:
-  en: Never asks, and no sandbox. Can touch anything on this machine.
-  ja: 確認も sandbox もありません。このマシン上のすべてを操作できます。
+  en: Never asks. Unrestricted access to the internet and every file here.
+  ja: 確認なしで、インターネットとこのマシン上のすべてのファイルにアクセスします。
 composer.account.pick:
   en: Choose which login runs this
   ja: 実行するログイン（アカウント）を選ぶ
