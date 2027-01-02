@@ -1104,7 +1104,8 @@ pub enum Request {
         #[serde(default)]
         old_path: Option<String>,
     },
-    /// The MCP servers the agent CLIs are configured with outside Ginka —
+    /// The MCP servers Ginka hands to every agent, and those the agent CLIs
+    /// are configured with outside Ginka —
     /// the user's, and with `workspace` that repository's and that
     /// project's own (MonoCode's Settings → MCP). Read-only.
     ListMcpServers {
@@ -1113,7 +1114,8 @@ pub enum Request {
         workspace: Option<WorkspaceId>,
     },
     /// Add an MCP server to an agent CLI's own configuration, through that
-    /// CLI (`claude mcp add`, `codex mcp add`). A project or local scope
+    /// CLI (`claude mcp add`, `codex mcp add`), or to Ginka's settings for
+    /// every agent ([`crate::model::EVERY_AGENT`]). A project or local scope
     /// needs `workspace`, whose project it is written for. Not offered over
     /// MCP: an agent must not be able to install itself a server.
     AddMcpServer {
@@ -1124,13 +1126,14 @@ pub enum Request {
         spec: crate::model::McpServerSpec,
     },
     /// Remove an MCP server from an agent CLI's configuration, through that
-    /// CLI. `scope` narrows where; `workspace` is needed for a project or
+    /// CLI, or from Ginka's settings. `scope` narrows where; `workspace` is needed for a project or
     /// local one.
     RemoveMcpServer {
         /// The workspace whose project a project or local scope refers to.
         #[serde(default)]
         workspace: Option<WorkspaceId>,
-        /// Whose configuration to change: `claude`, `codex`.
+        /// Whose configuration to change: `claude`, `codex`, or
+        /// [`crate::model::EVERY_AGENT`].
         provider: String,
         /// The server's configured name.
         name: String,

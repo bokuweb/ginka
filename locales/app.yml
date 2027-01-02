@@ -2536,14 +2536,32 @@ sidebar.action.unmute:
   en: Turn notifications back on
   ja: 通知のミュートを解除
 cli.mcp_servers.none:
-  en: "no MCP servers are configured for Claude Code or Codex"
-  ja: "Claude Code にも Codex にも MCP サーバーは設定されていません"
+  en: "no MCP servers are configured"
+  ja: "MCP サーバーは設定されていません"
+cli.mcp_servers.key.ask:
+  en: "Key for %{server} (not shown): "
+  ja: "%{server} のキー（表示されません）: "
+cli.mcp_servers.key.none:
+  en: "no key was given"
+  ja: "キーが入力されていません"
 settings.mcp_servers:
-  en: MCP servers configured in the agents
-  ja: エージェントに設定済みの MCP サーバー
+  en: MCP servers
+  ja: MCP サーバー
+settings.mcp_servers.about:
+  en: "A server for every agent is given to each agent Ginka starts from now on. The others are in the configuration of Claude Code or Codex."
+  ja: "「すべてのエージェント」のサーバーは、これから Ginka が起動するすべてのエージェントに渡されます。それ以外は Claude Code や Codex 自身の設定です。"
+settings.mcp_servers.every_agent:
+  en: Every agent
+  ja: すべてのエージェント
+settings.mcp_servers.key:
+  en: "Key, if it wants one"
+  ja: "キー（必要な場合）"
+settings.mcp_servers.key.about:
+  en: "Sent as a bearer token. For another header, type its name too: X-Api-Key: …  It is kept in Ginka's settings file, which only you can read."
+  ja: "Bearer トークンとして送ります。別のヘッダーで送る場合は「X-Api-Key: …」のように名前も入力してください。キーは Ginka の設定ファイルに保存され、読めるのはあなただけです。"
 settings.mcp_servers.none:
-  en: Neither Claude Code nor Codex has an MCP server configured.
-  ja: Claude Code にも Codex にも MCP サーバーは設定されていません。
+  en: No MCP server is configured.
+  ja: MCP サーバーは設定されていません。
 settings.mcp_servers.user:
   en: every project
   ja: すべてのプロジェクト
