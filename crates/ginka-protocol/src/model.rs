@@ -380,10 +380,35 @@ pub struct Session {
     /// origin chip (`docs/connectors.md` §7).
     #[serde(default)]
     pub origin: Option<SessionOrigin>,
+    /// The conversation this one is an aside to, when `/side` or `/btw`
+    /// started it. An aside is never what its workspace is shown as.
+    #[serde(default)]
+    pub side_of: Option<SideOf>,
     /// Unix seconds.
     pub created_at: i64,
     /// Unix seconds; moves on every event, and drives the "last activity" sort.
     pub updated_at: i64,
+}
+
+/// What an aside belongs to.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideOf {
+    /// The conversation it was started from.
+    pub session: SessionId,
+    /// Which command started it.
+    pub kind: SideKind,
+}
+
+/// The two ways to start an aside.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SideKind {
+    /// `/side`: works like the conversation it came from.
+    Side,
+    /// `/btw`: a quick question, read-only.
+    Btw,
 }
 
 /// Where a session came from, when a chat platform started it.
@@ -1983,6 +2008,7 @@ mod tests {
             vendor_session_id: None,
             access_mode: AccessMode::default(),
             origin: None,
+            side_of: None,
             created_at: 0,
             updated_at: 0,
         }

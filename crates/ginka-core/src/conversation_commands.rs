@@ -4,6 +4,7 @@
 //! CLI, MCP, and window have the same behavior.
 
 use anyhow::Result;
+use ginka_protocol::model::{SideKind, SideOf};
 use ginka_protocol::{AgentEvent, SessionId, TranscriptPayload};
 use rusqlite::{Connection, OptionalExtension as _};
 
@@ -180,16 +181,24 @@ pub fn goal(conn: &Connection, session: &SessionId) -> Result<Option<String>> {
         .flatten())
 }
 
-/// Record which main conversation a side session belongs to.
-pub fn link_side(
-    conn: &Connection,
-    child: &SessionId,
-    parent: &SessionId,
-    kind: &str,
-) -> Result<()> {
+/// Record which conversation an aside belongs to.
+pub fn link_side(conn: &Connection, child: &SessionId, side: &SideOf) -> Result<()> {
+    let kind = match side.kind {
+        SideKind::Side => "side",
+        SideKind::Btw => "btw",
+    };
     conn.execute(
         "INSERT INTO side_sessions (session_id, parent_session_id, kind) VALUES (?1, ?2, ?3)",
-        rusqlite::params![child.0, parent.0, kind],
+        rusqlite::params![child.0, side.session.0, kind],
+    )?;
+    Ok(())
+}
+
+/// Hand a conversation's asides to the one that takes its place.
+pub fn move_sides(conn: &Connection, from: &SessionId, to: &SessionId) -> Result<()> {
+    conn.execute(
+        "UPDATE side_sessions SET parent_session_id = ?2 WHERE parent_session_id = ?1",
+        [&from.0, &to.0],
     )?;
     Ok(())
 }

@@ -7,6 +7,8 @@
 //! already running there, and the transcript is folded from the daemon's event
 //! stream. The terminal is still a placeholder (M3).
 
+mod side_chat;
+
 use crate::daemon::{DaemonLink, SessionLaunch};
 use crate::sidebar::{SessionSidebar, SidebarEvent};
 use crate::surfaces::SurfacePanel;
@@ -1021,6 +1023,9 @@ pub struct Shell {
     picker_chip_hovered: bool,
     /// Search or new-branch text in the branch popover.
     branch_query: Entity<InputState>,
+    /// The aside open over the conversation on screen, and its field.
+    side_chat: Option<side_chat::SideChat>,
+    side_input: Entity<InputState>,
     /// The session list's search field.
     sidebar_query: Entity<InputState>,
     /// A copied query keeps branch filtering in the testable `ginka-ui` layer.
@@ -2035,6 +2040,20 @@ impl Shell {
                 _ => {}
             },
         );
+        let side_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(rust_i18n::t!("side_chat.placeholder").to_string())
+                .submit_on_enter(true)
+        });
+        let side_submitted = cx.subscribe_in(
+            &side_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                    this.send_to_side_chat(window, cx);
+                }
+            },
+        );
         let submitted = cx.subscribe_in(
             &composer,
             window,
@@ -2134,8 +2153,10 @@ impl Shell {
                         // a gap, or a session it is not showing — falls back
                         // to a read.
                         DaemonEvent::SessionEvent { session, entry } => {
-                            let folded =
-                                this.update(cx, |this, cx| this.fold_pushed(&session, entry, cx));
+                            let folded = this.update(cx, |this, cx| {
+                                this.side_chat_said(&session, &entry, cx);
+                                this.fold_pushed(&session, entry, cx)
+                            });
                             match folded {
                                 Err(_) => Err(()),
                                 Ok(true) => Ok(()),
@@ -2163,6 +2184,7 @@ impl Shell {
                             .update(cx, |this, cx| {
                                 let before = this.session_states.insert(session.clone(), state);
                                 this.ask_for_suggestion(&session, before, state, cx);
+                                this.side_chat_state(&session, state, cx);
                                 if this.settings.notifications
                                     && !this.window_active
                                     && let Some(notable) = ginka_ui::notify::notable(before, state)
@@ -2526,6 +2548,8 @@ impl Shell {
             model_favorites: false,
             picker_chip_hovered: false,
             branch_query,
+            side_chat: None,
+            side_input,
             sidebar_query: sidebar_search,
             branch_filter: String::new(),
             branches: Vec::new(),
@@ -2574,6 +2598,7 @@ impl Shell {
                 committing,
                 model_query_changed,
                 branch_query_changed,
+                side_submitted,
                 sidebar_search_changed,
             ],
         }
@@ -5806,6 +5831,7 @@ impl Shell {
             (&self.sidebar_query, "sidebar.sessions.search"),
             (&self.model_query, "composer.model.search"),
             (&self.branch_query, "composer.branch.search"),
+            (&self.side_input, "side_chat.placeholder"),
             (&self.quick_form.name, "settings.quick.name"),
             (&self.quick_form.body, "settings.quick.body"),
             (&self.price_form.model, "settings.prices.model"),
@@ -6590,6 +6616,7 @@ impl Shell {
             return;
         }
         if self.session_state == Some(SessionState::AwaitingInput)
+            && !side_chat::is_aside(&draft)
             && let Some(session) = self.session.as_ref().and_then(|row| row.session.clone())
             && let Some(request_id) = self.transcript.open_request().map(str::to_string)
         {
@@ -6694,6 +6721,7 @@ impl Shell {
         self.image_markup = None;
         self.surfaces
             .update(cx, |surfaces, cx| surfaces.suspend_browser(false, cx));
+        self.queue_error = None;
         self.attachment_error = None;
         // The draft belonged to the prompt that has just been sent.
         {
@@ -6705,8 +6733,11 @@ impl Shell {
         // Before the daemon has answered: the user pressed enter, and the
         // window saying nothing for a round trip reads as a window that
         // dropped it.
-        self.submitted = true;
-        self.follow_transcript();
+        let aside = side_chat::is_aside(&text) && row.session.is_some() && !self.start_fresh;
+        if !aside {
+            self.submitted = true;
+            self.follow_transcript();
+        }
         cx.notify();
 
         let link = self.link.clone();
@@ -6723,8 +6754,8 @@ impl Shell {
             self.persist();
         }
         self.start_fresh = false;
-        let queue = std::mem::take(&mut self.queue_next);
-        cx.spawn(async move |this, cx| {
+        let queue = std::mem::take(&mut self.queue_next) && !aside;
+        cx.spawn_in(window, async move |this, cx| {
             match row.session.clone().filter(|_| !fresh) {
                 Some(session) if queue => {
                     let sending = link.clone();
@@ -6746,17 +6777,27 @@ impl Shell {
                 }
                 Some(session) => {
                     let sending = link.clone();
-                    let text = text.clone();
+                    let prompt = text.clone();
                     let parent = session.clone();
                     let sent = cx
-                        .background_spawn(async move { sending.send_message(&session, text).await })
+                        .background_spawn(
+                            async move { sending.send_message(&session, prompt).await },
+                        )
                         .await;
-                    this.update(cx, |this, cx| {
+                    this.update_in(cx, |this, window, cx| {
+                        let still_shown =
+                            this.session.as_ref().and_then(|row| row.session.as_ref())
+                                == Some(&parent);
                         match sent {
+                            // An aside is read over the conversation it was
+                            // asked from, which stays where it is.
+                            Ok(Some(child)) if child.side_of.is_some() => {
+                                if still_shown {
+                                    this.open_side_chat(child, window, cx);
+                                }
+                            }
                             Ok(Some(child)) => {
-                                if this.session.as_ref().and_then(|row| row.session.as_ref())
-                                    == Some(&parent)
-                                {
+                                if still_shown {
                                     if let Some(row) = this.session.as_mut() {
                                         row.select_session(&child);
                                     }
@@ -6777,7 +6818,7 @@ impl Shell {
                             Ok(None) => {}
                             Err(error) => {
                                 this.submitted = false;
-                                this.queue_error = Some(error);
+                                this.put_back(text, error, window, cx);
                             }
                         }
                         cx.notify();
@@ -6786,12 +6827,13 @@ impl Shell {
                 }
                 None => {
                     let workspace = row.workspace.clone();
+                    let prompt = text.clone();
                     let started = cx
                         .background_spawn(async move {
                             link.start_session(SessionLaunch {
                                 workspace,
                                 agent,
-                                prompt: text,
+                                prompt,
                                 model,
                                 reasoning_effort,
                                 service_tier,
@@ -6805,7 +6847,7 @@ impl Shell {
                     // the next tick: the user has just pressed enter and wants
                     // to see their prompt.
                     match started {
-                        Some(session) => {
+                        Ok(session) => {
                             this.update(cx, |this, cx| {
                                 if let Some(row) = this.session.as_mut() {
                                     row.select_session(&session);
@@ -6820,9 +6862,16 @@ impl Shell {
                             .ok();
                         }
                         // It never started; stop claiming it is working.
-                        None => {
-                            this.update(cx, |this, cx| {
+                        Err(error) => {
+                            this.update_in(cx, |this, window, cx| {
                                 this.submitted = false;
+                                // Still a new conversation: sent again, it must
+                                // not land in the one the workspace showed.
+                                if fresh {
+                                    this.start_fresh = true;
+                                    this.forget_transcript();
+                                }
+                                this.put_back(text, error, window, cx);
                                 cx.notify();
                             })
                             .ok();
@@ -6832,6 +6881,21 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    /// Say why a prompt was refused, and give it back to be sent again unless
+    /// another has been begun.
+    fn put_back(
+        &mut self,
+        text: String,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue_error = Some(error);
+        if self.composer.read(cx).value().is_empty() {
+            self.fill_composer(text, window, cx);
+        }
     }
 
     fn toggle(&mut self, panel: Panel, cx: &mut Context<Self>) {
@@ -9492,7 +9556,7 @@ impl Shell {
                 self.sidebar
                     .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
             }
-            Command::SwitchConversation(session) => self.choose_conversation(&session, cx),
+            Command::SwitchConversation(session) => self.choose_conversation(&session, window, cx),
         }
         cx.notify();
     }
@@ -13607,7 +13671,8 @@ impl Shell {
                 .bg(tokens.colors().bg_surface)
                 .border_1()
                 .border_color(tokens.colors().border_subtle)
-                .child(
+                // A refused prompt is said here too, with nothing queued.
+                .children((count > 0 || paused).then(|| {
                     h_flex()
                         .w_full()
                         .gap_2()
@@ -13683,8 +13748,8 @@ impl Shell {
                                         cx,
                                     )
                                 })),
-                        ),
-                )
+                        )
+                }))
                 .children(rows)
                 .children(self.queue_error.clone().map(|error| {
                     div()
@@ -13745,6 +13810,11 @@ impl Shell {
         let queue_panel = self.queue_panel(cx);
         let ticket_panel = self.ticket_panel(cx);
         let setup_panel = self.setup_panel(cx);
+        let side_chat = self
+            .side_chat_banner(cx)
+            .into_iter()
+            .chain(self.side_chat_card(cx))
+            .collect::<Vec<_>>();
         let prompt_editing = self.editing_prompt.map(|_| {
             h_flex()
                 .w_full()
@@ -13855,6 +13925,7 @@ impl Shell {
             .children(completions)
             .children(setup_panel)
             .children(ticket_panel)
+            .children(side_chat)
             .children(queue_panel)
             .child(
                 chrome::tray(cx)
@@ -14242,9 +14313,14 @@ impl Shell {
                     self.picker_row(
                         SharedString::from(format!("conversation:{}", id.0)),
                         session.title.clone().unwrap_or_else(|| id.0.clone()),
-                        None,
+                        session
+                            .side_of
+                            .as_ref()
+                            .map(|side| side_chat::kind_label(side.kind)),
                         self.session.as_ref().and_then(|row| row.session.as_ref()) == Some(&id),
-                        cx.listener(move |this, _, _, cx| this.choose_conversation(&id, cx)),
+                        cx.listener(move |this, _, window, cx| {
+                            this.choose_conversation(&id, window, cx)
+                        }),
                         cx,
                     )
                 })
@@ -16438,7 +16514,7 @@ impl Shell {
         }
         self.pending_conversation = None;
         if self.shown_session() != Some(&session) {
-            self.choose_conversation(&session, cx);
+            self.show_conversation(&session, cx);
         }
     }
 
@@ -16599,8 +16675,27 @@ impl Shell {
         .detach();
     }
 
+    /// Take a picked conversation: an aside to the one on screen opens over
+    /// it, and any other is gone to.
+    fn choose_conversation(&mut self, id: &SessionId, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown_session();
+        let aside = self
+            .workspace_sessions
+            .iter()
+            .find(|session| &session.id == id)
+            .filter(|session| ginka_ui::side_chat::opens_over(session, shown))
+            .cloned();
+        match aside {
+            Some(aside) => {
+                self.picker = None;
+                self.open_side_chat(aside, window, cx);
+            }
+            None => self.show_conversation(id, cx),
+        }
+    }
+
     /// Show another conversation without changing its workspace.
-    fn choose_conversation(&mut self, id: &SessionId, cx: &mut Context<Self>) {
+    fn show_conversation(&mut self, id: &SessionId, cx: &mut Context<Self>) {
         let Some(session) = self
             .workspace_sessions
             .iter()
