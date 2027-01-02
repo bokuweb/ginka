@@ -3280,9 +3280,8 @@ impl Render for SessionSidebar {
             // Kept free for the window's own controls, which the shell lays
             // over this strip.
             .pt(ginka_ui::layout::HEADER_HEIGHT)
+            // The resizable panel already draws the divider.
             .bg(tokens.colors().sidebar_glass())
-            .border_r_1()
-            .border_color(tokens.colors().border_subtle)
             .children(self.host_row(cx))
             .child(self.search_row(window, cx))
             .child(v_flex().px_2().pt_1().gap_0p5().children(places))
