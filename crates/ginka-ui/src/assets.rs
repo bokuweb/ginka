@@ -19,6 +19,10 @@ const ICONS: &[(&str, &str)] = &[
         include_str!("../../../assets/icons/git-branch.svg"),
     ),
     (
+        "icons/folder-plus.svg",
+        include_str!("../../../assets/icons/folder-plus.svg"),
+    ),
+    (
         "icons/paperclip.svg",
         include_str!("../../../assets/icons/paperclip.svg"),
     ),
@@ -156,6 +160,8 @@ const ICONS: &[(&str, &str)] = &[
 pub mod icon {
     /// A workspace's branch, beside its name.
     pub const GIT_BRANCH: &str = "icons/git-branch.svg";
+    /// Adding a folder to a project.
+    pub const FOLDER_PLUS: &str = "icons/folder-plus.svg";
     /// Attaching a file to the composer.
     pub const PAPERCLIP: &str = "icons/paperclip.svg";
     /// The compose mark on "new chat": a page with a pen on it, which is what
@@ -294,6 +300,7 @@ mod tests {
             icon::BUG,
             icon::NOTEBOOK,
             icon::FILE_PLUS,
+            icon::FOLDER_PLUS,
             icon::LOCK,
             icon::LOCK_OPEN,
             icon::QUOTE,

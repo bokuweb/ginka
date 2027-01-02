@@ -1452,7 +1452,7 @@ impl SurfacePanel {
                             .child(match url {
                                 Some(url) => div()
                                     .h(px(180.))
-                                    .rounded(px(tokens.radius.row))
+                                    .rounded(px(tokens.radius.control))
                                     .bg(tokens.colors().bg_surface)
                                     .child(
                                         img(SharedString::from(url))
@@ -2344,7 +2344,7 @@ impl SurfacePanel {
             .h(px(38.))
             .gap_3()
             .items_center()
-            .rounded(px(tokens.radius.row))
+            .rounded(px(tokens.radius.control))
             .cursor_pointer()
             .hover(|this| this.bg(tokens.colors().row_hover()))
             .child(chrome::icon_tile(surface.icon(), cx))
@@ -3405,7 +3405,7 @@ impl SurfacePanel {
                         .id("send-review")
                         .px_2p5()
                         .py_1()
-                        .rounded(px(tokens.radius.row))
+                        .rounded(px(tokens.radius.control))
                         .bg(tokens.colors().row_active())
                         .text_xs()
                         .text_color(tokens.colors().text_primary)
@@ -3645,7 +3645,7 @@ impl SurfacePanel {
                     .w_full()
                     .px_2()
                     .py_1()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .text_xs()
                     .text_color(tokens.colors().status_error)
                     .child(why)
@@ -3686,7 +3686,7 @@ impl SurfacePanel {
                             .w_full()
                             .px_1()
                             .py_0p5()
-                            .rounded(px(tokens.radius.panel))
+                            .rounded(px(tokens.radius.control))
                             .bg(tokens.colors().bg_surface)
                             .border_1()
                             .border_color(tokens.colors().accent.opacity(0.55))
@@ -3794,7 +3794,7 @@ impl SurfacePanel {
                     .w_full()
                     .px_3()
                     .py_2()
-                    .rounded(px(tokens.radius.panel))
+                    .rounded(px(tokens.radius.control))
                     .border_1()
                     .border_color(tokens.colors().border_strong)
                     .bg(tokens.colors().bg_surface)
@@ -3880,7 +3880,7 @@ impl SurfacePanel {
                 .id(SharedString::from(format!("stage:{staged}:{path}")))
                 .px(px(7.))
                 .py(px(2.))
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .text_xs()
                 .when(staged, |this| this.bg(tokens.colors().row_active()))
                 .text_color(if staged {
@@ -3913,7 +3913,7 @@ impl SurfacePanel {
                     .id(SharedString::from(format!("revert-yes:{path}")))
                     .px(px(7.))
                     .py(px(2.))
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .bg(tokens.colors().status_error.opacity(0.22))
                     .text_xs()
                     .text_color(tokens.colors().text_primary)
@@ -3935,7 +3935,7 @@ impl SurfacePanel {
                     .id(SharedString::from(format!("revert:{path}")))
                     .px(px(7.))
                     .py(px(2.))
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .text_xs()
                     .text_color(if asking {
                         tokens.colors().text_primary
@@ -4672,7 +4672,7 @@ impl SurfacePanel {
                     .pl_2()
                     .gap_2()
                     .items_center()
-                    .rounded(px(tokens.radius.row))
+                    .rounded(px(tokens.radius.control))
                     .bg(tokens.colors().row_active())
                     .child(
                         div()
@@ -5623,7 +5623,7 @@ impl SurfacePanel {
                             .id("close-file")
                             .px(px(7.))
                             .py(px(2.))
-                            .rounded(px(tokens.radius.row))
+                            .rounded(px(tokens.radius.control))
                             .text_xs()
                             .text_color(tokens.colors().text_muted)
                             .cursor_pointer()
@@ -5922,7 +5922,9 @@ fn diff_text(line: &ginka_protocol::model::DiffLine, tokens: &Tokens) -> impl In
         .children(parts.into_iter().filter(|(text, _)| !text.is_empty()).map(
             move |(text, changed)| {
                 div()
-                    .when(changed, |this| this.bg(mark).rounded(px(2.)))
+                    .when(changed, |this| {
+                        this.bg(mark).rounded(px(tokens.radius.mark))
+                    })
                     .child(text)
             },
         ))

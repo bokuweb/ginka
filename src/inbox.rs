@@ -212,7 +212,7 @@ mod mounted {
                             div()
                                 .id("inbox-refresh")
                                 .p_1()
-                                .rounded(px(tokens.radius.control()))
+                                .rounded(px(tokens.radius.mark))
                                 .cursor_pointer()
                                 .hover(|this| this.bg(tokens.colors().row_hover()))
                                 .tooltip(|window, cx| {
@@ -326,7 +326,7 @@ fn connections(connected: bool, cx: &App) -> impl IntoElement + use<> {
                 .py_1()
                 .gap_1p5()
                 .items_center()
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .when(connected, |this| this.bg(tokens.colors().row_active()))
                 .child(
                     Icon::new(IconName::Github)
@@ -347,7 +347,7 @@ fn connections(connected: bool, cx: &App) -> impl IntoElement + use<> {
                 .py_1()
                 .gap_1p5()
                 .items_center()
-                .rounded(px(tokens.radius.row))
+                .rounded(px(tokens.radius.control))
                 .tooltip(|window, cx| {
                     Tooltip::new(rust_i18n::t!("inbox.add_connection.later").to_string())
                         .build(window, cx)
@@ -419,7 +419,7 @@ pub fn unavailable(cx: &App) -> impl IntoElement + use<> {
                     div()
                         .px_2()
                         .py_1()
-                        .rounded(px(tokens.radius.control()))
+                        .rounded(px(tokens.radius.mark))
                         .bg(tokens.colors().code_bg)
                         .text_size(px(12.))
                         .text_color(tokens.colors().text_secondary)
