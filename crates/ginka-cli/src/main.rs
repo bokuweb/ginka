@@ -810,7 +810,7 @@ enum ApprovalCommand {
 /// `ginka settings …`.
 #[derive(Subcommand)]
 enum SettingsCommand {
-    /// Print the daemon's settings as JSON, environment values hidden.
+    /// Print the daemon's settings as JSON, environment and header values hidden.
     Show,
     /// List the shipped providers and their enabled state and executable override.
     Providers,

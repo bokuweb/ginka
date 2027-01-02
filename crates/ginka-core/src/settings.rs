@@ -538,21 +538,57 @@ pub fn load<T: Default + serde::de::DeserializeOwned>(path: &Path) -> T {
     }
 }
 
-/// Write settings atomically, so a crash mid-write cannot truncate the file.
+/// Write settings atomically, so a crash mid-write cannot truncate the file,
+/// and for the user alone: an agent's environment and an MCP server's headers
+/// can hold keys.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(value)?;
     let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text).with_context(|| format!("writing {}", temp.display()))?;
+    write_private(&temp, &text).with_context(|| format!("writing {}", temp.display()))?;
     std::fs::rename(&temp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
+}
+
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // One left over from a crash keeps the mode it had.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_for_the_user_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for left_over in [&path, &path.with_extension("json.tmp")] {
+            std::fs::write(left_over, "{}").unwrap();
+            std::fs::set_permissions(left_over, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        save(&path, &DaemonSettings::default()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn the_panels_that_have_nothing_in_them_start_closed() {

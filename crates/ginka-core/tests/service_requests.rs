@@ -2903,7 +2903,17 @@ fn the_daemons_settings_are_shown_without_secrets_and_changed_by_key() {
         key: "agents".into(),
         value: r#"{"claude": {"env": {"ANTHROPIC_API_KEY": "sk-secret"}}}"#.into(),
     });
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "tools".into(),
+        value: r#"{"servers": {"far": {"url": "https://far.example/mcp?key=sk-secret",
+            "headers": {"Authorization": "Bearer sk-secret"}}}}"#
+            .into(),
+    });
     let now = shown(&mut fixture);
+    assert_eq!(
+        now["tools"]["servers"]["far"],
+        serde_json::json!({"url": "https://far.example/mcp?…", "headers": {"Authorization": "[set]"}})
+    );
     assert_eq!(now["keep_awake"], false);
     assert_eq!(
         now["agents"]["claude"]["env"]["ANTHROPIC_API_KEY"], "[set]",

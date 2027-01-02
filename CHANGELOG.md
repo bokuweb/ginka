@@ -15,6 +15,8 @@ Notable changes, newest first.
   for the next one. It is read after the current step.
 - MCP servers over HTTP can be given to every agent, the built-in one included:
   a `url`, and `headers` for a key, in `settings.json` → `tools.servers`.
+- `ginka settings show` no longer prints an MCP server's `headers` or a key in
+  its address, and `settings.json` is written for you alone to read.
 - A message sent to the built-in agent right after its turn ended could be
   refused with "another turn of this conversation is running"; and an MCP server
   was not always told that a call was cancelled.

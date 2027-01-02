@@ -362,7 +362,7 @@ Saved shell commands and prompts, run in a workspace
 
 The daemon's settings: show them, or change one
 
-- `ginka settings show` — Print the daemon's settings as JSON, environment values hidden
+- `ginka settings show` — Print the daemon's settings as JSON, environment and header values hidden
 - `ginka settings providers` — List shipped providers, their enabled state and executable overrides
 - `ginka settings provider` — Configure a provider for future turns (`ginka settings provider <PROVIDER> [--enable | --disable] [--program <PATH> | --clear-program]`)
 - `ginka approval list` — What agents may always do without asking, by project (`ginka approval list [PROJECT]`)

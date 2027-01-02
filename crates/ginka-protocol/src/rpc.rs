@@ -1441,7 +1441,7 @@ pub enum Request {
     },
 
     /// The daemon's settings (`settings.json`) as JSON, with every
-    /// environment value replaced by `[set]`: the names are the reader's to
+    /// environment and header value replaced by `[set]`: the names are the reader's to
     /// see, the values — keys and tokens — are not the wire's to carry.
     DaemonSettings,
     /// Change one top-level setting to a JSON value, checked against the
@@ -1901,7 +1901,7 @@ pub enum Response {
     },
     /// The daemon's settings, secrets left out.
     DaemonSettings {
-        /// The settings file as JSON text, every environment value replaced by `[set]`.
+        /// The settings file as JSON text, every environment and header value replaced by `[set]`.
         json: String,
     },
     /// Runtime provider choices, including disabled providers.

@@ -2012,7 +2012,7 @@ impl Service {
             }
             Request::DaemonSettings => {
                 let mut value = serde_json::to_value(&self.settings).map_err(failed)?;
-                redact_env(&mut value);
+                redact_secrets(&mut value);
                 Ok(Response::DaemonSettings {
                     json: serde_json::to_string_pretty(&value).map_err(failed)?,
                 })
@@ -6105,24 +6105,28 @@ fn failed(error: impl std::fmt::Display) -> RpcError {
     RpcError::failed(error.to_string())
 }
 
-/// Replace every value in an `env` map with `[set]`: which variables an agent
-/// is given is the reader's to see; what they hold — keys, tokens — is not
-/// for the wire (`docs/accounts.md` §10).
-fn redact_env(value: &mut serde_json::Value) {
+/// Replace every value in an `env` or `headers` map with `[set]`, and what
+/// could be a key in a `url` with `…`: which variables an agent is given is
+/// the reader's to see; what they hold — keys, tokens — is not for the wire
+/// (`docs/accounts.md` §10).
+fn redact_secrets(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(fields) => {
             for (key, field) in fields.iter_mut() {
                 match field {
-                    serde_json::Value::Object(env) if key == "env" => {
-                        for secret in env.values_mut() {
+                    serde_json::Value::Object(secrets) if key == "env" || key == "headers" => {
+                        for secret in secrets.values_mut() {
                             *secret = serde_json::Value::String("[set]".into());
                         }
                     }
-                    other => redact_env(other),
+                    serde_json::Value::String(url) if key == "url" => {
+                        *url = crate::mcp_inventory::redact(url);
+                    }
+                    other => redact_secrets(other),
                 }
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_env),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_secrets),
         _ => {}
     }
 }
