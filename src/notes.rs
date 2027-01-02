@@ -454,7 +454,7 @@ impl NotesView {
                                     .ghost()
                                     .flex_shrink_0()
                                     .when(self.selected_tag.is_none(), |this| {
-                                        this.bg(tokens.colors().row_active())
+                                        this.bg(tokens.colors().sidebar_selection())
                                     })
                                     .child(if self.selected_tag.is_none() {
                                         format!("✓ {}", rust_i18n::t!("notes.filter.all_tags"))
@@ -472,8 +472,7 @@ impl NotesView {
                                     .ghost()
                                     .flex_shrink_0()
                                     .when(selected, |this| {
-                                        this.bg(tokens.colors().lit())
-                                            .shadow(tokens.colors().lift_shadow())
+                                        this.bg(tokens.colors().sidebar_selection())
                                     })
                                     .child(if selected {
                                         format!("✓ {tag}")
@@ -514,12 +513,9 @@ impl NotesView {
                             .gap_0p5()
                             .rounded(px(tokens.radius.row))
                             .cursor_pointer()
-                            .when(chosen, |this| {
-                                this.bg(tokens.colors().lit())
-                                    .shadow(tokens.colors().lift_shadow())
-                            })
+                            .when(chosen, |this| this.bg(tokens.colors().sidebar_selection()))
                             .when(!chosen, |this| {
-                                this.hover(|this| this.bg(tokens.colors().row_hover()))
+                                this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
                             })
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.open(Some(&picked), cx)),

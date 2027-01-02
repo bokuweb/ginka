@@ -115,8 +115,9 @@ toolkit thickens strokes by colour brightness whenever the setting is absent,
 which is how a Mac ships, and near-white text then reads as bold.
 
 A light theme ships with the same token names and WCAG AA contrast pairs.
-The light sidebar uses a white search field and a flat neutral selection over
-frosted glass. The project group keeps its inset without a second tint. On macOS the native glass and window controls
+The light sidebar uses a white search field. Both themes mark the current row
+with a flat neutral tint over glass (6 % light, 8 % dark). Hover uses half
+that tint. On macOS the native glass and window controls
 follow the selected theme. Choosing System clears the native override.
 The schema, 13 px toolkit base and 12 px mono base intentionally match e1;
 Kirikumo consumes the same token contract. Keeping these as serialized tokens,
@@ -245,9 +246,8 @@ the same glance.
   daemon's host.
 - **Project heading** — the project's mark and name, and **selectable**: a
   project is something the reader picks *before* there is a conversation, and
-  picking one shows the home screen aimed at it. The selected project and its
-  conversations lie in one tray, which says what the project is without a
-  border, and the row on screen is lifted off it. A chevron closes the group, and a closed group
+  picking one shows the home screen aimed at it. The selection stays on the heading until
+  a conversation opens, then moves to that row. The group keeps its spacing. A chevron closes the group, and a closed group
   shows how many conversations it holds; the choice is kept in `app.json`
   (`collapsed_projects`), and a search or a filter opens it for as long as it
   lasts. Projects stay in the order the reader put them in.
