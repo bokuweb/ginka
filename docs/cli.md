@@ -353,6 +353,15 @@ Send a conversation the news on the pull request open from a workspace's branch:
 
 `ginka watch-pr <WORKSPACE> [--off] [--session <SESSION>]`
 
+## `ginka stack`
+
+Build a change as a stack of branches, each reviewed against the one under it. `ginka changes --branch` and `ginka pr` go by that branch; the parent's own pull request is opened first
+
+- `ginka stack new` — Create a worktree on a new branch cut from another workspace's (`ginka stack new <ON> <BRANCH>`). Uncommitted work does not come along
+- `ginka stack set` — Say that a workspace's branch is stacked on another's. Changes no branch (`ginka stack set <WORKSPACE> <ON>`)
+- `ginka stack unset` — Take a workspace out of its stack. Changes no branch (`ginka stack unset <WORKSPACE>`)
+- `ginka stack restack` — Rebase every branch of a workspace's stack onto the one under it, past any whose pull request was merged (`ginka stack restack <WORKSPACE> [--push]`). Refused, with nothing changed, while an agent works in the stack or a branch that has to move has uncommitted work. A conflict stops it with that rebase open: finish it, by hand or with `ginka resolve`, and restack again. `--push` also pushes the branches `origin` has, replacing their history there unless it has commits this clone never had, and points their pull requests at the branches they are on now. The branch at the bottom is stacked on nothing and may be shared, so it is neither rebased nor pushed
+
 ## `ginka resolve`
 
 Hand a stopped merge, rebase or cherry-pick's conflicts to an agent to resolve and finish

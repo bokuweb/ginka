@@ -1799,3 +1799,46 @@ fn a_session_can_be_waited_for_from_a_script() {
     assert_eq!(waited["done"], true, "{waited}");
     assert!(!home.run(&["session", "wait", "nobody"]).status.success());
 }
+
+#[test]
+fn a_stack_is_built_restacked_and_taken_apart_from_the_cli() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    home.ok(&["workspace", "new", "comet", "bottom"]);
+    home.ok(&["stack", "new", "comet/bottom", "top"]);
+    assert!(
+        home.ok(&["stack", "restack", "comet/top"])
+            .contains("in order already")
+    );
+
+    let listed: serde_json::Value =
+        serde_json::from_str(&home.ok(&["workspace", "list", "--json"])).unwrap();
+    let rows = listed["workspaces"]
+        .as_array()
+        .or(listed.as_array())
+        .unwrap();
+    let of = |name: &str| {
+        rows.iter()
+            .find(|row| row["worktree"]["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(of("top")["stacked_on"]["branch"], "bottom");
+    let bottom = of("bottom")["worktree"]["path"].as_str().unwrap();
+    std::fs::write(std::path::Path::new(bottom).join("new.txt"), "new").unwrap();
+    home.ok(&["commit", "comet/bottom", "More below"]);
+    assert!(
+        home.ok(&["workspace", "list"])
+            .contains("Stacked on bottom, which has moved on")
+    );
+    let said = home.ok(&["stack", "restack", "comet/bottom"]);
+    assert!(said.contains("comet/top is now on bottom"), "{said}");
+
+    home.ok(&["stack", "unset", "comet/top"]);
+    assert!(
+        !home
+            .run(&["stack", "restack", "comet/top"])
+            .status
+            .success()
+    );
+}

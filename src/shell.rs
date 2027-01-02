@@ -1473,6 +1473,7 @@ impl Shell {
                     }
                 }
                 crate::surfaces::SurfaceEvent::Sync => this.sync_git(RemoteAction::Sync, cx),
+                crate::surfaces::SurfaceEvent::Restack => this.restack(cx),
                 crate::surfaces::SurfaceEvent::RefreshHistory => this.refresh_history(cx),
                 crate::surfaces::SurfaceEvent::OpenCommit(commit) => {
                     this.open_commit(commit.clone(), cx)
@@ -1830,9 +1831,11 @@ impl Shell {
                             cx,
                         );
                     }
-                    SidebarEvent::CreateWorktree { project, branch } => {
-                        this.create_worktree(project.clone(), branch.clone(), cx)
-                    }
+                    SidebarEvent::CreateWorktree {
+                        project,
+                        branch,
+                        on,
+                    } => this.create_worktree(project.clone(), branch.clone(), on.clone(), cx),
                     SidebarEvent::ToggleAppearance => this.toggle_appearance(window, cx),
                     SidebarEvent::NewChatRequested => {
                         sidebar.update(cx, |sidebar, cx| {
@@ -4364,6 +4367,39 @@ impl Shell {
     }
 
     /// Synchronize the selected branch through the daemon-owned git path.
+    /// Put the stack of the workspace on screen back in order.
+    fn restack(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+            return;
+        };
+        let link = self.link.clone();
+        let surfaces = self.surfaces.clone();
+        cx.spawn(async move |this, cx| {
+            let asking = link.clone();
+            let outcome = cx
+                .background_spawn(async move { asking.restack(workspace).await })
+                .await;
+            pull_rows(&this, &link, cx).await.ok();
+            // What is left to do stays on the surface; the rest is a notice.
+            let (left, done) = match outcome {
+                Err(refused) => (Some(refused), None),
+                Ok(done) => {
+                    let said = ginka_ui::stack::summary(&done);
+                    if done.stopped.is_some() || done.problem.is_some() {
+                        (Some(said), None)
+                    } else {
+                        (None, Some(said))
+                    }
+                }
+            };
+            surfaces.update(cx, |surfaces, cx| surfaces.set_restacked(left, cx));
+            if let Some(done) = done {
+                this.update(cx, |this, cx| this.show_notice(done, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
     fn sync_git(&mut self, action: RemoteAction, cx: &mut Context<Self>) {
         let Some(workspace) = self.repository_target(cx) else {
             return;
@@ -6931,7 +6967,13 @@ impl Shell {
     ///
     /// Said before the daemon answers: a checkout takes as long as the
     /// repository is large, and its row appears only once it is done.
-    fn create_worktree(&mut self, project: ProjectName, branch: String, cx: &mut Context<Self>) {
+    fn create_worktree(
+        &mut self,
+        project: ProjectName,
+        branch: String,
+        on: Option<WorkspaceId>,
+        cx: &mut Context<Self>,
+    ) {
         self.show_notice(
             rust_i18n::t!("sidebar.worktree.creating", branch = branch).to_string(),
             cx,
@@ -6941,7 +6983,12 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let creating = link.clone();
             let made = cx
-                .background_spawn(async move { creating.create_workspace(&project, branch).await })
+                .background_spawn(async move {
+                    match on {
+                        Some(on) => creating.stack_workspace(on, branch).await,
+                        None => creating.create_workspace(&project, branch).await,
+                    }
+                })
                 .await;
             pull_rows(&this, &link, cx).await.ok();
             this.update(cx, |this, cx| match made {
@@ -19749,8 +19796,14 @@ impl Render for Shell {
                         .iter()
                         .any(|project| project.name == name && project.unpublished)
                 });
+            let stack = self
+                .session
+                .as_ref()
+                .filter(|_| other.is_none())
+                .and_then(|row| ginka_ui::stack::line(row, self.sidebar.read(cx).rows()));
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_workspace(workspace, window, cx);
+                surfaces.set_stack(stack);
                 surfaces.set_repositories(repositories, own_dirty, cx);
                 surfaces.set_open_pull_request(open_pull_request);
                 surfaces.set_pull_request_watch(watch);

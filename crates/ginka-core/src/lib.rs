@@ -70,6 +70,7 @@ pub mod setup;
 pub mod setup_trust;
 pub mod skill_calls;
 pub mod skills;
+pub mod stack;
 pub mod terminal;
 pub mod tickets;
 pub mod tool_path;

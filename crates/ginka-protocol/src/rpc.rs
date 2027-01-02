@@ -157,6 +157,40 @@ pub enum Request {
         /// What a new branch is cut from; the project's default branch when absent.
         base: Option<String>,
     },
+    /// Create a worktree whose new branch is cut from another workspace's and
+    /// stacked on it: its diff and pull request are against that branch, and
+    /// [`Request::Restack`] keeps it there. Answers with the workspace.
+    /// Uncommitted work is not part of the branch, so it does not come along.
+    StackWorkspace {
+        /// The workspace to build on.
+        on: WorkspaceId,
+        /// The branch to cut; also names the worktree.
+        branch: String,
+    },
+    /// Say that a workspace's branch is stacked on that of another of its
+    /// project, or, with none, that it no longer is. Changes no branch.
+    SetStackedOn {
+        /// The workspace on top.
+        workspace: WorkspaceId,
+        /// The one under it.
+        on: Option<WorkspaceId>,
+    },
+    /// Rebase the branches of a workspace's stack, bottom first, each onto
+    /// the one under it — or, where that one's pull request was merged, onto
+    /// what it was merged into. Takes in the workspace, what it is on and
+    /// what is on it. Refused, with nothing changed, while an agent works in
+    /// one of them or one that has to move has uncommitted work. Answers with
+    /// [`Response::Restacked`].
+    Restack {
+        /// Any workspace of the stack.
+        workspace: WorkspaceId,
+        /// Push the branches `origin` already has, replacing their history
+        /// there unless it has commits this clone never had, and point their
+        /// pull requests at the branch each is on now. The branch at the bottom
+        /// is stacked on nothing, and is left alone.
+        #[serde(default)]
+        push: bool,
+    },
     /// Make somewhere to work with no project at all.
     ///
     /// The daemon creates a dated directory under its own state, registers it
@@ -2065,6 +2099,11 @@ pub enum Response {
     ResumeCommand {
         /// What to run, where, and with which directories.
         command: crate::model::ResumeCommand,
+    },
+    /// What [`Request::Restack`] did.
+    Restacked {
+        /// The branches it moved and pushed, and where it stopped.
+        outcome: crate::model::Restacked,
     },
     /// What [`Request::Sync`] did.
     Synced {

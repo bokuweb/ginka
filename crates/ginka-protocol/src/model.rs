@@ -1614,6 +1614,60 @@ pub struct WorkspaceSummary {
     /// The project's other repositories, as this workspace has them.
     #[serde(default)]
     pub repositories: Vec<WorkspaceRepository>,
+    /// What its branch is stacked on, when it is.
+    #[serde(default)]
+    pub stacked_on: Option<StackedOn>,
+}
+
+/// The branch a workspace's own is built on, for review as a pull request
+/// against it.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackedOn {
+    /// The branch under it.
+    pub branch: String,
+    /// The workspace that has that branch, while one does.
+    pub workspace: Option<WorkspaceId>,
+    /// That branch has commits this one is not on: it is due a restack.
+    pub behind: bool,
+    /// That branch's pull request was merged: a restack puts this one on
+    /// what it was merged into.
+    pub merged: bool,
+}
+
+/// What [`crate::rpc::Request::Restack`] did.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restacked {
+    /// The branches that were rebased, bottom first.
+    pub moved: Vec<RestackedBranch>,
+    /// Those that were pushed.
+    pub pushed: Vec<WorkspaceId>,
+    /// Where it stopped on a conflict; what is on top of that waits.
+    pub stopped: Option<RestackStop>,
+    /// What went wrong after the work had begun, in words. What is listed
+    /// above happened nonetheless.
+    pub problem: Option<String>,
+}
+
+/// One branch a restack rebased.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestackedBranch {
+    /// The workspace that has it.
+    pub workspace: WorkspaceId,
+    /// The branch it is on now.
+    pub onto: String,
+}
+
+/// A rebase a restack left open.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestackStop {
+    /// Where the conflict is to be resolved.
+    pub workspace: WorkspaceId,
+    /// The files in conflict.
+    pub paths: Vec<String>,
 }
 
 /// One of the project's other repositories in a workspace.
@@ -1944,6 +1998,7 @@ mod tests {
             status_note: None,
             pull_request_watch: None,
             repositories: Vec::new(),
+            stacked_on: None,
         };
         assert!(summary.needs_attention());
         assert_eq!(summary.id().0, "comet/bright-harbor");
@@ -1994,6 +2049,7 @@ mod tests {
             status_note: None,
             pull_request_watch: None,
             repositories: Vec::new(),
+            stacked_on: None,
         })
         .unwrap();
         let mut object = json.as_object().unwrap().clone();

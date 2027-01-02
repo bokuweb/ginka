@@ -906,6 +906,42 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "ginka_stack_create",
+            description: "Cut a new worktree workspace from another workspace's branch and stack it there, to send a large change to review in parts: its diff and pull request are against that branch. Uncommitted work does not come along.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "on": {"type": "string", "description": "The workspace to build on"},
+                    "branch": {"type": "string"},
+                },
+                "required": ["on", "branch"],
+            }),
+        },
+        Tool {
+            name: "ginka_stack_set",
+            description: "Record that a workspace's branch is stacked on another's of its project, or, without `on`, that it no longer is. Changes no branch.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "on": {"type": "string", "description": "The workspace under it"},
+                },
+                "required": ["workspace"],
+            }),
+        },
+        Tool {
+            name: "ginka_restack",
+            description: "Rebase every branch of a workspace's stack onto the one under it, past any whose pull request was merged. Stops at a conflict and leaves that rebase open. Refused while an agent is working in any workspace of the stack, the caller's own included. `push` also replaces the history of those already pushed, and retargets their pull requests.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "push": {"type": "boolean"},
+                },
+                "required": ["workspace"],
+            }),
+        },
+        Tool {
             name: "ginka_resolve_conflicts",
             description: "Hand a workspace's conflicts — a merge, rebase or cherry-pick that stopped on them — to an agent to resolve and finish. Without `agent`, the workspace's latest conversation takes it as a follow-up.",
             schema: json!({
@@ -1744,6 +1780,18 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
             output: text("output")?,
             agent: maybe("agent"),
         },
+        "ginka_stack_create" => Request::StackWorkspace {
+            on: WorkspaceId(text("on")?),
+            branch: text("branch")?,
+        },
+        "ginka_stack_set" => Request::SetStackedOn {
+            workspace: WorkspaceId(text("workspace")?),
+            on: maybe("on").map(WorkspaceId),
+        },
+        "ginka_restack" => Request::Restack {
+            workspace: WorkspaceId(text("workspace")?),
+            push: flag("push"),
+        },
         "ginka_resolve_conflicts" => Request::ResolveConflicts {
             workspace: WorkspaceId(text("workspace")?),
             agent: maybe("agent"),
@@ -2201,6 +2249,7 @@ mod tests {
                 "project": "comet",
                 "branch": "harbor",
                 "workspace": "comet/harbor",
+                "on": "comet/quay",
                 "workspaces": ["comet/harbor"],
                 "pinned": true,
                 "archived": true,
