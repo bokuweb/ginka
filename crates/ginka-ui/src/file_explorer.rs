@@ -184,8 +184,20 @@ impl Render for FileExplorer {
                                     };
                                     div()
                                         .id(SharedString::from(format!("explorer:{}", row.path)))
+                                        .relative()
                                         .h(px(ROW_HEIGHT))
                                         .w_full()
+                                        // A hairline under the chevron of every folder
+                                        // the row is in.
+                                        .children((0..row.depth).map(|depth| {
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left(px(22. + depth as f32 * 14.))
+                                                .w(px(1.))
+                                                .bg(tokens.colors().border_subtle)
+                                        }))
                                         .px_2()
                                         .flex()
                                         .items_center()

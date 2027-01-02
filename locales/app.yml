@@ -725,8 +725,11 @@ surface.reports.reading:
   en: Reading the report…
   ja: レポートを読み込んでいます…
 surface.reports.empty:
-  en: No agent has run yet.
-  ja: まだエージェントは実行されていません。
+  en: No agent has run yet
+  ja: まだエージェントは実行されていません
+surface.reports.empty.hint:
+  en: Tokens and cost appear here after the first turn.
+  ja: 最初のターンのあと、使用量と費用が並びます。
 surface.reports.windows:
   en: Rate-limit windows
   ja: レート制限ウィンドウ
@@ -749,8 +752,11 @@ surface.skills.reading:
   en: Reading skills…
   ja: Skillsを読み込んでいます…
 surface.skills.empty:
-  en: No skills are installed for this project or user.
-  ja: このプロジェクトまたはユーザー用のSkillはインストールされていません。
+  en: No skills yet
+  ja: スキルはまだありません
+surface.skills.empty.hint:
+  en: Skills in this project or in your home folder are listed here.
+  ja: プロジェクトとホームのスキルが並びます。
 surface.skills.search:
   en: Search skills, descriptions and paths
   ja: Skill、説明、パスを検索
@@ -1451,6 +1457,9 @@ surface.git.more:
 surface.git.clean:
   en: Nothing has changed
   ja: 変更はありません
+surface.git.clean.hint:
+  en: What an agent or you change in this worktree shows up here to review.
+  ja: 変更したファイルがここに並びます。
 surface.git.sync:
   en: Sync
   ja: 同期
@@ -1508,6 +1517,9 @@ surface.git.filtered_summary:
 surface.git.no_matches:
   en: No changed files match this path
   ja: 一致する変更ファイルはありません
+surface.filter.clear:
+  en: Clear the filter
+  ja: 絞り込みを解除
 surface.git.section.unstaged:
   en: Changes
   ja: 未ステージの変更

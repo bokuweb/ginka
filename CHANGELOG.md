@@ -99,6 +99,9 @@ Notable changes, newest first.
 - Menus are grouped, with deleting last and in red, and muting a project asks
   for how long in a second step. In the light theme they are as white as the
   dialogs.
+- Right-click a conversation or a project for its menu.
+- Empty panels say what will show up in them, and a filter that hides every
+  changed file offers to clear itself. The Files tree draws indent guides.
 - An open file's tools are icons on one line that fits a narrow panel.
 - A terminal found running at launch is wrapped to its panel.
 - Corners are tighter and come in three sizes only, by what a thing is.

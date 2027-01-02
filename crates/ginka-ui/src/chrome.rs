@@ -131,6 +131,56 @@ pub fn dotted(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
         .child(label.into())
 }
 
+/// What a list or a panel says while it holds nothing: a mark on a tile, what
+/// is missing, a line on what will show up, and the first step where the
+/// reader can take one. Fills the room it is given.
+pub fn empty(
+    icon: Icon,
+    title: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    action: Option<AnyElement>,
+    cx: &App,
+) -> Div {
+    let tokens = Tokens::global(cx);
+    let colors = tokens.colors();
+    v_flex()
+        .flex_1()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .px_8()
+        .py_6()
+        .child(
+            div()
+                .size(px(34.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(tokens.radius.control))
+                .bg(colors.tray())
+                .child(icon.size(px(16.)).text_color(colors.text_muted)),
+        )
+        .child(
+            v_flex()
+                .max_w(px(280.))
+                .gap(px(4.))
+                .items_center()
+                .text_center()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_medium()
+                        .text_color(colors.text_secondary)
+                        .child(title.into()),
+                )
+                .children(
+                    hint.map(|hint| div().text_xs().text_color(colors.text_muted).child(hint)),
+                ),
+        )
+        .children(action)
+}
+
 /// How many lines were added and removed, leaving out the side that is zero.
 pub fn line_counts(added: u32, removed: u32, cx: &App) -> Div {
     let colors = Tokens::global(cx).colors();

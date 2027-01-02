@@ -2451,16 +2451,13 @@ impl SurfacePanel {
                 .children(self.git_checks(cx))
                 .when(self.history_open, |this| this.child(self.git_history(cx)))
                 .when(self.turns_open, |this| this.child(self.git_turns(cx)))
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(tokens.colors().text_muted)
-                        .child(rust_i18n::t!("surface.git.clean").to_string()),
-                )
+                .child(chrome::empty(
+                    Icon::new(IconName::Check),
+                    rust_i18n::t!("surface.git.clean").to_string(),
+                    Some(rust_i18n::t!("surface.git.clean.hint").to_string().into()),
+                    None,
+                    cx,
+                ))
                 .into_any_element();
         }
 
@@ -2514,16 +2511,7 @@ impl SurfacePanel {
                     .child(chrome::line_counts(added, removed, cx))
                     .child(self.diff_context_control(cx)),
             )
-            .when(visible == 0, |this| {
-                this.child(
-                    div()
-                        .px_3()
-                        .py_6()
-                        .text_sm()
-                        .text_color(tokens.colors().text_muted)
-                        .child(rust_i18n::t!("surface.git.no_matches").to_string()),
-                )
-            })
+            .when(visible == 0, |this| this.child(self.no_changes_match(cx)))
             .when(
                 changes
                     .files
@@ -2541,6 +2529,28 @@ impl SurfacePanel {
             .children(self.review_bar(cx))
             .child(self.commit_box(cx))
             .into_any_element()
+    }
+
+    /// What the diff says when its filter hides every file, with the way out.
+    fn no_changes_match(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let clear = Button::new("diff-filter-clear")
+            .outline()
+            .small()
+            .label(rust_i18n::t!("surface.filter.clear").to_string())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.diff_finder
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                this.diff_filter.query.clear();
+                cx.notify();
+            }))
+            .into_any_element();
+        chrome::empty(
+            Icon::new(IconName::Search),
+            rust_i18n::t!("surface.git.no_matches").to_string(),
+            None,
+            Some(clear),
+            cx,
+        )
     }
 
     /// Filter the diff rows by path without changing daemon-owned review state.
@@ -3334,28 +3344,11 @@ impl SurfacePanel {
                                 .to_string()
                             },
                         ))
-                        .child(
-                            div()
-                                .text_color(tokens.colors().status_done)
-                                .child(format!("+{added}")),
-                        )
-                        .child(
-                            div()
-                                .text_color(tokens.colors().status_error)
-                                .child(format!("-{removed}")),
-                        )
+                        .child(chrome::line_counts(added, removed, cx))
                         .into_any_element(),
                 ];
                 if visible == 0 && !changes.files.is_empty() {
-                    rows.push(
-                        div()
-                            .px_3()
-                            .py_6()
-                            .text_sm()
-                            .text_color(tokens.colors().text_muted)
-                            .child(rust_i18n::t!("surface.git.no_matches").to_string())
-                            .into_any_element(),
-                    );
+                    rows.push(self.no_changes_match(cx).into_any_element());
                 }
                 rows.extend(
                     changes
@@ -4534,17 +4527,18 @@ impl SurfacePanel {
                 .into_any_element();
         };
         if usage.is_empty() {
-            return v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(tokens.colors().text_muted)
-                        .child(rust_i18n::t!("surface.reports.empty").to_string()),
-                )
-                .into_any_element();
+            return chrome::empty(
+                Icon::empty().path(ginka_ui::assets::icon::GAUGE),
+                rust_i18n::t!("surface.reports.empty").to_string(),
+                Some(
+                    rust_i18n::t!("surface.reports.empty.hint")
+                        .to_string()
+                        .into(),
+                ),
+                None,
+                cx,
+            )
+            .into_any_element();
         }
 
         let heading = |text: String| {
@@ -5061,17 +5055,25 @@ impl SurfacePanel {
                             .child(rust_i18n::t!("surface.skills.truncated").to_string())
                     }))
                     .children((visible_count == 0).then(|| {
-                        div()
-                            .w_full()
-                            .px_3()
-                            .py_6()
-                            .text_sm()
-                            .text_color(tokens.colors().text_muted)
-                            .child(if total == 0 {
-                                rust_i18n::t!("surface.skills.empty").to_string()
-                            } else {
-                                rust_i18n::t!("surface.skills.no_matches").to_string()
-                            })
+                        let (title, hint) = if total == 0 {
+                            (
+                                rust_i18n::t!("surface.skills.empty").to_string(),
+                                Some(
+                                    rust_i18n::t!("surface.skills.empty.hint")
+                                        .to_string()
+                                        .into(),
+                                ),
+                            )
+                        } else {
+                            (rust_i18n::t!("surface.skills.no_matches").to_string(), None)
+                        };
+                        chrome::empty(
+                            Icon::empty().path(ginka_ui::assets::icon::LIST_CHECK),
+                            title,
+                            hint,
+                            None,
+                            cx,
+                        )
                     }))
                     .children(rows),
             )

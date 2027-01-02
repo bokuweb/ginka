@@ -364,18 +364,13 @@ fn connections(connected: bool, cx: &App) -> impl IntoElement + use<> {
 /// A centred line, for a column with nothing chosen in it.
 #[cfg(feature = "github")]
 fn empty(text: String, cx: &App) -> impl IntoElement + use<> {
-    let tokens = Tokens::global(cx);
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .px_8()
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(tokens.colors().text_muted)
-                .child(text),
-        )
+    div().size_full().flex().child(ginka_ui::chrome::empty(
+        gpui_component::Icon::new(gpui_component::IconName::Inbox),
+        text,
+        None,
+        None,
+        cx,
+    ))
 }
 
 /// The Inbox in a build without the GitHub client: what it would be, and the
