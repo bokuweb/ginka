@@ -49,6 +49,9 @@ are given by their full path; the window has a field to type them in. Commands t
 happen in your terminal (`doctor`, `account login`, `workspace index`,
 `session resume --run`) run in a terminal there.
 
+`ginka --host gaming-pc tui` follows and answers the conversations there from
+this terminal. If that connection drops it tries again every ten seconds.
+
 For a window, choose *Open window* in Settings → Machines, or *Open a window on
 …* in the palette. It is a separate window, named in the sidebar, with tabs and
 layout of its own. When the machine goes away the window keeps what it last
