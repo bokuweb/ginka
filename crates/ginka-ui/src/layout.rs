@@ -26,8 +26,23 @@ pub const HEADER_HEIGHT: Pixels = px(44.);
 pub const TRAFFIC_LIGHT_INSET: Pixels = if cfg!(target_os = "macos") {
     px(78.)
 } else {
-    px(10.)
+    HEADER_MARGIN
 };
+
+/// The leading margin of a header with no traffic lights over it.
+const HEADER_MARGIN: Pixels = px(10.);
+
+/// How far the leading column's header starts from the window's edge.
+///
+/// A full-screen window has no traffic lights (macOS hides them with the menu
+/// bar), so room kept for them there is a hole beside the controls.
+pub const fn leading_inset(fullscreen: bool) -> Pixels {
+    if fullscreen {
+        HEADER_MARGIN
+    } else {
+        TRAFFIC_LIGHT_INSET
+    }
+}
 
 /// The narrowest and widest the sidebar can be dragged: a row's title beside
 /// its age at one end, and short of the old two-column navigator at the other.
@@ -274,6 +289,12 @@ mod tests {
             terminal_dock_open: true,
             ..AppSettings::default()
         }
+    }
+
+    #[test]
+    fn a_full_screen_header_keeps_no_room_for_absent_traffic_lights() {
+        assert_eq!(leading_inset(false), TRAFFIC_LIGHT_INSET);
+        assert_eq!(leading_inset(true), HEADER_MARGIN);
     }
 
     #[test]

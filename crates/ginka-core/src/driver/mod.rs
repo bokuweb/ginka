@@ -325,6 +325,8 @@ impl ParseState {
 
 /// The choice that lets what a card asks go ahead once.
 pub const ALLOW: &str = "Allow";
+/// The choice that lets it, and the same again, go ahead for the session.
+pub const ALLOW_SESSION: &str = "Allow for this session";
 
 /// One vendor's CLI, normalized.
 pub trait AgentDriver: Send + Sync + 'static {
@@ -492,6 +494,16 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// it go ahead once.
     fn standing_request(&self, _request_id: &str) -> Option<crate::approval::Subject> {
         None
+    }
+
+    /// What [`ALLOW_SESSION`] lets a request do again, one key per thing. A
+    /// later request goes ahead when all of its keys have been granted. Empty
+    /// for a request that is asked about every time.
+    ///
+    /// An agent is one process per turn, so what it was told for the session
+    /// it forgets with the turn; the supervisor is what remembers.
+    fn session_grants(&self, _request_id: &str) -> Vec<String> {
+        Vec::new()
     }
 
     /// Encode one answer for the transport's live input stream.

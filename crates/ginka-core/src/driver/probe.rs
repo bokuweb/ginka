@@ -422,13 +422,25 @@ fn with_timeout(mut process: std::process::Command) -> Option<std::process::Outp
 }
 
 /// Ask every agent in a registry, in the order it offers them.
+///
+/// Asked side by side: each answer is a few processes starting up, and the
+/// caller waits for the slowest agent rather than for the sum of them.
 pub fn probe_all(registry: &super::Registry) -> Vec<AgentStatus> {
-    registry
+    let drivers: Vec<_> = registry
         .ids()
         .into_iter()
         .filter_map(|id| registry.get(id))
-        .map(|driver| probe_driver(driver.as_ref()))
-        .collect()
+        .collect();
+    std::thread::scope(|scope| {
+        let probes: Vec<_> = drivers
+            .iter()
+            .map(|driver| scope.spawn(move || probe_driver(driver.as_ref())))
+            .collect();
+        probes
+            .into_iter()
+            .filter_map(|probe| probe.join().ok())
+            .collect()
+    })
 }
 
 #[cfg(test)]
