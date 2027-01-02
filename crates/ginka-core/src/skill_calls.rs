@@ -4,7 +4,8 @@
 //! ([`AgentDriver::skill_call`]). For any other — the skill is installed for
 //! another ecosystem, or the agent has no way to be told — the instructions
 //! go with the prompt, so a skill works with every agent. Only the agent sees
-//! them: the transcript keeps what was typed.
+//! them: the transcript keeps what was typed. Files of the workspace's other
+//! repositories are filled in at the same point ([`crate::file_mentions`]).
 
 use crate::driver::AgentDriver;
 use crate::skills::{self, Skill, SkillInstall, SkillRoot, SkillScope};
@@ -15,7 +16,8 @@ use std::path::PathBuf;
 /// cut, and the agent told where the whole is.
 const BODY_CAP: usize = 64 * 1024;
 
-/// Where the skills a session's prompts can call are looked for.
+/// Where the skills a session's prompts can call are looked for, and what
+/// else a prompt can name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillCalls {
     /// The worktree's directories and the user's.
@@ -23,6 +25,11 @@ pub struct SkillCalls {
     /// The directory of the login the agent runs on, when it is not the
     /// vendor's own: what the agent finds there is what counts.
     pub login_home: Option<PathBuf>,
+    /// The conversations it can cite; none for one a chat channel writes to,
+    /// whose people may not read them all.
+    pub citations: Option<crate::citations::Citations>,
+    /// The workspace's other repositories by name, and where each is.
+    pub repositories: Vec<(String, PathBuf)>,
 }
 
 impl SkillCalls {
@@ -32,6 +39,17 @@ impl SkillCalls {
     /// A `$word` that names no enabled skill is left as it is: prompts are
     /// full of shell variables and prices.
     pub fn resolve(&self, driver: &dyn AgentDriver, prompt: &str, opening: bool) -> String {
+        // Last, so that nothing in a cited conversation is read as a call.
+        let cited = self
+            .citations
+            .as_ref()
+            .map(|citations| citations.cited(prompt))
+            .unwrap_or_default();
+        self.resolve_calls(driver, prompt, opening) + &cited
+    }
+
+    fn resolve_calls(&self, driver: &dyn AgentDriver, prompt: &str, opening: bool) -> String {
+        let prompt = &crate::file_mentions::expand(prompt, &self.repositories);
         let mentions = mentions(prompt);
         if mentions.is_empty() || self.roots.is_empty() {
             return prompt.to_string();
@@ -236,6 +254,8 @@ mod tests {
                     &[("demo".into(), self.worktree.clone())],
                 ),
                 login_home: None,
+                citations: None,
+                repositories: Vec::new(),
             }
         }
     }

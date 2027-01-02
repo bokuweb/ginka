@@ -1785,3 +1785,63 @@ async fn a_file_sent_into_a_turn_can_be_read_and_a_picture_seen() {
         "it can be read in later turns too"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_projects_other_folders_are_as_open_as_the_worktree() {
+    let place = Place::new();
+    let beside = place.worktree.parent().unwrap().canonicalize().unwrap();
+    let web = beside.join("web");
+    std::fs::create_dir(&web).unwrap();
+    std::fs::write(web.join("page.html"), "one title\n").unwrap();
+    std::fs::write(beside.join("secret"), "secret").unwrap();
+    let ran = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&web)
+        .status()
+        .unwrap();
+    assert!(ran.success());
+    let server = Server::start(
+        models(),
+        vec![
+            Reply::Items(vec![
+                call("a", "list_files", json!({"path": web})),
+                call("b", "search", json!({"pattern": "title", "path": web})),
+                call(
+                    "c",
+                    "write_file",
+                    json!({"path": web.join("new.html"), "contents": "two"}),
+                ),
+                call(
+                    "d",
+                    "write_file",
+                    json!({"path": web.join(".git/hooks/pre-commit"), "contents": "x"}),
+                ),
+                call("e", "read_file", json!({"path": web.join("../secret")})),
+            ]),
+            Reply::Items(vec![said("Done.")]),
+        ],
+    );
+    let mut client = place.client(&server, Access::Auto);
+    let opened = client
+        .call(
+            "session/new",
+            json!({"cwd": place.worktree, "mcpServers": [], "additionalDirectories": [web]}),
+        )
+        .await;
+    let session = opened["result"]["sessionId"].as_str().unwrap().to_string();
+    let ended = client.prompt(&session, "Look").await;
+    assert_eq!(ended["result"]["stopReason"], "end_turn", "{ended}");
+
+    // Named so that what is listed can be given straight back.
+    let page = web.join("page.html").display().to_string();
+    assert_eq!(client.ended("a").1, format!("{page}\n"));
+    assert_eq!(client.ended("b").1, format!("{page}:1: one title\n"));
+    assert_eq!(
+        std::fs::read_to_string(web.join("new.html")).unwrap(),
+        "two"
+    );
+    assert!(client.ended("d").1.contains("git's own files"));
+    assert!(client.ended("e").1.contains("outside the worktree"));
+    let system = server.seen()[0].to_string();
+    assert!(system.contains(&web.display().to_string()), "it is told");
+}

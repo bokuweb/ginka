@@ -13,7 +13,7 @@
 
 use ginka_protocol::model::{SessionState, TranscriptEntry, TranscriptPayload};
 use ginka_protocol::{AgentEvent, ContextUsage, SubagentStep, TaskItem, TaskStatus, Usage};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::terminal::{TerminalFileLink, file_links};
@@ -52,7 +52,7 @@ impl LinkedMarkdown {
 /// The detector is shared with the terminal so both surfaces enforce the same
 /// daemon-host worktree boundary. Inline-code locations become linked code;
 /// fenced output remains copyable verbatim.
-pub fn link_file_locations(markdown: &str, worktree: &Path) -> LinkedMarkdown {
+pub fn link_file_locations(markdown: &str, worktree: &Path, others: &[PathBuf]) -> LinkedMarkdown {
     let mut output = String::with_capacity(markdown.len());
     let mut targets = Vec::new();
     let mut fence: Option<char> = None;
@@ -85,7 +85,7 @@ pub fn link_file_locations(markdown: &str, worktree: &Path) -> LinkedMarkdown {
         let characters = body.chars().collect::<Vec<_>>();
         let protected = markdown_link_ranges(&characters);
         let mut copied = 0;
-        for target in file_links(body, worktree) {
+        for target in file_links(body, worktree, others) {
             if protected
                 .iter()
                 .any(|(start, end)| target.columns.start < *end && target.columns.end > *start)
@@ -1488,6 +1488,7 @@ mod tests {
         let linked = link_file_locations(
             "See src/main.rs:12:3 and `crates/ginka-ui/src/lib.rs:8`.",
             Path::new("/work/ginka"),
+            &[],
         );
 
         assert_eq!(
@@ -1505,7 +1506,7 @@ mod tests {
     #[test]
     fn fenced_code_and_existing_markdown_links_are_not_rewritten() {
         let source = "[docs](https://example.test/src/main.rs:1) [guide](docs/readme.md)\n\n```text\nsrc/main.rs:2\n```\n";
-        let linked = link_file_locations(source, Path::new("/work/ginka"));
+        let linked = link_file_locations(source, Path::new("/work/ginka"), &[]);
 
         assert_eq!(linked.markdown, source);
         assert!(linked.targets.is_empty());
@@ -1516,6 +1517,7 @@ mod tests {
         let linked = link_file_locations(
             "../secret.txt:1 /elsewhere/secret.txt:2 https://example.test/a.rs:3",
             Path::new("/work/ginka"),
+            &[],
         );
 
         assert!(linked.targets.is_empty());
@@ -1528,7 +1530,7 @@ mod tests {
     #[test]
     fn versions_and_domain_names_are_not_presented_as_files() {
         let source = "Version 1.2 fixes example.com while README.md has details.";
-        let linked = link_file_locations(source, Path::new("/work/ginka"));
+        let linked = link_file_locations(source, Path::new("/work/ginka"), &[]);
 
         assert_eq!(
             linked.markdown,

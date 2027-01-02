@@ -462,6 +462,20 @@ impl Daemon {
             }
         };
 
+        // A beat of its own: each watched pull request is several calls to
+        // `gh`, and a scheduled job should not wait behind them.
+        let watching_pulls = {
+            let service = self.service.clone();
+            async move {
+                loop {
+                    smol::Timer::after(std::time::Duration::from_secs(60)).await;
+                    let service = service.clone();
+                    smol::unblock(move || ginka_core::service::poll_watches_shared(&service)).await;
+                }
+            }
+        };
+        let watching = futures_util::future::join(watching, watching_pulls);
+
         futures_util::future::select(
             futures_util::future::select(Box::pin(accepting), Box::pin(watching)),
             futures_util::future::select(Box::pin(stopping), Box::pin(signalled)),

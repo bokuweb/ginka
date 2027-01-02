@@ -162,6 +162,9 @@ impl CommandSpec {
 pub struct SessionSpec {
     /// The worktree the agent runs in. Agents are scoped to one workspace.
     pub workspace_path: PathBuf,
+    /// The project's other folders, which the agent may read and change as it
+    /// may the worktree.
+    pub folders: Vec<PathBuf>,
     /// The opening prompt.
     pub prompt: String,
     /// What the agent is told before the prompt, and the transcript is not:
@@ -207,6 +210,7 @@ impl SessionSpec {
     pub fn new(workspace_path: impl Into<PathBuf>, prompt: impl Into<String>) -> Self {
         Self {
             workspace_path: workspace_path.into(),
+            folders: Vec::new(),
             prompt: prompt.into(),
             preamble: None,
             skills: Default::default(),
@@ -235,6 +239,31 @@ impl SessionSpec {
     pub fn with_fork_thread(mut self, fork: bool) -> Self {
         self.fork_thread = fork;
         self
+    }
+
+    /// Let the agent into these folders too ([`SessionSpec::folders`]).
+    pub fn with_folders(mut self, folders: Vec<PathBuf>) -> Self {
+        self.folders = folders;
+        self
+    }
+
+    /// [`SessionSpec::agent_prompt`] with the other folders named after it,
+    /// for an agent that is not told of them any other way. After it, because
+    /// some agents read a command only at the very start.
+    fn prompt_naming_folders(&self) -> String {
+        let prompt = self.agent_prompt();
+        if self.folders.is_empty() {
+            return prompt;
+        }
+        let folders: String = self
+            .folders
+            .iter()
+            .map(|folder| format!("\n- {}", folder.display()))
+            .collect();
+        format!(
+            "{prompt}\n\n---\n\nThis project has other folders beside the working directory, \
+             and you may read and change files in them where the task needs it:{folders}"
+        )
     }
 
     /// Tell the agent about these MCP servers.

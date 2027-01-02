@@ -10,6 +10,7 @@
 //! `.ginka/config.json` at its root. It is a per-project opt-in and it is
 //! documented as one (`docs/roadmap.md` §6.3): copying untracked files between
 //! directories is exactly the kind of thing that should never be a default.
+//! The commands run only once the user has seen them ([`crate::setup_trust`]).
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,31 @@ pub fn read(project: &Path) -> Result<Setup> {
         return Ok(Setup::default());
     };
     serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Write a project's setup to its file, which the user then commits.
+///
+/// Refused over a file that does not parse, which holds something the caller
+/// was not shown, and through a link, which a repository could aim anywhere.
+pub fn write(project: &Path, setup: &Setup) -> Result<()> {
+    let path = project.join(CONFIG);
+    let directory = path.parent().context("the setup file has no directory")?;
+    for place in [directory, path.as_path()] {
+        anyhow::ensure!(
+            !place.is_symlink(),
+            "{} is a symbolic link",
+            place.display()
+        );
+    }
+    let before = read(project)?;
+    if before == *setup {
+        return Ok(());
+    }
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("creating {}", directory.display()))?;
+    let text = serde_json::to_string_pretty(setup)?;
+    std::fs::write(&path, format!("{text}\n"))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 /// What running a project's setup did.
@@ -268,6 +294,37 @@ mod tests {
         );
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
         assert!(worktree.join("after.txt").is_file());
+    }
+
+    #[test]
+    fn a_setup_is_written_beside_the_code_and_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let setup = Setup {
+            copy: vec![".env".into()],
+            commands: vec!["pnpm install".into()],
+        };
+        // Nothing asked for and no file: none is made.
+        write(&project, &Setup::default()).unwrap();
+        assert!(!project.join(".ginka").exists());
+        write(&project, &setup).unwrap();
+        assert_eq!(read(&project).unwrap(), setup);
+
+        let file = project.join(CONFIG);
+        std::fs::write(&file, "{ not json").unwrap();
+        assert!(write(&project, &setup).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
+
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere.json");
+            std::fs::write(&elsewhere, "{}").unwrap();
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+            assert!(write(&project, &setup).is_err());
+            assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "{}");
+        }
     }
 
     #[test]

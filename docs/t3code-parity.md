@@ -60,7 +60,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | `/clear` | **Done**, *new*. |
 | Edit an earlier prompt | **Done.** |
 | Attach files; paste images; `@` paths | **Done.** |
-| `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: quoting a selection. |
+| `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: conversations and single messages, in any project, *new*, and quoting a selection. No `@` for a model or `#` for a pull request. |
 | Prompt stash; recall sent prompts with Up | **Done**, *new*. |
 | Suggested next prompt | **Missing.** |
 | Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |
@@ -79,7 +79,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Search, pin, groups, archive | **Done** (folders are the groups). |
 | Snooze, woken early by a question, an error or a message | **Done**, *new*: for an hour, three, until tomorrow, next Monday or woken; the CLI takes any length. |
 | Settle, by hand and by rule | **Done** as archiving; the rules are *new*: idle for a number of days, or its pull request merged or closed. Off until turned on, where T3 Code's are on. No exception per thread other than a pin. |
-| Move a thread to another project | **Missing.** |
+| Move a thread to another project | **Done**, *new*, to any workspace or a new worktree. Files stay. |
 | Side-by-side threads, pop-out windows | **Partial**: compare view; no pop-out. |
 | Subagents shown and steered | **Partial**: Claude's are shown. |
 | Agents starting and steering other threads over MCP | **Done.** |
@@ -95,14 +95,15 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Commit, push, open a PR; written by an agent | **Done** through `gh`. |
 | Rewind with or without files | **Done.** |
 | Review, guide and merge PRs in the app | **Partial**: behind `--features github`. |
-| Watch a PR and wake the agent | **Partial**: checks are shown and handed over on request. |
+| Watch a PR and wake the agent | **Done**, *new*: `ginka watch-pr`, `ginka_watch_pr` and *Watch PR*. One per workspace; only comments by people who can push count, and a merge ends it without a wake. |
 | Stacked PRs | **Missing.** |
 | GitLab, Forgejo, Bitbucket, Azure DevOps and others; several `gh` accounts | **Missing.** |
 | Linear and Jira | **Out** (§3.2). |
-| Several repositories in one project; submodules; sparse checkout; custom layout scripts | **Missing.** |
-| Setup scripts on a new worktree | **Done** per project; not read from a file in the repository. |
+| Several repositories in one project | **Done**, *new*: a new workspace has a worktree of every repository in its project; diffs, files, search, commits, pull requests and undo cover each. Only the project's own pull request can be watched. |
+| Submodules; sparse checkout; custom layout scripts | **Missing.** |
+| Setup scripts on a new worktree | **Done**: read from `.ginka/config.json` in each repository, edited in the window, and run once the user has allowed them, *new*. |
 | Worktree cleanup rules | **Done**, *new*: `cleanup_archived_days`, off by default; only what loses nothing, and restoring makes the folder again. |
-| Clone or publish a repository | **Missing.** |
+| Clone or publish a repository | **Done**, *new*: `project clone`, `project publish`, the add-project dialog and the Git surface. Publishing is to GitHub only. |
 
 ## Tools beside the conversation
 
@@ -139,6 +140,6 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 ## Next, in order
 
-Nothing cheap is left that daily use would notice. Each of the large ones —
-phone and web clients, workflows, devices, several repositories per project — is a
+Nothing small is left. What the tables above call partial or missing is open.
+Each of the large ones — phone and web clients, workflows, devices — is a
 milestone and needs its own design.

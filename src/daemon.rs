@@ -299,6 +299,20 @@ impl DaemonLink {
         }
     }
 
+    /// The conversations with `query` in their title, in any workspace.
+    pub async fn find_sessions(&self, query: &str) -> Vec<Session> {
+        match self
+            .ask(Request::FindSessions {
+                query: query.to_string(),
+                limit: None,
+            })
+            .await
+        {
+            Some(Response::Sessions { sessions }) => sessions,
+            _ => Vec::new(),
+        }
+    }
+
     /// Find stored transcript entries in one workspace.
     pub async fn search_sessions(
         &self,
@@ -586,6 +600,20 @@ impl DaemonLink {
             Response::Session { session } => Ok(session),
             other => Err(format!("unexpected answer {other:?}")),
         }
+    }
+
+    /// Carry an idle conversation on, in place, in another workspace.
+    pub async fn move_session(
+        &self,
+        session: &SessionId,
+        workspace: &WorkspaceId,
+    ) -> Result<(), String> {
+        self.ask_result(Request::MoveSession {
+            session: session.clone(),
+            workspace: workspace.clone(),
+        })
+        .await
+        .map(|_| ())
     }
 
     /// The latest reading of every account's rate-limit windows.
@@ -881,6 +909,84 @@ impl DaemonLink {
     ) -> Result<Project, String> {
         match self.ask_result(Request::AddProject { path, label }).await? {
             Response::Project { project } => Ok(project),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Change which other folders a project's agents work in.
+    pub async fn edit_project_folders(
+        &self,
+        project: &ProjectName,
+        add: Vec<PathBuf>,
+        remove: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::EditProjectFolders {
+            project: project.clone(),
+            add,
+            remove,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// What each of a project's repositories wants done in a new worktree.
+    pub async fn project_setup(
+        &self,
+        project: &ProjectName,
+    ) -> Result<Vec<ginka_protocol::model::FolderSetup>, String> {
+        self.setups(Request::ProjectSetup {
+            project: project.clone(),
+        })
+        .await
+    }
+
+    /// Ask something whose answer is a project's setups.
+    pub async fn setups(
+        &self,
+        request: Request,
+    ) -> Result<Vec<ginka_protocol::model::FolderSetup>, String> {
+        match self.ask_result(request).await? {
+            Response::ProjectSetup { setups } => Ok(setups),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Leave a workspace without the setup it waits for.
+    pub async fn skip_setup(&self, workspace: WorkspaceId) -> Result<(), String> {
+        self.ask_result(Request::SkipSetup { workspace })
+            .await
+            .map(|_| ())
+    }
+
+    /// Clone a repository into `into`, or into Ginka's own directory, and
+    /// register it. The refusal is git's own.
+    pub async fn clone_project(
+        &self,
+        url: String,
+        into: Option<PathBuf>,
+        label: Option<String>,
+    ) -> Result<Project, String> {
+        match self
+            .ask_result(Request::CloneProject { url, into, label })
+            .await?
+        {
+            Response::Project { project } => Ok(project),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Make a private GitHub repository for a project and push it there.
+    /// Answers with its address.
+    pub async fn publish_project(&self, project: ProjectName) -> Result<String, String> {
+        match self
+            .ask_result(Request::PublishProject {
+                project,
+                repository: None,
+                public: false,
+            })
+            .await?
+        {
+            Response::Published { url } => Ok(url),
             other => Err(format!("unexpected answer: {other:?}")),
         }
     }
@@ -2144,6 +2250,22 @@ impl DaemonLink {
         self.ask_result(Request::FixFailingChecks {
             workspace: workspace.clone(),
             agent: None,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Have the workspace's latest conversation told what happens on its
+    /// pull request, or stop that.
+    pub async fn watch_pull_request(
+        &self,
+        workspace: &WorkspaceId,
+        watch: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::WatchPullRequest {
+            workspace: workspace.clone(),
+            watch,
+            session: None,
         })
         .await
         .map(|_| ())

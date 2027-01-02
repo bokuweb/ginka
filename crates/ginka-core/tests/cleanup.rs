@@ -281,3 +281,46 @@ fn a_cleanup_a_stopped_daemon_did_not_finish_is_taken_back() {
     fixture.service = service(fixture.home.path());
     assert_eq!(fixture.row(&id).unwrap().cleaned_at, None);
 }
+
+#[test]
+fn the_worktrees_of_other_repositories_go_and_come_back_with_the_workspace() {
+    let fixture = Fixture::new();
+    let api = fixture.home.path().canonicalize().unwrap().join("api");
+    support::repository(&api);
+    fixture.ask(Request::EditProjectFolders {
+        project: ProjectName("comet".into()),
+        add: vec![api.clone()],
+        remove: Vec::new(),
+    });
+    let (worktree, now) = fixture.archived("topic");
+    let id = worktree.workspace_id();
+    let there = worktree.path.with_extension("folders").join("api");
+
+    std::fs::write(there.join("draft.txt"), "draft\n").unwrap();
+    assert!(clean_up_shared(&fixture.service, now + 30 * DAY).is_empty());
+    let (_, listed) = fixture.preview();
+    assert!(
+        listed[0]
+            .kept
+            .as_ref()
+            .unwrap()
+            .contains("api: uncommitted changes: draft.txt"),
+        "{listed:?}"
+    );
+
+    // Its agent left it on another branch, which is the one to come back to.
+    std::fs::remove_file(there.join("draft.txt")).unwrap();
+    support::git(&there, &["switch", "-q", "-c", "renamed"]);
+    assert_eq!(
+        clean_up_shared(&fixture.service, now + 30 * DAY),
+        std::slice::from_ref(&id)
+    );
+    assert!(!worktree.path.exists() && !there.exists());
+
+    fixture.archive(&id, false).unwrap();
+    assert!(worktree.path.join("README.md").exists());
+    assert_eq!(
+        support::git(&there, &["branch", "--show-current"]),
+        "renamed"
+    );
+}

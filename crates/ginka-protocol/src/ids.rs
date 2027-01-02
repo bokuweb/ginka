@@ -40,6 +40,29 @@ impl WorkspaceId {
         }
         Some((ProjectName(project.to_string()), name))
     }
+
+    /// This workspace's `name`d repository beside its project's own:
+    /// `<workspace>@<name>`. The Git requests and the ones that read and
+    /// write files take such an id; a conversation has the workspace's.
+    pub fn in_repository(&self, name: &str) -> Self {
+        Self(format!("{}@{name}", self.workspace().0))
+    }
+
+    /// The repository named after the `@`, when the id has one. Names are
+    /// slugs on both sides, so the sign cannot be part of either.
+    pub fn repository(&self) -> Option<&str> {
+        self.0.split_once('@').map(|(_, name)| name)
+    }
+
+    /// The workspace itself, whichever of its repositories the id is for.
+    pub fn workspace(&self) -> Self {
+        Self(
+            self.0
+                .split_once('@')
+                .map_or(self.0.as_str(), |(workspace, _)| workspace)
+                .to_string(),
+        )
+    }
 }
 
 /// Identifies one agent session — a single conversation with one driver in one
@@ -172,6 +195,17 @@ mod tests {
         assert_eq!(slugify("feature/JIRA-123_fix"), "feature-jira-123-fix");
         assert_eq!(slugify("  leading and trailing  "), "leading-and-trailing");
         assert_eq!(slugify("日本語"), "");
+    }
+
+    #[test]
+    fn a_repository_of_a_workspace_leads_back_to_it() {
+        let id = WorkspaceId("shop-web/cart".into());
+        let api = id.in_repository("shop-api");
+        assert_eq!(api.0, "shop-web/cart@shop-api");
+        assert_eq!(api.repository(), Some("shop-api"));
+        assert_eq!(api.workspace(), id);
+        assert_eq!(api.in_repository("docs").0, "shop-web/cart@docs");
+        assert_eq!((id.repository(), id.workspace()), (None, id.clone()));
     }
 
     #[test]

@@ -100,6 +100,20 @@ pub fn switch(conn: &Connection, session: &Session) -> Result<bool> {
     )? > 0)
 }
 
+/// Put a session in another workspace, at the top of it.
+pub fn relocate(
+    conn: &Connection,
+    id: &SessionId,
+    workspace: &WorkspaceId,
+    now: i64,
+) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE sessions SET workspace_id = ?2, subdirectory = NULL, updated_at = ?3
+         WHERE id = ?1",
+        rusqlite::params![id.0, workspace.0, now],
+    )? > 0)
+}
+
 /// Let go of the vendor's thread, so the next turn starts one of its own.
 pub fn drop_vendor_thread(conn: &Connection, id: &SessionId) -> Result<()> {
     conn.execute(
@@ -197,6 +211,34 @@ pub fn list(conn: &Connection, workspace: Option<&WorkspaceId>) -> Result<Vec<Se
             Ok(rows.collect::<Result<_, _>>()?)
         }
     }
+}
+
+/// The session whose id starts with `prefix`, when it is the only one.
+pub fn find_by_prefix(conn: &Connection, prefix: &str) -> Result<Option<Session>> {
+    let mut statement = conn.prepare(&format!(
+        "{SELECT_ALL} WHERE substr(id, 1, length(?1)) = ?1 LIMIT 2"
+    ))?;
+    let mut rows = statement.query_map([prefix], read)?;
+    let found = rows.next().transpose()?;
+    Ok(found.filter(|_| rows.next().is_none()))
+}
+
+/// Sessions with `query` in their title, the last active first.
+pub fn find_by_title(conn: &Connection, query: &str, limit: u32) -> Result<Vec<Session>> {
+    let pattern = format!(
+        "%{}%",
+        query
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    );
+    let mut statement = conn.prepare(&format!(
+        "{SELECT_ALL} WHERE COALESCE(user_title, agent_title) LIKE ?1 ESCAPE '\\'
+          ORDER BY updated_at DESC LIMIT ?2"
+    ))?;
+    let rows = statement.query_map(rusqlite::params![pattern, limit], read)?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// The session a workspace's sidebar row should show, if it has one.

@@ -4,7 +4,7 @@
 //! them straight off the wire, so there is one definition of what a project is
 //! rather than a domain copy and a wire copy that drift.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use ginka_protocol::model::StatusNote;
 use ginka_protocol::{ProjectName, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension};
@@ -74,7 +74,7 @@ pub fn move_to(conn: &Connection, project: &ProjectName, index: usize) -> Result
 /// Every project, in sidebar order.
 pub fn list_projects(conn: &Connection) -> Result<Vec<Project>> {
     let mut statement = conn.prepare(
-        "SELECT name, path, default_branch, label, sort_order, kind, has_origin
+        "SELECT name, path, default_branch, label, sort_order, kind, has_origin, folders
          FROM projects ORDER BY sort_order, name",
     )?;
     let rows = statement.query_map([], |row| {
@@ -86,6 +86,7 @@ pub fn list_projects(conn: &Connection) -> Result<Vec<Project>> {
             sort_order: row.get(4)?,
             kind: ProjectKind::parse(&row.get::<_, String>(5)?),
             has_origin: row.get(6)?,
+            folders: serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or_default(),
         })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -185,6 +186,69 @@ pub fn forget_worktree(conn: &Connection, workspace: &WorkspaceId) -> Result<()>
         )?;
     }
     Ok(())
+}
+
+/// Record whether a project has a remote called `origin`.
+pub fn set_has_origin(conn: &Connection, project: &ProjectName, has: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE projects SET has_origin = ?2 WHERE name = ?1",
+        rusqlite::params![project.0, has],
+    )?;
+    Ok(())
+}
+
+/// Record the other folders a project's agents work in.
+/// [`insert_project`] leaves them alone, so registering it again keeps them.
+pub fn set_project_folders(
+    conn: &Connection,
+    project: &ProjectName,
+    folders: &[PathBuf],
+) -> Result<()> {
+    conn.execute(
+        "UPDATE projects SET folders = ?2 WHERE name = ?1",
+        rusqlite::params![project.0, serde_json::to_string(folders)?],
+    )?;
+    Ok(())
+}
+
+/// The project's other folders after adding `add` and taking out `remove`.
+///
+/// One that overlaps the project's own folder is refused: an agent there has
+/// it already, and a worktree's agent would be let into the checkout its
+/// worktree exists to keep it out of.
+pub fn edited_folders(
+    project: &Project,
+    add: &[PathBuf],
+    remove: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let mut folders = project.folders.clone();
+    for path in remove {
+        // By its real path too, and as given when it is no longer there.
+        let real = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let before = folders.len();
+        folders.retain(|known| *known != real && known != path);
+        anyhow::ensure!(
+            folders.len() < before,
+            "{} is not one of the project's folders",
+            path.display()
+        );
+    }
+    for path in add {
+        let real = path
+            .canonicalize()
+            .with_context(|| format!("resolving {}", path.display()))?;
+        anyhow::ensure!(real.is_dir(), "{} is not a folder", real.display());
+        anyhow::ensure!(
+            !crate::checkpoint::undo::paths_overlap(&project.path, &real),
+            "{} overlaps the project's own folder, {}",
+            real.display(),
+            project.path.display()
+        );
+        if !folders.contains(&real) {
+            folders.push(real);
+        }
+    }
+    Ok(folders)
 }
 
 /// Put a workspace aside until `until`, or wake it. Returns whether a row
@@ -564,6 +628,7 @@ mod tests {
             sort_order: 0,
             kind: ProjectKind::Git,
             has_origin: None,
+            folders: Vec::new(),
         }
     }
 

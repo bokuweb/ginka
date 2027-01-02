@@ -94,6 +94,11 @@ impl Paths {
         self.root.join("worktrees")
     }
 
+    /// Repositories cloned with no directory named for them.
+    pub fn repositories(&self) -> PathBuf {
+        self.root.join("repositories")
+    }
+
     /// Scratch workspaces for "just start an agent, no project" flows.
     pub fn scratch_projects(&self) -> PathBuf {
         self.root.join("projects")

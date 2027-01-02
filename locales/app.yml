@@ -91,39 +91,126 @@ palette.navigation.forward:
   en: Go forward in navigation history
   ja: ナビゲーション履歴を進む
 
+setup.title:
+  en: "Set up new worktrees"
+  ja: "新しいワークツリーの準備"
+setup.ask:
+  en: "This repository asks to run these commands on your machine. Allow them only if you trust it."
+  ja: "このリポジトリーが次のコマンドの実行を求めています。信頼できる場合だけ許可してください。"
+setup.example:
+  en: "For example: %{text}"
+  ja: "例: %{text}"
+setup.commands:
+  en: "Commands to run, one per line"
+  ja: "実行するコマンド（1 行に 1 つ）"
+setup.copy:
+  en: "Untracked files to copy, one per line"
+  ja: "コピーする Git 管理外のファイル（1 行に 1 つ）"
+setup.hint:
+  en: "Kept in .ginka/config.json. Commit it to share it with your team."
+  ja: ".ginka/config.json に保存します。コミットするとチームで共有できます。"
+setup.allow:
+  en: "Allow"
+  ja: "許可"
+setup.allow.run:
+  en: "Allow and run"
+  ja: "許可して実行"
+setup.save.run:
+  en: "Save and run"
+  ja: "保存して実行"
+setup.waiting:
+  en: "This worktree is not set up yet"
+  ja: "このワークツリーはまだ準備されていません"
+setup.waiting.problem:
+  en: "The setup file could not be read"
+  ja: "準備の設定ファイルを読み込めません"
+setup.review:
+  en: "Review…"
+  ja: "確認…"
+setup.skip:
+  en: "Work without it"
+  ja: "準備せずに使う"
 project.add.title:
-  en: Create a project
-  ja: プロジェクトを作成
-project.add.name.placeholder:
-  en: Project name
-  ja: プロジェクト名
-project.add.name.required:
-  en: Enter a project name
-  ja: プロジェクト名を入力してください
-project.add.source.label:
-  en: Source folder
-  ja: ソースフォルダー
-project.add.source.empty:
-  en: Choose a folder
-  ja: フォルダーを選択
-project.add.source.choose:
-  en: Choose source folder
-  ja: ソースフォルダーを選択
-project.add.source.hint:
-  en: Add a folder Ginka can read and edit
-  ja: Ginka が読み込み・編集できるフォルダーを追加
+  en: "New project"
+  ja: "新しいプロジェクト"
+project.add.title.edit:
+  en: "Edit project"
+  ja: "プロジェクトを編集"
+project.add.from.folders:
+  en: "Folders"
+  ja: "フォルダー"
+project.add.from.clone:
+  en: "Clone"
+  ja: "クローン"
+project.add.name.label:
+  en: "Name"
+  ja: "名前"
+project.add.name.optional:
+  en: "Same as the folder"
+  ja: "フォルダー名と同じ"
+project.add.folders.add:
+  en: "Add folders…"
+  ja: "フォルダーを追加…"
+project.add.folders.choose:
+  en: "Choose folders…"
+  ja: "フォルダーを選択…"
+project.add.folders.pick:
+  en: "Choose"
+  ja: "選択"
+project.add.folders.main:
+  en: "Main"
+  ja: "メイン"
+project.add.folders.make_main:
+  en: "Make main"
+  ja: "メインにする"
+project.add.folders.remove:
+  en: "Remove from the project"
+  ja: "プロジェクトから外す"
+project.add.folders.hint:
+  en: "Agents can read and change every folder here. You can add more later."
+  ja: "エージェントは、ここにあるすべてのフォルダーを読み書きできます。あとから追加もできます。"
+project.add.folders.hint.several:
+  en: "New worktrees get their own copy of every Git repository here. Other folders are changed in place."
+  ja: "新しいワークツリーには、全 Git リポジトリーの作業コピーが入ります。ほかのフォルダーは直接変更されます。"
 project.add.source.required:
-  en: Choose a source folder
-  ja: ソースフォルダーを選択してください
+  en: "Choose a folder"
+  ja: "フォルダーを選択してください"
 project.add.cancel:
-  en: Cancel
-  ja: キャンセル
+  en: "Cancel"
+  ja: "キャンセル"
 project.add.submit:
-  en: Create project
-  ja: プロジェクトを作成
-project.add.failed:
-  en: Ginka could not add this project
-  ja: プロジェクトを追加できませんでした
+  en: "Create"
+  ja: "作成"
+project.add.submit.edit:
+  en: "Save"
+  ja: "保存"
+project.add.url.label:
+  en: "Repository"
+  ja: "リポジトリー"
+project.add.url.placeholder:
+  en: "owner/name, or a Git address"
+  ja: "owner/name または Git のアドレス"
+project.add.url.into:
+  en: "Into"
+  ja: "保存先"
+project.add.url.into.own:
+  en: "Ginka's own folder"
+  ja: "Ginka のフォルダー"
+project.add.url.choose:
+  en: "Choose…"
+  ja: "選択…"
+project.add.url.submit:
+  en: "Clone"
+  ja: "クローン"
+project.add.url.working:
+  en: "Cloning…"
+  ja: "クローン中…"
+project.add.url.required:
+  en: "Enter a repository"
+  ja: "リポジトリーを入力してください"
+project.add.folders.unadded:
+  en: "The project was made, but without its other folders: %{error}"
+  ja: "プロジェクトは作成しましたが、ほかのフォルダーを追加できませんでした: %{error}"
 
 composer.branch.search:
   en: Search or create a branch
@@ -167,8 +254,8 @@ status.attention:
   ja: 要対応
 
 composer.placeholder:
-  en: Describe a task — / for commands, $ for skills, @ for files
-  ja: 作業内容を入力 — / でコマンド、$ でスキル、@ でファイル
+  en: Describe a task — / for commands, $ for skills, @ for files and chats
+  ja: 作業内容を入力 — / でコマンド、$ でスキル、@ でファイルと会話
 composer.send:
   en: Send
   ja: 送信
@@ -1018,6 +1105,18 @@ transcript.note_saved:
 transcript.note_failed:
   en: Could not save the note
   ja: ノートを保存できませんでした
+mention.conversation:
+  en: Conversation · %{workspace}
+  ja: 会話 · %{workspace}
+transcript.cite:
+  en: Cite elsewhere
+  ja: ほかの会話で引用
+transcript.cite.tooltip:
+  en: Copy a citation of this message to paste into another conversation
+  ja: このメッセージの引用をコピーして、ほかの会話に貼り付ける
+transcript.cite.copied:
+  en: Citation copied. Paste it into another conversation.
+  ja: 引用をコピーしました。ほかの会話の入力欄に貼り付けてください。
 transcript.quote_selection:
   en: Quote selected text in chat
   ja: 選択したテキストをチャットに引用
@@ -1064,6 +1163,9 @@ surface.files.search:
 surface.files.scope.workspace:
   en: This workspace
   ja: このワークスペース
+surface.files.scope.repository:
+  en: This repository
+  ja: このリポジトリー
 surface.files.scope.project:
   en: All workspaces
   ja: 全ワークスペース
@@ -1274,6 +1376,9 @@ surface.git.turn_row:
 surface.git.summary:
   en: "%{files} changed"
   ja: "%{files} ファイルが変更"
+surface.git.repository.shared:
+  en: "Changed in the folder itself, which other workspaces may share. Undo leaves it alone."
+  ja: "フォルダー自体を直接変更します。ほかのワークスペースと共有されることがあり、取り消しの対象外です。"
 surface.git.context:
   en: "%{lines} lines around"
   ja: 前後 %{lines} 行
@@ -1926,6 +2031,24 @@ sidebar.action.move_down:
 sidebar.action.rename:
   en: Rename
   ja: 名前を変更
+sidebar.action.setup:
+  en: Worktree setup…
+  ja: ワークツリーの準備…
+sidebar.action.edit_folders:
+  en: Folders…
+  ja: フォルダー…
+sidebar.action.move:
+  en: Move conversation to…
+  ja: 会話を移動…
+sidebar.move.placeholder:
+  en: Where to go on
+  ja: 移動先を選ぶ
+sidebar.move.new:
+  en: "%{project} — new worktree"
+  ja: "%{project} — 新しいワークツリー"
+sidebar.move.done:
+  en: "Moved. Files changed so far stay in %{from}; the agent gets a digest with your next message."
+  ja: "移動しました。これまでに変更したファイルは %{from} に残ります。エージェントには次のメッセージと一緒に要約を渡します。"
 sidebar.action.folder:
   en: Move to folder…
   ja: フォルダーへ移動…
@@ -2586,6 +2709,45 @@ cli.checks.none:
 surface.git.fix_checks:
   en: Fix failing checks
   ja: 失敗したチェックを直させる
+surface.git.watch:
+  en: Watch PR
+  ja: PR を見張る
+surface.git.watching:
+  en: Watching PR
+  ja: PR を見張り中
+surface.git.watch_tooltip:
+  en: Send this workspace's conversation a message when checks fail or all pass, someone who can push reviews or comments, or the pull request comes to conflict. Each message starts a turn.
+  ja: チェックの失敗や全通過、プッシュ権限のある人のレビューやコメント、競合の発生を、このワークスペースの会話に送ります。届くたびにエージェントが動きます。
+surface.git.publish:
+  en: Publish to GitHub
+  ja: GitHub に公開
+surface.git.publish.confirm:
+  en: Create a private repository and push?
+  ja: 非公開リポジトリを作ってプッシュしますか？
+surface.git.publish.working:
+  en: Publishing…
+  ja: 公開中…
+surface.git.publish_tooltip:
+  en: This project has no origin. Make a private GitHub repository named after its folder and push the current branch; `ginka project publish` takes another name or --public.
+  ja: このプロジェクトには origin がありません。フォルダー名で非公開の GitHub リポジトリを作り、現在のブランチをプッシュします。別の名前や --public は `ginka project publish` で指定できます。
+checks.watch.merged:
+  en: "No longer watched: it was merged"
+  ja: 見張りを終えました（マージされました）
+checks.watch.closed:
+  en: "No longer watched: it was closed"
+  ja: 見張りを終えました（クローズされました）
+checks.watch.archived:
+  en: "No longer watched: the workspace was archived"
+  ja: 見張りを終えました（ワークスペースがアーカイブされました）
+checks.watch.stopped:
+  en: "No longer watched: the conversation was stopped"
+  ja: 見張りを終えました（会話が停止されました）
+checks.watch.only_comments:
+  en: "No longer watched: ten messages in a row were only comments"
+  ja: 見張りを終えました（コメントだけの知らせが10回続きました）
+checks.watch.unreadable:
+  en: "No longer watched: it could not be read eight times in a row"
+  ja: 見張りを終えました（8回続けて読み取れませんでした）
 surface.git.fix_checks_tooltip:
   en: Send the pull request's failing checks, with their log links, to this workspace's conversation to fix
   ja: プルリクエストの失敗したチェックをログのリンク付きでこのワークスペースの会話に送り、直させます
@@ -2871,6 +3033,9 @@ surface.name.skills:
 palette.row.rename:
   en: Rename this conversation
   ja: この会話の名前を変更
+palette.row.move:
+  en: Move this conversation to another workspace
+  ja: この会話を別のワークスペースへ移動
 palette.row.folder:
   en: Move this workspace to a folder
   ja: このワークスペースをフォルダーへ移動
@@ -2980,6 +3145,18 @@ cli.cleanup.goes_in:
 sidebar.folder_removed:
   en: No folder
   ja: フォルダなし
+cli.setup.none:
+  en: Nothing to set up
+  ja: セットアップはありません
+cli.setup.copy:
+  en: "copy %{path}"
+  ja: "コピー: %{path}"
+cli.setup.asks:
+  en: Not allowed yet; --allow lets these commands run
+  ja: まだ許可されていません。--allow でこれらのコマンドの実行を許可します
+cli.setup.waiting:
+  en: "%{workspace} waits for it"
+  ja: "%{workspace} が待っています"
 cli.folders.empty:
   en: No workspace folders in this project
   ja: このプロジェクトにフォルダーはありません
@@ -3093,6 +3270,9 @@ palette.row.snooze:
 palette.row.wake:
   en: Wake this workspace
   ja: このワークスペースのスヌーズを解除
+cli.workspace.shared_folder:
+  en: in place
+  ja: 直接変更
 cli.workspace.snoozed:
   en: snoozed until it is woken
   ja: スヌーズ中（解除するまで）
