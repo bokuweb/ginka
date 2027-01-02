@@ -487,6 +487,18 @@ surface.browser.viewport.desktop:
 surface.browser.viewport.turn:
   en: Turn
   ja: 縦横を入れ替え
+surface.browser.annotate:
+  en: Annotate
+  ja: 書き込む
+surface.browser.annotate_tip:
+  en: Capture this page and draw instructions for the agent
+  ja: 表示中のページを撮影してエージェントへの指示を書き込む
+surface.browser.capture_failed:
+  en: Could not capture this page. Try again after it finishes loading.
+  ja: ページを撮影できませんでした。読み込み後にもう一度お試しください。
+surface.browser.annotate_busy:
+  en: Finish the current attachment or reply before adding a screenshot.
+  ja: 添付処理または回答を終えてからスクリーンショットを追加してください。
 surface.browser.tab.new:
   en: New tab
   ja: 新しいタブ

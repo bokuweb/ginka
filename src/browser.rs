@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 pub enum BrowserEvent {
     /// The page's untrusted payload after Rust-side validation and bounds.
     Inspected(Box<BrowserCapture>),
+    /// A user-initiated local capture, separate from agent access.
+    #[cfg(target_os = "macos")]
+    Annotate(std::sync::Arc<Image>, (u32, u32)),
     /// A page finished loading: history for the address bar.
     Visited { url: String, title: Option<String> },
     /// The address bar's text changed: time to offer pages from history.

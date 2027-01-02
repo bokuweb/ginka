@@ -397,6 +397,9 @@ pub enum SurfaceEvent {
     /// Add one sanitized inspect-mode bundle to the active chat draft.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     AddBrowserContext(String),
+    /// Show a local viewport capture to the user before attaching anything.
+    #[cfg(target_os = "macos")]
+    AnnotateBrowser(std::sync::Arc<gpui::Image>, (u32, u32)),
     /// Read the selected project's skills plus the user's own.
     RefreshSkills,
     /// Create a shared skill in the user or selected project scope.
@@ -1710,6 +1713,10 @@ impl SurfacePanel {
                         return;
                     }
                     match event {
+                        #[cfg(target_os = "macos")]
+                        crate::browser::BrowserEvent::Annotate(image, size) => {
+                            cx.emit(SurfaceEvent::AnnotateBrowser(image.clone(), *size));
+                        }
                         crate::browser::BrowserEvent::Inspected(capture) => {
                             this.browser_capture = Some((**capture).clone());
                             cx.notify();

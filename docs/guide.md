@@ -146,6 +146,11 @@ into the branch your project is on first.
   completion and find in page; **Inspect** sends a page element to the
   composer, and the frame button shows the page at a phone's or a tablet's
   size.
+- On macOS, select **Annotate** in the tab strip to capture the visible page.
+  Draw or add text, then choose **Attach annotation** to put one PNG in the
+  draft. Describe the change you want and send when ready. Cancel discards
+  the capture. Check for private information before sending the screenshot.
+  This action does not grant an agent access to your browser.
 - Agents can use that browser too, so *check it in the browser* works: you
   watch them open, click and type. Approve the displayed origin only if you
   trust the agents in that workspace to act with your sign-ins. A different

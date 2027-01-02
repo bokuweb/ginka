@@ -601,14 +601,15 @@ struct TerminalDrag {
 /// One daemon-owned upload waiting in the composer, plus an optional local thumbnail.
 struct ComposerAttachment {
     attachment: Attachment,
-    preview_url: Option<String>,
+    preview: Option<Arc<gpui::Image>>,
 }
 
 /// One image being annotated before it is returned to the composer.
 struct ImageMarkup {
-    source_reference: String,
+    source_reference: Option<String>,
     source_name: String,
-    preview_url: String,
+    preview: Arc<gpui::Image>,
+    capture_size: Option<Size<Pixels>>,
     document: ginka_ui::markup::MarkupDocument,
     tool: ginka_ui::markup::MarkupTool,
     canvas_bounds: Bounds<Pixels>,
@@ -623,12 +624,13 @@ async fn upload_attachment_payloads(
 ) -> Result<Vec<ComposerAttachment>, String> {
     let mut uploaded = Vec::with_capacity(payloads.len());
     for (name, bytes) in payloads {
-        let preview_url = ginka_core::files::preview_image(&bytes)
-            .map(|image| format!("data:{};base64,{}", image.media_type, image.data_base64));
+        let preview = ginka_core::files::preview_image(&bytes)
+            .and_then(|image| gpui::ImageFormat::from_mime_type(&image.media_type))
+            .map(|format| Arc::new(gpui::Image::from_bytes(format, bytes.clone())));
         let attachment = link.upload_attachment(name, bytes).await?;
         uploaded.push(ComposerAttachment {
             attachment,
-            preview_url,
+            preview,
         });
     }
     Ok(uploaded)
@@ -1417,6 +1419,29 @@ impl Shell {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 crate::surfaces::SurfaceEvent::AddBrowserContext(context) => {
                     this.add_browser_context(context, window, cx)
+                }
+                #[cfg(target_os = "macos")]
+                crate::surfaces::SurfaceEvent::AnnotateBrowser(image, (width, height)) => {
+                    if !this.accepts_attachments() || this.image_markup.is_some() {
+                        this.show_notice(
+                            rust_i18n::t!("surface.browser.annotate_busy").to_string(),
+                            cx,
+                        );
+                        return;
+                    }
+                    let viewport = window.viewport_size();
+                    let width = (*width).max(1) as f32;
+                    let height = (*height).max(1) as f32;
+                    let scale = ((viewport.width.as_f32() - 48.).clamp(1., 880.) / width)
+                        .min((viewport.height.as_f32() - 190.).clamp(1., 500.) / height);
+                    this.start_markup(
+                        None,
+                        "browser".into(),
+                        image.clone(),
+                        Some(size(px(width * scale), px(height * scale))),
+                        window,
+                        cx,
+                    );
                 }
                 crate::surfaces::SurfaceEvent::WriteTerminalSelection(selection) => {
                     this.write_terminal_selection(selection.clone(), window, cx)
@@ -2630,19 +2655,45 @@ impl Shell {
 
     /// Open the non-destructive annotation dialog for an uploaded image.
     fn open_image_markup(&mut self, reference: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(attachment) = self.attachments.iter().find(|attachment| {
-            attachment.attachment.reference == reference && attachment.preview_url.is_some()
-        }) else {
+        let Some(attachment) = self
+            .attachments
+            .iter()
+            .find(|a| a.attachment.reference == reference)
+        else {
             return;
         };
+        let Some(preview) = attachment.preview.clone() else {
+            return;
+        };
+        self.start_markup(
+            Some(reference.to_string()),
+            attachment.attachment.name.clone(),
+            preview,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    fn start_markup(
+        &mut self,
+        source_reference: Option<String>,
+        source_name: String,
+        preview: Arc<gpui::Image>,
+        capture_size: Option<Size<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachment_error = None;
         let text = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("composer.markup.text_placeholder").to_string())
         });
         self.image_markup = Some(ImageMarkup {
-            source_reference: reference.to_string(),
-            source_name: attachment.attachment.name.clone(),
-            preview_url: attachment.preview_url.clone().unwrap_or_default(),
+            source_reference,
+            source_name,
+            preview,
+            capture_size,
             document: ginka_ui::markup::MarkupDocument::default(),
             tool: ginka_ui::markup::MarkupTool::Pen,
             canvas_bounds: Bounds::default(),
@@ -2712,16 +2763,16 @@ impl Shell {
         let Some(markup) = self.image_markup.as_ref() else {
             return;
         };
-        let Some(svg) = ginka_ui::markup::compose_svg(
-            &markup.preview_url,
-            markup.canvas_bounds.size.width.as_f32(),
-            markup.canvas_bounds.size.height.as_f32(),
-            &markup.document,
-        ) else {
+        if self.attachment_busy || markup.document.shapes().is_empty() {
             return;
-        };
+        }
+        let preview = markup.preview.clone();
+        let dimensions = markup.canvas_bounds.size;
+        let document = markup.document.clone();
         let source_reference = markup.source_reference.clone();
         let name = format!("annotated-{}.svg", markup.source_name);
+        #[cfg(target_os = "macos")]
+        let browser = source_reference.is_none();
         let link = self.link.clone();
         let generation = self.attachment_generation;
         self.attachment_busy = true;
@@ -2730,7 +2781,31 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let uploaded = cx
                 .background_spawn(async move {
-                    upload_attachment_payloads(link, vec![(name, svg.into_bytes())]).await
+                    use base64::Engine as _;
+                    let url = format!(
+                        "data:{};base64,{}",
+                        preview.format.mime_type(),
+                        base64::engine::general_purpose::STANDARD.encode(&preview.bytes)
+                    );
+                    let svg = ginka_ui::markup::compose_svg(
+                        &url,
+                        dimensions.width.as_f32(),
+                        dimensions.height.as_f32(),
+                        &document,
+                    )
+                    .ok_or_else(|| rust_i18n::t!("surface.browser.capture_failed").to_string())?;
+                    #[cfg(target_os = "macos")]
+                    let payload = if browser {
+                        (
+                            "annotated-browser.png".to_owned(),
+                            crate::annotation::png(&svg)?,
+                        )
+                    } else {
+                        (name, svg.into_bytes())
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let payload = (name, svg.into_bytes());
+                    upload_attachment_payloads(link, vec![payload]).await
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -2741,7 +2816,7 @@ impl Shell {
                 match uploaded {
                     Ok(uploaded) => {
                         this.attachments.retain(|attachment| {
-                            attachment.attachment.reference != source_reference
+                            Some(&attachment.attachment.reference) != source_reference.as_ref()
                         });
                         this.attachments.extend(uploaded);
                         this.image_markup = None;
@@ -12777,19 +12852,15 @@ impl Shell {
                 let content = h_flex()
                     .gap_1()
                     .items_center()
-                    .children(attachment.preview_url.clone().map(|preview_url| {
+                    .children(attachment.preview.clone().map(|preview| {
                         div()
                             .size(px(36.))
                             .rounded(px(tokens.radius.row))
                             .overflow_hidden()
-                            .child(
-                                img(SharedString::from(preview_url))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            )
+                            .child(img(preview).size_full().object_fit(ObjectFit::Cover))
                     }))
                     .child(div().max_w(px(180.)).truncate().text_xs().child(name));
-                let content = if attachment.preview_url.is_some() {
+                let content = if attachment.preview.is_some() {
                     Button::new(SharedString::from(format!(
                         "annotate-attachment-{open_reference}"
                     )))
@@ -15959,7 +16030,8 @@ impl Shell {
     fn image_markup_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let markup = self.image_markup.as_ref()?;
         let tokens = Tokens::global(cx).clone();
-        let preview_url = markup.preview_url.clone();
+        let preview = markup.preview.clone();
+        let capture_size = markup.capture_size;
         let selected_tool = markup.tool;
         let text_input = markup.text.clone();
         let shapes = markup.document.shapes().to_vec();
@@ -16020,6 +16092,7 @@ impl Shell {
                                 )
                                 .child(
                                     Button::new("close-image-markup")
+                                        .disabled(busy)
                                         .ghost()
                                         .compact()
                                         .icon(IconName::Close)
@@ -16076,14 +16149,20 @@ impl Shell {
                         .child(
                             div()
                                 .relative()
-                                .w_full()
-                                .h(px(500.))
+                                .map(|canvas| match capture_size {
+                                    Some(size) => canvas
+                                        .w(size.width)
+                                        .h(size.height)
+                                        .mx_auto()
+                                        .flex_shrink_0(),
+                                    None => canvas.w_full().h(px(500.)),
+                                })
                                 .overflow_hidden()
                                 .rounded(px(tokens.radius.row))
                                 .bg(tokens.colors().bg_window)
                                 .cursor_crosshair()
                                 .child(
-                                    img(SharedString::from(preview_url))
+                                    img(preview)
                                         .absolute()
                                         .size_full()
                                         .object_fit(ObjectFit::Fill),
@@ -16133,8 +16212,16 @@ impl Shell {
                                 .w_full()
                                 .justify_end()
                                 .gap_2()
+                                .children(self.attachment_error.clone().map(|error| {
+                                    div()
+                                        .flex_1()
+                                        .text_sm()
+                                        .text_color(tokens.colors().status_attention)
+                                        .child(error)
+                                }))
                                 .child(
                                     Button::new("cancel-image-markup")
+                                        .disabled(busy)
                                         .ghost()
                                         .label(rust_i18n::t!("composer.markup.cancel").to_string())
                                         .on_click(cx.listener(|this, _, _, cx| {

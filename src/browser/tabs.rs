@@ -172,13 +172,28 @@ impl BrowserPane {
                     })),
             );
         }
-        row.child(
+        let row = row.child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .child(self.webview.read(cx).title()),
-        )
+        );
+        #[cfg(target_os = "macos")]
+        let row = {
+            use gpui_component::Disableable as _;
+            let page = self.webview.read(cx);
+            row.child(
+                Button::new("browser-annotate")
+                    .compact()
+                    .ghost()
+                    .label(rust_i18n::t!("surface.browser.annotate").to_string())
+                    .tooltip(rust_i18n::t!("surface.browser.annotate_tip").to_string())
+                    .disabled(self.acting || self.loading || origin(&page.url()).is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.annotate(cx))),
+            )
+        };
+        row
     }
 }
 

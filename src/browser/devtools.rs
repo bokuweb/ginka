@@ -155,18 +155,22 @@ pub(super) struct Tools {
 }
 
 impl Tools {
-    pub(super) fn attach(view: &Webview) -> Option<Self> {
+    fn observer(view: &Webview) -> Option<Self> {
         let host = view.host()?;
         let trace = Local::new(RefCell::new(Trace::default()));
         let mut observer = Observer::new(trace.clone());
         let registration = host.add_dev_tools_message_observer(Some(&mut observer))?;
-        let mut tools = Self {
+        Some(Self {
             _registration: registration,
             host,
             trace,
             next: 0,
             baseline: None,
-        };
+        })
+    }
+
+    pub(super) fn attach(view: &Webview) -> Option<Self> {
+        let mut tools = Self::observer(view)?;
         tools.send("Runtime.enable", json!({})).ok()?;
         tools
             .send("Network.enable", json!({"maxPostDataSize":0}))
@@ -254,6 +258,74 @@ impl Tools {
         self.host
             .send_mouse_click_event(Some(&event), MouseButtonType::LEFT, 1, 1);
         Ok(())
+    }
+}
+
+impl BrowserPane {
+    /// Only the local toolbar can open the editor. No log subscriptions,
+    /// agent grants, comparison baseline or draft uploads are needed.
+    pub(super) fn annotate(&mut self, cx: &mut gpui::Context<Self>) {
+        use base64::Engine as _;
+        if self.acting || self.loading {
+            return;
+        }
+        let view = self.webview.read(cx);
+        let url = view.url();
+        let size = view.viewport_size();
+        let tab = self.active;
+        let failure = || {
+            rust_i18n::t!("surface.browser.capture_failed")
+                .to_string()
+                .into()
+        };
+        let Some(mut tools) = Tools::observer(view) else {
+            self.complaint = Some(failure());
+            cx.notify();
+            return;
+        };
+        if tools.begin_capture(false).is_err() {
+            self.complaint = Some(failure());
+            cx.notify();
+            return;
+        }
+        self.acting = true;
+        self.complaint = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let start = Instant::now();
+            let image = loop {
+                cx.background_executor().timer(LOOK_AGAIN).await;
+                if let Some(reply) = tools.trace.borrow_mut().capture.take() {
+                    break reply.ok().and_then(|data| {
+                        base64::engine::general_purpose::STANDARD.decode(data).ok()
+                    });
+                }
+                if start.elapsed() > PAGE_WITHIN {
+                    break None;
+                }
+            };
+            // Capture the full observer, not just its trace. Dropping the
+            // CEF registration before the callback loses the screenshot.
+            drop(tools);
+            this.update(cx, |pane, cx| {
+                pane.acting = false;
+                cx.notify();
+                if !pane.visible || pane.active != tab || pane.webview.read(cx).url() != url {
+                    return;
+                }
+                if let Some(bytes) = image.filter(|b| b.starts_with(&[0xff, 0xd8, 0xff])) {
+                    let jpeg = gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, bytes);
+                    cx.emit(super::BrowserEvent::Annotate(
+                        std::sync::Arc::new(jpeg),
+                        size,
+                    ));
+                } else {
+                    pane.complaint = Some(failure());
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
