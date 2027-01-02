@@ -6170,3 +6170,565 @@ fn a_codex_fork_branches_the_thread_over_the_app_server() {
         Some("th-fake")
     );
 }
+
+/// A read of a watched pull request with one failed check and, when given, a
+/// comment by someone who can push.
+fn watched(run: u32, comment: Option<&str>) -> ginka_core::pr_watch::Reading {
+    use ginka_core::pr_watch::{Reading, Remark, RemarkKind};
+    use ginka_protocol::model::{CheckRun, CheckState};
+    Reading {
+        head: "abc".into(),
+        checks: vec![CheckRun {
+            name: "test".into(),
+            workflow: Some("CI".into()),
+            state: CheckState::Failed,
+            link: Some(format!("https://github.com/o/r/actions/runs/{run}")),
+        }],
+        remarks: comment
+            .map(|id| Remark {
+                id: id.into(),
+                author: "ada".into(),
+                trusted: true,
+                own: false,
+                at: 0,
+                kind: RemarkKind::Comment,
+                url: format!("https://github.com/o/r/pull/7#{id}"),
+            })
+            .into_iter()
+            .collect(),
+        ..Reading::default()
+    }
+}
+
+/// How the workspace's watch stands, as the listing shows it.
+fn watch_shown(fixture: &mut Fixture) -> Option<ginka_protocol::PullRequestWatch> {
+    match fixture.ask(Request::ListWorkspaces { project: None }) {
+        Response::Workspaces { workspaces } => workspaces
+            .into_iter()
+            .find(|summary| summary.id() == fixture.workspace)
+            .and_then(|summary| summary.pull_request_watch),
+        other => panic!("expected workspaces, got {other:?}"),
+    }
+}
+
+/// The next read of the watched pull request, once its conversation is let go
+/// of: that comes a moment after its turn is stored as finished.
+fn next_read(fixture: &mut Fixture) -> ginka_core::service::WatchPlan {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(plan) = fixture.service.watch_plan().pop() {
+            return plan;
+        }
+        assert!(Instant::now() < deadline, "it was never due again");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A finished conversation watching pull request 7.
+fn watching() -> (Fixture, SessionId) {
+    let mut fixture = Fixture::new();
+    let answer = [
+        r#"{"type":"system","subtype":"init","session_id":"vendor-watch"}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"vendor-watch"}"#,
+    ]
+    .join("\n");
+    let session = fixture.start(&answer, "open a pull request");
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    let workspace = fixture.workspace.clone();
+    fixture
+        .service
+        .watch_pull_request(&workspace, None, 7, "https://github.com/o/r/pull/7")
+        .unwrap();
+    (fixture, session)
+}
+
+#[test]
+fn news_on_a_watched_pull_request_wakes_its_conversation_once() {
+    let (mut fixture, session) = watching();
+    let shown = watch_shown(&mut fixture).unwrap();
+    assert_eq!((shown.number, shown.ended), (7, None));
+    assert_eq!(shown.session, session);
+
+    let plan = next_read(&mut fixture);
+    fixture.service.take_watch(plan, Ok(watched(1, None)));
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    let sent = prompts(&mut fixture, &session);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("CI / test"), "{}", sent[1]);
+
+    // The same read again says nothing, also after a restart.
+    fixture.restart();
+    let plan = next_read(&mut fixture);
+    fixture.service.take_watch(plan, Ok(watched(1, None)));
+    assert_eq!(prompts(&mut fixture, &session).len(), 2);
+
+    // Merged: nothing more to watch, and the listing says why.
+    let plan = next_read(&mut fixture);
+    let merged = ginka_core::pr_watch::Reading {
+        over: Some(ginka_protocol::model::WatchEnd::Merged),
+        ..Default::default()
+    };
+    fixture.service.take_watch(plan, Ok(merged));
+    assert!(fixture.service.watch_plan().is_empty());
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(ginka_protocol::model::WatchEnd::Merged)
+    );
+    assert_eq!(prompts(&mut fixture, &session).len(), 2);
+}
+
+#[test]
+fn a_read_that_lost_its_watch_meanwhile_wakes_nobody() {
+    let (mut fixture, session) = watching();
+    let plan = next_read(&mut fixture);
+    fixture.ask(Request::WatchPullRequest {
+        workspace: fixture.workspace.clone(),
+        watch: false,
+        session: None,
+    });
+    assert_eq!(watch_shown(&mut fixture), None);
+    fixture.service.take_watch(plan, Ok(watched(1, None)));
+    assert_eq!(prompts(&mut fixture, &session).len(), 1);
+}
+
+#[test]
+fn stopping_the_conversation_or_archiving_its_workspace_ends_the_watch() {
+    use ginka_protocol::model::WatchEnd;
+    let (mut fixture, session) = watching();
+    fixture.ask(Request::CancelSession { session });
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(WatchEnd::Stopped)
+    );
+
+    let (mut fixture, _) = watching();
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: fixture.workspace.clone(),
+        archived: true,
+    });
+    assert!(fixture.service.watch_plan().is_empty());
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(WatchEnd::Archived)
+    );
+}
+
+#[test]
+fn a_watch_gives_up_on_endless_comments_and_on_endless_failures() {
+    use ginka_core::pr_watch::{MAX_COMMENT_WAKES, MAX_FAILURES};
+    use ginka_protocol::model::WatchEnd;
+    let (mut fixture, session) = watching();
+    let plan = next_read(&mut fixture);
+    fixture.service.take_watch(plan, Ok(watched(1, None)));
+    for comment in 0..=MAX_COMMENT_WAKES {
+        fixture.settle(&session);
+        let plan = next_read(&mut fixture);
+        let reading = watched(1, Some(&format!("c{comment}")));
+        fixture.service.take_watch(plan, Ok(reading));
+    }
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(WatchEnd::OnlyComments)
+    );
+    assert_eq!(
+        prompts(&mut fixture, &session).len() as u32,
+        2 + MAX_COMMENT_WAKES
+    );
+
+    let (mut fixture, session) = watching();
+    for _ in 0..MAX_FAILURES {
+        let plan = next_read(&mut fixture);
+        fixture
+            .service
+            .take_watch(plan, Err(anyhow::anyhow!("no network")));
+    }
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(WatchEnd::Unreadable)
+    );
+    assert_eq!(prompts(&mut fixture, &session).len(), 1);
+}
+
+/// The fixture's project with a second repository, and a workspace with a
+/// worktree of both; answers where the second one is.
+fn in_two_repositories(fixture: &mut Fixture) -> (ginka_protocol::WorkspaceId, std::path::PathBuf) {
+    let api = fixture.paths.root().parent().unwrap().join("api");
+    support::repository(&api);
+    fixture
+        .service
+        .handle(Request::EditProjectFolders {
+            project: ProjectName("comet".into()),
+            add: vec![api],
+            remove: Vec::new(),
+        })
+        .unwrap();
+    let workspace = match fixture
+        .service
+        .handle(Request::CreateWorkspace {
+            project: ProjectName("comet".into()),
+            branch: "both".into(),
+            base: None,
+        })
+        .unwrap()
+    {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected workspace, got {other:?}"),
+    };
+    fixture.workspace = workspace.id();
+    let there = &workspace.repositories[0];
+    (there.id.clone(), there.path.clone())
+}
+
+#[test]
+fn a_cited_conversation_reaches_the_agent_and_the_transcript_keeps_the_citation() {
+    let mut fixture = Fixture::new();
+    let first = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"one"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"The cart rounds twice."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"one"}"#,
+        ]
+        .join("\n"),
+        "why is the cart wrong?",
+    );
+    assert_eq!(fixture.settle(&first), SessionState::Finished);
+    let reply = match fixture.ask(Request::SessionTranscript {
+        session: first.clone(),
+        after: None,
+        limit: None,
+    }) {
+        Response::Transcript { entries } => {
+            entries
+                .iter()
+                .find(|entry| format!("{entry:?}").contains("rounds twice"))
+                .unwrap()
+                .seq
+        }
+        other => panic!("expected a transcript, got {other:?}"),
+    };
+    let short = &first.0[..8];
+    let prompt = format!("fix what @\"chat:Cart #{short}\" found");
+    let second = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"two"}"#,
+            "#read",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{stdin_json}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"two"}"#,
+        ]
+        .join("\n"),
+        &prompt,
+    );
+    let follow_up = format!("only @chat:#{short}/{reply} then");
+    fixture.ask(Request::SendMessage {
+        session: second.clone(),
+        text: follow_up.clone(),
+    });
+    assert_eq!(fixture.settle(&second), SessionState::Finished);
+
+    let transcript = fixture.transcript(&second);
+    let spoken = format!("{transcript:?}");
+    assert!(spoken.contains("<conversation session="), "{spoken}");
+    assert!(spoken.contains("The cart rounds twice."), "{spoken}");
+    assert_eq!(
+        spoken.matches("why is the cart wrong?").count(),
+        1,
+        "its title, and one reply is that reply alone: {spoken}"
+    );
+    let typed: Vec<&str> = transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptPayload::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed, [prompt.as_str(), follow_up.as_str()]);
+
+    let titles = |fixture: &mut Fixture, query: &str| match fixture.ask(Request::FindSessions {
+        query: query.into(),
+        limit: None,
+    }) {
+        Response::Sessions { sessions } => sessions.len(),
+        other => panic!("expected sessions, got {other:?}"),
+    };
+    assert_eq!(titles(&mut fixture, "the cart"), 1);
+    assert_eq!(titles(&mut fixture, "%"), 0);
+    assert_eq!(titles(&mut fixture, ""), 2);
+}
+
+#[test]
+fn a_conversation_goes_on_in_another_project_and_its_files_stay() {
+    let mut fixture = Fixture::new();
+    let root = fixture._work.path().join("orbit");
+    support::repository(&root);
+    fixture.ask(Request::AddProject {
+        path: root.clone(),
+        label: None,
+    });
+    let workspace = |fixture: &mut Fixture, project: &str, branch: &str| match fixture.ask(
+        Request::CreateWorkspace {
+            project: ProjectName(project.into()),
+            branch: branch.into(),
+            base: None,
+        },
+    ) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    let target = workspace(&mut fixture, "orbit", "landing");
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"one"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"It rounds twice."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"one"}"#,
+        ]
+        .join("\n"),
+        "why is the cart wrong?",
+    );
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    let home = fixture.workspace.clone();
+    let checkpoints = |fixture: &mut Fixture, workspace: &WorkspaceId| match fixture.ask(
+        Request::ListCheckpoints {
+            workspace: workspace.clone(),
+        },
+    ) {
+        Response::Checkpoints { checkpoints } => checkpoints,
+        other => panic!("expected checkpoints, got {other:?}"),
+    };
+    let before = checkpoints(&mut fixture, &home).len();
+
+    let moved = match fixture.ask(Request::MoveSession {
+        session: session.clone(),
+        workspace: target.id(),
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a session, got {other:?}"),
+    };
+    assert_eq!(moved.workspace, target.id());
+    assert_eq!(moved.vendor_session_id, None);
+    assert_eq!(checkpoints(&mut fixture, &home).len(), before);
+    let arrival = checkpoints(&mut fixture, &target.id());
+    assert_eq!(arrival.len(), 1);
+    assert_eq!(arrival[0].turn, 1, "its next turn can be rewound to it");
+
+    std::fs::write(
+        &fixture.script,
+        [
+            r#"{"type":"system","subtype":"init","session_id":"two"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{prompt_json}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"two"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "the same here?".into(),
+    });
+    fixture.wait_for(&session, |turns| turns.len() == 2);
+    let spoken = format!("{:?}", fixture.transcript(&session));
+    assert!(
+        spoken.contains("moved here from another workspace"),
+        "{spoken}"
+    );
+    assert!(
+        spoken.contains("comet"),
+        "it says where the work is: {spoken}"
+    );
+    assert!(spoken.contains("It rounds twice."), "{spoken}");
+    assert_eq!(checkpoints(&mut fixture, &target.id()).len(), 2);
+    assert_eq!(checkpoints(&mut fixture, &home).len(), before);
+
+    // An archived place is not one to go on in, nor one that is not there.
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: home.clone(),
+        archived: true,
+    });
+    for workspace in [home, WorkspaceId("orbit/none".into())] {
+        let refused = fixture.service.handle(Request::MoveSession {
+            session: session.clone(),
+            workspace,
+        });
+        assert!(refused.is_err());
+    }
+}
+
+#[test]
+fn a_file_of_another_repository_is_sent_as_its_path_in_this_workspace() {
+    let mut fixture = Fixture::new();
+    let (_, api) = in_two_repositories(&mut fixture);
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"both"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"[first:{prompt}]"}]}}"#,
+            "#read",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{stdin_json}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"both"}"#,
+        ]
+        .join("\n"),
+        "read @api:README.md first",
+    );
+    fixture
+        .service
+        .handle(Request::SendMessage {
+            session: session.clone(),
+            text: "then @api:README.md again".into(),
+        })
+        .unwrap();
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+
+    let transcript = fixture.transcript(&session);
+    let spoken = format!("{transcript:?}");
+    let path = api.join("README.md");
+    for sent in ["[first:read", "then"] {
+        let sent = format!("{sent} @{} ", path.display());
+        assert!(spoken.contains(&sent), "{sent} in {spoken}");
+    }
+    let typed: Vec<&str> = transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptPayload::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        typed,
+        ["read @api:README.md first", "then @api:README.md again"]
+    );
+}
+
+/// One turn, during which `work` is done as if by the agent.
+fn turn_doing(
+    fixture: &mut Fixture,
+    work: impl FnOnce(),
+) -> Vec<ginka_protocol::model::Checkpoint> {
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"both"}"#,
+            "#read",
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"both"}"#,
+        ]
+        .join("\n"),
+        "change both",
+    );
+    work();
+    fixture.wait_for_state(&session, SessionState::Running);
+    fixture
+        .service
+        .handle(Request::SendMessage {
+            session: session.clone(),
+            text: "finish".into(),
+        })
+        .unwrap();
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    fixture
+        .checkpoints()
+        .into_iter()
+        .filter(|point| point.session == session)
+        .collect()
+}
+
+#[test]
+fn a_turn_is_undone_in_every_repository_or_in_none() {
+    let mut fixture = Fixture::new();
+    let (id, there) = in_two_repositories(&mut fixture);
+    let here = fixture.workspace_path();
+    std::fs::write(there.join("mine.txt"), "before the turn\n").unwrap();
+    let points = turn_doing(&mut fixture, || {
+        std::fs::write(here.join("README.md"), "agent\n").unwrap();
+        std::fs::write(there.join("README.md"), "agent\n").unwrap();
+        std::fs::write(there.join("new.txt"), "agent\n").unwrap();
+    });
+    let whole = points.iter().find(|point| point.turn == 1).unwrap();
+    assert!(whole.can_undo);
+    // The other repository lists its own part, with its own turn diff.
+    let parts = match fixture
+        .service
+        .handle(Request::ListCheckpoints {
+            workspace: id.clone(),
+        })
+        .unwrap()
+    {
+        Response::Checkpoints { checkpoints } => checkpoints,
+        other => panic!("expected checkpoints, got {other:?}"),
+    };
+    let part = parts.iter().find(|point| point.turn == 1).unwrap();
+    match fixture
+        .service
+        .handle(Request::WorkspaceChanges {
+            workspace: id,
+            source: ginka_protocol::model::ChangeSource::Turn {
+                checkpoint: part.id.clone(),
+            },
+            context_lines: None,
+        })
+        .unwrap()
+    {
+        Response::Changes { changes } => assert_eq!(changes.files.len(), 2),
+        other => panic!("expected changes, got {other:?}"),
+    }
+
+    // A later edit in one of them refuses it in both.
+    std::fs::write(there.join("new.txt"), "edited since\n").unwrap();
+    let undo = Request::UndoTurn {
+        checkpoint: whole.id.clone(),
+    };
+    let refused = fixture.service.handle(undo.clone()).unwrap_err();
+    assert!(refused.message.contains("files changed"), "{refused:?}");
+    assert_eq!(
+        std::fs::read_to_string(here.join("README.md")).unwrap(),
+        "agent\n"
+    );
+
+    std::fs::write(there.join("new.txt"), "agent\n").unwrap();
+    fixture.service.handle(undo.clone()).unwrap();
+    for place in [&here, &there] {
+        assert_ne!(
+            std::fs::read_to_string(place.join("README.md")).unwrap(),
+            "agent\n"
+        );
+    }
+    assert!(!there.join("new.txt").exists());
+    assert!(there.join("mine.txt").exists());
+    fixture.service.handle(undo).unwrap_err();
+
+    // What was undone was kept, in both, and restoring brings both back.
+    let kept = fixture
+        .checkpoints()
+        .into_iter()
+        .find(|point| point.label.starts_with("before undoing:"))
+        .unwrap();
+    fixture
+        .service
+        .handle(Request::RestoreCheckpoint {
+            checkpoint: kept.id,
+        })
+        .unwrap();
+    for file in [here.join("README.md"), there.join("new.txt")] {
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "agent\n");
+    }
+}
+
+#[test]
+fn a_repository_the_turn_cannot_be_undone_in_keeps_the_whole_from_it() {
+    let mut fixture = Fixture::new();
+    let (_, there) = in_two_repositories(&mut fixture);
+    let here = fixture.workspace_path();
+    // An index Git cannot give back exactly.
+    support::git(&there, &["update-index", "--assume-unchanged", "README.md"]);
+    let points = turn_doing(&mut fixture, || {
+        std::fs::write(here.join("README.md"), "agent\n").unwrap();
+        std::fs::write(there.join("new.txt"), "agent\n").unwrap();
+    });
+    assert!(points.iter().all(|point| !point.can_undo));
+    // One it left alone holds nothing up.
+    let points = turn_doing(&mut fixture, || {
+        std::fs::write(here.join("README.md"), "agent again\n").unwrap();
+    });
+    assert!(
+        points
+            .iter()
+            .find(|point| point.turn == 1)
+            .unwrap()
+            .can_undo
+    );
+}

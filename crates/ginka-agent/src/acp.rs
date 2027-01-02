@@ -97,6 +97,8 @@ type Answer = Result<Value, Refused>;
 struct Open {
     session: Session,
     cwd: PathBuf,
+    /// The project's other folders.
+    folders: Vec<PathBuf>,
     settings: Settings,
     models: Vec<String>,
     /// The MCP servers to start, and those that were.
@@ -293,7 +295,7 @@ impl Agent {
                     "loadSession": true,
                     "promptCapabilities": {"image": true},
                     "mcpCapabilities": {"http": true, "sse": false},
-                    "sessionCapabilities": {"delete": {}},
+                    "sessionCapabilities": {"delete": {}, "additionalDirectories": {}},
                 },
                 "authMethods": [],
             })),
@@ -359,6 +361,7 @@ impl Agent {
         let open = Open {
             session,
             cwd,
+            folders: folders(params),
             settings,
             models,
             described: Described::all(&params["mcpServers"]),
@@ -397,6 +400,7 @@ impl Agent {
         let open = Open {
             session,
             cwd,
+            folders: folders(params),
             settings,
             models,
             described: Described::all(&params["mcpServers"]),
@@ -548,7 +552,7 @@ impl Agent {
             cancel,
             steer,
         } = work;
-        let (session, cwd, settings) = {
+        let (session, cwd, folders, settings) = {
             let conversations = lock(&self.open);
             let open = conversations
                 .get(id)
@@ -556,6 +560,7 @@ impl Agent {
             (
                 open.session.clone(),
                 open.cwd.clone(),
+                open.folders.clone(),
                 open.settings.clone(),
             )
         };
@@ -593,6 +598,7 @@ impl Agent {
         };
         let tools = Tools::new(
             &cwd,
+            &folders,
             self.setup.access,
             turn.clone(),
             servers.clone(),
@@ -609,7 +615,7 @@ impl Agent {
                 skills: None,
                 events: &*turn,
                 budget: budget()?,
-                system: system(&cwd) + &servers.instructions(),
+                system: system(&cwd, &folders) + &servers.instructions(),
             };
             Engine::try_new_observed(options, &*turn)?
                 .with_loop_reminders()
@@ -954,12 +960,20 @@ fn budget() -> kirin_core::Result<Budget> {
 }
 
 /// The instructions: this agent's, and the project's own.
-fn system(cwd: &Path) -> String {
+fn system(cwd: &Path, folders: &[PathBuf]) -> String {
     let mut text = format!(
         "{SYSTEM}\n\nThe worktree is {}. The system is {}.",
         cwd.display(),
         std::env::consts::OS
     );
+    if !folders.is_empty() {
+        text.push_str(
+            "\n\nThe project has other folders, whose files you read and change by absolute path:",
+        );
+        for folder in folders {
+            text.push_str(&format!("\n- {}", folder.display()));
+        }
+    }
     let found = ["AGENTS.md", "CLAUDE.md"].iter().find_map(|name| {
         let text = std::fs::read_to_string(cwd.join(name)).ok()?;
         (!text.trim().is_empty()).then_some((name, text))
@@ -1012,6 +1026,18 @@ fn string<'a>(params: &'a Value, name: &str) -> Result<&'a str, Refused> {
     params[name]
         .as_str()
         .ok_or_else(|| Refused::new(INVALID_PARAMS, format!("{name} is missing")))
+}
+
+/// The other folders the client lets the agent into; what is not one is left
+/// out.
+fn folders(params: &Value) -> Vec<PathBuf> {
+    params["additionalDirectories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|folder| folder.as_str().map(PathBuf::from))
+        .filter(|folder| folder.is_absolute() && folder.is_dir())
+        .collect()
 }
 
 fn directory(params: &Value) -> Result<PathBuf, Refused> {

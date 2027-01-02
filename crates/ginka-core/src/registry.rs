@@ -38,7 +38,14 @@ pub fn register_project_as(conn: &Connection, path: &Path, label: Option<&str>) 
     };
 
     let name = ProjectName(project_name_for(&root));
+    // Registering again says where the project is, not what goes with it.
+    let folders = crate::project::list_projects(conn)?
+        .into_iter()
+        .find(|known| known.name == name)
+        .map(|known| known.folders)
+        .unwrap_or_default();
     let project = Project {
+        folders,
         default_branch: match kind {
             ProjectKind::Git => git::default_branch(&root),
             ProjectKind::Plain => String::new(),
@@ -128,7 +135,7 @@ fn project_exists(conn: &Connection, name: &str) -> Result<bool> {
 /// Slugified so it is safe in paths, ids and shell arguments. A directory whose
 /// name slugifies to nothing — one written entirely in a non-ASCII script —
 /// falls back to a fixed word rather than producing an empty primary key.
-fn project_name_for(root: &Path) -> String {
+pub(crate) fn project_name_for(root: &Path) -> String {
     let raw = root
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -185,6 +192,16 @@ pub fn sync_worktrees(conn: &Connection, project: &Project) -> Result<SyncReport
     }
     let known = list_worktrees(conn, &project.name)?;
     let mut report = SyncReport::default();
+
+    // What a workspace of another project has of this repository is part of
+    // that workspace, not one here.
+    let mut listed = Vec::new();
+    for worktree in live {
+        if !crate::repositories::holds(conn, &worktree.path)? {
+            listed.push(worktree);
+        }
+    }
+    let live = listed;
 
     for worktree in &live {
         // A worktree git has forgotten the directory for is not a workspace.

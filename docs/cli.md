@@ -47,17 +47,22 @@ What the daemon's machine has to work with: platform, processors, memory and GPU
 Manage registered projects
 
 - `ginka project add` — Register a repository or folder
+- `ginka project clone` — Clone a repository and register it (`ginka project clone <URL> [PATH] [--label <LABEL>]`). The address is what `git clone` takes, or `owner/name` for one on GitHub; without a path it goes into the current directory
+- `ginka project publish` — Make a GitHub repository for a project that has no `origin` and push its current branch there, with `gh` (`ginka project publish <PROJECT> [--name <NAME>] [--public]`). Private unless `--public`
 - `ginka project list` — List registered projects
 - `ginka project search` — Find literal source lines across every active workspace (`ginka project search <PROJECT> <QUERY>`)
 - `ginka project remove` — Forget a project. Its files are left alone (`ginka project remove <PROJECT>`)
 - `ginka project label` — Name a project the way you group it; an empty label clears it (`ginka project label <PROJECT> <LABEL>`)
+- `ginka project folders` — The other folders a project's agents may read and change, and have in each new worktree (`ginka project folders <PROJECT> [--add <FOLDER>]... [--remove <FOLDER>]...`). A new workspace gets a worktree of every one that is a repository; any other folder is changed where it is
+- `ginka project setup` — What each of a project's repositories wants done in a new worktree, by its `.ginka/config.json` (`ginka project setup <PROJECT> [--allow]`). Its commands run only once `--allow` or the window lets them, and a changed file is asked about again
 - `ginka project move` — Put a project at a position in the order, 0 first (`ginka project move <PROJECT> <INDEX>`)
 
 ## `ginka workspace`
 
 Manage workspaces, which are git worktrees
 
-- `ginka workspace list` — List workspaces, reconciling against git first
+- `ginka workspace skip-setup` — Leave a workspace without the setup it waits for (`ginka workspace skip-setup <WORKSPACE>`)
+- `ginka workspace list` — List workspaces, reconciling against git first. A workspace's other repositories stand under it as `@<name>`; `<workspace>@<name>` names one to `changes`, `commit`, `push` and the other Git commands
 - `ginka workspace new` — Create a worktree on a new branch (`ginka workspace new <PROJECT> <BRANCH>`)
 - `ginka workspace scratch` — Make somewhere to work with no project at all
 - `ginka workspace remove` — Remove a workspace's worktree (`ginka workspace remove <PROJECT> <NAME>`)
@@ -126,12 +131,14 @@ Start and steer agent sessions
 - `ginka session rename` — Rename a conversation (`ginka session rename <SESSION> <TITLE>`)
 - `ginka session remove` — Forget a session, its transcript and its checkpoints (`ginka session remove <SESSION>`)
 - `ginka session fork` — Take a copy of a conversation as it was, and carry on from there (`ginka session fork <SESSION>`). On the same agent from the end, the fork keeps the agent's memory and branches its thread on its first turn; from `--after` an earlier point, or onto `--agent` another, it starts fresh with the record. `ginka session send <SESSION> '/fork <message>'` does the same and sends the message to the branch
+- `ginka session move` — Carry a conversation on, in place, in another workspace, of any project (`ginka session move <SESSION> <WORKSPACE>`). What the agent changed stays where it is; with its next prompt it is handed a digest of the transcript
 - `ginka session switch` — Carry a conversation on, in place, on another login or agent (`ginka session switch <SESSION> --account <ID>`, `--agent`, `--model`). Between logins that share conversations the agent keeps its thread; otherwise it is handed a digest with its next prompt
 - `ginka session resume` — Print the command that carries a session on in the agent's own CLI, or run it here with `--run` (`ginka session resume <SESSION>`)
 - `ginka session sync` — Read what the agent's own CLI has added to a session's thread (`ginka session sync <SESSION>`). Sending a message, or opening the session in the window, does this too
 - `ginka session cli` — List conversations an agent's own CLI started in a workspace's directory, which Ginka can adopt (`ginka session cli <WORKSPACE>`)
 - `ginka session adopt` — Bring a conversation started in an agent's CLI into Ginka and carry on from it: the next turn resumes the same thread (`ginka session adopt <WORKSPACE> <AGENT> <ID>`)
 - `ginka session search` — Find what was said, across conversations (`ginka session search <QUERY>`)
+- A prompt cites another conversation as `@chat:#<id>`, of which the first eight characters do, and one message of it as `@chat:#<id>/<number>`; the agent is given a digest of it, or the message
 - `ginka session log` — Print a session's transcript (`ginka session log <SESSION>`)
 
 ## `ginka import`
@@ -334,6 +341,12 @@ The MCP servers Ginka hands to every agent (`all`), and those Claude Code and Co
 The checks on the workspace branch's pull request, read with `gh`; `--fix` hands the failing ones to the workspace's agent
 
 `ginka checks <WORKSPACE> [--fix] [--agent <AGENT>]`
+
+## `ginka watch-pr`
+
+Send a conversation the news on the pull request open from a workspace's branch: checks that failed, all of them passing, reviews and comments by people who can push, and conflicts. Nothing is sent while the agent works. It ends when the pull request is merged or closed, the conversation is stopped or the workspace archived
+
+`ginka watch-pr <WORKSPACE> [--off] [--session <SESSION>]`
 
 ## `ginka resolve`
 

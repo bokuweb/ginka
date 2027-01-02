@@ -158,6 +158,22 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0037_cleanup",
         include_str!("../../../db/migrations/0037_cleanup.sql"),
     ),
+    (
+        "0038_pull_request_watches",
+        include_str!("../../../db/migrations/0038_pull_request_watches.sql"),
+    ),
+    (
+        "0039_project_folders",
+        include_str!("../../../db/migrations/0039_project_folders.sql"),
+    ),
+    (
+        "0040_workspace_repositories",
+        include_str!("../../../db/migrations/0040_workspace_repositories.sql"),
+    ),
+    (
+        "0041_trusted_setups",
+        include_str!("../../../db/migrations/0041_trusted_setups.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

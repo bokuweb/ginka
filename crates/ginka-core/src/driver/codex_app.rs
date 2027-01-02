@@ -58,6 +58,8 @@ pub struct AppState {
     fork: bool,
     /// The `thread/start`, `thread/resume` or `thread/fork` in flight.
     thread: Option<u64>,
+    /// The project's other folders, which the sandbox lets it write in.
+    folders: Vec<std::path::PathBuf>,
     /// Whether [`AppState::thread`] is a resume, which falls back to a new
     /// thread when Codex no longer has the old one.
     resuming: bool,
@@ -118,14 +120,34 @@ impl AppState {
         line
     }
 
-    /// Send the prompt into the thread that is now open.
-    fn start_turn(&mut self, thread: &str) -> String {
+    /// Send the prompt into the thread that is now open, which runs in
+    /// `sandbox`. The other folders are added to that one: named when the
+    /// thread is opened, they would replace those in the user's own
+    /// configuration.
+    fn start_turn(&mut self, thread: &str, sandbox: Option<&Value>) -> String {
         let mut params = json!({
             "threadId": thread,
             "input": [{"type": "text", "text": self.prompt}],
         });
         if let Some(effort) = &self.effort {
             params["effort"] = json!(effort);
+        }
+        if let Some(sandbox) = sandbox
+            && sandbox["type"] == "workspaceWrite"
+            && !self.folders.is_empty()
+        {
+            let mut sandbox = sandbox.clone();
+            let mut roots = sandbox["writableRoots"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for folder in self.folders.iter().map(|folder| json!(folder)) {
+                if !roots.contains(&folder) {
+                    roots.push(folder);
+                }
+            }
+            sandbox["writableRoots"] = Value::Array(roots);
+            params["sandboxPolicy"] = sandbox;
         }
         let (id, line) = self.request("turn/start", params);
         self.turn = Some(id);
@@ -195,7 +217,11 @@ pub fn begin(spec: &SessionSpec, resume: Option<&str>, state: &mut ParseState) -
     let app = &mut state.codex;
     *app = AppState {
         active: true,
-        prompt: spec.agent_prompt(),
+        prompt: match resume {
+            Some(_) => spec.agent_prompt(),
+            None => spec.prompt_naming_folders(),
+        },
+        folders: spec.folders.clone(),
         cwd: spec.workspace_path.display().to_string(),
         model: spec.model.clone(),
         effort: spec.reasoning_effort.clone(),
@@ -276,7 +302,9 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
             return failed(state, "Codex opened no thread".to_string());
         };
         state.vendor_session_id = Some(thread.clone());
-        let line = state.codex.start_turn(&thread);
+        let line = state
+            .codex
+            .start_turn(&thread, value.pointer("/result/sandbox"));
         state.outbox.push(line);
         return vec![AgentEvent::Connected {
             session_id: Some(thread),
@@ -962,6 +990,39 @@ mod tests {
         assert_eq!(state.steered, [(7, true)]);
         feed(&mut state, &given_line("tu", None));
         assert_eq!(state.steered, [(7, true), (8, true)]);
+    }
+
+    #[test]
+    fn other_folders_join_the_sandbox_the_thread_opened_with() {
+        let mut state = ParseState::default();
+        let spec = SessionSpec::new("/work/comet", "go").with_folders(vec!["/work/web".into()]);
+        begin(&spec, None, &mut state);
+        feed(
+            &mut state,
+            r#"{"id":2,"result":{"thread":{"id":"th"},"sandbox":{"type":"workspaceWrite","writableRoots":["/opt"],"networkAccess":true}}}"#,
+        );
+        let turn: Value = serde_json::from_str(&state.outbox[0]).unwrap();
+        assert_eq!(
+            turn["params"]["sandboxPolicy"],
+            json!({"type": "workspaceWrite", "writableRoots": ["/opt", "/work/web"], "networkAccess": true}),
+            "the user's own stay"
+        );
+        let said = turn["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(
+            said.starts_with("go\n") && said.ends_with("- /work/web"),
+            "{said}"
+        );
+
+        // Nothing to let it into: it reads everything, and writes nothing.
+        let mut state = ParseState::default();
+        begin(&spec, Some("th"), &mut state);
+        feed(
+            &mut state,
+            r#"{"id":2,"result":{"thread":{"id":"th"},"sandbox":{"type":"readOnly"}}}"#,
+        );
+        let turn: Value = serde_json::from_str(&state.outbox[0]).unwrap();
+        assert!(turn["params"].get("sandboxPolicy").is_none());
+        assert_eq!(turn["params"]["input"][0]["text"], "go", "said once");
     }
 
     fn feed(state: &mut ParseState, line: &str) -> Vec<AgentEvent> {

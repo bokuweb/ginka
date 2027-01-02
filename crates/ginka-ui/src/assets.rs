@@ -115,6 +115,10 @@ const ICONS: &[(&str, &str)] = &[
         include_str!("../../../assets/icons/lock-open.svg"),
     ),
     (
+        "icons/at-sign.svg",
+        include_str!("../../../assets/icons/at-sign.svg"),
+    ),
+    (
         "icons/quote.svg",
         include_str!("../../../assets/icons/quote.svg"),
     ),
@@ -208,6 +212,8 @@ pub mod icon {
     pub const LOCK_OPEN: &str = "icons/lock-open.svg";
     /// Quoting a message into the composer: a bar beside the lines it quotes.
     pub const QUOTE: &str = "icons/quote.svg";
+    /// Citing a message in another conversation.
+    pub const AT_SIGN: &str = "icons/at-sign.svg";
     /// A workspace's pull request, one mark per state: open, draft, merged
     /// and closed.
     pub const GIT_PULL_REQUEST: &str = "icons/git-pull-request.svg";
@@ -289,6 +295,7 @@ mod tests {
             icon::LOCK,
             icon::LOCK_OPEN,
             icon::QUOTE,
+            icon::AT_SIGN,
             icon::WORKTREE,
         ] {
             assert!(

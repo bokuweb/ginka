@@ -23,7 +23,7 @@ use ginka_protocol::TerminalId;
 use ginka_protocol::model::TerminalInfo;
 use gpui::Keystroke;
 use std::ops::Range;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// A workspace file location recognized in one terminal row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl TerminalFileLink {
 /// Absolute paths are accepted only beneath `worktree`; relative paths may
 /// not contain a parent component. The conservative filename check avoids
 /// turning ordinary shell words and URLs into misleading links.
-pub fn file_links(line: &str, worktree: &Path) -> Vec<TerminalFileLink> {
+pub fn file_links(line: &str, worktree: &Path, others: &[PathBuf]) -> Vec<TerminalFileLink> {
     let characters = line.chars().collect::<Vec<_>>();
     let mut links = Vec::new();
     let mut cursor = 0;
@@ -90,7 +90,7 @@ pub fn file_links(line: &str, worktree: &Path) -> Vec<TerminalFileLink> {
         }
 
         let candidate = characters[start..end].iter().collect::<String>();
-        if let Some((path, line, column)) = parse_file_location(&candidate, worktree) {
+        if let Some((path, line, column)) = parse_file_location(&candidate, worktree, others) {
             links.push(TerminalFileLink {
                 columns: start..end,
                 path,
@@ -105,6 +105,7 @@ pub fn file_links(line: &str, worktree: &Path) -> Vec<TerminalFileLink> {
 fn parse_file_location(
     candidate: &str,
     worktree: &Path,
+    others: &[PathBuf],
 ) -> Option<(String, Option<u32>, Option<u32>)> {
     if candidate.contains("://") {
         return None;
@@ -125,10 +126,17 @@ fn parse_file_location(
     }
 
     let raw_path = Path::new(raw_path);
-    let relative = if raw_path.is_absolute() {
-        raw_path.strip_prefix(worktree).ok()?
+    // A file of another repository keeps its whole path, which says whose.
+    let (root, relative) = if raw_path.is_absolute() {
+        match raw_path.strip_prefix(worktree) {
+            Ok(relative) => (None, relative),
+            Err(_) => others.iter().find_map(|root| {
+                let relative = raw_path.strip_prefix(root).ok()?;
+                Some((Some(root), relative))
+            })?,
+        }
     } else {
-        raw_path
+        (None, raw_path)
     };
     let mut parts = Vec::new();
     for component in relative.components() {
@@ -145,7 +153,12 @@ fn parse_file_location(
     if parts.len() == 1 && line.is_none() && !standalone_filename(filename) {
         return None;
     }
-    Some((parts.join("/"), line, column))
+    let path = parts.join("/");
+    let path = match root {
+        Some(root) => root.join(path).to_string_lossy().into_owned(),
+        None => path,
+    };
+    Some((path, line, column))
 }
 
 fn standalone_filename(filename: &str) -> bool {
@@ -1162,6 +1175,7 @@ mod tests {
         let links = file_links(
             "error at crates/ginka-core/src/git.rs:124:9",
             Path::new("/work/ginka"),
+            &[],
         );
 
         assert_eq!(links.len(), 1);
@@ -1190,6 +1204,7 @@ mod tests {
         let links = file_links(
             "/work/ginka/src/main.rs:12 failed",
             Path::new("/work/ginka"),
+            &[],
         );
 
         assert_eq!(links[0].path, "src/main.rs");
@@ -1200,14 +1215,20 @@ mod tests {
     #[test]
     fn terminal_locations_never_escape_the_workspace() {
         let root = Path::new("/work/ginka");
-        assert!(file_links("../secret.txt:1", root).is_empty());
-        assert!(file_links("/work/elsewhere/secret.txt:1", root).is_empty());
-        assert!(file_links("https://example.test/main.rs:1", root).is_empty());
+        assert!(file_links("../secret.txt:1", root, &[]).is_empty());
+        assert!(file_links("/work/elsewhere/secret.txt:1", root, &[]).is_empty());
+        // Another repository of the workspace is not elsewhere.
+        let others = [PathBuf::from("/work/api")];
+        let links = file_links("/work/api/src/lib.rs:3 /work/apis/a.rs:1", root, &others);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].path, "/work/api/src/lib.rs");
+        assert!(file_links("/work/api/../secret.txt:1", root, &others).is_empty());
+        assert!(file_links("https://example.test/main.rs:1", root, &[]).is_empty());
     }
 
     #[test]
     fn punctuation_around_a_terminal_location_is_not_part_of_its_path() {
-        let links = file_links("failed (./src/main.rs:7:2),", Path::new("/work/ginka"));
+        let links = file_links("failed (./src/main.rs:7:2),", Path::new("/work/ginka"), &[]);
 
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].path, "src/main.rs");

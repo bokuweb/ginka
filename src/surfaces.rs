@@ -16,8 +16,9 @@ use ginka_ui::commit_selection::{CommitMessageGeneration, CommitSelection};
 use ginka_ui::diff_filter::DiffFilter;
 use ginka_ui::dock::{DockNode, SurfaceDock};
 use ginka_ui::editor::{
-    DefinitionTarget, FileTabs, PreviewKind, SaveState, definition_selection, language_for_path,
-    markdown_preview, preview_kind, save_state, saved_selection_reference, selected_text,
+    DefinitionTarget, FilePlace, FileTabs, PreviewKind, SaveState, definition_selection,
+    language_for_path, markdown_preview, preview_kind, save_state, saved_selection_reference,
+    selected_text,
 };
 use ginka_ui::file_explorer::{ExplorerOpen, FileExplorer};
 use ginka_ui::file_search::FileSearchScope;
@@ -65,6 +66,46 @@ struct FileBuffer {
     /// The daemon refused the last save — the file changed on disk — so it
     /// is not saved again without the reader.
     conflicted: bool,
+    /// Where the repository is, for one that is not the workspace's own: what
+    /// names one of its files to an agent working in the other.
+    root: Option<std::path::PathBuf>,
+}
+
+impl FileBuffer {
+    fn place(&self) -> FilePlace {
+        FilePlace {
+            workspace: self.workspace.clone(),
+            path: self.file.path.clone(),
+        }
+    }
+
+    fn is(&self, place: &FilePlace) -> bool {
+        self.workspace == place.workspace && self.file.path == place.path
+    }
+
+    /// Its path as the reader sees it, with the repository unless it is the
+    /// workspace's own.
+    fn heading(&self) -> String {
+        named(&self.workspace, self.file.path.clone())
+    }
+
+    /// Its path as an agent in the workspace finds it.
+    fn for_agent(&self) -> FileContent {
+        let mut file = self.file.clone();
+        if let Some(root) = &self.root {
+            file.path = root.join(&file.path).to_string_lossy().into_owned();
+        }
+        file
+    }
+}
+
+/// `label` after the name of the repository it is in, unless that is the
+/// workspace's own.
+fn named(workspace: &WorkspaceId, label: String) -> String {
+    match workspace.repository() {
+        Some(repository) => format!("{repository} · {label}"),
+        None => label,
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -145,6 +186,19 @@ pub struct SurfacePanel {
     /// The workspace's branch has an open pull request, so its checks can
     /// be handed to the agent.
     open_pull_request: bool,
+    /// The watch on that pull request, going on or ended.
+    pull_request_watch: Option<ginka_protocol::PullRequestWatch>,
+    /// The project has no `origin`, so publishing it is offered — and `true`
+    /// once the reader has asked once and must confirm.
+    publish: Option<bool>,
+    /// The project is being published.
+    publishing: bool,
+    /// The project's other repositories in the workspace on screen.
+    repositories: Vec<ginka_protocol::model::WorkspaceRepository>,
+    /// Whether the project's own has uncommitted work.
+    own_dirty: bool,
+    /// The one of them the Git and Files surfaces show, or the project's own.
+    repository: Option<WorkspaceId>,
     /// The pull request's checks are listed under the remote actions.
     checks_open: bool,
     /// Its checks, failures first, or why they could not be read; `None`
@@ -211,7 +265,7 @@ pub struct SurfacePanel {
     /// Identity of the latest project request, rejecting older async answers.
     project_search: Option<(ProjectName, String)>,
     /// Open file paths and the tab currently in front.
-    file_tabs: FileTabs,
+    file_tabs: FileTabs<FilePlace>,
     /// The independently editable buffer behind each open tab.
     file_buffers: Vec<FileBuffer>,
     /// Whether the finder is in front while open tabs remain behind it.
@@ -331,8 +385,16 @@ pub enum SurfaceEvent {
     /// Hand a refused commit — what git and its hooks said, and the message
     /// it was going to use — to the workspace's agent to fix.
     FixCommit { message: String, output: String },
+    /// The Git surface turned to another repository or workspace, whose
+    /// changes are still to be read.
+    RepositoryChanged,
     /// Hand the failing checks of the branch's pull request to the agent.
     FixChecks,
+    /// Start telling the workspace's conversation what happens on the
+    /// branch's pull request, or stop.
+    WatchPullRequest(bool),
+    /// Make a private GitHub repository for the project and push to it.
+    Publish,
     /// Read the checks of the branch's pull request; they come back
     /// through [`Surfaces::set_checks`].
     LoadChecks,
@@ -370,7 +432,7 @@ pub enum SurfaceEvent {
     /// Look for files whose path matches this.
     FindFiles(String),
     /// Read a file and show it.
-    OpenFile(String),
+    OpenFile(FilePlace),
     /// Select another workspace and open one of its project-search hits.
     OpenWorkspaceFile {
         workspace: WorkspaceId,
@@ -382,7 +444,7 @@ pub enum SurfaceEvent {
         target: DefinitionTarget,
     },
     /// Reload a closed file selected by back/forward history.
-    OpenFileFromHistory(String),
+    OpenFileFromHistory(FilePlace),
     /// Save an editor buffer against the revision it was opened from.
     SaveFile {
         workspace: WorkspaceId,
@@ -497,11 +559,7 @@ impl SurfacePanel {
         .detach();
         let file_explorer = cx.new(FileExplorer::new);
         cx.subscribe(&file_explorer, |this, _, event: &ExplorerOpen, cx| {
-            if !event.preview {
-                this.file_tabs.pin(&event.path);
-            }
-            this.preview_next = event.preview;
-            cx.emit(SurfaceEvent::OpenFile(event.path.clone()));
+            this.open_listed(event.path.clone(), event.preview, cx);
         })
         .detach();
         let diff_finder = cx.new(|cx| {
@@ -599,6 +657,12 @@ impl SurfacePanel {
             lease_push: None,
             commit_refused: false,
             open_pull_request: false,
+            pull_request_watch: None,
+            publish: None,
+            publishing: false,
+            repositories: Vec::new(),
+            own_dirty: false,
+            repository: None,
             checks_open: false,
             checks: None,
             preview_next: false,
@@ -838,11 +902,20 @@ impl SurfacePanel {
     /// (MonoCode's preview tabs). The keyboard keeps it too.
     fn open_from_list(&mut self, path: String, event: &ClickEvent, cx: &mut Context<Self>) {
         let single = matches!(event, ClickEvent::Mouse(click) if click.up.click_count < 2);
-        if !single {
-            self.file_tabs.pin(&path);
+        self.open_listed(path, single, cx);
+    }
+
+    /// Open a file of the repository that is shown.
+    fn open_listed(&mut self, path: String, preview: bool, cx: &mut Context<Self>) {
+        let Some(workspace) = self.repository.clone().or(self.browser_workspace.clone()) else {
+            return;
+        };
+        let place = FilePlace { workspace, path };
+        if !preview {
+            self.file_tabs.pin(&place);
         }
-        self.preview_next = single;
-        cx.emit(SurfaceEvent::OpenFile(path));
+        self.preview_next = preview;
+        cx.emit(SurfaceEvent::OpenFile(place));
     }
 
     /// Mark the workspace and path whose asynchronous read is current.
@@ -857,17 +930,14 @@ impl SurfacePanel {
         cx: &mut Context<Self>,
     ) -> bool {
         self.definition = None;
-        if self
-            .file_buffers
-            .iter()
-            .any(|buffer| buffer.workspace == workspace && buffer.file.path == path)
-        {
+        let place = FilePlace { workspace, path };
+        if self.file_buffers.iter().any(|buffer| buffer.is(&place)) {
             if from_history {
-                self.file_tabs.restore(path);
+                self.file_tabs.restore(place);
             } else if std::mem::take(&mut self.preview_next) {
-                self.file_tabs.open_preview(path);
+                self.file_tabs.open_preview(place);
             } else {
-                self.file_tabs.open(path);
+                self.file_tabs.open(place);
             }
             self.browsing_files = false;
             cx.notify();
@@ -878,7 +948,7 @@ impl SurfacePanel {
         } else {
             FileOpenMode::Visit
         };
-        self.opening = Some((workspace, path, mode));
+        self.opening = Some((place.workspace, place.path, mode));
         cx.notify();
         true
     }
@@ -949,6 +1019,7 @@ impl SurfacePanel {
         let surface = cx.entity().downgrade();
         let definition_workspace = workspace.clone();
         let local_paths = self.local_paths;
+        let root = workspace.repository().is_some().then(|| worktree.clone());
         let editor = (!file.binary && !file.truncated).then(|| {
             let editor = cx.new(|cx| {
                 EditorState::new(window, cx)
@@ -962,10 +1033,13 @@ impl SurfacePanel {
             });
             let lsp = crate::lsp::EditorLspBinding::default();
             let lsp_for_changes = lsp.clone();
-            let edited_path = file.path.clone();
+            let edited = FilePlace {
+                workspace: workspace.clone(),
+                path: file.path.clone(),
+            };
             cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.note_edit(&edited_path, cx);
+                    this.note_edit(&edited, cx);
                     let text = editor.read(cx).value().to_string();
                     let (version, server) = lsp_for_changes.change_target();
                     if let Some(server) = server {
@@ -1018,28 +1092,26 @@ impl SurfacePanel {
             last_edit: None,
             saving: false,
             conflicted: false,
+            root,
         });
-        let path = self
+        let place = self
             .file_buffers
             .last()
             .expect("a file buffer was just inserted")
-            .file
-            .path
-            .clone();
+            .place();
         match mode {
             FileOpenMode::Visit if std::mem::take(&mut self.preview_next) => {
                 // The previewed file this one replaces: its buffer goes
                 // with its tab, unless it holds unsaved work, in which case
                 // it was kept the moment it was edited and is not displaced.
-                if let Some(displaced) = self.file_tabs.open_preview(path.clone()) {
-                    self.file_buffers
-                        .retain(|buffer| buffer.file.path != displaced);
+                if let Some(displaced) = self.file_tabs.open_preview(place.clone()) {
+                    self.file_buffers.retain(|buffer| !buffer.is(&displaced));
                 }
             }
-            FileOpenMode::Visit => self.file_tabs.open(path.clone()),
-            FileOpenMode::History => self.file_tabs.restore(path.clone()),
+            FileOpenMode::Visit => self.file_tabs.open(place.clone()),
+            FileOpenMode::History => self.file_tabs.restore(place.clone()),
         }
-        self.apply_definition(&workspace, &path, window, cx);
+        self.apply_definition(&place.workspace, &place.path, window, cx);
         self.browsing_files = false;
         cx.notify();
     }
@@ -1094,38 +1166,30 @@ impl SurfacePanel {
         }
     }
 
-    /// The reader typed in `path`: autosave it once typing pauses for
+    /// The reader typed in `place`: autosave it once typing pauses for
     /// [`ginka_ui::editor::AUTOSAVE_AFTER`] (MonoCode's autosave).
-    fn note_edit(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(buffer) = self
-            .file_buffers
-            .iter_mut()
-            .find(|buffer| buffer.file.path == path)
-        else {
+    fn note_edit(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        let Some(buffer) = self.file_buffers.iter_mut().find(|buffer| buffer.is(place)) else {
             return;
         };
         buffer.last_edit = Some(std::time::Instant::now());
         // An edited preview is kept: it is no longer only being looked at.
-        self.file_tabs.pin(path);
-        let path = path.to_string();
+        self.file_tabs.pin(place);
+        let place = place.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(ginka_ui::editor::AUTOSAVE_AFTER)
                 .await;
-            this.update(cx, |this, cx| this.autosave(&path, cx)).ok();
+            this.update(cx, |this, cx| this.autosave(&place, cx)).ok();
         })
         .detach();
     }
 
-    /// Save `path` if [`ginka_ui::editor::autosave_due`] says so — the timer
+    /// Save `place` if [`ginka_ui::editor::autosave_due`] says so — the timer
     /// of an earlier keystroke finds the buffer still being typed in, and
     /// does nothing.
-    fn autosave(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(buffer) = self
-            .file_buffers
-            .iter_mut()
-            .find(|buffer| buffer.file.path == path)
-        else {
+    fn autosave(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        let Some(buffer) = self.file_buffers.iter_mut().find(|buffer| buffer.is(place)) else {
             return;
         };
         let Some(editor) = buffer.editor.as_ref() else {
@@ -1174,14 +1238,12 @@ impl SurfacePanel {
     }
 
     fn active_file(&self) -> Option<&FileBuffer> {
-        let path = self.file_tabs.active()?;
-        self.file_buffers
-            .iter()
-            .find(|buffer| buffer.file.path == path)
+        let place = self.file_tabs.active()?;
+        self.file_buffers.iter().find(|buffer| buffer.is(place))
     }
 
-    fn focus_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.file_tabs.focus(path);
+    fn focus_file(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        self.file_tabs.focus(place);
         self.browsing_files = false;
         cx.notify();
     }
@@ -1191,11 +1253,11 @@ impl SurfacePanel {
         cx.notify();
     }
 
-    fn toggle_file_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+    fn toggle_file_preview(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
         if let Some(buffer) = self
             .file_buffers
             .iter_mut()
-            .find(|buffer| buffer.file.path == path && preview_kind(&buffer.file).is_some())
+            .find(|buffer| buffer.is(place) && preview_kind(&buffer.file).is_some())
         {
             buffer.previewing = !buffer.previewing;
             cx.notify();
@@ -1203,39 +1265,27 @@ impl SurfacePanel {
     }
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.file_tabs.go_back() {
+        if let Some(place) = self.file_tabs.go_back() {
             self.browsing_files = false;
-            if !self
-                .file_buffers
-                .iter()
-                .any(|buffer| buffer.file.path == path)
-            {
-                cx.emit(SurfaceEvent::OpenFileFromHistory(path));
+            if !self.file_buffers.iter().any(|buffer| buffer.is(&place)) {
+                cx.emit(SurfaceEvent::OpenFileFromHistory(place));
             }
             cx.notify();
         }
     }
 
     fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.file_tabs.go_forward() {
+        if let Some(place) = self.file_tabs.go_forward() {
             self.browsing_files = false;
-            if !self
-                .file_buffers
-                .iter()
-                .any(|buffer| buffer.file.path == path)
-            {
-                cx.emit(SurfaceEvent::OpenFileFromHistory(path));
+            if !self.file_buffers.iter().any(|buffer| buffer.is(&place)) {
+                cx.emit(SurfaceEvent::OpenFileFromHistory(place));
             }
             cx.notify();
         }
     }
 
-    fn close_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(buffer) = self
-            .file_buffers
-            .iter()
-            .find(|buffer| buffer.file.path == path)
-        else {
+    fn close_file(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        let Some(buffer) = self.file_buffers.iter().find(|buffer| buffer.is(place)) else {
             return;
         };
         let state = buffer
@@ -1243,14 +1293,10 @@ impl SurfacePanel {
             .as_ref()
             .map(|editor| save_state(&buffer.file, &editor.read(cx).value()))
             .unwrap_or(SaveState::ReadOnly);
-        if !self.file_tabs.close(path, state) {
-            self.file_tabs.focus(path);
+        if !self.file_tabs.close(place, state) {
+            self.file_tabs.focus(place);
             self.browsing_files = false;
-            if let Some(buffer) = self
-                .file_buffers
-                .iter_mut()
-                .find(|buffer| buffer.file.path == path)
-            {
+            if let Some(buffer) = self.file_buffers.iter_mut().find(|buffer| buffer.is(place)) {
                 buffer.complaint = Some(
                     rust_i18n::t!("surface.files.close_dirty")
                         .to_string()
@@ -1260,7 +1306,7 @@ impl SurfacePanel {
             cx.notify();
             return;
         }
-        self.file_buffers.retain(|buffer| buffer.file.path != path);
+        self.file_buffers.retain(|buffer| !buffer.is(place));
         self.browsing_files = self.file_tabs.active().is_none();
         cx.notify();
     }
@@ -1453,6 +1499,24 @@ impl SurfacePanel {
         self.open_pull_request = open;
     }
 
+    /// The watch on that pull request.
+    pub fn set_pull_request_watch(&mut self, watch: Option<ginka_protocol::PullRequestWatch>) {
+        self.pull_request_watch = watch;
+    }
+
+    /// Whether the workspace's project has no remote to push to.
+    pub fn set_unpublished(&mut self, unpublished: bool) {
+        if unpublished != self.publish.is_some() {
+            self.publish = unpublished.then_some(false);
+        }
+    }
+
+    /// Where the project was published, or why it was not.
+    pub fn set_published(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        self.publishing = false;
+        self.set_pull_request(result, cx);
+    }
+
     /// The checks read for `workspace`'s pull request, or why they could
     /// not be. Dropped when the reader has moved to another workspace since.
     pub fn set_checks(
@@ -1461,7 +1525,8 @@ impl SurfacePanel {
         checks: Result<Vec<ginka_protocol::model::CheckRun>, String>,
         cx: &mut Context<Self>,
     ) {
-        if self.browser_workspace.as_ref() != Some(workspace) {
+        let shown = self.repository.as_ref().or(self.browser_workspace.as_ref());
+        if shown != Some(workspace) {
             return;
         }
         self.checks = Some(
@@ -1858,11 +1923,10 @@ impl SurfacePanel {
             return;
         }
         // Another workspace, another pull request.
-        self.generation.clear();
-        self.generated = None;
-        self.commit_selection.clear();
-        self.checks_open = false;
-        self.checks = None;
+        self.repository = None;
+        self.repositories.clear();
+        self.forget_repository();
+        self.publish = None;
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = window;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1887,7 +1951,165 @@ impl SurfacePanel {
         }
         self.browser_workspace = Some(workspace);
         self.browser_capture = None;
+        if self.shows(Surface::Git) {
+            cx.emit(SurfaceEvent::RepositoryChanged);
+        }
         cx.notify();
+    }
+
+    /// Forget what belongs to the repository that was shown: nothing of it
+    /// may be staged, reverted or committed in the next.
+    fn forget_repository(&mut self) {
+        self.generation.clear();
+        self.generated = None;
+        self.commit_selection.clear();
+        self.checks_open = false;
+        self.checks = None;
+        self.changes = None;
+        self.staged_changes = None;
+        self.image_diffs.clear();
+        self.staged.clear();
+        self.comments.clear();
+        self.commenting = None;
+        self.reverting = None;
+        self.reverting_hunk = None;
+        self.expanded = None;
+        self.history.clear();
+        self.checkpoints.clear();
+        self.commit_view = None;
+        self.turn_view = None;
+        self.pull_request = None;
+        self.opening_pull_request = false;
+        self.lease_push = None;
+    }
+
+    /// The repositories beside the project's own in the workspace on screen,
+    /// and whether its own has uncommitted work.
+    pub fn set_repositories(
+        &mut self,
+        repositories: Vec<ginka_protocol::model::WorkspaceRepository>,
+        own_dirty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.own_dirty != own_dirty {
+            self.own_dirty = own_dirty;
+            cx.notify();
+        }
+        if self.repositories == repositories {
+            return;
+        }
+        self.repositories = repositories;
+        if self.shown_repository().is_none() && self.repository.is_some() {
+            self.show_repository(None, cx);
+        }
+        cx.notify();
+    }
+
+    /// The repository the Git and Files surfaces show, unless it is the project's own.
+    pub fn shown_repository(&self) -> Option<&ginka_protocol::model::WorkspaceRepository> {
+        let shown = self.repository.as_ref()?;
+        self.repositories.iter().find(|known| known.id == *shown)
+    }
+
+    /// Turn the Git and Files surfaces to another repository, and have it
+    /// read.
+    fn show_repository(&mut self, repository: Option<WorkspaceId>, cx: &mut Context<Self>) {
+        if self.repository == repository {
+            return;
+        }
+        self.repository = repository;
+        self.forget_repository();
+        // The open files stay: each tab knows its repository.
+        self.files.clear();
+        self.matches.clear();
+        self.tree_workspace = None;
+        self.file_explorer
+            .update(cx, |explorer, cx| explorer.clear(cx));
+        if self.shows(Surface::Files) {
+            self.browsing_files = true;
+            let query = self.finder.read(cx).value().to_string();
+            cx.emit(SurfaceEvent::FindFiles(query));
+        }
+        cx.emit(SurfaceEvent::RepositoryChanged);
+        cx.notify();
+    }
+
+    /// Which of the workspace's repositories the surface shows. Nothing in a
+    /// workspace that has only the one.
+    /// `surface` keeps the two that can be on screen at once apart.
+    fn repository_picker(
+        &self,
+        surface: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if self.repositories.is_empty() {
+            return None;
+        }
+        let tokens = Tokens::global(cx).clone();
+        let own = self
+            .browser_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.parts())
+            .map(|(project, _)| project.0)
+            .unwrap_or_default();
+        let choices = std::iter::once((None, own, self.own_dirty)).chain(
+            self.repositories.iter().map(|known| {
+                (
+                    Some(known.id.clone()),
+                    known.name.clone(),
+                    known.status.dirty,
+                )
+            }),
+        );
+        let mut picker = chrome::segmented(cx);
+        for (id, name, dirty) in choices {
+            let on = self.repository == id;
+            picker = picker.child(
+                chrome::segment(
+                    SharedString::from(format!("{surface}-repository:{name}")),
+                    name,
+                    on,
+                    cx,
+                )
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(dirty, |this| {
+                    this.child(
+                        div()
+                            .size(px(5.))
+                            .rounded_full()
+                            .bg(tokens.colors().text_muted),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.show_repository(id.clone(), cx))),
+            );
+        }
+        let shared = self.shown_repository().is_some_and(|known| !known.own);
+        Some(
+            v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .border_b_1()
+                .border_color(tokens.colors().border_subtle)
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("{surface}-repositories")))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .child(picker),
+                )
+                .when(shared, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(rust_i18n::t!("surface.git.repository.shared").to_string()),
+                    )
+                }),
+        )
     }
 
     /// Offer these pages under a workspace's address bar.
@@ -2150,6 +2372,16 @@ impl SurfacePanel {
         if let Some(view) = self.read_only_diff_view(cx) {
             return view;
         }
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .children(self.repository_picker("git", cx))
+            .child(self.git_changes(cx))
+            .into_any_element()
+    }
+
+    /// The changes, actions and commit box of the repository that is shown.
+    fn git_changes(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let (Some(changes), Some(staged_changes)) =
             (self.changes.clone(), self.staged_changes.clone())
@@ -2178,6 +2410,7 @@ impl SurfacePanel {
                 .flex_1()
                 .child(self.git_remote_actions(cx))
                 .children(self.pull_request_line(cx))
+                .children(self.watch_line(cx))
                 .children(self.git_checks(cx))
                 .when(self.history_open, |this| this.child(self.git_history(cx)))
                 .when(self.turns_open, |this| this.child(self.git_turns(cx)))
@@ -2212,6 +2445,7 @@ impl SurfacePanel {
             .overflow_y_scroll()
             .child(self.git_remote_actions(cx))
             .children(self.pull_request_line(cx))
+            .children(self.watch_line(cx))
             .children(self.git_checks(cx))
             .when(self.history_open, |this| this.child(self.git_history(cx)))
             .when(self.turns_open, |this| this.child(self.git_turns(cx)))
@@ -2392,6 +2626,10 @@ impl SurfacePanel {
         let tokens = Tokens::global(cx).clone();
         let history_open = self.history_open;
         let checks_open = self.checks_open;
+        let watching = self
+            .pull_request_watch
+            .as_ref()
+            .is_some_and(|watch| watch.ended.is_none());
         h_flex()
             .w_full()
             .px_3()
@@ -2444,6 +2682,31 @@ impl SurfacePanel {
                         cx.notify();
                     }))
             }))
+            .children(self.publish.map(|armed| {
+                // Two activations: the code leaves this machine.
+                Button::new("git-publish")
+                    .ghost()
+                    .compact()
+                    .small()
+                    .label(if self.publishing {
+                        rust_i18n::t!("surface.git.publish.working").to_string()
+                    } else if armed {
+                        rust_i18n::t!("surface.git.publish.confirm").to_string()
+                    } else {
+                        rust_i18n::t!("surface.git.publish").to_string()
+                    })
+                    .tooltip(rust_i18n::t!("surface.git.publish_tooltip").to_string())
+                    .disabled(self.publishing)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.publish = Some(!armed);
+                        if armed {
+                            this.publishing = true;
+                            this.pull_request = None;
+                            cx.emit(SurfaceEvent::Publish);
+                        }
+                        cx.notify();
+                    }))
+            }))
             .when(!self.open_pull_request, |row| {
                 row.child(
                     Button::new("git-create-pr")
@@ -2477,6 +2740,23 @@ impl SurfacePanel {
                         .tooltip(rust_i18n::t!("surface.git.fix_checks_tooltip").to_string())
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::FixChecks))),
                 )
+                // Only the workspace's own can be watched.
+                .children(self.repository.is_none().then(|| {
+                    Button::new("git-watch-pr")
+                        .ghost()
+                        .compact()
+                        .small()
+                        .selected(watching)
+                        .label(if watching {
+                            rust_i18n::t!("surface.git.watching").to_string()
+                        } else {
+                            rust_i18n::t!("surface.git.watch").to_string()
+                        })
+                        .tooltip(rust_i18n::t!("surface.git.watch_tooltip").to_string())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SurfaceEvent::WatchPullRequest(!watching))
+                        }))
+                }))
                 .child(
                     Button::new("git-checks")
                         .ghost()
@@ -2558,6 +2838,20 @@ impl SurfacePanel {
                         }),
                 )
             })
+    }
+
+    /// Why the open pull request is no longer being watched.
+    fn watch_line(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let why = self.pull_request_watch.as_ref()?.ended?;
+        self.open_pull_request.then(|| {
+            div()
+                .w_full()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(Tokens::global(cx).colors().text_muted)
+                .child(ginka_ui::checks::watch_ended(why))
+        })
     }
 
     /// The pull request's checks, failures first, under a line that sums
@@ -4759,6 +5053,7 @@ impl SurfacePanel {
         v_flex()
             .flex_1()
             .min_h_0()
+            .children(self.repository_picker("files", cx))
             .child(
                 v_flex()
                     .w_full()
@@ -4771,7 +5066,15 @@ impl SurfacePanel {
                         h_flex().child(
                             chrome::segmented(cx).children(
                                 [
-                                    (FileSearchScope::Workspace, "surface.files.scope.workspace"),
+                                    (
+                                        FileSearchScope::Workspace,
+                                        // One of several is what it searches.
+                                        if self.repositories.is_empty() {
+                                            "surface.files.scope.workspace"
+                                        } else {
+                                            "surface.files.scope.repository"
+                                        },
+                                    ),
                                     (FileSearchScope::Project, "surface.files.scope.project"),
                                 ]
                                 .map(|(scope, key)| {
@@ -4803,7 +5106,7 @@ impl SurfacePanel {
 
     fn file_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
-        let active = self.file_tabs.active().map(str::to_owned);
+        let active = self.file_tabs.active().cloned();
         h_flex()
             .id("file-tabs")
             .w_full()
@@ -4841,26 +5144,29 @@ impl SurfacePanel {
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.browse_files(cx))),
             )
-            .children(self.file_tabs.paths().iter().map(|path| {
-                let focusing = path.clone();
-                let closing = path.clone();
+            .children(self.file_tabs.paths().iter().map(|place| {
+                let focusing = place.clone();
+                let closing = place.clone();
+                let path = &place.path;
+                let id = format!("{}:{path}", place.workspace);
                 let label = std::path::Path::new(path)
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or(path)
                     .to_string();
-                let showing = active.as_deref() == Some(path);
+                let label = named(&place.workspace, label);
+                let showing = active.as_ref() == Some(place);
                 // A preview tab is said in words, not only in italics: the
                 // next single click replaces it.
-                let label = if self.file_tabs.is_preview(path) {
+                let label = if self.file_tabs.is_preview(place) {
                     rust_i18n::t!("surface.files.preview_tab", name = label).to_string()
                 } else {
                     label
                 };
-                chrome::tab(SharedString::from(format!("file-tab:{path}")), showing, cx)
+                chrome::tab(SharedString::from(format!("file-tab:{id}")), showing, cx)
                     .gap_0p5()
                     .child(
-                        Button::new(SharedString::from(format!("focus-file-tab:{path}")))
+                        Button::new(SharedString::from(format!("focus-file-tab:{id}")))
                             .text()
                             .xsmall()
                             .max_w(px(150.))
@@ -4870,12 +5176,15 @@ impl SurfacePanel {
                             ),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("close-file-tab:{path}")))
+                        Button::new(SharedString::from(format!("close-file-tab:{id}")))
                             .ghost()
                             .xsmall()
                             .accessibility_label(
-                                rust_i18n::t!("surface.files.close", path = path.clone())
-                                    .to_string(),
+                                rust_i18n::t!(
+                                    "surface.files.close",
+                                    path = named(&place.workspace, path.clone())
+                                )
+                                .to_string(),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_file(&closing, cx);
@@ -5158,7 +5467,7 @@ impl SurfacePanel {
                 saved_selection_reference(file, &editor.value(), editor.selected_range()).is_none()
             };
             let editor = editor.clone();
-            let file = file.clone();
+            let file = buffer.for_agent();
             (
                 disabled,
                 cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -5245,7 +5554,7 @@ impl SurfacePanel {
                             .text_xs()
                             .text_color(tokens.colors().text_secondary)
                             .truncate()
-                            .child(file.path.clone()),
+                            .child(buffer.heading()),
                     )
                     .child(
                         Button::new("save-file")
@@ -5266,14 +5575,14 @@ impl SurfacePanel {
                             .on_click(open)
                     }))
                     .children(preview_toggle.map(|label| {
-                        let path = file.path.clone();
+                        let place = buffer.place();
                         Button::new("toggle-file-preview")
                             .label(label)
                             .ghost()
                             .compact()
                             .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_file_preview(&path, cx)
+                                this.toggle_file_preview(&place, cx)
                             }))
                     }))
                     .children((!buffer.previewing).then_some(find).flatten().map(|find| {
@@ -5346,7 +5655,10 @@ impl SurfacePanel {
                     .p_4()
                     .child(
                         TextView::markdown(
-                            SharedString::from(format!("file-preview:{}", file.path)),
+                            SharedString::from(format!(
+                                "file-preview:{}:{}",
+                                buffer.workspace, file.path
+                            )),
                             markdown,
                         )
                         .markdown_mdx(),

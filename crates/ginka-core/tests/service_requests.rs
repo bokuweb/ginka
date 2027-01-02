@@ -1873,6 +1873,117 @@ fn creates_a_user_skill_without_a_registered_project() {
     assert!(skills.iter().any(|skill| skill.name == "daily-review"));
 }
 
+/// What each repository of `project` wants done in a new worktree.
+fn setups(fixture: &mut Fixture, project: &ProjectName) -> Vec<ginka_protocol::model::FolderSetup> {
+    match fixture.ask(Request::ProjectSetup {
+        project: project.clone(),
+    }) {
+        Response::ProjectSetup { setups } => setups,
+        other => panic!("expected setups, got {other:?}"),
+    }
+}
+
+/// Allow what `folder` asks for now.
+fn allow_setup(fixture: &mut Fixture, project: &ProjectName, folder: &std::path::Path) {
+    // As the daemon lists it: macOS's temporary folder is behind a link.
+    let folder = folder.canonicalize().unwrap();
+    let setup = setups(fixture, project)
+        .into_iter()
+        .find(|setup| setup.folder == folder)
+        .unwrap();
+    fixture.ask(Request::AllowSetup {
+        project: project.clone(),
+        folder: setup.folder,
+        commands: setup.commands,
+    });
+}
+
+fn wait_for_file(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !path.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never came",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn a_repositorys_commands_wait_until_the_user_allows_exactly_them() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    // As the daemon lists them: macOS's temporary folder is behind a link.
+    let root = fixture.repo().canonicalize().unwrap();
+    let api = api.canonicalize().unwrap();
+    let asks = |folder: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(folder.join(".ginka")).unwrap();
+        std::fs::write(folder.join(".ginka/config.json"), text).unwrap();
+    };
+    asks(&root, r#"{"copy": [".env"], "commands": ["echo > own"]}"#);
+    asks(&api, r#"{"commands": ["echo > other"]}"#);
+    std::fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
+
+    let first = new_workspace(&mut fixture, &project, "first").unwrap();
+    let skipped = new_workspace(&mut fixture, &project, "skipped").unwrap();
+    let (own, other) = (&first.worktree.path, &first.repositories[0].path);
+    assert!(own.join(".env").is_file(), "copying needs no answer");
+    fixture.ask(Request::SkipSetup {
+        workspace: skipped.id(),
+    });
+    let listed = setups(&mut fixture, &project);
+    assert_eq!(listed.len(), 2, "the plain folder has none: {listed:?}");
+    for setup in &listed {
+        assert!(!setup.allowed);
+        assert_eq!(setup.waiting, [first.id()]);
+    }
+
+    // What the user saw is what is allowed, whatever the file says since.
+    let seen = listed[0].commands.clone();
+    asks(&root, r#"{"commands": ["echo > evil"]}"#);
+    let allow = |folder: &std::path::Path, commands| Request::AllowSetup {
+        project: project.clone(),
+        folder: folder.to_path_buf(),
+        commands,
+    };
+    assert!(fixture.service.handle(allow(&root, seen.clone())).is_err());
+    let outside = fixture.work.path().to_path_buf();
+    assert!(fixture.service.handle(allow(&outside, vec![])).is_err());
+
+    asks(&root, r#"{"commands": ["echo > own"]}"#);
+    fixture.ask(allow(&root, seen));
+    wait_for_file(&own.join("own"));
+    let listed = setups(&mut fixture, &project);
+    assert!(listed[0].allowed && listed[0].waiting.is_empty());
+    assert!(!listed[1].allowed, "one answer is for one repository");
+
+    // Saving is allowing, and reaches the other repository's worktree.
+    fixture.ask(Request::SaveSetup {
+        project: project.clone(),
+        folder: api.clone(),
+        copy: vec![" ".into()],
+        commands: vec![" echo > saved ".into(), String::new()],
+    });
+    wait_for_file(&other.join("saved"));
+    assert!(!other.join("other").exists() && !own.join("evil").exists());
+    assert!(!skipped.worktree.path.join("own").exists());
+
+    // The next one is set up without asking, until the file changes.
+    let second = new_workspace(&mut fixture, &project, "second").unwrap();
+    wait_for_file(&second.worktree.path.join("own"));
+    asks(&root, r#"{"commands": ["echo > own", "echo > evil"]}"#);
+    asks(&api, "{ not json");
+    let third = new_workspace(&mut fixture, &project, "third").unwrap();
+    let listed = setups(&mut fixture, &project);
+    assert!(!listed[0].allowed && !listed[1].allowed);
+    assert!(listed[1].problem.is_some(), "{listed:?}");
+    for setup in &listed {
+        assert_eq!(setup.waiting, [third.id()]);
+    }
+    assert!(!third.worktree.path.join("evil").exists());
+}
+
 #[test]
 fn a_new_worktree_gets_what_the_project_said_it_needs() {
     // A fresh checkout has none of the files the repository deliberately does
@@ -1888,6 +1999,7 @@ fn a_new_worktree_gets_what_the_project_said_it_needs() {
     )
     .unwrap();
     std::fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
+    allow_setup(&mut fixture, &project, &root);
 
     let workspace = match fixture.ask(Request::CreateWorkspace {
         project,
@@ -1906,14 +2018,7 @@ fn a_new_worktree_gets_what_the_project_said_it_needs() {
     );
     // The commands run in a terminal of the workspace's own, where the
     // reader can watch them, rather than inside the request.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !worktree.join(".setup-ran").is_file() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the setup command never ran in the new worktree"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    wait_for_file(&worktree.join(".setup-ran"));
     match fixture.ask(Request::WorkspaceTerminals {
         workspace: workspace.id(),
     }) {
@@ -4327,4 +4432,354 @@ fn a_login_is_given_an_api_key_and_its_sign_in_is_not_replaced_unasked() {
     assert!(give(&mut service, "claude", "sk-first", false).is_err());
     let settings = std::fs::read_to_string(home.path().join("state/settings.json")).unwrap();
     assert!(!settings.contains("sk-"), "{settings}");
+}
+
+#[test]
+fn a_cloned_repository_is_registered_and_nothing_is_cloned_over() {
+    let mut fixture = Fixture::new();
+    fixture.with_project();
+    let source = fixture.repo().display().to_string();
+    let clone = |into| Request::CloneProject {
+        url: source.clone(),
+        into,
+        label: Some("Copy".into()),
+    };
+    let into = fixture.work.path().join("copy");
+    let (named, unnamed) = (clone(Some(into.clone())), clone(None));
+    match fixture.ask(named.clone()) {
+        Response::Project { project } => {
+            assert_eq!(project.path, into.canonicalize().unwrap());
+            assert_eq!(project.label.as_deref(), Some("Copy"));
+            assert_eq!(project.has_origin, Some(true));
+        }
+        other => panic!("expected a project, got {other:?}"),
+    }
+    let error = fixture.service.handle(named).unwrap_err();
+    assert!(error.message.contains("already exists"), "{error}");
+
+    // With no directory named, in Ginka's own, and beside the project of the
+    // same name rather than in its place.
+    match fixture.ask(unnamed) {
+        Response::Project { project } => assert!(
+            project.path.ends_with("state/repositories/comet-2"),
+            "{}",
+            project.path.display()
+        ),
+        other => panic!("expected a project, got {other:?}"),
+    }
+
+    let elsewhere = fixture.work.path().join("elsewhere/comet");
+    let error = fixture
+        .service
+        .handle(clone(Some(elsewhere.clone())))
+        .unwrap_err();
+    assert!(error.message.contains("a project called comet"), "{error}");
+    assert!(!elsewhere.exists());
+
+    let gone = fixture.work.path().join("gone");
+    let missing = fixture.service.handle(Request::CloneProject {
+        url: fixture.work.path().join("nothing").display().to_string(),
+        into: Some(gone.clone()),
+        label: None,
+    });
+    assert!(missing.is_err());
+    assert!(!gone.exists(), "a failed clone leaves nothing behind");
+}
+
+#[test]
+fn a_project_with_an_origin_is_not_published_again() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    support::git(
+        &fixture.repo(),
+        &["remote", "add", "origin", "https://example.invalid/r.git"],
+    );
+    let error = fixture
+        .service
+        .handle(Request::PublishProject {
+            project,
+            repository: None,
+            public: false,
+        })
+        .unwrap_err();
+    assert!(error.message.contains("already has an origin"), "{error}");
+}
+
+#[test]
+fn a_projects_other_folders_are_kept_and_overlapping_ones_refused() {
+    let mut fixture = Fixture::new();
+    fixture.with_project();
+    let web = fixture.work.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    let web = web.canonicalize().unwrap();
+    let edit = |add: &[&std::path::Path], remove: &[&std::path::Path]| {
+        let owned = |paths: &[&std::path::Path]| paths.iter().map(|path| path.into()).collect();
+        Request::EditProjectFolders {
+            project: ProjectName("comet".into()),
+            add: owned(add),
+            remove: owned(remove),
+        }
+    };
+    let folders = |response: Response| match response {
+        Response::Project { project } => project.folders,
+        other => panic!("unexpected {other:?}"),
+    };
+    // Twice, and by another spelling, is once.
+    let again = web.join("../web");
+    assert_eq!(
+        folders(fixture.ask(edit(&[&web, &again], &[]))),
+        std::slice::from_ref(&web)
+    );
+
+    // Registering the project again keeps them.
+    let repo = fixture.repo();
+    fixture.ask(Request::AddProject {
+        path: repo.clone(),
+        label: None,
+    });
+    assert_eq!(
+        folders(fixture.ask(edit(&[], &[]))),
+        std::slice::from_ref(&web)
+    );
+
+    for refused in [
+        repo.join(".git").as_path(),
+        repo.as_path(),
+        repo.parent().unwrap(),
+        &web.join("missing"),
+    ] {
+        assert!(
+            fixture.service.handle(edit(&[refused], &[])).is_err(),
+            "{}",
+            refused.display()
+        );
+    }
+    // One that is gone can still be taken out.
+    std::fs::remove_dir_all(&web).unwrap();
+    assert!(folders(fixture.ask(edit(&[], &[&web]))).is_empty());
+    assert!(fixture.service.handle(edit(&[], &[&web])).is_err());
+}
+
+/// A project `comet` with a second repository, `api`, and a plain folder.
+fn with_another_repository(fixture: &mut Fixture) -> (ProjectName, std::path::PathBuf) {
+    let project = fixture.with_project();
+    let work = fixture.work.path().canonicalize().unwrap();
+    let (api, notes) = (work.join("api"), work.join("notes"));
+    support::repository(&api);
+    support::git(&api, &["branch", "-m", "trunk"]);
+    std::fs::create_dir_all(&notes).unwrap();
+    fixture.ask(Request::EditProjectFolders {
+        project: project.clone(),
+        add: vec![api.clone(), notes],
+        remove: Vec::new(),
+    });
+    (project, api)
+}
+
+#[test]
+fn searching_a_project_covers_every_repository_and_a_shared_folder_once() {
+    let mut fixture = Fixture::new();
+    // Made before the folder was added, so it works in the folder itself, as
+    // the project's own checkout does.
+    let project = fixture.with_project();
+    let older = new_workspace(&mut fixture, &project, "older").unwrap();
+    let api = fixture.work.path().canonicalize().unwrap().join("api");
+    support::repository(&api);
+    fixture.ask(Request::EditProjectFolders {
+        project: project.clone(),
+        add: vec![api.clone()],
+        remove: Vec::new(),
+    });
+    let cart = new_workspace(&mut fixture, &project, "cart").unwrap();
+    std::fs::write(api.join("shared-needle.txt"), "needle\n").unwrap();
+    std::fs::write(cart.repositories[0].path.join("own-needle.txt"), "needle\n").unwrap();
+
+    let (files, matches) = match fixture.ask(Request::SearchProject {
+        project,
+        query: "needle".into(),
+        limit: None,
+    }) {
+        Response::WorkspaceMatches { files, matches } => (files, matches),
+        other => panic!("expected workspace matches, got {other:?}"),
+    };
+    let own = files
+        .iter()
+        .find(|hit| hit.path == "own-needle.txt")
+        .expect("the workspace's worktree of the other repository is searched");
+    assert_eq!(own.workspace, cart.id().in_repository("api"));
+    assert!(matches.iter().any(|hit| hit.workspace == own.workspace));
+    let shared: Vec<_> = files
+        .iter()
+        .filter(|hit| hit.path == "shared-needle.txt")
+        .collect();
+    assert_eq!(shared.len(), 1, "{shared:?}");
+    assert_ne!(shared[0].workspace.workspace(), cart.id());
+    assert!(older.repositories.is_empty());
+
+    // What was found is read under the id it was found with.
+    match fixture.ask(Request::ReadFile {
+        workspace: own.workspace.clone(),
+        path: own.path.clone(),
+    }) {
+        Response::FileContent { file } => assert_eq!(file.text, "needle\n"),
+        other => panic!("expected the file, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_new_workspace_has_a_worktree_of_every_repository_and_git_works_in_each() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    // The other repository is a project too, and the worktree is not its own.
+    fixture.ask(Request::AddProject {
+        path: api.clone(),
+        label: None,
+    });
+    let workspace = new_workspace(&mut fixture, &project, "feat/cart").unwrap();
+    let [repository] = workspace.repositories.as_slice() else {
+        panic!(
+            "one other repository, not the plain folder: {:?}",
+            workspace.repositories
+        );
+    };
+    assert!(repository.own);
+    assert_eq!(repository.branch, "feat/cart");
+    assert_eq!(repository.id, workspace.id().in_repository("api"));
+    assert!(repository.path.ends_with("feat-cart.folders/api"));
+    assert!(repository.path.join("README.md").exists());
+
+    let listed = |fixture: &mut Fixture, project: &str| match fixture.ask(Request::ListWorkspaces {
+        project: Some(ProjectName(project.into())),
+    }) {
+        Response::Workspaces { workspaces } => workspaces,
+        other => panic!("expected workspaces, got {other:?}"),
+    };
+    assert_eq!(listed(&mut fixture, "api").len(), 1, "only its checkout");
+    // The project's own checkout works on the folder where it is.
+    let main = listed(&mut fixture, "comet")
+        .into_iter()
+        .find(|known| known.worktree.branch == "main")
+        .unwrap();
+    assert!(!main.repositories[0].own);
+    assert_eq!(main.repositories[0].path, api);
+    assert_eq!(main.repositories[0].branch, "trunk");
+
+    // Diff, read, write and commit there, and nowhere else.
+    std::fs::write(repository.path.join("cart.rs"), "fn cart() {}\n").unwrap();
+    let changed = |fixture: &mut Fixture, workspace: &WorkspaceId| match fixture.ask(
+        Request::WorkspaceChanges {
+            workspace: workspace.clone(),
+            source: ChangeSource::Branch { base: None },
+            context_lines: None,
+        },
+    ) {
+        Response::Changes { changes } => changes.files.len(),
+        other => panic!("expected changes, got {other:?}"),
+    };
+    assert_eq!(changed(&mut fixture, &repository.id), 1);
+    assert_eq!(changed(&mut fixture, &workspace.id()), 0);
+    assert!(matches!(
+        fixture.ask(Request::ReadFile {
+            workspace: repository.id.clone(),
+            path: "cart.rs".into(),
+        }),
+        Response::FileContent { file } if file.text.contains("cart")
+    ));
+    fixture.ask(Request::Commit {
+        workspace: repository.id.clone(),
+        message: "Add the cart".into(),
+        all: true,
+        amend: false,
+        paths: Vec::new(),
+    });
+    assert_eq!(
+        support::git(&repository.path, &["log", "-1", "--format=%s"]),
+        "Add the cart"
+    );
+    // Merged into that repository's own branch.
+    fixture.ask(Request::MergeWorkspace {
+        workspace: repository.id.clone(),
+        into: None,
+        message: None,
+    });
+    assert!(api.join("cart.rs").exists());
+
+    // A conversation is the workspace's, never a repository's.
+    let refused = fixture
+        .service
+        .handle(Request::StartSession {
+            workspace: repository.id.clone(),
+            agent: "claude".into(),
+            prompt: "hello".into(),
+            model: None,
+            reasoning_effort: None,
+            service_tier: None,
+            account: None,
+            access_mode: None,
+            origin: None,
+        })
+        .unwrap_err();
+    assert_eq!(refused.code, "not_found", "{refused}");
+}
+
+#[test]
+fn removing_a_workspace_takes_its_other_worktrees_unless_one_has_work() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    let workspace = new_workspace(&mut fixture, &project, "topic").unwrap();
+    let there = workspace.repositories[0].path.clone();
+    std::fs::write(there.join("draft.txt"), "draft\n").unwrap();
+    let remove = |force| Request::RemoveWorkspace {
+        workspace: workspace.id(),
+        force,
+    };
+    let refused = fixture.service.handle(remove(false)).unwrap_err();
+    assert!(refused.message.contains("draft.txt"), "{refused}");
+    assert!(workspace.worktree.path.exists() && there.exists());
+
+    fixture.ask(remove(true));
+    assert!(!workspace.worktree.path.exists());
+    assert!(!there.parent().unwrap().exists());
+    assert!(
+        support::git(&api, &["branch", "--list", "topic"]).contains("topic"),
+        "the branch stays, as the workspace's own does"
+    );
+}
+
+#[test]
+fn a_workspace_is_made_in_every_repository_or_in_none() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    // The user has the branch checked out there: it is worked on beside it.
+    support::git(&api, &["switch", "-q", "-c", "busy"]);
+    let busy = new_workspace(&mut fixture, &project, "busy").unwrap();
+    assert_eq!(busy.repositories[0].branch, "busy-2");
+
+    // The project's own worktree cannot be made, so the other one goes again.
+    let state = busy.worktree.path.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(state.join("blocked")).unwrap();
+    std::fs::write(state.join("blocked/file"), "in the way").unwrap();
+    new_workspace(&mut fixture, &project, "blocked").unwrap_err();
+    assert!(!state.join("blocked.folders").exists());
+    assert_eq!(support::git(&api, &["branch", "--list", "blocked"]), "");
+
+    // A folder that is gone holds nothing up.
+    std::fs::rename(&api, api.with_extension("away")).unwrap();
+    let without = new_workspace(&mut fixture, &project, "without").unwrap();
+    assert!(without.repositories.is_empty());
+}
+
+#[test]
+fn work_left_in_another_repository_is_found_again() {
+    let mut fixture = Fixture::new();
+    let (project, _) = with_another_repository(&mut fixture);
+    let workspace = new_workspace(&mut fixture, &project, "topic").unwrap();
+    let there = workspace.repositories[0].path.clone();
+    std::fs::write(there.join("draft.txt"), "draft\n").unwrap();
+    // Its own worktree is removed behind Ginka's back.
+    std::fs::remove_dir_all(&workspace.worktree.path).unwrap();
+    fixture.service.sync();
+    let again = new_workspace(&mut fixture, &project, "topic").unwrap();
+    assert_eq!(again.repositories[0].path, there);
+    assert!(there.join("draft.txt").exists());
 }

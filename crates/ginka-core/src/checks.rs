@@ -48,27 +48,51 @@ pub fn parse(json: &str) -> Result<Vec<CheckRun>> {
 }
 
 /// The checks of the pull request open from the worktree's branch.
+pub fn read(worktree: &Path) -> Result<Vec<CheckRun>> {
+    read_of(worktree, None)
+}
+
+/// The checks of the pull request at `url`, or of the one open from the
+/// worktree's branch.
 ///
 /// `gh pr checks` exits non-zero both when it cannot find a pull request
 /// and when some checks failed; only the first is an error here, told
-/// apart by whether it printed the JSON it was asked for.
-pub fn read(worktree: &Path) -> Result<Vec<CheckRun>> {
+/// apart by whether it printed the JSON it was asked for. One that has none
+/// yet is refused the same way, and is an empty list.
+pub fn read_of(worktree: &Path, url: Option<&str>) -> Result<Vec<CheckRun>> {
     let mut command = Command::new("gh");
     crate::tool_path::apply(&mut command);
     let output = command
         .current_dir(worktree)
-        .args(["pr", "checks", "--json", "name,bucket,link,workflow"])
+        .args(["pr", "checks"])
+        .args(url)
+        .args(["--json", "name,bucket,link,workflow"])
         .output()
         .context("running gh: the GitHub CLI is what reads a pull request's checks")?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if stdout.trim_start().starts_with('[') {
         return parse(&stdout);
     }
-    anyhow::bail!(
-        "gh pr checks failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    )
+    let said = String::from_utf8_lossy(&output.stderr);
+    if said.contains("no checks reported") {
+        return Ok(Vec::new());
+    }
+    anyhow::bail!("gh pr checks failed: {}", said.trim())
 }
+
+/// A check's name with its workflow's.
+pub fn full_name(check: &CheckRun) -> String {
+    match &check.workflow {
+        Some(workflow) => format!("{workflow} / {}", check.name),
+        None => check.name.clone(),
+    }
+}
+
+/// How an agent is told to go about a failed check.
+pub const HOW_TO_FIX: &str = "Read each failure's log (`gh run view <run id> --log-failed`, the run id is in \
+     its link), find the cause, and fix it in the code. Reproduce it locally first \
+     where you can, and run the same check again before you finish. Do not disable, \
+     skip or loosen the checks to make them pass.";
 
 /// The message that asks an agent to fix the failing checks, or `None` when
 /// nothing failed — a request to fix green checks is not one to send.
@@ -86,21 +110,14 @@ pub fn fix_prompt(checks: &[CheckRun]) -> Option<String> {
         if failing.len() == 1 { "" } else { "s" }
     );
     for check in &failing {
-        let name = match &check.workflow {
-            Some(workflow) => format!("{workflow} / {}", check.name),
-            None => check.name.clone(),
-        };
+        let name = full_name(check);
         match &check.link {
             Some(link) => text.push_str(&format!("- {name} — {link}\n")),
             None => text.push_str(&format!("- {name}\n")),
         }
     }
-    text.push_str(
-        "\nRead each failure's log (`gh run view <run id> --log-failed`, the run id is in \
-         its link), find the cause, and fix it in the code. Reproduce it locally first \
-         where you can, and run the same check again before you finish. Do not disable, \
-         skip or loosen the checks to make them pass.",
-    );
+    text.push('\n');
+    text.push_str(HOW_TO_FIX);
     Some(text)
 }
 

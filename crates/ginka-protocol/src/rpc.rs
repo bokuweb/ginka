@@ -35,6 +35,32 @@ pub enum Request {
         #[serde(default)]
         label: Option<String>,
     },
+    /// Clone a repository with git and register it. Answers with the project
+    /// once the clone is done.
+    CloneProject {
+        /// What `git clone` takes, or `owner/name` for one on GitHub.
+        url: String,
+        /// The directory to make for it, on the daemon's host; one named after
+        /// the repository in Ginka's own directory when absent.
+        #[serde(default)]
+        into: Option<PathBuf>,
+        /// Optional reader-facing name, as for [`Request::AddProject`].
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// Make a GitHub repository for a project that has no `origin`, and push
+    /// its current branch there, with `gh`. Answers with its address.
+    PublishProject {
+        /// The project to publish.
+        project: ProjectName,
+        /// `name`, or `owner/name` for an organisation's; the project folder's
+        /// name when absent.
+        #[serde(default)]
+        repository: Option<String>,
+        /// Whether anyone can read it. Private unless asked.
+        #[serde(default)]
+        public: bool,
+    },
     /// Forget a project. The worktrees on disk are left alone: the daemon
     /// registered them, it did not create the user's code.
     RemoveProject {
@@ -48,6 +74,52 @@ pub enum Request {
         project: ProjectName,
         /// The new label; blank clears it.
         label: String,
+    },
+    /// Change which other folders a project's agents may read and change,
+    /// from their next turn. Nothing in the folders is touched. Answers with
+    /// the project; with neither list, as it is.
+    EditProjectFolders {
+        /// The project.
+        project: ProjectName,
+        /// Folders to add. Daemon-host paths.
+        #[serde(default)]
+        add: Vec<PathBuf>,
+        /// Folders to take out again.
+        #[serde(default)]
+        remove: Vec<PathBuf>,
+    },
+    /// What each of a project's repositories wants done in a new worktree.
+    ProjectSetup {
+        /// The project.
+        project: ProjectName,
+    },
+    /// Let a repository's setup commands run, now in the workspaces that wait
+    /// for them and from here on in every new worktree. Refused when the file
+    /// no longer says `commands`, which are what the user was shown.
+    AllowSetup {
+        /// The project.
+        project: ProjectName,
+        /// Which of its repositories, as [`Request::ProjectSetup`] names it.
+        folder: PathBuf,
+        /// The commands the user was shown.
+        commands: Vec<String>,
+    },
+    /// Write a repository's `.ginka/config.json`, and let its commands run as
+    /// [`Request::AllowSetup`] does.
+    SaveSetup {
+        /// The project.
+        project: ProjectName,
+        /// Which of its repositories, as [`Request::ProjectSetup`] names it.
+        folder: PathBuf,
+        /// Untracked files to copy into a new worktree.
+        copy: Vec<String>,
+        /// Shell commands to run in it, in order.
+        commands: Vec<String>,
+    },
+    /// Leave a workspace as it is, without the setup it waits for.
+    SkipSetup {
+        /// The workspace.
+        workspace: WorkspaceId,
     },
     /// Put a project at `index` in the rail's order; an index past the end
     /// is the end.
@@ -333,6 +405,15 @@ pub enum Request {
         #[serde(default)]
         origin: Option<SessionOrigin>,
     },
+    /// Sessions in any workspace with `query` in their title, the last active
+    /// first: what a prompt can cite. An empty query is every title.
+    FindSessions {
+        /// Text to look for in the title.
+        query: String,
+        /// Maximum sessions; 20 when absent.
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     /// Start an agent in a workspace and send it `prompt`.
     StartSession {
         /// The workspace the agent runs in.
@@ -569,6 +650,21 @@ pub enum Request {
         /// Model for later turns; kept when absent and the agent is the same.
         #[serde(default)]
         model: Option<String>,
+    },
+    /// Carry a conversation on, in place, in another workspace — of its own
+    /// project or of another.
+    ///
+    /// The conversation moves, not its files: what the agent changed stays in
+    /// the workspace it was changed in, with the checkpoints of it. The
+    /// vendor's thread is about those files, so the next turn starts one of
+    /// its own, handed a digest that says where the earlier work is. Refused
+    /// while the agent is working, and for a conversation that is answering a
+    /// chat thread. Answers with the session as it now is.
+    MoveSession {
+        /// The conversation to move.
+        session: SessionId,
+        /// Where its later turns run.
+        workspace: WorkspaceId,
     },
     /// Edit a prompt already sent and run the conversation again from it —
     /// MonoCode's edit-and-resend.
@@ -1166,6 +1262,19 @@ pub enum Request {
         /// The workspace whose branch's pull request to read.
         workspace: WorkspaceId,
     },
+    /// Watch the pull request open from a workspace's branch: failed and
+    /// passed checks, reviews, comments by people who can push, and conflicts
+    /// are sent to a conversation as they happen, while it is idle. Ends by
+    /// itself ([`crate::model::WatchEnd`]).
+    WatchPullRequest {
+        /// The workspace whose branch's pull request to watch.
+        workspace: WorkspaceId,
+        /// `false` stops watching.
+        watch: bool,
+        /// The conversation to tell; the workspace's latest when absent.
+        #[serde(default)]
+        session: Option<SessionId>,
+    },
     /// Hand the failing checks of the workspace's pull request to an agent
     /// to fix — Orca's "Fix broken checks". Routed like `ResolveConflicts`;
     /// refused when nothing failed. Answers with the conversation.
@@ -1611,10 +1720,16 @@ pub enum Response {
         /// Every registered project, in sidebar order.
         projects: Vec<Project>,
     },
-    /// Answers [`Request::AddProject`].
+    /// Answers [`Request::AddProject`] and [`Request::EditProjectFolders`].
     Project {
         /// The project as registered.
         project: Project,
+    },
+    /// Answers [`Request::ProjectSetup`], [`Request::AllowSetup`] and
+    /// [`Request::SaveSetup`], the project's own repository first.
+    ProjectSetup {
+        /// One for each repository.
+        setups: Vec<crate::model::FolderSetup>,
     },
     /// Answers [`Request::ListWorkspaces`].
     Workspaces {
@@ -1672,7 +1787,7 @@ pub enum Response {
         /// The windows afterwards, when they could be read.
         snapshot: Option<PlanSnapshot>,
     },
-    /// Answers [`Request::ListSessions`].
+    /// Answers [`Request::ListSessions`] and [`Request::FindSessions`].
     Sessions {
         /// Matching sessions, newest first.
         sessions: Vec<Session>,
@@ -1730,6 +1845,11 @@ pub enum Response {
     McpServers {
         /// One row per server, provider and scope.
         servers: Vec<crate::model::McpServerEntry>,
+    },
+    /// Answers [`Request::PublishProject`].
+    Published {
+        /// Where the new repository is read.
+        url: String,
     },
     /// A pull request's checks, in the order `gh` lists them.
     Checks {
@@ -2174,6 +2294,10 @@ mod tests {
                 account: Some(AccountId("claude-work".into())),
                 agent: None,
                 model: None,
+            },
+            Request::MoveSession {
+                session: SessionId("s-1".into()),
+                workspace: WorkspaceId("orbit/main".into()),
             },
             Request::CliDirectories,
             Request::ImportCliSessions {

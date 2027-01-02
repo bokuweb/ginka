@@ -211,6 +211,8 @@ pub struct Given {
 /// The tools of one turn.
 pub struct Tools {
     root: PathBuf,
+    /// The project's other folders, as open to it as the worktree.
+    folders: Vec<PathBuf>,
     access: Access,
     client: Arc<dyn Client>,
     servers: Arc<Servers>,
@@ -239,9 +241,11 @@ impl Drop for UnderWay<'_> {
 }
 
 impl Tools {
-    /// The tools for the worktree at `root`.
+    /// The tools for the worktree at `root` and the project's other `folders`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         root: &Path,
+        folders: &[PathBuf],
         access: Access,
         client: Arc<dyn Client>,
         servers: Arc<Servers>,
@@ -251,6 +255,10 @@ impl Tools {
     ) -> std::io::Result<Self> {
         Ok(Self {
             root: root.canonicalize()?,
+            folders: folders
+                .iter()
+                .filter_map(|folder| folder.canonicalize().ok())
+                .collect(),
             access,
             client,
             servers,
@@ -261,7 +269,16 @@ impl Tools {
         })
     }
 
-    /// Where `path` really is, when that is inside the worktree.
+    /// The worktree, or the other folder, that `real` is in.
+    fn base(&self, real: &Path) -> Option<&Path> {
+        std::iter::once(&self.root)
+            .chain(&self.folders)
+            .find(|base| real.starts_with(base))
+            .map(PathBuf::as_path)
+    }
+
+    /// Where `path` really is, when that is inside the worktree or one of the
+    /// project's other folders.
     fn inside(&self, path: &str) -> std::result::Result<PathBuf, Refusal> {
         let outside = || format!("{path} is outside the worktree; the file tools stay inside it");
         let mut wanted = self.root.clone();
@@ -291,7 +308,7 @@ impl Tools {
                 }
             }
         };
-        if !real.starts_with(&self.root) {
+        if self.base(&real).is_none() {
             return Err(outside());
         }
         Ok(rest.iter().rev().fold(real, |path, name| path.join(name)))
@@ -314,9 +331,10 @@ impl Tools {
     /// a hook written there would run without anyone being asked.
     fn changeable(&self, path: &str) -> std::result::Result<PathBuf, Refusal> {
         let file = self.inside(path)?;
-        let inner = file.strip_prefix(&self.root).unwrap_or(&file);
+        let base = self.base(&file).unwrap_or(&self.root);
+        let inner = file.strip_prefix(base).unwrap_or(&file);
         if inner.as_os_str().is_empty() {
-            return Err("that is the worktree itself".to_string());
+            return Err("that is the folder itself".to_string());
         }
         if inner
             .components()
@@ -405,12 +423,12 @@ impl Tools {
         self.given.images.keep(&bytes).map_err(failed)
     }
 
-    /// Run git in the worktree and take its output as text. Exit code 1 is an
+    /// Run git in `folder` and take its output as text. Exit code 1 is an
     /// empty answer.
-    async fn git(&self, arguments: &[&str]) -> std::result::Result<String, Refusal> {
+    async fn git(&self, folder: &Path, arguments: &[&str]) -> std::result::Result<String, Refusal> {
         let output = tokio::process::Command::new("git")
             .args(arguments)
-            .current_dir(&self.root)
+            .current_dir(folder)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -423,13 +441,24 @@ impl Tools {
         }
     }
 
-    /// `path` as git is given it: from the worktree's root, and never an
-    /// option or a pattern.
-    fn pathspec(&self, arguments: &Value) -> std::result::Result<String, Refusal> {
+    /// The folder `path` is in and the path as git is given it there, never
+    /// an option or a pattern; and what goes before a file's name so that it
+    /// can be given back to these tools.
+    fn pathspec(&self, arguments: &Value) -> std::result::Result<(&Path, String, String), Refusal> {
         let path = arguments["path"].as_str().unwrap_or(".");
         let real = self.inside(path)?;
-        let inner = real.strip_prefix(&self.root).unwrap_or(&real);
-        Ok(format!(":(top,literal){}", inner.display()))
+        let base = self.base(&real).unwrap_or(&self.root);
+        let inner = real.strip_prefix(base).unwrap_or(&real);
+        if base == self.root {
+            let spec = format!(":(top,literal){}", inner.display());
+            return Ok((base, spec, String::new()));
+        }
+        // Not from the top: such a folder can be a part of a repository.
+        let spec = match inner.as_os_str().is_empty() {
+            true => ".".to_string(),
+            false => format!(":(literal){}", inner.display()),
+        };
+        Ok((base, spec, format!("{}/", base.display())))
     }
 
     fn matcher(arguments: &Value) -> std::result::Result<Option<globset::GlobMatcher>, Refusal> {
@@ -451,17 +480,21 @@ impl Tools {
 
     async fn list(&self, arguments: &Value) -> std::result::Result<Done, Refusal> {
         let matcher = Self::matcher(arguments)?;
+        let (folder, pathspec, before) = self.pathspec(arguments)?;
         let listed = self
-            .git(&[
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "--deduplicate",
-                "--",
-                &self.pathspec(arguments)?,
-            ])
+            .git(
+                folder,
+                &[
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--deduplicate",
+                    "--",
+                    &pathspec,
+                ],
+            )
             .await?;
         let files = listed
             .split('\0')
@@ -472,8 +505,8 @@ impl Tools {
                     .is_none_or(|matcher| matcher.is_match(file))
             })
             // One that was deleted but not yet committed is still listed.
-            .filter(|file| self.root.join(file).symlink_metadata().is_ok())
-            .map(str::to_string);
+            .filter(|file| folder.join(file).symlink_metadata().is_ok())
+            .map(|file| format!("{before}{file}"));
         Ok(some_of(files, "files", "No files.").into())
     }
 
@@ -498,9 +531,9 @@ impl Tools {
         if arguments["ignore_case"] == true {
             options.push("--ignore-case");
         }
-        let pathspec = self.pathspec(arguments)?;
+        let (folder, pathspec, before) = self.pathspec(arguments)?;
         options.extend(["-e", text(arguments, "pattern"), "--", &pathspec]);
-        let found = self.git(&options).await?;
+        let found = self.git(folder, &options).await?;
         // `-z` puts a NUL after the name and after the number, so a name with
         // a colon in it is still a name.
         let lines = found.lines().filter_map(|line| {
@@ -511,7 +544,7 @@ impl Tools {
                 .is_none_or(|matcher| matcher.is_match(file))
                 .then(|| {
                     let line: String = line.chars().take(LONGEST_LINE).collect();
-                    format!("{file}:{number}: {line}")
+                    format!("{before}{file}:{number}: {line}")
                 })
         });
         Ok(some_of(lines, "matches", "No matches.").into())
@@ -1015,7 +1048,7 @@ impl Toolbox for Tools {
                 "additionalProperties": false,
             })
         };
-        let path = json!({"type": "string", "description": "From the worktree's root."});
+        let path = json!({"type": "string", "description": "From the worktree's root, or absolute in another of the project's folders."});
         let glob = json!({"type": "string", "description": "Only files matching, such as *.rs or src/**/*.ts."});
         let mut catalog = vec![
             spec(
