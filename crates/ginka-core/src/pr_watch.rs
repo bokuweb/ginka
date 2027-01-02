@@ -339,7 +339,7 @@ pub fn shown(conn: &Connection, workspace: &WorkspaceId) -> Result<Option<PullRe
 }
 
 /// Run `gh` in `dir` and return what it printed.
-fn gh(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn gh(dir: &Path, args: &[&str]) -> Result<String> {
     let mut command = Command::new("gh");
     crate::tool_path::apply(&mut command);
     let output = command

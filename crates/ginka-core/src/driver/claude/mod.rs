@@ -95,27 +95,22 @@ impl ClaudeDriver {
         // not ours. What it would ask about is asked over the same pipes
         // (`control`) rather than refused, so the reader answers a card.
         args.push("--permission-mode".to_string());
-        // A one-shot has no tools to ask about, and read-only is the CLI's
-        // plan mode, which has the model speak of its plan.
-        args.push(if spec.one_shot {
-            "default".to_string()
-        } else {
-            permission_mode(spec.access_mode).to_string()
-        });
+        args.push(
+            // Given no tools there is nothing to ask about, and in `plan`
+            // the CLI runs Sonnet where Haiku was asked for.
+            match spec.throwaway {
+                true => "default",
+                false => permission_mode(spec.access_mode),
+            }
+            .to_string(),
+        );
         args.push("--permission-prompt-tool".to_string());
         args.push("stdio".to_string());
-        if spec.one_shot {
-            args.extend(
-                [
-                    "--no-session-persistence",
-                    "--tools",
-                    "",
-                    "--strict-mcp-config",
-                    "--settings",
-                    r#"{"disableAllHooks":true}"#,
-                ]
-                .map(str::to_string),
-            );
+        if spec.throwaway {
+            args.push("--no-session-persistence".to_string());
+            args.push("--tools".to_string());
+            args.push(String::new());
+            args.push("--strict-mcp-config".to_string());
         }
         for folder in &spec.folders {
             args.push("--add-dir".to_string());
@@ -352,10 +347,6 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn supports_responses(&self) -> bool {
-        true
-    }
-
-    fn forgets_one_shots(&self) -> bool {
         true
     }
 
@@ -606,6 +597,25 @@ mod tests {
     }
 
     #[test]
+    fn a_throwaway_question_has_no_tools_and_is_not_kept() {
+        let question = SessionSpec::new("/tmp/wt", "name this")
+            .with_model(Some("haiku".to_string()))
+            .with_access_mode(AccessMode::ReadOnly);
+        let args = |spec: &SessionSpec| ClaudeDriver::default().start_command(spec).args;
+        let kept = args(&question);
+        assert!(!kept.contains(&"--no-session-persistence".to_string()));
+        assert!(!kept.contains(&"--tools".to_string()));
+
+        let once = args(&question.with_throwaway(true));
+        for flag in ["--no-session-persistence", "--strict-mcp-config"] {
+            assert!(once.contains(&flag.to_string()), "{flag}");
+        }
+        for pair in [["--tools", ""], ["--permission-mode", "default"]] {
+            assert!(once.windows(2).any(|args| args == pair), "{pair:?}");
+        }
+    }
+
+    #[test]
     fn the_start_command_asks_for_a_streamed_transcript() {
         let driver = ClaudeDriver::default();
         let command = driver.start_command(
@@ -646,29 +656,6 @@ mod tests {
                 .as_deref()
                 .map(|line| line.contains("write the test first")),
             Some(true)
-        );
-    }
-
-    #[test]
-    fn a_one_shot_has_no_tools_hooks_or_record() {
-        let driver = ClaudeDriver::default();
-        let asked = driver.start_command(&SessionSpec::new("/w", "go").as_one_shot());
-        let has = |pair: [&str; 2]| asked.args.windows(2).any(|args| args == pair);
-        assert!(has(["--tools", ""]));
-        assert!(has(["--settings", r#"{"disableAllHooks":true}"#]));
-        assert!(has(["--permission-mode", "default"]));
-        assert!(
-            asked
-                .args
-                .iter()
-                .any(|arg| arg == "--no-session-persistence")
-        );
-        let turn = driver.start_command(&SessionSpec::new("/w", "go"));
-        assert!(
-            !turn
-                .args
-                .iter()
-                .any(|arg| arg == "--no-session-persistence")
         );
     }
 

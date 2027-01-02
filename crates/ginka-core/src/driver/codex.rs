@@ -85,15 +85,6 @@ impl CodexDriver {
             .collect()
     }
 
-    /// What keeps a one-shot question from running the user's own "turn
-    /// finished" program, which is for turns they asked for.
-    fn one_shot_args(spec: &SessionSpec) -> Vec<String> {
-        match spec.one_shot {
-            true => vec!["-c".to_string(), "notify=[]".to_string()],
-            false => Vec::new(),
-        }
-    }
-
     fn model_args(spec: &SessionSpec) -> Vec<String> {
         let mut args = match &spec.model {
             Some(model) => vec!["--model".to_string(), model.clone()],
@@ -286,8 +277,7 @@ impl AgentDriver for CodexDriver {
             // which the server reads as `exec` does.
             let mut command = CommandSpec::new(&self.program)
                 .arg("app-server")
-                .args(Self::mcp_args(spec))
-                .args(Self::one_shot_args(spec));
+                .args(Self::mcp_args(spec));
             let headers = crate::tools::header_env(&spec.mcp_servers);
             for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
                 command = command.env(key, value);
@@ -298,11 +288,7 @@ impl AgentDriver for CodexDriver {
             .arg("exec")
             .arg("--json")
             .args(Self::model_args(spec))
-            .args(Self::mcp_args(spec))
-            .args(Self::one_shot_args(spec));
-        if spec.one_shot {
-            command = command.arg("--ephemeral");
-        }
+            .args(Self::mcp_args(spec));
         if let Some(sandbox) = Self::sandbox(spec.access_mode) {
             command = command.args(["--sandbox", sandbox]);
         }
@@ -474,10 +460,6 @@ impl AgentDriver for CodexDriver {
 
     fn supports_responses(&self) -> bool {
         !self.exec
-    }
-
-    fn forgets_one_shots(&self) -> bool {
-        true
     }
 
     fn confirms_steer(&self) -> bool {

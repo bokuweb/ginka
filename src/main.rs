@@ -20,6 +20,7 @@ mod daemon;
 mod dock;
 mod hosts;
 mod inbox;
+mod links;
 mod lsp;
 mod notes;
 mod registry;
@@ -47,6 +48,16 @@ fn main() -> Result<()> {
         Some(host) => hosts::view_state(&home, &host.name)?,
         None => home.clone(),
     };
+    // The desktop starts the program again for a link; a window that is there
+    // opens it.
+    let asked = links::requested(std::env::args().skip(1));
+    if !asked.is_empty() && links::deliver(paths.root(), &asked) {
+        return Ok(());
+    }
+    let (link_sender, links) = async_channel::unbounded();
+    for link in asked {
+        link_sender.try_send(link).ok();
+    }
     let _log_guard = ginka_core::logging::init(&paths, "app")?;
     ginka_core::crash::install(paths.logs(), "app");
     let app_settings: settings::AppSettings = settings::load(&paths.app_settings());
@@ -56,6 +67,7 @@ fn main() -> Result<()> {
         home: home.clone(),
         view: paths.clone(),
         host,
+        links,
     };
 
     #[cfg(target_os = "macos")]
@@ -73,6 +85,13 @@ fn main() -> Result<()> {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let started_runtime = browser_runtime.clone();
     let application = gpui_platform::application().with_assets(assets::Assets);
+
+    links::listen(paths.root(), link_sender.clone());
+    application.on_open_urls(move |urls| {
+        for link in links::requested(urls) {
+            link_sender.try_send(link).ok();
+        }
+    });
 
     application.run(move |cx: &mut App| {
         #[cfg(any(target_os = "macos", target_os = "windows"))]

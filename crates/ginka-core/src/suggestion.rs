@@ -1,70 +1,88 @@
-//! What the reader would likely say next, once an agent's turn is over.
+//! What the user might say next, written by the agent's provider on its cheap
+//! tier once a turn has ended.
 //!
-//! Asked of the provider's cheap tier with the end of the conversation as
-//! text ([`crate::commit::ask_cheap`]), rather than of the conversation
-//! itself: the vendors' own ways either hold the turn open until the answer
-//! is written (`claude --prompt-suggestions`) or are not there yet (Codex's
-//! `thread/prediction/request` answers that it is not implemented).
-//!
-//! Only ever a suggestion. It is shown, and nothing is sent until the reader
-//! takes it and presses Enter.
+//! Asked for by whoever is about to show it, never by the daemon itself: a
+//! conversation nobody is looking at costs nothing. The answer is text to put
+//! in a composer, and nothing sends it but the user.
 
-use crate::driver::AgentDriver;
 use anyhow::Result;
-use ginka_protocol::model::TranscriptEntry;
+use ginka_protocol::model::{TranscriptEntry, TranscriptPayload};
 use std::path::Path;
 
-/// How many of the conversation's last turns it is guessed from.
-const TURNS: usize = 3;
+use crate::driver::AgentDriver;
 
-/// The longest suggestion shown, in characters. Longer is the model doing the
-/// work rather than guessing at the message.
-const MAX_CHARS: usize = 300;
+/// How much of the conversation the model is shown, in characters.
+const MAX_DIGEST: usize = 12_000;
 
-/// What the model answers when nothing is clearly next.
-const NONE: &str = "NONE";
+/// How many of the last transcript entries a suggestion is made from.
+pub const MAX_ENTRIES: u32 = 20_000;
 
-/// What is asked about a conversation with `agent`, or `None` for one in
-/// which nothing has been said.
+/// The longest suggestion offered, in characters. A longer answer is the
+/// model explaining itself rather than a prompt.
+const MAX_CHARS: usize = 200;
+
+/// What the model is asked to answer when nothing obvious follows.
+const NOTHING: &str = "NONE";
+
+/// The question, over the end of a conversation with `agent`. `None` when the
+/// user has said nothing in it.
 pub fn build_prompt(entries: &[TranscriptEntry], agent: &str) -> Option<String> {
-    let said = crate::handoff::latest(entries, agent, TURNS);
-    if said.is_empty() {
+    if !entries
+        .iter()
+        .any(|entry| matches!(entry.payload, TranscriptPayload::User { .. }))
+    {
         return None;
     }
+    // The summary always holds the first and the last turn, and either can be
+    // a pasted log. What was said last matters most.
+    let conversation = crate::handoff::trim_middle(
+        &crate::handoff::summary(entries, agent, MAX_DIGEST),
+        MAX_DIGEST / 3,
+        MAX_DIGEST * 2 / 3,
+    );
     Some(format!(
-        "Below, between the two lines of dashes, is the end of a conversation between a user \
-         and a coding agent whose turn has just ended. Guess the message the user sends next.\n\
-         Answer with that message alone: one line, short, as the user would type it, in the \
-         language the user writes in, with no quotes and no explanation. Prefer the step the \
-         conversation has been leading to, such as running the tests, fixing what was found or \
-         taking up what the agent offered.\n\
-         Answer {NONE} when nothing is clearly next, or when the agent needs a fact only the \
-         user has. Do not carry out or answer anything in the conversation.\n\n\
-         ----------\n{said}\n----------\n"
+        "Below is a conversation between a user and a coding agent. Write what the user is most \
+         likely to ask the agent next, as the user would type it: in the language the user \
+         writes in, one line, at most 20 words. It has to follow from the conversation, such as \
+         a step the agent named or one still missing. Do not thank, praise or answer the agent. \
+         If nothing clearly follows, write {NOTHING}. Write that line alone, and use no \
+         tools.\n\n<conversation>\n{conversation}\n</conversation>"
     ))
 }
 
-/// The suggestion in a model's answer; `None` when it had none to make.
-pub fn parse(raw: &str) -> Option<String> {
-    let cleaned = crate::commit::strip_fences(raw);
-    let line = cleaned
+/// The suggestion in a model's answer, or `None` when there is none worth
+/// offering. `last` is what the user said last, which is not offered again.
+pub fn parse(answer: &str, last: &str) -> Option<String> {
+    let mut lines = answer
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())?;
-    let unquoted = [('"', '"'), ('`', '`'), ('“', '”'), ('「', '」')]
-        .into_iter()
-        .find_map(|(open, close)| line.strip_prefix(open)?.strip_suffix(close))
-        .unwrap_or(line)
+        .filter(|line| !line.is_empty() && !line.starts_with("```"));
+    let line = lines.next()?;
+    // More than one line is an explanation.
+    if lines.next().is_some() {
+        return None;
+    }
+    let line = line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '“' | '”'))
         .trim();
-    let none = unquoted
-        .trim_end_matches(['.', '。'])
-        .eq_ignore_ascii_case(NONE);
-    (!none && !unquoted.is_empty() && unquoted.chars().count() <= MAX_CHARS)
-        .then(|| unquoted.to_string())
+    let bare = line.trim_matches(|c: char| !c.is_alphanumeric());
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+    };
+    if bare.is_empty()
+        || bare.eq_ignore_ascii_case(NOTHING)
+        || line.chars().count() > MAX_CHARS
+        || line.contains(hidden)
+        || line.eq_ignore_ascii_case(last.trim())
+    {
+        return None;
+    }
+    Some(line.to_string())
 }
 
-/// Have `driver` guess what follows the conversation in `entries`. Blocks
-/// while a model answers, so it belongs on a thread of its own.
+/// Ask `driver` what the user might say next, and wait. Blocks for as long as
+/// [`crate::commit::ask_cheap`] does, so not on the request path.
 pub fn generate(
     driver: &dyn AgentDriver,
     worktree: &Path,
@@ -74,72 +92,87 @@ pub fn generate(
     let Some(prompt) = build_prompt(entries, driver.display_name()) else {
         return Ok(None);
     };
-    Ok(parse(&crate::commit::ask_cheap(
-        driver, worktree, env, &prompt,
-    )?))
+    let last = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.payload {
+            TranscriptPayload::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let said = crate::commit::ask_cheap(driver, worktree, env, &prompt)?;
+    Ok(parse(&said, last))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ginka_protocol::event::AgentEvent;
-    use ginka_protocol::model::TranscriptPayload;
+    use ginka_protocol::AgentEvent;
 
-    fn exchange(turn: u64, asked: &str, answered: &str) -> Vec<TranscriptEntry> {
-        let entry = |seq, payload| TranscriptEntry {
+    fn entry(seq: u64, payload: TranscriptPayload) -> TranscriptEntry {
+        TranscriptEntry {
             seq,
-            at: 0,
+            at: seq as i64,
             payload,
-        };
-        vec![
-            entry(turn * 2, TranscriptPayload::User { text: asked.into() }),
-            entry(
-                turn * 2 + 1,
-                TranscriptPayload::Agent {
-                    event: AgentEvent::TextDelta {
-                        text: answered.into(),
-                    },
-                },
-            ),
-        ]
+        }
     }
 
     #[test]
-    fn it_is_guessed_from_the_last_turns_alone() {
-        let entries: Vec<_> = (0..5)
-            .flat_map(|turn| exchange(turn, &format!("ask-{turn}"), &format!("done-{turn}")))
-            .collect();
+    fn the_question_holds_both_sides_of_the_conversation() {
+        let entries = [
+            entry(
+                1,
+                TranscriptPayload::User {
+                    text: "Fix the parser".into(),
+                },
+            ),
+            entry(
+                2,
+                TranscriptPayload::Agent {
+                    event: AgentEvent::TextDelta {
+                        text: "Fixed; it has no test yet.".into(),
+                    },
+                },
+            ),
+        ];
         let prompt = build_prompt(&entries, "Codex").unwrap();
-        assert!(!prompt.contains("ask-1"), "{prompt}");
-        assert!(prompt.contains("User: ask-2"), "{prompt}");
-        assert!(prompt.contains("Codex: done-4"), "{prompt}");
+        assert!(prompt.contains("Fix the parser"), "{prompt}");
+        assert!(prompt.contains("it has no test yet"), "{prompt}");
+        assert_eq!(build_prompt(&entries[1..], "Codex"), None, "nothing asked");
         assert_eq!(build_prompt(&[], "Codex"), None);
     }
 
     #[test]
-    fn a_long_paste_does_not_fill_the_question() {
-        let entries = exchange(0, &"x".repeat(200_000), &"y".repeat(200_000));
-        assert!(build_prompt(&entries, "Claude").unwrap().len() < 6_000);
+    fn one_line_is_a_suggestion_without_its_quotes() {
+        for said in [
+            "Add a test for it",
+            " \"Add a test for it\"\n",
+            "```\nAdd a test for it\n```",
+        ] {
+            assert_eq!(
+                parse(said, "Fix the parser").as_deref(),
+                Some("Add a test for it")
+            );
+        }
+        assert_eq!(
+            parse("テストも追加して", "直して").as_deref(),
+            Some("テストも追加して")
+        );
     }
 
     #[test]
-    fn an_answer_is_read_as_one_message_or_none() {
-        assert_eq!(parse("run the tests").as_deref(), Some("run the tests"));
-        assert_eq!(
-            parse("```\n\"テストを実行して\"\n```").as_deref(),
-            Some("テストを実行して")
-        );
-        assert_eq!(
-            parse("\n commit this\n\nBecause…").as_deref(),
-            Some("commit this")
-        );
-        // Quotes inside are the message's own.
-        assert_eq!(
-            parse("rename it to \"b\"").as_deref(),
-            Some("rename it to \"b\"")
-        );
-        for nothing in ["NONE", "none.", "  ", "\"NONE\"", &"a".repeat(301)] {
-            assert_eq!(parse(nothing), None, "{nothing:?}");
+    fn nothing_worth_offering_is_not_offered() {
+        for said in [
+            "",
+            "NONE",
+            "None.",
+            "…",
+            "There are two options.\nThe first is a test.",
+            "fix the parser",
+            "Add a test\u{202e}",
+            &"x".repeat(MAX_CHARS + 1),
+        ] {
+            assert_eq!(parse(said, "Fix the parser"), None, "{said:?}");
         }
     }
 }

@@ -457,7 +457,7 @@ the same glance.
   signature rather than the filename, and every other file remains a filename
   chip. An attachment by itself is a sendable prompt; upload errors stay beside
   the chips. `@`
-  file mentions, `/` slash commands and `$` skills have an inline filtered menu,
+  file mentions, `/` slash commands, `$` skills and `#` pull requests have an inline filtered menu,
   whose highlighted row ↑ and ↓ move and Return takes; Escape puts it away. Ginka's
   `/goal` saves an objective and keeps starting turns until the agent says it is
   met or needs the reader, at most twenty; `/goal pause`, `resume` and `done`
@@ -486,16 +486,16 @@ the same glance.
 - **Allowing for good** — a card for an exact command, or one of Ginka's own
   tools, offers *Always allow in this project* before *Deny*. An ask answered
   that way later shows as a tool row named *always allowed*, not a card.
+- **A suggested prompt** — stands where the placeholder does in an empty
+  composer, with the keys that take it (Tab, Right) and dismiss it (Esc). It is
+  never put in the draft by itself, gives way to an open picker, an attachment
+  or a prompt being edited, and is gone once the conversation moves on. One
+  that could not be written is not reported.
 - **Prompts put aside and recalled** — `⌘S` (`stash_prompt` in the keymap) puts
   the prompt aside, attachments named in it, and in an empty composer brings
   the last one back; a notice says which happened. ↑ and ↓ step through the
   conversation's sent prompts only from an empty composer or while an unedited
   recalled one is shown; otherwise they move the caret.
-- **The next prompt, suggested** — after a turn the window saw finish, one line
-  under the empty composer: a *Tab* keycap and the guess, in secondary text, in
-  line with the placeholder. Tab or a click makes it the draft, Esc takes it
-  away, and typing hides it. Nothing is shown while it is being asked for or
-  when there is no guess. Settings → General turns it off.
 - **Tickets** — work an agent raised with `ginka_ticket_raise` for the shown
   workspace sits in one card above the queue: per ticket its title, its one-
   or two-sentence summary, a primary *Start* that runs the ticket's prompt in

@@ -1144,17 +1144,6 @@ pub enum Request {
         /// Terminal width in character cells.
         cols: u16,
     },
-    /// Guess what the user says next in a conversation whose turn is over, on
-    /// its agent's cheap model and login. Answers `Ack` at once; the guess
-    /// arrives as `DaemonEvent::PromptSuggested`, and is made once for a
-    /// point in the conversation however many ask. Nothing is sent.
-    ///
-    /// Refused while the agent works or waits for an answer, and for an agent
-    /// that would list the question among the user's own conversations.
-    SuggestPrompt {
-        /// The conversation to read.
-        session: SessionId,
-    },
     /// Write a commit message for a workspace's changes on a cheap model
     /// (`docs/roadmap.md` §3.3 N9). Answers `Ack` at once; the message
     /// arrives as `DaemonEvent::CommitMessageGenerated`. `agent` names the
@@ -1177,6 +1166,15 @@ pub enum Request {
         /// `staged`; a nonempty selection cannot also request staged scope.
         #[serde(default)]
         paths: Vec<String>,
+    },
+    /// Ask the conversation's agent, on a cheap model, what the user might say
+    /// next in it. Answers `Ack` at once; the suggestion arrives as
+    /// `DaemonEvent::PromptSuggested`. Refused while the agent is working.
+    /// One already made for where the conversation stands is given again
+    /// without asking a model.
+    SuggestPrompt {
+        /// The conversation.
+        session: SessionId,
     },
     /// Have an agent write a pull request's title and description from the
     /// branch's commits and its diff against the project's default branch,
@@ -1334,6 +1332,50 @@ pub enum Request {
     PullRequestChecks {
         /// The workspace whose branch's pull request to read.
         workspace: WorkspaceId,
+    },
+    /// What a `ginka://` link opens here. Opens and sends nothing itself.
+    OpenLink {
+        /// The whole link.
+        link: String,
+    },
+    /// Write a `ginka://` link: to a conversation, or to a prompt for a new
+    /// one. Answers `Link`.
+    MakeLink {
+        /// Link to this conversation.
+        #[serde(default)]
+        session: Option<SessionId>,
+        /// What to put in the composer, for the reader to send.
+        #[serde(default)]
+        prompt: Option<String>,
+        /// Name this workspace's repository in it. Wins over `project`.
+        #[serde(default)]
+        workspace: Option<WorkspaceId>,
+        /// Name this project's repository in it.
+        #[serde(default)]
+        project: Option<ProjectName>,
+        /// Ask for this agent.
+        #[serde(default)]
+        agent: Option<String>,
+        /// Ask for this model.
+        #[serde(default)]
+        model: Option<String>,
+    },
+    /// Find a repository's pull requests by number, title, branch or author,
+    /// read with `gh`: what `#` offers in the composer. Names a workspace, or
+    /// a project when there is none yet.
+    FindPullRequests {
+        /// The workspace whose repository to look in. Wins over `project`.
+        #[serde(default)]
+        workspace: Option<WorkspaceId>,
+        /// The project whose repository to look in.
+        #[serde(default)]
+        project: Option<ProjectName>,
+        /// What to look for; empty for the newest.
+        #[serde(default)]
+        query: String,
+        /// At most this many; 20 when absent.
+        #[serde(default)]
+        limit: Option<u32>,
     },
     /// Watch the pull request open from a workspace's branch: failed and
     /// passed checks, reviews, comments by people who can push, and conflicts
@@ -1930,6 +1972,21 @@ pub enum Response {
     Published {
         /// Where the new repository is read.
         url: String,
+    },
+    /// Answers [`Request::OpenLink`].
+    LinkTarget {
+        /// What it opens.
+        target: crate::model::LinkTarget,
+    },
+    /// Answers [`Request::MakeLink`].
+    Link {
+        /// The link.
+        link: String,
+    },
+    /// Answers [`Request::FindPullRequests`].
+    PullRequests {
+        /// Best match first.
+        found: Vec<crate::model::PullRequestEntry>,
     },
     /// A pull request's checks, in the order `gh` lists them.
     Checks {

@@ -40,6 +40,10 @@ mod pr_watch;
 pub use cleanup::clean_up_shared;
 pub use pr_watch::{WatchPlan, poll_watches_shared};
 
+/// The last prompt's position when a next one was asked for, and the answer once
+/// there is one, which may be that nothing follows.
+type Suggestion = (u64, Option<Option<String>>);
+
 /// Where the service announces things that happened.
 ///
 /// Every mutation is pushed as well as answered, because a second window and
@@ -183,6 +187,10 @@ pub struct Service {
     /// Sessions being carried on in the vendor's own CLI, in one of those
     /// terminals. That process has the thread until it exits.
     in_cli: Arc<Mutex<std::collections::HashSet<SessionId>>>,
+    /// The suggested next prompt of each conversation that was asked for one
+    /// (`suggestion`), with the last prompt's position when it was asked for; `None` while it
+    /// is being written. Not stored: one lost to a restart is asked for again.
+    suggestions: Arc<Mutex<HashMap<SessionId, Suggestion>>>,
     /// What each workspace's git status was the last time it was polled.
     ///
     /// Kept so the poller can push only what changed: a client redrawing its
@@ -194,11 +202,11 @@ pub struct Service {
     /// Filled by the daemon's poller from `gh`, never by a listing: the
     /// sidebar must not wait on the network to draw.
     pull_requests: std::collections::HashMap<WorkspaceId, ginka_protocol::model::PullRequest>,
+    /// The pull requests read lately for the composer's `#`.
+    pull_request_lists: Arc<crate::pull_requests::Lists>,
     /// What each recent turn added, for line attribution — read once per
     /// turn, since its snapshots never change.
     turn_lines: crate::attribution::TurnLinesCache,
-    /// The next prompt guessed for a conversation.
-    suggestions: Suggestions,
     /// Workspaces whose worktree is being deleted or rewound off the lock,
     /// and which; closed to every other request until that is done.
     busy: std::collections::HashMap<WorkspaceId, &'static str>,
@@ -295,13 +303,14 @@ impl Service {
             paths,
             terminals: crate::terminal::Terminals::new(events.clone()),
             in_cli: Arc::default(),
+            suggestions: Arc::default(),
             conn,
             events,
             drivers: Arc::new(Registry::with_defaults()),
             statuses: std::collections::HashMap::new(),
             pull_requests: std::collections::HashMap::new(),
+            pull_request_lists: Arc::default(),
             turn_lines: Default::default(),
-            suggestions: Default::default(),
             busy: Default::default(),
             agents: None,
             machine: None,
@@ -1104,6 +1113,45 @@ impl Service {
                     Ok(Response::Checks { checks })
                 })
             }
+            Request::OpenLink { link } => match self.open_link(&link) {
+                Ok(step) => step,
+                Err(error) => Step::Done(Err(error)),
+            },
+            Request::FindPullRequests {
+                workspace,
+                project,
+                query,
+                limit,
+            } => {
+                let (checkout, own) = match (&workspace, &project) {
+                    (Some(workspace), _) => match self.checkout_of(workspace) {
+                        Ok(worktree) => (
+                            worktree.path,
+                            self.pull_requests.get(workspace).map(|own| own.number),
+                        ),
+                        Err(error) => return Step::Done(Err(error)),
+                    },
+                    (None, Some(project)) => match self.project(project) {
+                        Ok(project) => (project.path, None),
+                        Err(error) => return Step::Done(Err(error)),
+                    },
+                    (None, None) => {
+                        return Step::Done(Err(RpcError::failed(
+                            "name the workspace or the project whose pull requests to find",
+                        )));
+                    }
+                };
+                let lists = self.pull_request_lists.clone();
+                let limit = limit.unwrap_or(20).clamp(1, 100) as usize;
+                Step::Away(Box::new(move || {
+                    let found = lists.find(&checkout, &query, own, limit);
+                    Box::new(move |_| {
+                        Ok(Response::PullRequests {
+                            found: found.map_err(failed)?,
+                        })
+                    })
+                }))
+            }
             Request::WatchPullRequest {
                 workspace,
                 watch: true,
@@ -1242,6 +1290,74 @@ impl Service {
         }))
     }
 
+    /// Find what a link opens here. Which project is a checkout of the
+    /// repository it names is asked of git, without the lock.
+    fn open_link(&self, link: &str) -> Result<Step, RpcError> {
+        let link = crate::links::parse(link).map_err(failed)?;
+        let mut target = ginka_protocol::model::LinkTarget {
+            prompt: link.prompt,
+            agent: link.agent,
+            model: link.model,
+            cleaned: link.cleaned,
+            ..Default::default()
+        };
+        if let Some(id) = link.session {
+            let session = crate::session::find_by_prefix(&self.conn(), &id)
+                .map_err(failed)?
+                .ok_or_else(|| {
+                    RpcError::not_found("the linked conversation is not on this machine")
+                })?;
+            target.workspace = Some(session.workspace);
+            target.session = Some(session.id);
+            return Ok(Step::Done(Ok(Response::LinkTarget { target })));
+        }
+        let Some(repository) = link.repository else {
+            return Ok(Step::Done(Ok(Response::LinkTarget { target })));
+        };
+        if let Some(number) = link.pull_request {
+            target.workspace = self
+                .pull_requests
+                .iter()
+                .find(|(_, open)| {
+                    crate::links::pull_request(&open.url)
+                        .is_some_and(|(at, of)| of == number && at.is(&repository))
+                })
+                .map(|(workspace, _)| workspace.clone());
+            if target.workspace.is_some() {
+                return Ok(Step::Done(Ok(Response::LinkTarget { target })));
+            }
+        }
+        let projects: Vec<(ProjectName, std::path::PathBuf)> = self
+            .projects()?
+            .into_iter()
+            .map(|project| (project.name, project.path))
+            .collect();
+        Ok(Step::Away(Box::new(move || {
+            let found = projects.into_iter().find(|(_, path)| {
+                git::remote_addresses(path)
+                    .iter()
+                    .filter_map(|address| crate::links::Repository::of_address(address))
+                    .any(|known| known.is(&repository))
+            });
+            target.project = found.map(|(name, _)| name);
+            if target.project.is_none() {
+                target.missing_repository = Some(repository.to_string());
+            }
+            if let Some(number) = link.pull_request {
+                // `#12` means this one only in its own repository.
+                let named = match &target.project {
+                    Some(_) => format!("#{number}"),
+                    None => format!("{repository}#{number}"),
+                };
+                target.prompt = Some(match target.prompt.take() {
+                    Some(prompt) => format!("{named} {prompt}"),
+                    None => format!("{named} "),
+                });
+            }
+            Box::new(move |_| Ok(Response::LinkTarget { target }))
+        })))
+    }
+
     /// Register a folder and adopt the worktrees it has.
     fn add_project(
         &mut self,
@@ -1273,6 +1389,8 @@ impl Service {
             | Request::Sync { .. }
             | Request::CreatePullRequest { .. }
             | Request::PullRequestChecks { .. }
+            | Request::FindPullRequests { .. }
+            | Request::OpenLink { .. }
             | Request::FixFailingChecks { .. }
             | Request::WatchPullRequest { .. }
             | Request::CloneProject { .. }
@@ -1703,6 +1821,45 @@ impl Service {
                 rows,
                 cols,
             } => self.login_registry_agent(&id, &workspace, rows, cols),
+            Request::MakeLink {
+                session,
+                prompt,
+                workspace,
+                project,
+                agent,
+                model,
+            } => {
+                if let Some(session) = &session {
+                    self.session(session)?;
+                }
+                let checkout = match (&workspace, &project) {
+                    (Some(workspace), _) => Some(self.checkout_of(workspace)?.path),
+                    (None, Some(project)) => Some(self.project(project)?.path),
+                    (None, None) => None,
+                };
+                let repository = checkout
+                    .map(|path| {
+                        git::remote_addresses(&path)
+                            .iter()
+                            .find_map(|address| crate::links::Repository::of_address(address))
+                            .ok_or_else(|| {
+                                RpcError::failed(
+                                    "the repository has no remote that others could open",
+                                )
+                            })
+                    })
+                    .transpose()?;
+                let link = crate::links::write(&crate::links::Link {
+                    session: session.map(|session| session.0),
+                    prompt,
+                    repository,
+                    agent,
+                    model,
+                    ..Default::default()
+                })
+                .map_err(failed)?;
+                Ok(Response::Link { link })
+            }
             Request::ListAgents => Ok(Response::Agents {
                 agents: self.agents(),
             }),
@@ -1993,6 +2150,7 @@ impl Service {
                 if !session::remove(&self.conn(), &session).map_err(failed)? {
                     return Err(RpcError::not_found(format!("no session with id {session}")));
                 }
+                self.forget_suggestion(&session);
                 self.events.emit(DaemonEvent::SessionStateChanged {
                     session,
                     state: SessionState::Cancelled,
@@ -2541,7 +2699,6 @@ impl Service {
                     .map_err(failed)?;
                 Ok(Response::Terminal { terminal })
             }
-            Request::SuggestPrompt { session } => self.suggest_prompt(session),
             Request::GenerateCommitMessage {
                 workspace,
                 generation_id,
@@ -2555,6 +2712,7 @@ impl Service {
                 staged,
                 paths,
             ),
+            Request::SuggestPrompt { session } => self.suggest_prompt(session),
             Request::CreateGeneratedPullRequest {
                 workspace,
                 draft,
@@ -5215,6 +5373,91 @@ impl Service {
         })))
     }
 
+    /// Ask what the user might say next in `id`, on a thread of its own, and
+    /// push it when it lands.
+    fn suggest_prompt(&mut self, id: SessionId) -> Result<Response, RpcError> {
+        let session = self.session(&id)?;
+        if matches!(
+            session.state,
+            SessionState::Starting | SessionState::Running | SessionState::AwaitingInput
+        ) {
+            return Err(RpcError::failed("the agent is still working"));
+        }
+        let entries =
+            session::transcript_tail(&self.conn(), &id, None, crate::suggestion::MAX_ENTRIES)
+                .map_err(failed)?;
+        let at = session::last_prompt_at(&self.conn(), &id).map_err(failed)?;
+        {
+            let mut known = self.suggestions.lock().unwrap_or_else(|e| e.into_inner());
+            match known.get(&id) {
+                // Being asked already: that answer goes to everyone.
+                Some((seq, None)) if *seq == at => return Ok(Response::Ack),
+                Some((seq, Some(text))) if *seq == at => {
+                    self.events.emit(DaemonEvent::PromptSuggested {
+                        session: id,
+                        text: text.clone(),
+                        error: None,
+                    });
+                    return Ok(Response::Ack);
+                }
+                _ => {}
+            }
+            known.insert(id.clone(), (at, None));
+        }
+        let asked = (|| {
+            let driver = self.driver(&session.agent)?;
+            let env = self.account_layer(driver.as_ref(), &session.account)?;
+            let worktree = self.worktree(&session.workspace)?;
+            Ok((driver, env, worktree))
+        })();
+        let (driver, env, worktree) = match asked {
+            Ok(asked) => asked,
+            Err(error) => {
+                self.forget_suggestion(&id);
+                return Err(error);
+            }
+        };
+        let events = self.events.clone();
+        let known = self.suggestions.clone();
+        let conn = self.conn.clone();
+        std::thread::spawn(move || {
+            let outcome =
+                crate::suggestion::generate(driver.as_ref(), &worktree.path, &env, &entries);
+            // What was said since makes it a suggestion for an older moment.
+            let now = session::last_prompt_at(&conn.lock().unwrap_or_else(|e| e.into_inner()), &id)
+                .unwrap_or(0);
+            let (text, error) = match outcome {
+                Ok(text) => (text.filter(|_| now == at), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+            {
+                let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+                // Not where a later question has taken the place.
+                if known.get(&id).is_some_and(|(seq, _)| *seq == at) {
+                    if error.is_some() || now != at {
+                        known.remove(&id);
+                    } else {
+                        known.insert(id.clone(), (at, Some(text.clone())));
+                    }
+                }
+            }
+            events.emit(DaemonEvent::PromptSuggested {
+                session: id,
+                text,
+                error,
+            });
+        });
+        Ok(Response::Ack)
+    }
+
+    /// Let go of the suggestion made for `id`, or of its place.
+    fn forget_suggestion(&self, id: &SessionId) {
+        self.suggestions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
     /// The workspace of `project` that has `branch` checked out.
     fn holder_of(&self, project: &ProjectName, branch: &str) -> Option<WorkspaceId> {
         project::list_worktrees(&self.conn(), project)
@@ -5493,85 +5736,6 @@ impl Service {
             events.emit(DaemonEvent::PullRequestOpened {
                 workspace,
                 url,
-                error,
-            });
-        });
-        Ok(Response::Ack)
-    }
-
-    /// Guess what the user says next in `id` (`crate::suggestion`), on a thread
-    /// of its own for the reason [`Service::generate_commit_message`] has one.
-    fn suggest_prompt(&mut self, id: SessionId) -> Result<Response, RpcError> {
-        let session = self.session(&id)?;
-        if matches!(
-            session.state,
-            SessionState::Starting | SessionState::Running | SessionState::AwaitingInput
-        ) {
-            return Err(RpcError::failed("the agent's turn is not over"));
-        }
-        let driver = self.driver(&session.agent)?;
-        if !driver.forgets_one_shots() {
-            return Err(RpcError::failed(format!(
-                "{} would list the question among your conversations",
-                driver.display_name()
-            )));
-        }
-        let worktree = self.checkout_of(&session.workspace)?;
-        let entries =
-            session::transcript_tail(&self.conn(), &id, None, SUGGESTED_FROM).map_err(failed)?;
-        let Some(at) = entries.last().map(|entry| entry.seq) else {
-            return Err(RpcError::failed("nothing has been said yet"));
-        };
-        // Every window on the conversation asks as the turn ends.
-        {
-            let mut known = self.suggestions.lock().unwrap_or_else(|e| e.into_inner());
-            match known.get(&id) {
-                Some((made_at, None)) if *made_at == at => return Ok(Response::Ack),
-                Some((made_at, Some(prompt))) if *made_at == at => {
-                    self.events.emit(DaemonEvent::PromptSuggested {
-                        session: id,
-                        prompt: prompt.clone(),
-                        error: None,
-                    });
-                    return Ok(Response::Ack);
-                }
-                _ => known.insert(id.clone(), (at, None)),
-            };
-        }
-        let env = self.account_layer(driver.as_ref(), &session.account);
-        let env = match env {
-            Ok(env) => env,
-            Err(error) => {
-                self.suggestions
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
-                return Err(error);
-            }
-        };
-        let events = self.events.clone();
-        let suggestions = self.suggestions.clone();
-        std::thread::spawn(move || {
-            let made = crate::suggestion::generate(driver.as_ref(), &worktree.path, &env, &entries);
-            let mut known = suggestions.lock().unwrap_or_else(|e| e.into_inner());
-            // Asked again since, further on: that one answers.
-            if known.get(&id).is_none_or(|(asked_at, _)| *asked_at != at) {
-                return;
-            }
-            let (prompt, error) = match made {
-                Ok(prompt) => {
-                    known.insert(id.clone(), (at, Some(prompt.clone())));
-                    (prompt, None)
-                }
-                Err(error) => {
-                    known.remove(&id);
-                    (None, Some(format!("{error:#}")))
-                }
-            };
-            drop(known);
-            events.emit(DaemonEvent::PromptSuggested {
-                session: id,
-                prompt,
                 error,
             });
         });
@@ -6803,14 +6967,6 @@ impl GitState {
         }
     }
 }
-
-/// The next prompt by conversation, with the transcript position it was
-/// guessed at: `None` while it is being, then the guess, which may be none.
-type Suggestions = Arc<Mutex<HashMap<SessionId, (u64, Option<Option<String>>)>>>;
-
-/// How many of a transcript's last entries a next prompt is guessed from. A
-/// streamed reply is many, and the turns wanted are the last few.
-const SUGGESTED_FROM: u32 = 4_000;
 
 /// How many recent turns line attribution reads at most.
 const ATTRIBUTION_TURNS: usize = 20;

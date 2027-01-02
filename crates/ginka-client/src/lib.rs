@@ -467,10 +467,11 @@ impl Client {
         }
     }
 
-    /// Guess what the user says next in `session`, and wait for it. `None` when
-    /// nothing is clearly next.
+    /// Ask what the user might say next in `session`, and wait for it. `None`
+    /// when nothing clearly follows.
     ///
-    /// Use a dedicated connection, as for [`Client::generate_commit_message`].
+    /// Use a dedicated connection without another event reader: this consumes
+    /// its push stream.
     pub async fn suggest_prompt(
         &self,
         session: ginka_protocol::SessionId,
@@ -488,14 +489,14 @@ impl Client {
                 .context("the daemon closed the connection before suggesting a prompt")?;
             if let DaemonEvent::PromptSuggested {
                 session: done,
-                prompt,
+                text,
                 error,
             } = event.payload
                 && done == session
             {
                 return match error {
                     Some(error) => Err(anyhow!(error)),
-                    None => Ok(prompt),
+                    None => Ok(text),
                 };
             }
         }

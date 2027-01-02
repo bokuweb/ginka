@@ -245,6 +245,17 @@ impl DaemonLink {
         }
     }
 
+    /// Ask what the user might say next in `session`, when the daemon's
+    /// `suggest_prompts` setting is on. The answer arrives as
+    /// `DaemonEvent::PromptSuggested`.
+    pub async fn suggest_prompt(&self, session: SessionId) {
+        let on = ginka_ui::daemon_settings::toggles(&self.daemon_settings().await)
+            .contains(&("suggest_prompts", true));
+        if on {
+            self.ask(Request::SuggestPrompt { session }).await;
+        }
+    }
+
     /// Change one daemon setting to a JSON value; the refusal is the
     /// daemon's own words.
     pub async fn update_daemon_setting(&self, key: &str, value: String) -> Result<(), String> {
@@ -1331,6 +1342,48 @@ impl DaemonLink {
         }
     }
 
+    /// What a `ginka://` link opens, or why it opens nothing.
+    pub async fn open_link(
+        &self,
+        link: String,
+    ) -> Result<ginka_protocol::model::LinkTarget, String> {
+        match self.ask_result(Request::OpenLink { link }).await? {
+            Response::LinkTarget { target } => Ok(target),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Write a link, with `Request::MakeLink`.
+    pub async fn make_link(&self, wanted: Request) -> Result<String, String> {
+        match self.ask_result(wanted).await? {
+            Response::Link { link } => Ok(link),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// The pull requests `query` may mean, in `workspace`'s repository or, with
+    /// no workspace yet, `project`'s. None when `gh` cannot say, as it cannot
+    /// where there is no host.
+    pub async fn find_pull_requests(
+        &self,
+        workspace: Option<WorkspaceId>,
+        project: Option<ProjectName>,
+        query: &str,
+    ) -> Vec<ginka_protocol::model::PullRequestEntry> {
+        match self
+            .ask(Request::FindPullRequests {
+                workspace,
+                project,
+                query: query.to_string(),
+                limit: Some(20),
+            })
+            .await
+        {
+            Some(Response::PullRequests { found }) => found,
+            _ => Vec::new(),
+        }
+    }
+
     /// What was being typed in a workspace when it was last left.
     pub async fn draft(&self, workspace: &WorkspaceId) -> String {
         match self
@@ -1418,11 +1471,6 @@ impl DaemonLink {
             terminal: terminal.clone(),
         })
         .await;
-    }
-
-    /// Ask for the next prompt, which arrives as `DaemonEvent::PromptSuggested`.
-    pub async fn suggest_prompt(&self, session: SessionId) {
-        self.ask(Request::SuggestPrompt { session }).await;
     }
 
     /// Stop the agent working in a session.

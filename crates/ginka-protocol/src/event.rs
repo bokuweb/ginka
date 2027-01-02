@@ -448,15 +448,16 @@ pub enum DaemonEvent {
         error: Option<String>,
     },
 
-    /// The guess `SuggestPrompt` asked for. Pushed for the same reason as
+    /// What the user might say next in a conversation, asked for with
+    /// `SuggestPrompt`. Pushed for the same reason as
     /// `CommitMessageGenerated`.
     PromptSuggested {
-        /// The conversation it would be said in.
+        /// The conversation it was asked for.
         session: SessionId,
-        /// What the reader would likely say next; `None` when nothing is
-        /// clearly next, or when the guess failed.
-        prompt: Option<String>,
-        /// Why there is no guess; `None` when one was made.
+        /// The suggestion; `None` when nothing clearly follows, when the
+        /// conversation has gone on since, or when it failed.
+        text: Option<String>,
+        /// Why there is none, when asking failed.
         error: Option<String>,
     },
 

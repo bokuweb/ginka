@@ -2544,6 +2544,28 @@ pub fn skill_being_typed(text: &str) -> Option<&str> {
     word_being_typed(text, '$')
 }
 
+/// The pull request being named, by `#`. Also right after a bracket or a
+/// full-width mark, where a mention of one often stands: `(#12`, `また、#12`.
+pub fn pull_request_being_typed(text: &str) -> Option<&str> {
+    let last_line = text.rsplit('\n').next()?;
+    let at = last_line.rfind('#')?;
+    let starts_a_word = last_line[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|before| before.is_whitespace() || "([（「『【、。，：".contains(before));
+    let query = &last_line[at + 1..];
+    (starts_a_word && !query.contains(char::is_whitespace)).then_some(query)
+}
+
+/// Replace the pull request being typed with `reference`, `#12` or, in
+/// another repository, `owner/name#12`.
+pub fn complete_pull_request(text: &str, reference: &str) -> String {
+    let Some(query) = pull_request_being_typed(text) else {
+        return text.to_string();
+    };
+    format!("{}{reference} ", &text[..text.len() - query.len() - 1])
+}
+
 fn word_being_typed(text: &str, mark: char) -> Option<&str> {
     let last_line = text.rsplit('\n').next()?;
     let at = last_line.rfind(mark)?;
@@ -2626,6 +2648,19 @@ mod mentions {
         assert_eq!(skill_being_typed("US$5"), None);
         assert_eq!(complete_skill("then $sh", "ship"), "then $ship ");
         assert_eq!(complete_skill("nothing", "ship"), "nothing");
+    }
+
+    #[test]
+    fn a_hash_names_a_pull_request_but_no_heading_or_fragment() {
+        assert_eq!(pull_request_being_typed("see #1"), Some("1"));
+        assert_eq!(pull_request_being_typed("また、#カート"), Some("カート"));
+        assert_eq!(pull_request_being_typed("(#"), Some(""));
+        for other in ["# Title", "##", "a.html#top", "C#", "#12 and", "none"] {
+            assert_eq!(pull_request_being_typed(other), None, "{other}");
+        }
+        assert_eq!(complete_pull_request("like (#ca", "#12"), "like (#12 ");
+        assert_eq!(complete_pull_request("#", "o/api#3"), "o/api#3 ");
+        assert_eq!(complete_pull_request("none", "#12"), "none");
     }
 
     #[test]

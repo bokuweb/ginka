@@ -349,6 +349,44 @@ enum Command {
         #[arg(long, requires = "fix")]
         agent: Option<String>,
     },
+    /// Print a `ginka://` link: to a conversation, or to a prompt that whoever
+    /// opens it reads in the composer and sends themselves.
+    Link {
+        /// Link to this conversation, which only this machine has.
+        #[arg(long, required_unless_present = "prompt")]
+        session: Option<String>,
+        /// What to put in the composer, at most 8000 characters.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Name this workspace's repository in it.
+        #[arg(long, conflicts_with_all = ["project", "session"])]
+        workspace: Option<String>,
+        /// Name this project's repository in it.
+        #[arg(long, conflicts_with = "session")]
+        project: Option<String>,
+        /// Ask for this agent.
+        #[arg(long, conflicts_with = "session")]
+        agent: Option<String>,
+        /// Ask for this model.
+        #[arg(long, conflicts_with = "session")]
+        model: Option<String>,
+    },
+    /// Find a repository's pull requests by number, title, branch or author,
+    /// read with `gh`. The newest without a query, open ones first.
+    Prs {
+        /// The workspace id, as shown by `workspace list`.
+        #[arg(required_unless_present = "project", conflicts_with = "project")]
+        workspace: Option<String>,
+        /// Look in this project's repository instead.
+        #[arg(long)]
+        project: Option<String>,
+        /// What to look for.
+        #[arg(long, short)]
+        query: Option<String>,
+        /// At most this many.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
     /// Watch the pull request open from a workspace's branch, and send its
     /// conversation a message when checks fail or all pass, someone who can
     /// push reviews or comments, or it comes to conflict with its base.
@@ -1583,16 +1621,18 @@ enum SessionCommand {
         #[arg(long, default_value_t = 600)]
         timeout: u64,
     },
+    /// Print what you might say next, as the session's agent sees it.
+    ///
+    /// Asks a cheap model once, on the session's login. Prints nothing when
+    /// nothing clearly follows, and sends nothing.
+    Suggest {
+        /// The session's id, as shown by `session list`.
+        session: String,
+    },
     /// List sessions, most recently active first.
     List {
         /// Limit to one workspace, by id.
         workspace: Option<String>,
-    },
-    /// Print what you would likely say next, guessed by the agent's cheap
-    /// model. Sends nothing. Claude and Codex only.
-    Suggest {
-        /// The session's id, as shown by `session list`.
-        session: String,
     },
     /// Start an agent in a workspace.
     Start {
@@ -2800,6 +2840,32 @@ fn request_for(command: Command) -> Result<Request> {
             name,
             scope: scope.as_deref().map(mcp_scope).transpose()?,
         },
+        Command::Link {
+            session,
+            prompt,
+            workspace,
+            project,
+            agent,
+            model,
+        } => Request::MakeLink {
+            session: session.map(SessionId),
+            prompt,
+            workspace: workspace.map(WorkspaceId),
+            project: project.map(ProjectName),
+            agent,
+            model,
+        },
+        Command::Prs {
+            workspace,
+            project,
+            query,
+            limit,
+        } => Request::FindPullRequests {
+            workspace: workspace.map(WorkspaceId),
+            project: project.map(ProjectName),
+            query: query.unwrap_or_default(),
+            limit: Some(limit),
+        },
         Command::Checks {
             workspace,
             fix: false,
@@ -3347,7 +3413,8 @@ fn request_for(command: Command) -> Result<Request> {
         | Command::Daemon(_)
         | Command::Mcp
         | Command::Host(_)
-        | Command::Session(SessionCommand::Wait { .. } | SessionCommand::Suggest { .. })
+        | Command::Session(SessionCommand::Wait { .. })
+        | Command::Session(SessionCommand::Suggest { .. })
         | Command::Workspace(WorkspaceCommand::Index { .. }) => unreachable!("handled in main"),
     })
 }
@@ -3365,19 +3432,6 @@ fn mcp_scope(word: &str) -> Result<ginka_protocol::model::McpScope> {
         "local" => ginka_protocol::model::McpScope::Local,
         other => anyhow::bail!("{other} is not a scope: user, project or local"),
     })
-}
-
-/// `ginka session suggest`: wait for the guess, and print it alone so that it
-/// can be piped.
-fn session_suggest(daemon: &Discovery, session: &str, json: bool) -> Result<()> {
-    let session = SessionId(session.to_string());
-    let prompt = smol::block_on(async { connect(daemon).await?.suggest_prompt(session).await })?;
-    match prompt {
-        _ if json => println!("{}", serde_json::json!({ "prompt": prompt })),
-        Some(prompt) => println!("{prompt}"),
-        None => eprintln!("{}", rust_i18n::t!("cli.suggest.none")),
-    }
-    Ok(())
 }
 
 /// `ginka commit --fix-with-agent`: commit, and if git or a hook refuses,
@@ -3820,6 +3874,22 @@ fn session_wait(daemon: &Discovery, session: &str, timeout: u64, json: bool) -> 
     Ok(())
 }
 
+/// Print what the user might say next in a session.
+fn session_suggest(daemon: &Discovery, session: &str, json: bool) -> Result<()> {
+    let text = smol::block_on(async {
+        connect(daemon)
+            .await?
+            .suggest_prompt(SessionId(session.to_string()))
+            .await
+    })?;
+    if json {
+        println!("{}", serde_json::json!({ "text": text }));
+    } else if let Some(text) = text {
+        println!("{text}");
+    }
+    Ok(())
+}
+
 /// Note a connection that ended while the daemon was stopping.
 ///
 /// Not an error: the daemon is meant to be gone, and whether its last frame
@@ -4114,6 +4184,27 @@ fn print(response: Response, patch: bool) {
                     server.provider,
                     server.name,
                     server.target.unwrap_or_default()
+                );
+            }
+        }
+        Response::Link { link } => println!("{link}"),
+        // Only a window asks for this.
+        Response::LinkTarget { target } => println!("{}", target.prompt.unwrap_or_default()),
+        Response::PullRequests { found } => {
+            if found.is_empty() {
+                println!("{}", rust_i18n::t!("cli.prs.none"));
+            }
+            for entry in found {
+                use ginka_protocol::model::PullRequestState;
+                let state = match entry.pull_request.state {
+                    PullRequestState::Open => "open",
+                    PullRequestState::Draft => "draft",
+                    PullRequestState::Merged => "merged",
+                    PullRequestState::Closed => "closed",
+                };
+                println!(
+                    "#{}\t{state}\t{}\t{}\t{}",
+                    entry.pull_request.number, entry.title, entry.branch, entry.author
                 );
             }
         }

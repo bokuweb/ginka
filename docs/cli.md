@@ -117,6 +117,7 @@ Start and steer agent sessions
 - `ginka session list` — List sessions, most recently active first
 - `ginka session start` — Start an agent in a workspace (`ginka session start <WORKSPACE> <PROMPT>`)
 - `ginka session wait` — Wait until the agent stops working, then print the last thing it said. Fails if it is still working after `--timeout` seconds (`ginka session wait <SESSION>`)
+- `ginka session suggest` — Print what you might say next, as the session's agent sees it. Asks a cheap model once, and sends nothing (`ginka session suggest <SESSION>`)
 - `ginka session send` — Send a follow-up. Queued if the agent is still working. With `--from <SESSION>` it is sent as that session, and the receiver is told who sent it and how to answer (`ginka session send <SESSION> <TEXT>`)
 - `ginka session queue` — List follow-ups waiting behind the active turn (`ginka session queue <SESSION>`)
 - `ginka session queue-edit` — Replace one queued follow-up without moving it (`ginka session queue-edit <SESSION> <ID> <TEXT>`)
@@ -143,7 +144,6 @@ Start and steer agent sessions
 - `ginka session cli` — List conversations an agent's own CLI started in a workspace's directory, which Ginka can adopt (`ginka session cli <WORKSPACE>`)
 - `ginka session adopt` — Bring a conversation started in an agent's CLI into Ginka and carry on from it: the next turn resumes the same thread (`ginka session adopt <WORKSPACE> <AGENT> <ID>`)
 - `ginka session search` — Find what was said, across conversations (`ginka session search <QUERY>`)
-- `ginka session suggest` — Guess what you would send next, from the last exchange; nothing is sent (`ginka session suggest <SESSION>`). Claude Code and Codex only, asked on the agent's cheap model; the same turn is answered once
 - A prompt cites another conversation as `@chat:#<id>`, of which the first eight characters do, and one message of it as `@chat:#<id>/<number>`; the agent is given a digest of it, or the message
 - `ginka session log` — Print a session's transcript (`ginka session log <SESSION>`)
 
@@ -347,6 +347,25 @@ The MCP servers Ginka hands to every agent (`all`), and those Claude Code and Co
 The checks on the workspace branch's pull request, read with `gh`; `--fix` hands the failing ones to the workspace's agent
 
 `ginka checks <WORKSPACE> [--fix] [--agent <AGENT>]`
+
+## `ginka link`
+
+Print a `ginka://` link: to a conversation, or to a prompt that whoever opens it reads in the composer and sends themselves
+
+`ginka link --session <SESSION> [--prompt <PROMPT>]`
+
+`ginka link --prompt <PROMPT> [--workspace <WORKSPACE> | --project <PROJECT>] [--agent <AGENT>] [--model <MODEL>]`
+
+- `--workspace` or `--project` names that repository in the link, by the address of its remote, so that it opens in the reader's own checkout
+- By hand: `ginka://new?prompt=<text>`, percent-encoded and at most 8,000 characters, with `repo=owner/name` (GitHub, or an address), `pr=owner/name/123` (or the pull request's page), `agent=` and `model=`; and `ginka://session/<id>`
+
+## `ginka prs`
+
+Find a repository's pull requests by number, title, branch or author, read with `gh`. Without `--query`, the newest, open ones first
+
+`ginka prs <WORKSPACE> [--query <QUERY>] [--limit <LIMIT>]`
+
+`ginka prs --project <PROJECT> [--query <QUERY>] [--limit <LIMIT>]`
 
 ## `ginka watch-pr`
 

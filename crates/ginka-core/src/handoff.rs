@@ -244,29 +244,6 @@ pub fn recalled(entries: &[TranscriptEntry], agent: &str, budget: usize) -> Stri
     }
 }
 
-/// The last `turns` of a conversation, oldest first and each cut to the same
-/// size: what was last said, and not the task it began with.
-pub fn latest(entries: &[TranscriptEntry], agent: &str, turns: usize) -> String {
-    let folded = fold(entries);
-    let from = folded.len().saturating_sub(turns);
-    let rendered: Vec<String> = folded
-        .into_iter()
-        .enumerate()
-        .skip(from)
-        .map(|(index, mut turn)| {
-            // As many as were typed in a row, and no more than the end of them.
-            turn.asked = vec![trim_middle(
-                turn.asked.join("\n").trim(),
-                REPLY_TAIL,
-                REPLY_TAIL,
-            )];
-            turn.commands.truncate(TASK_ROWS);
-            render_turn(&turn, index + 1, agent)
-        })
-        .collect();
-    rendered.join("\n").trim_end().to_string()
-}
-
 /// [`digest`] without the words to an agent that takes the work over.
 pub fn summary(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String {
     let turns = fold(entries);

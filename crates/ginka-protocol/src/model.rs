@@ -254,6 +254,52 @@ pub struct PullRequest {
     pub closed_at: Option<i64>,
 }
 
+/// A pull request as a search finds it.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestEntry {
+    /// Its number, address and state.
+    pub pull_request: PullRequest,
+    /// What it is called.
+    pub title: String,
+    /// The branch it was opened from.
+    pub branch: String,
+    /// The login of who opened it; empty when the account is gone.
+    pub author: String,
+}
+
+/// What a `ginka://` link opens on this machine. Opening one sends nothing:
+/// the prompt is for the reader to look at first.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkTarget {
+    /// The conversation it goes to; a new one when absent.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// The workspace to open: the conversation's, or the one whose branch the
+    /// linked pull request was opened from.
+    #[serde(default)]
+    pub workspace: Option<WorkspaceId>,
+    /// The project a new conversation is for.
+    #[serde(default)]
+    pub project: Option<ProjectName>,
+    /// The repository the link names, when no project here is a checkout of it.
+    #[serde(default)]
+    pub missing_repository: Option<String>,
+    /// What to put in the composer.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// The agent the link asks for, as it was written.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// The model it asks for, as it was written.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Characters that do not show were taken out of the prompt.
+    #[serde(default)]
+    pub cleaned: bool,
+}
+
 /// A pull request whose news is sent to a conversation as it happens.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
