@@ -107,7 +107,14 @@ impl CodexDriver {
                 args.push("--sandbox".to_string());
                 args.push("read-only".to_string());
             }
-            ginka_protocol::provider::AccessMode::Auto => args.push("--full-auto".to_string()),
+            // `exec` never asks, so the sandbox is the whole of the mode.
+            // `--full-auto` said this until Codex dropped it.
+            ginka_protocol::provider::AccessMode::Auto => {
+                args.extend(["--sandbox".to_string(), "workspace-write".to_string()]);
+            }
+            ginka_protocol::provider::AccessMode::Full => {
+                args.extend(["--sandbox".to_string(), "danger-full-access".to_string()]);
+            }
         }
         args
     }
@@ -421,6 +428,10 @@ impl AgentDriver for CodexDriver {
 
     fn standing_request(&self, request_id: &str) -> Option<crate::approval::Subject> {
         crate::driver::codex_app::standing(request_id)
+    }
+
+    fn session_grants(&self, request_id: &str) -> Vec<String> {
+        crate::driver::codex_app::session_grants(request_id)
     }
 
     /// `request_id` is the card `codex_app` made for the server's request.
@@ -1049,14 +1060,18 @@ mod tests {
         );
         // `ask` is what `codex exec` does on its own, so nothing is said.
         let ask = args_for(AccessMode::Ask);
-        assert!(
-            !ask.iter()
-                .any(|arg| arg == "--sandbox" || arg == "--full-auto")
-        );
+        assert!(!ask.iter().any(|arg| arg == "--sandbox"));
         let auto = args_for(AccessMode::Auto);
-        assert!(auto.contains(&"--full-auto".to_string()));
-        // Never the flag that drops the sandbox: that stays the user's call.
-        assert!(!auto.iter().any(|arg| arg.contains("dangerously")));
+        assert!(
+            auto.windows(2)
+                .any(|pair| pair == ["--sandbox", "workspace-write"])
+        );
+        // Only the mode that says so drops the sandbox.
+        assert!(
+            args_for(AccessMode::Full)
+                .windows(2)
+                .any(|pair| pair == ["--sandbox", "danger-full-access"])
+        );
         // And a resume runs under the same mode.
         let resumed = driver.resume_command(
             &SessionSpec::new("/tmp/wt", "go").with_access_mode(AccessMode::ReadOnly),

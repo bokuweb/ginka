@@ -87,11 +87,16 @@ impl std::fmt::Display for ProviderKind {
 pub enum AccessMode {
     /// Read and reason, but every write and command needs approval.
     ReadOnly,
-    /// Edit freely inside the worktree; commands are approved.
+    /// Edit and run freely inside the worktree where the agent has a sandbox
+    /// to hold it there; anything that would leave it is asked about.
     #[default]
     Ask,
-    /// Edit and run without approval.
+    /// Edit and run without approval, inside the agent's sandbox where it has
+    /// one.
     Auto,
+    /// No approval and no sandbox: anything the user could do on the machine.
+    /// A person picks it; an agent cannot start another one in it.
+    Full,
 }
 
 impl AccessMode {
@@ -101,17 +106,19 @@ impl AccessMode {
             Self::ReadOnly => "read-only",
             Self::Ask => "ask",
             Self::Auto => "auto",
+            Self::Full => "full",
         }
     }
 
     /// Whether this mode allows strictly less than `other`: read-only is
-    /// narrower than ask, which is narrower than auto. A turn may run
+    /// narrower than ask, then auto, then full. A turn may run
     /// narrower than its conversation; never wider (N2).
     pub fn is_narrower_than(self, other: Self) -> bool {
         let rank = |mode: Self| match mode {
             Self::ReadOnly => 0,
             Self::Ask => 1,
             Self::Auto => 2,
+            Self::Full => 3,
         };
         rank(self) < rank(other)
     }
@@ -123,13 +130,14 @@ impl AccessMode {
         match text.trim().to_ascii_lowercase().as_str() {
             "read-only" | "read_only" | "readonly" | "plan" => Some(Self::ReadOnly),
             "ask" | "default" | "edit" => Some(Self::Ask),
-            "auto" | "full" | "bypass" => Some(Self::Auto),
+            "auto" => Some(Self::Auto),
+            "full" | "full-access" | "full_access" | "bypass" => Some(Self::Full),
             _ => None,
         }
     }
 
     /// Every mode, in the order a picker lists them: least to most.
-    pub const ALL: [AccessMode; 3] = [Self::ReadOnly, Self::Ask, Self::Auto];
+    pub const ALL: [AccessMode; 4] = [Self::ReadOnly, Self::Ask, Self::Auto, Self::Full];
 }
 
 /// One selectable value inside a model — an effort level, a service tier.

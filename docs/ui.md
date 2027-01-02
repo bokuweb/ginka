@@ -286,7 +286,10 @@ the same glance.
   window reads as a mistake rather than as a measure. Virtualized markdown:
   paragraphs, inline code chips, fenced code with tree-sitter highlighting,
   a work log of steps, diff sidecars, plan-approval and
-  ask-user cards with inline buttons. Structured questions (Claude's
+  ask-user cards with inline buttons. A permission card is set at the step
+  size, names files from the worktree, and leaves the transcript once given:
+  the step it let run says what was done. One refused stays, with the choice
+  marked. Structured questions (Claude's
   `AskUserQuestion`, Codex's `requestUserInput`) are answered in a form
   pinned above the composer, showing one question at a time: choices are
   numbered rows with descriptions, *pick any* where several are allowed,

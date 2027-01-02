@@ -446,7 +446,8 @@ fn permission_mode(access: AccessMode) -> &'static str {
         // headless, a command that would be asked about is refused. The
         // vendor's `default` mode would refuse the edits too.
         AccessMode::Ask => "acceptEdits",
-        AccessMode::Auto => "bypassPermissions",
+        // Claude Code has no sandbox of its own here to tell the two apart.
+        AccessMode::Auto | AccessMode::Full => "bypassPermissions",
     }
 }
 
