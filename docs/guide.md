@@ -144,9 +144,9 @@ into the branch your project is on first.
   reaches the clipboard.
 - The **Browser** surface has up to eight tabs per workspace, with history
   completion and find in page; **Inspect** sends a page element to the
-  composer, and the frame button shows the page at a phone's or a tablet's
-  size.
-- On macOS, select **Record → Start** to demonstrate a browser bug. Use test
+  composer. The **…** menu holds find, a new tab and the page at a phone's or a
+  tablet's size.
+- On macOS, select **… → Record**, then **Start**, to demonstrate a browser bug. Use test
   data. The silent video includes everything visible in the page, including
   private information. Stop within 60 seconds. Capture also ends on tab or
   origin changes, hiding the browser, a frame size change or 20 MiB of JPEGs.
@@ -164,7 +164,7 @@ into the branch your project is on first.
   text or replace the assertion. The draft restricts requests to the local
   test origin. Review any additional origins before allowing them. Run in
   the project's Playwright suite.
-- On macOS, select **Annotate** in the tab strip to capture the visible page.
+- On macOS, select the pen in the browser's toolbar to capture the visible page.
   Draw or add text, then choose **Attach annotation** to put one PNG in the
   draft. Describe the change you want and send when ready. Cancel discards
   the capture. Check for private information before sending the screenshot.

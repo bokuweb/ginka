@@ -20,6 +20,9 @@ Notable changes, newest first.
 - The Agents board lists only workspaces an agent has worked in.
 - A window that opens on the Files or Skills tab lists what is there instead of
   saying there is nothing.
+- The right panel has one header: tabs, the plus and the panel's controls share
+  a row. The browser has one toolbar instead of two, with less used actions in
+  a menu, and its tab shows the page's title.
 - Opening a panel tab scrolls it into view, and the composer hides its usage and
   branch when there is nothing to show.
 

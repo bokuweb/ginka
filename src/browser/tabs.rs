@@ -92,7 +92,11 @@ impl BrowserPane {
         Ok(())
     }
 
-    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+    pub(super) fn new_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.tabs.len() + 1 >= LIMIT {
             return Err("close a tab first (limit 8)".into());
         }
@@ -125,96 +129,87 @@ impl BrowserPane {
         Ok(())
     }
 
-    pub(super) fn tab_bar(&self, cx: &mut Context<Self>) -> Div {
-        let mut ids = self.views().map(|(id, _)| id).collect::<Vec<_>>();
-        ids.sort_unstable();
-        let mut row = strip(cx).gap_1();
-        for id in ids {
-            let title = if id == self.active {
-                &self.webview
-            } else {
-                &self.tabs[&id]
-            }
-            .read(cx)
-            .title();
-            row = row.child(
-                Button::new(("browser-tab", id as usize))
-                    .compact()
-                    .when(id != self.active, |b| b.ghost())
-                    .label(id.to_string())
-                    .tooltip(title)
+    /// Whether another page may be opened.
+    pub(super) fn can_add_tab(&self) -> bool {
+        self.tabs.len() + 1 < LIMIT
+    }
+
+    /// The pages open here, once there is more than one: the surface's own tab
+    /// already names a page that is alone.
+    pub(super) fn tab_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use ginka_ui::chrome;
+        if self.tabs.is_empty() {
+            return None;
+        }
+        let mut pages = self
+            .views()
+            .map(|(id, view)| (id, view.read(cx).title()))
+            .collect::<Vec<_>>();
+        pages.sort_unstable();
+        let tabs = pages
+            .into_iter()
+            .map(|(id, title)| {
+                let active = id == self.active;
+                let title = match title.trim() {
+                    "" | "about:blank" => rust_i18n::t!("surface.browser.tab.new").to_string(),
+                    title => title.to_string(),
+                };
+                chrome::tab(("browser-tab", id as usize), active, cx)
+                    .child(chrome::tab_label(title).max_w(px(140.)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.acting {
                             let _ = this.select(id, cx);
                         }
-                    })),
-            );
-        }
-        if self.tabs.len() + 1 < LIMIT {
-            row = row.child(
-                Button::new("browser-tab-new")
-                    .compact()
-                    .ghost()
-                    .icon(IconName::Plus)
-                    .tooltip(rust_i18n::t!("surface.browser.tab.new").to_string())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.acting {
-                            let _ = this.new_tab(window, cx);
-                        }
-                    })),
-            );
-        }
-        if !self.tabs.is_empty() {
-            row = row.child(
-                Button::new("browser-tab-close")
-                    .compact()
-                    .ghost()
-                    .icon(IconName::Close)
-                    .tooltip(rust_i18n::t!("surface.browser.tab.close").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !this.acting {
-                            let _ = this.close_tab(cx);
-                        }
-                    })),
-            );
-        }
-        let row = row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(self.webview.read(cx).title()),
-        );
-        #[cfg(target_os = "macos")]
-        let row = {
-            use gpui_component::Disableable as _;
-            let page = self.webview.read(cx);
-            row.child(
-                Button::new("browser-record")
-                    .compact()
-                    .ghost()
-                    .label(rust_i18n::t!("surface.browser.record").to_string())
-                    .disabled(
-                        !self.recorder.idle()
-                            || self.acting
-                            || self.loading
-                            || origin(&page.url()).is_none(),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let _ = this.request_recording(cx);
-                    })),
-            )
-            .child(
-                Button::new("browser-annotate")
-                    .compact()
-                    .ghost()
-                    .label(rust_i18n::t!("surface.browser.annotate").to_string())
-                    .tooltip(rust_i18n::t!("surface.browser.annotate_tip").to_string())
-                    .disabled(self.acting || self.loading || origin(&page.url()).is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.annotate(cx))),
-            )
-        };
-        row
+                    }))
+                    .when(!active, |this| this.pr(px(8.)))
+                    .when(active, |this| {
+                        this.child(
+                            chrome::tab_close(("browser-tab-close", id as usize), cx)
+                                .tooltip(|window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(
+                                        rust_i18n::t!("surface.browser.tab.close").to_string(),
+                                    )
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !this.acting {
+                                        let _ = this.close_tab(cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        Some(
+            h_flex()
+                .id("browser-tabs")
+                .w_full()
+                .flex_shrink_0()
+                .h(px(36.))
+                .px_2()
+                .gap_1()
+                .items_center()
+                .border_b_1()
+                .border_color(Tokens::global(cx).colors().border_subtle)
+                .overflow_x_scroll()
+                .children(tabs)
+                .children(self.can_add_tab().then(|| {
+                    Button::new("browser-tab-new")
+                        .compact()
+                        .small()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .tooltip(rust_i18n::t!("surface.browser.tab.new").to_string())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.acting {
+                                let _ = this.new_tab(window, cx);
+                            }
+                        }))
+                }))
+                .into_any_element(),
+        )
     }
 }
 

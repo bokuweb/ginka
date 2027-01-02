@@ -17639,7 +17639,9 @@ impl Shell {
 
         v_flex()
             .size_full()
-            .border_t_1()
+            // Docked, it is divided from the conversation above it; in the
+            // panel the header above is its own.
+            .when(!self.terminal_in_panel, |this| this.border_t_1())
             .border_color(tokens.colors().border_subtle)
             .bg(tokens.colors().bg_terminal)
             .child(
