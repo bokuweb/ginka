@@ -74,8 +74,12 @@ enum Command {
     /// What agents may always do in a project without asking.
     #[command(subcommand)]
     Approval(ApprovalCommand),
-    /// Report which agent CLIs this machine has, and whether they are usable.
+    /// Report which agent CLIs this machine has, and whether they are usable,
+    /// and install others from the ACP registry.
+    #[command(args_conflicts_with_subcommands = true)]
     Agents {
+        #[command(subcommand)]
+        command: Option<AgentsCommand>,
         /// Also ask npm whether a newer release of each is out, and print
         /// the command that updates it. Nothing is installed.
         #[arg(long)]
@@ -873,6 +877,39 @@ enum QuickCommand {
         workspace: String,
         /// The quick command's id, as shown by `quick list`.
         id: String,
+    },
+}
+
+/// `ginka agents …`.
+#[derive(Subcommand)]
+enum AgentsCommand {
+    /// List the agents of the public ACP registry, and which are installed.
+    Registry {
+        /// Only those with this in their name or description.
+        query: Option<String>,
+    },
+    /// Install an agent from the ACP registry into Ginka's own directory, or
+    /// update it. What is run is its maker's; Ginka has not tested it.
+    Install {
+        /// Its id in the registry.
+        id: String,
+    },
+    /// Take out an agent that was installed from the ACP registry. Its
+    /// conversations stay.
+    Remove {
+        /// Its id in the registry.
+        id: String,
+    },
+    /// Sign in to an agent installed from the ACP registry, in this terminal.
+    Login {
+        /// Its id in the registry.
+        id: String,
+        /// Which of its ways to sign in, when it has several.
+        #[arg(long)]
+        method: Option<String>,
+        /// Wait for Return at the end, for a terminal that closes with this.
+        #[arg(long, hide = true)]
+        hold: bool,
     },
 }
 
@@ -1922,6 +1959,10 @@ fn main() -> Result<()> {
             cli.command,
             Command::Doctor
                 | Command::Account(AccountCommand::Login { .. })
+                | Command::Agents {
+                    command: Some(AgentsCommand::Login { .. }),
+                    ..
+                }
                 | Command::Workspace(WorkspaceCommand::Index { .. })
                 | Command::Session(SessionCommand::Resume { run: true, .. })
         ) {
@@ -2006,6 +2047,25 @@ fn main() -> Result<()> {
             check_updates: true,
             ..
         } => agent_updates(&at, cli.json),
+        Command::Agents {
+            command: Some(AgentsCommand::Registry { query }),
+            ..
+        } => registry_agents(&at, query.as_deref(), cli.json),
+        Command::Agents {
+            command: Some(AgentsCommand::Login { id, method, hold }),
+            ..
+        } => {
+            let ended = registry_agent_login(&paths, &id, method.as_deref());
+            if !hold {
+                return ended;
+            }
+            if let Err(error) = ended {
+                eprintln!("{error:#}");
+            }
+            println!("{}", rust_i18n::t!("cli.registry.login.close"));
+            std::io::stdin().read_line(&mut String::new())?;
+            Ok(())
+        }
         Command::Agents { models: true, .. } if !cli.json => agent_models(&at),
         Command::Pr {
             workspace,
@@ -2310,6 +2370,14 @@ fn request_for(command: Command) -> Result<Request> {
         }
 
         Command::Machine => Request::Machine,
+        Command::Agents {
+            command: Some(AgentsCommand::Install { id }),
+            ..
+        } => Request::InstallRegistryAgent { id },
+        Command::Agents {
+            command: Some(AgentsCommand::Remove { id }),
+            ..
+        } => Request::RemoveRegistryAgent { id },
         Command::Agents { .. } => Request::ListAgents,
         Command::Slack(SlackCommand::Status) | Command::Slack(SlackCommand::Bindings) => {
             Request::ListConnectors
@@ -3742,6 +3810,7 @@ fn print_cleanup(days: u32, workspaces: &[ginka_protocol::model::CleanupCandidat
 fn print(response: Response, patch: bool) {
     match response {
         Response::Ack => println!("{}", rust_i18n::t!("cli.done")),
+        Response::RegistryAgents { agents, .. } => print_registry_agents(&agents),
         Response::Projects { projects } => print_projects(&projects),
         Response::Project { project } => print_projects(std::slice::from_ref(&project)),
         Response::ProjectSetup { setups } => print_setups(&setups),
@@ -4359,6 +4428,29 @@ fn print_agents(agents: &[AgentStatus]) {
     }
 }
 
+fn print_registry_agents(agents: &[ginka_protocol::model::RegistryAgent]) {
+    for agent in agents {
+        let state = if let Some(driver) = &agent.covered_by {
+            rust_i18n::t!("cli.registry.covered", agent = driver)
+        } else if agent.update_available() {
+            rust_i18n::t!(
+                "cli.registry.update",
+                version = agent.installed.clone().unwrap_or_default()
+            )
+        } else if agent.installed.is_some() {
+            rust_i18n::t!("cli.registry.installed")
+        } else if agent.source.is_none() {
+            rust_i18n::t!("cli.registry.not_here")
+        } else {
+            "".into()
+        };
+        println!(
+            "{:<22} {:<22} {:<14} {state}",
+            agent.id, agent.name, agent.version
+        );
+    }
+}
+
 fn print_sessions(sessions: &[Session]) {
     if sessions.is_empty() {
         println!("{}", rust_i18n::t!("cli.sessions.empty"));
@@ -4838,6 +4930,118 @@ fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// What the ACP registry has, narrowed to `query`.
+fn registry_agents(daemon: &Discovery, query: Option<&str>, json: bool) -> Result<()> {
+    let (mut agents, error) = smol::block_on(async {
+        let client = connect(daemon).await?;
+        match client.request(Request::ListRegistryAgents).await {
+            Ok(Response::RegistryAgents { agents, error }) => Ok((agents, error)),
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    })?;
+    if let Some(query) = query {
+        agents.retain(|agent| agent.matches(query));
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&agents)?);
+    } else {
+        print_registry_agents(&agents);
+    }
+    match error {
+        Some(error) => anyhow::bail!("{error}"),
+        None => Ok(()),
+    }
+}
+
+/// How long an agent is given to say how it is signed in to, and how long its
+/// user is given to do it in a browser.
+const SIGN_IN_ANSWER: std::time::Duration = std::time::Duration::from_secs(60);
+const SIGN_IN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Sign in to an agent installed from the ACP registry, in this terminal: the
+/// agent is asked which ways it has, and goes through the one chosen itself.
+fn registry_agent_login(paths: &ginka_core::Paths, id: &str, method: Option<&str>) -> Result<()> {
+    use ginka_core::acp_registry::{Connection, SignInStep, sign_ins};
+    use std::io::{IsTerminal as _, Write as _};
+    let daemon: settings::DaemonSettings = settings::load(&paths.daemon_settings());
+    let agent = daemon.acp_agents.get(id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{id} is not installed from the ACP registry; `ginka agents registry` lists what is"
+        )
+    })?;
+    let command = agent.command();
+    // Somewhere without a project in it, whose settings are not this login's.
+    let place = paths.acp_agents();
+    let mut connection = Connection::open(&command, &place)?;
+    let hello = connection.initialize(SIGN_IN_ANSWER)?;
+    let mut ways = sign_ins(&hello, &command);
+    if ways.is_empty() {
+        anyhow::bail!("{} names no way to sign in", agent.name);
+    }
+    let chosen = match method {
+        Some(method) => ways.iter().position(|way| way.id == method),
+        None if ways.len() == 1 => Some(0),
+        None => {
+            for (number, way) in ways.iter().enumerate() {
+                let about = way.description.as_deref().unwrap_or_default();
+                println!("{}. {} ({})  {about}", number + 1, way.name, way.id);
+            }
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!("name one of these with --method");
+            }
+            print!("{} ", rust_i18n::t!("cli.registry.login.which"));
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            let number = answer.trim().parse::<usize>().ok();
+            number.and_then(|number| number.checked_sub(1))
+        }
+    };
+    let Some(way) = chosen
+        .filter(|at| *at < ways.len())
+        .map(|at| ways.remove(at))
+    else {
+        anyhow::bail!("{} has no such way to sign in", agent.name);
+    };
+    match way.how {
+        SignInStep::Agent => {
+            println!(
+                "{}",
+                rust_i18n::t!("cli.registry.login.wait", way = way.name)
+            );
+            connection.request(
+                "authenticate",
+                serde_json::json!({"methodId": way.id}),
+                SIGN_IN,
+            )?;
+        }
+        SignInStep::Terminal(command) => {
+            drop(connection);
+            let status = std::process::Command::new(&command.program)
+                .args(&command.args)
+                .envs(command.env.iter().map(|(key, value)| (key, value)))
+                .current_dir(&place)
+                .status()
+                .with_context(|| format!("running {}", command.program))?;
+            if !status.success() {
+                anyhow::bail!("{} exited with {status}", command.program);
+            }
+        }
+        SignInStep::Variables(names) => anyhow::bail!(
+            "{} is signed in to with {}; set it under `env` of `{id}` in {}",
+            agent.name,
+            names.join(", "),
+            paths.daemon_settings().display()
+        ),
+    }
+    println!(
+        "{}",
+        rust_i18n::t!("cli.registry.login.done", agent = agent.name)
+    );
+    Ok(())
 }
 
 /// Run the vendor's own sign-in for a login, in this terminal.

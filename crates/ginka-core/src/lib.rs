@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 pub mod account;
+pub mod acp_registry;
 pub mod agent;
 pub mod agent_models;
 pub mod agent_updates;

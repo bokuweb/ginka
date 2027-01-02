@@ -710,26 +710,12 @@ impl DaemonLink {
         }
     }
 
-    /// Run the vendor's own sign-in for an account in a terminal in the
-    /// workspace's dock, and return the terminal.
-    pub async fn login_account(
-        &self,
-        account: &AccountId,
-        workspace: &WorkspaceId,
-        rows: u16,
-        cols: u16,
-    ) -> Option<TerminalId> {
-        match self
-            .ask(Request::LoginAccount {
-                id: account.clone(),
-                workspace: workspace.clone(),
-                rows,
-                cols,
-            })
-            .await
-        {
-            Some(Response::Terminal { terminal }) => Some(terminal),
-            _ => None,
+    /// Ask for a sign-in, [`Request::LoginAccount`] or
+    /// [`Request::LoginRegistryAgent`], and return the terminal it runs in.
+    pub async fn login(&self, request: Request) -> Result<TerminalId, String> {
+        match self.ask_result(request).await? {
+            Response::Terminal { terminal } => Ok(terminal),
+            other => Err(format!("unexpected answer: {other:?}")),
         }
     }
 
@@ -2469,7 +2455,7 @@ impl DaemonLink {
         .map(|_| ())
     }
 
-    async fn ask_result(&self, request: Request) -> Result<Response, String> {
+    pub async fn ask_result(&self, request: Request) -> Result<Response, String> {
         let client = self
             .client()
             .await

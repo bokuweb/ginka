@@ -177,6 +177,8 @@ pub mod icon {
     pub const AGENT_KIMI: &str = "icons/agent-kimi.svg";
     /// Qwen Code's glyph, in agent rows and where providers are chosen.
     pub const AGENT_QWEN: &str = "icons/agent-qwen.svg";
+    /// An agent without a mark of its own here (the component library's).
+    pub const AGENT_OTHER: &str = "icons/bot.svg";
     /// Ginka's own mark, one colour and tinted by the caller.
     pub const GINKA_MARK: &str = "icons/ginka-mark.svg";
     /// Each provider's own mark, where the reader is choosing between

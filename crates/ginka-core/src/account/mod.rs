@@ -305,7 +305,7 @@ pub fn add(
     if home_variable.is_none() {
         return Err(AccountError::OneLoginOnly(provider));
     }
-    if settings.accounts.contains_key(&id.0) {
+    if settings.accounts.contains_key(&id.0) || settings.acp_agents.contains_key(&id.0) {
         return Err(AccountError::Exists(id.0));
     }
     if let Some(named) = &named_home {
@@ -388,7 +388,8 @@ pub fn remove(
 ///
 /// A default account's provider is its own id; anything else is looked up.
 pub fn provider_of(settings: &DaemonSettings, id: &AccountId) -> Result<String, AccountError> {
-    if id.is_default() {
+    // An agent from the ACP registry has the one login, called what it is.
+    if id.is_default() || settings.acp_agents.contains_key(&id.0) {
         return Ok(id.0.clone());
     }
     settings

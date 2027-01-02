@@ -26,6 +26,7 @@ use crate::account::share::{SharedRest, SharedState};
 use crate::tools::McpTransport;
 use ginka_protocol::AgentEvent;
 use ginka_protocol::event::{TaskItem, TaskStatus, Usage};
+use ginka_protocol::ids::intern;
 use ginka_protocol::model::SessionState;
 use ginka_protocol::provider::{
     AccessMode, OptionOutcome, ProviderModel, ProviderOption, SessionOptions,
@@ -34,10 +35,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// The ACP version this driver speaks.
-const PROTOCOL_VERSION: u64 = 1;
+pub(crate) const PROTOCOL_VERSION: u64 = 1;
 
 /// JSON-RPC's "method not found", for requests this client does not serve.
-const METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
 
 /// ACP's "authentication required".
 const AUTH_REQUIRED: i64 = -32000;
@@ -61,6 +62,10 @@ pub struct AcpDriver {
     /// them over the protocol.
     folder_flag: Option<&'static str>,
     env: Vec<(String, String)>,
+    /// The release, for one Ginka installed from the ACP registry.
+    release: Option<String>,
+    /// Whether a conversation can be picked up again by its id.
+    remembers: bool,
 }
 
 impl AcpDriver {
@@ -132,6 +137,25 @@ impl AcpDriver {
         }
     }
 
+    /// An agent installed from the ACP registry (`crate::acp_registry`). Ginka
+    /// knows of it only what the protocol says.
+    pub fn from_registry(id: &str, agent: &crate::settings::AcpAgentSettings) -> Self {
+        let id = intern(id);
+        Self {
+            display_name: intern(&agent.name),
+            program: agent.program.clone(),
+            args: agent.args.clone(),
+            env: agent
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            release: Some(agent.version.clone()),
+            remembers: agent.remembers,
+            ..Self::new(id, id, &[], intern(&format!("ginka agents login {id}")))
+        }
+    }
+
     /// Whether this is the agent Ginka ships, and so one whose every detail
     /// is known here.
     fn is_built_in(&self) -> bool {
@@ -167,6 +191,8 @@ impl AcpDriver {
             takes_unlisted_models: false,
             folder_flag: None,
             env: Vec::new(),
+            release: None,
+            remembers: true,
         }
     }
 
@@ -243,7 +269,7 @@ pub struct AcpState {
     next_id: u64,
     initialize: Option<u64>,
     open: Option<u64>,
-    /// Whether [`AcpState::open`] is a `session/load`, which falls back to a
+    /// Whether [`AcpState::open`] reopens a conversation, which falls back to a
     /// new session when the agent refuses it.
     loading: bool,
     prompt_id: Option<u64>,
@@ -419,13 +445,13 @@ impl AcpState {
 
     /// Open the conversation: reload it when the agent can, start one when
     /// it cannot.
-    fn open(&mut self, can_load: bool, state: &mut ParseState) {
-        let (id, line) = match self.resume.clone().filter(|_| can_load) {
-            Some(session) => {
+    fn open(&mut self, reopen: Option<&str>, state: &mut ParseState) {
+        let (id, line) = match self.resume.clone().zip(reopen) {
+            Some((session, method)) => {
                 self.loading = true;
                 self.replaying = true;
                 state.vendor_session_id = Some(session.clone());
-                self.request("session/load", self.placed(json!({"sessionId": session})))
+                self.request(method, self.placed(json!({"sessionId": session})))
             }
             None => {
                 self.loading = false;
@@ -646,6 +672,14 @@ impl AgentDriver for AcpDriver {
         CommandSpec::new(&self.program).arg("--version")
     }
 
+    fn release(&self) -> Option<&str> {
+        self.release.as_deref()
+    }
+
+    fn remembers(&self) -> bool {
+        self.remembers
+    }
+
     /// The first word that is a number: `0.9.1`, `v1.2.3`, `opencode 0.4.2`,
     /// or the end of a sentence.
     fn parse_version(&self, output: &str) -> Option<String> {
@@ -858,10 +892,16 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
         if let Some(error) = error {
             return failed(error);
         }
-        let can_load = result
-            .pointer("/agentCapabilities/loadSession")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        // Loading also replays the conversation, which is not needed: an
+        // agent that only resumes one leaves that out.
+        let reopen = if result.pointer("/agentCapabilities/loadSession") == Some(&json!(true)) {
+            Some("session/load")
+        } else {
+            result
+                .pointer("/agentCapabilities/sessionCapabilities/resume")
+                .is_some_and(Value::is_object)
+                .then_some("session/resume")
+        };
         state.acp.takes_http =
             result.pointer("/agentCapabilities/mcpCapabilities/http") == Some(&json!(true));
         state.acp.can_delete = result
@@ -871,7 +911,7 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
             .pointer("/agentCapabilities/sessionCapabilities/additionalDirectories")
             .is_some_and(|taken| !taken.is_null());
         let mut acp = std::mem::take(&mut state.acp);
-        acp.open(can_load, state);
+        acp.open(reopen, state);
         state.acp = acp;
         return Vec::new();
     }
@@ -886,7 +926,7 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
             let mut acp = std::mem::take(&mut state.acp);
             acp.resume = None;
             state.vendor_session_id = None;
-            acp.open(false, state);
+            acp.open(None, state);
             state.acp = acp;
             return Vec::new();
         }

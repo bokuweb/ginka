@@ -5,18 +5,17 @@ use ginka_protocol::provider::ProviderModel;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
 
-/// Providers installed here that advertise at least one model.
+/// The providers installed here.
+///
+/// One whose models are not known yet is there for its default: most ACP
+/// agents say what they have only once a conversation with them is open.
 ///
 /// A signed-out CLI stays in the list: hiding it made the picker look as if
 /// the provider did not exist, when the fix is one `login` away — and the
 /// user may be signing in in another window. The panel says so instead
 /// (see [`signed_out`]).
 pub fn available_providers(agents: &[AgentStatus]) -> Vec<&AgentStatus> {
-    agents
-        .iter()
-        .filter(|agent| agent.installed)
-        .filter(|agent| !agent.models.is_empty())
-        .collect()
+    agents.iter().filter(|agent| agent.installed).collect()
 }
 
 /// Whether the CLI said it is not signed in. Unknown is not signed out.
@@ -198,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn installed_cli_catalogues_become_provider_tabs_even_signed_out() {
+    fn installed_agents_become_provider_tabs_even_signed_out_or_without_known_models() {
         let mut no_models = agent("empty", true, Some(true));
         no_models.models.clear();
         let agents = [
@@ -214,7 +213,7 @@ mod tests {
                 .iter()
                 .map(|agent| agent.id.as_str())
                 .collect::<Vec<_>>(),
-            ["claude", "signed-out"]
+            ["claude", "signed-out", "empty"]
         );
         assert!(!signed_out(providers[0]));
         assert!(signed_out(providers[1]));

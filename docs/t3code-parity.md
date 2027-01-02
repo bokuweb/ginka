@@ -44,8 +44,8 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | T3 Code | Ginka |
 | --- | --- |
 | Claude Code, Codex, OpenCode, Grok Build, GitHub Copilot | **Done.** Gemini CLI, Kimi Code and Qwen Code too. Each runs on the model and reasoning level chosen in Ginka. |
-| Cursor, Antigravity, Kiro, Pi, Muse Code, fx | **Missing.** Those that speak ACP need a tested entry in `driver::acp`. |
-| Any agent from the ACP registry | **Missing.** |
+| Cursor, Antigravity, Kiro, Pi, Muse Code, fx | **Partial.** From the ACP registry, untested, *new*; fx is not in it. |
+| Any agent from the ACP registry | **Done**, *new*. Settings → More agents, or `ginka agents install`. |
 | Custom models; provider enable/disable; command override | **Done.** Models are added, for Claude, Codex and Gemini, from the picker's search or with `settings model`, *new*. |
 | Favorite models, search across providers, the last choice kept | **Done**, *new*. |
 | Newer-CLI checks | **Done.** |

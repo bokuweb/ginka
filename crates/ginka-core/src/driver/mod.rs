@@ -482,6 +482,18 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// A command that reports whether the CLI is installed, and its version.
     fn probe_command(&self) -> CommandSpec;
 
+    /// The release of an agent Ginka installed itself, which is then known
+    /// and not asked for: whether an agent takes `--version` is not.
+    fn release(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether a conversation can be picked up again by the vendor's id for
+    /// it. One that cannot is told what was said so far on every turn.
+    fn remembers(&self) -> bool {
+        true
+    }
+
     /// Read a version out of what [`AgentDriver::probe_command`] printed.
     ///
     /// Vendors decorate it — `2.1.241 (Claude Code)`, `codex-cli 0.144.1` — so
@@ -800,6 +812,14 @@ impl Registry {
             registry.insert(Arc::new(driver));
         }
 
+        // What the user installed from the ACP registry, after Ginka's own
+        // and never in the place of one.
+        for (id, agent) in &settings.acp_agents {
+            if Self::with_defaults().get(id).is_none() {
+                registry.insert(Arc::new(acp::AcpDriver::from_registry(id, agent)));
+            }
+        }
+
         registry
     }
 
@@ -950,6 +970,35 @@ mod tests {
                 "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
             ]
         );
+    }
+
+    #[test]
+    fn an_installed_registry_agent_is_offered_after_the_ones_ginka_ships() {
+        let mut settings = crate::settings::DaemonSettings::default();
+        let installed = crate::settings::AcpAgentSettings {
+            name: "Junie".into(),
+            version: "1.2.3".into(),
+            program: "/acp/junie".into(),
+            args: vec!["--acp=true".into()],
+            env: [("A".to_string(), "1".to_string())].into(),
+            remembers: false,
+        };
+        settings
+            .acp_agents
+            .insert("junie".into(), installed.clone());
+        // Never in the place of one of Ginka's own, even one switched off.
+        settings.acp_agents.insert("gemini".into(), installed);
+        settings.set_enabled(ProviderKind::Gemini, false);
+        let registry = Registry::from_settings(&settings);
+        assert_eq!(registry.ids().last(), Some(&"junie"));
+        assert!(registry.get("gemini").is_none());
+
+        let junie = registry.get("junie").unwrap();
+        assert_eq!(junie.display_name(), "Junie");
+        assert_eq!(junie.release(), Some("1.2.3"));
+        assert!(!junie.remembers());
+        let command = junie.start_command(&SessionSpec::new("/tmp/wt", "hello"));
+        assert_eq!(command, settings.acp_agents["junie"].command());
     }
 
     #[test]

@@ -83,13 +83,18 @@ Manage workspaces, which are git worktrees
 
 ## `ginka agents`
 
-Report which agent CLIs this machine has, and whether they are usable
+Report which agent CLIs this machine has, and whether they are usable, and install others from the ACP registry
 
 `ginka agents [--check-updates] [--models]`
 
-`--check-updates` asks npm for each installed agent CLI's latest release and prints the command that updates it; nothing is installed.
+`--check-updates` asks npm for each installed agent CLI's latest release and prints the command that updates it; nothing is installed. Agents from the ACP registry are compared with the release it names.
 
 `--models` prints the models of each installed agent as `--model` takes them, with the reasoning efforts `--reasoning-effort` takes for each. Agents reached over ACP list theirs when a conversation opens: Ginka opens an empty one the first time, and keeps the list from every turn after that.
+
+- `ginka agents registry` — List the agents of the public [ACP registry](https://agentclientprotocol.com/registry), and which are installed (`ginka agents registry [QUERY]`). `GINKA_ACP_REGISTRY` names another address for it, as the daemon was started with
+- `ginka agents install` — Install an agent from the registry into Ginka's own directory, or update it (`ginka agents install <ID>`). What is run is its maker's; Ginka has not tested it. npm packages need `npm`, PyPI ones `uv`, zip archives `unzip`. It is kept once it has been started and has answered
+- `ginka agents remove` — Take it out again (`ginka agents remove <ID>`). Its conversations stay. Refused while it works
+- `ginka agents login` — Sign in to an installed registry agent, here in this terminal (`ginka agents login <ID> [--method <METHOD>]`). The agent names its ways to sign in and goes through the chosen one itself
 
 ## `ginka account`
 
