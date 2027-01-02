@@ -361,6 +361,12 @@ is out and shows the command that updates it — nothing is installed for you.
 
 ## Making it yours
 
+- Settings → General → *Steps while an agent works* shows every step, only
+  the failed ones, or nothing but the answer. The palette has the same three,
+  and *Show only the conversation*, which puts every panel away until you ask
+  again.
+- Formulas in answers are drawn. Write `\$` for a dollar sign that is taken
+  for one, or turn *Formulas* off in the same place.
 - A project's ⋯ menu mutes its notifications for a few hours, or until you
   turn them back on.
 - `keymap.json` beside `app.json` rebinds or frees shortcuts:

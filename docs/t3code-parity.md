@@ -66,7 +66,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |
 | An approval remembered for the project, and taken back | **Done** for Claude and Codex, *new*, and wider: an exact command as well as Ginka's own tools. |
 | Questions, approvals and plans as cards | **Done.** No files on an answer. |
-| Activity log with diffs, zen mode, LaTeX | **Partial**: activity and diffs. |
+| Activity log with diffs, zen mode, LaTeX | **Done.** Steps hidden while a turn runs, *new*; formulas, *new*: those in a sentence are shown in Unicode characters, or as TeX where there are none. |
 | HTML visuals and MCP apps inline | **Missing.** |
 | Voice input, read aloud | **Missing.** |
 | Prompt links and thread links | **Done**, *new*, as `ginka://` links: prompt, repository, agent, model, pull request, and a conversation. T3 Code's go through its own site, which makes them clickable where only `https` is; Ginka has none. A pull request without a workspace opens a prompt that names it rather than a worktree on its branch. |

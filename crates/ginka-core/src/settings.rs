@@ -64,6 +64,10 @@ pub struct AppSettings {
     /// Unix second the mute ends — `i64::MAX` until it is lifted. A mute
     /// that has run out is simply ignored.
     pub muted_projects: BTreeMap<String, i64>,
+    /// How much of what an agent does is shown beside what it says.
+    pub steps: Steps,
+    /// Draw the formulas of an answer rather than show their TeX.
+    pub math: bool,
 }
 
 impl AppSettings {
@@ -79,6 +83,8 @@ impl AppSettings {
             terminal_dock_height: self.terminal_dock_height,
             notifications: self.notifications,
             notification_sounds: self.notification_sounds,
+            steps: self.steps,
+            math: self.math,
             ..Self::default()
         }
     }
@@ -112,8 +118,24 @@ impl Default for AppSettings {
             notification_sounds: true,
             open_tabs: Vec::new(),
             muted_projects: BTreeMap::new(),
+            steps: Steps::All,
+            math: true,
         }
     }
+}
+
+/// How much of an agent's work a conversation shows while it is going on. A
+/// finished turn folds to one line whatever this says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Steps {
+    /// Every step as it is taken.
+    #[default]
+    All,
+    /// The one being taken and those that failed.
+    Failed,
+    /// None, nor what the agent says on the way: only its answer.
+    Hidden,
 }
 
 /// Collapsed sidebar folders, independent of workspace and branch metadata.

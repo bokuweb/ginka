@@ -4,6 +4,18 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Conversation
+- Settings → General → *Steps while an agent works* shows all of them, only
+  those that failed, or only the answer. What is left out is one line that
+  opens it.
+- Formulas in answers, notes and previews are drawn: `$$…$$`, `\[…\]`, and
+  `$…$` or `\(…\)` in a sentence. Prices and shell variables are left alone.
+- *Show only the conversation* in the palette closes every panel and brings
+  them back.
+- Fixed: a `ginka://` link could show another conversation of its workspace:
+  when the one it names had just been started, or from Settings, Notes, the
+  inbox or the board.
+
 ### Composer
 - The next prompt can be suggested: when a turn ends in the conversation you
   have open, the empty composer offers what you might say next. Tab or Right

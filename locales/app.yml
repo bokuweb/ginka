@@ -1968,6 +1968,39 @@ settings.providers.clear:
 settings.providers.cancel:
   en: Cancel
   ja: キャンセル
+settings.steps:
+  en: Steps while an agent works
+  ja: 作業中の手順の表示
+settings.steps.all:
+  en: All
+  ja: すべて
+settings.steps.failed:
+  en: Failed only
+  ja: 失敗だけ
+settings.steps.hidden:
+  en: Answer only
+  ja: 答えだけ
+settings.steps.note:
+  en: Questions, approvals and errors always show. A finished turn folds to one line.
+  ja: 質問・承認・エラーは常に表示します。終わったターンは1行に畳みます。
+settings.math:
+  en: Formulas
+  ja: 数式
+settings.math.note:
+  en: Draw the TeX in answers, notes and previews.
+  ja: 回答・ノート・プレビューの TeX を数式として表示します。
+palette.conversation_alone:
+  en: Show only the conversation, or bring the panels back
+  ja: 会話だけを表示・パネルを戻す
+palette.steps.all:
+  en: "Steps while an agent works: show all"
+  ja: "作業中の手順: すべて表示"
+palette.steps.failed:
+  en: "Steps while an agent works: failed only"
+  ja: "作業中の手順: 失敗だけ表示"
+palette.steps.hidden:
+  en: "Steps while an agent works: answer only"
+  ja: "作業中の手順: 答えだけ表示"
 settings.language:
   en: Language
   ja: 言語
@@ -3492,6 +3525,9 @@ transcript.work.steps:
 transcript.work.failed:
   en: "%{count} failed"
   ja: "%{count} 件失敗"
+transcript.work.so_far:
+  en: "So far"
+  ja: "ここまでの作業"
 transcript.work.earlier:
   en: "%{count} earlier steps"
   ja: "前の %{count} ステップ"

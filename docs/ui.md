@@ -418,6 +418,22 @@ the same glance.
   any message of 600 characters or more never fold. A search hit inside folded
   work opens it, and a turn that ends while the reader is up in its steps stays
   open. What was opened is forgotten with the conversation.
+  Settings → General → *Steps while an agent works* says how much of a turn
+  still going is shown: all, the running step and the failed ones, or the
+  answer only. What is left out is one line, *So far · 4 steps · 1 failed*,
+  that opens it. With the answer only, a message under 600 characters waits
+  for the end of the turn, because until then nothing tells an answer from a
+  remark on the way, and one shown at once would vanish with the next step.
+- **Formulas** — `$$…$$`, `\[…\]` and ```` ```math ```` are typeset in the
+  theme's text colour and scroll sideways when wide (`ginka_ui::math`). `$…$`
+  and `\(…\)` in a sentence become the characters Unicode has for them, so
+  they wrap and are selected like words; the markdown view has no place for a
+  drawing on a line of text. A formula neither can show stays as its source.
+  A dollar sign counts only where it hugs what is inside and nothing touches
+  it outside, so prices and shell variables are left alone. The same goes for
+  notes, plans and markdown previews, and a setting turns it off.
+- **The conversation alone** — a palette command, and `conversation_alone` in
+  the keymap, closes every panel and brings the same ones back.
 - **End of a turn** — when its edits name files, a card counts them, lists up
   to five that open in the Files editor, and offers *Review changes*, which
   brings up the Git surface. Under it one left-aligned line holds the answer's

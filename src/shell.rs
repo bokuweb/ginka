@@ -62,6 +62,7 @@ actions!(
     shell,
     [
         ToggleSidebar,
+        ConversationAlone,
         ToggleRightPanel,
         ToggleTerminalDock,
         TogglePalette,
@@ -204,6 +205,7 @@ pub fn apply_keymap(cx: &mut App, overrides: &[ginka_ui::keymap::Override]) {
             match entry.action.as_deref() {
                 None => KeyBinding::new(keys, gpui::NoAction, context),
                 Some("toggle_sidebar") => KeyBinding::new(keys, ToggleSidebar, context),
+                Some("conversation_alone") => KeyBinding::new(keys, ConversationAlone, context),
                 Some("toggle_right_panel") => KeyBinding::new(keys, ToggleRightPanel, context),
                 Some("toggle_terminal_dock") => KeyBinding::new(keys, ToggleTerminalDock, context),
                 Some("toggle_palette") => KeyBinding::new(keys, TogglePalette, context),
@@ -815,6 +817,8 @@ pub struct Shell {
     /// What each agent CLI on this machine says about itself, so the composer
     /// can say which agent it would start and whether it will work.
     agents: Vec<AgentStatus>,
+    /// The panels closed to leave the conversation alone in the window.
+    put_away: Vec<Panel>,
     /// Provider settings from the daemon, shown in Settings.
     provider_settings: Vec<ginka_protocol::rpc::ProviderSetting>,
     /// The MCP servers the agent CLIs are configured with, for Settings.
@@ -1154,6 +1158,7 @@ impl Shell {
             },
         );
         sync_native_appearance(settings.appearance, cx);
+        ginka_ui::math::set_drawn(settings.math);
         // The window knows the real system appearance; the App-level default
         // applied at startup was a guess made before any window existed.
         apply_theme(
@@ -2428,6 +2433,7 @@ impl Shell {
             question_form: None,
             prompt_outline_open: false,
             agents: Vec::new(),
+            put_away: Vec::new(),
             provider_settings: Vec::new(),
             mcp_servers: Vec::new(),
             daemon_toggles: Vec::new(),
@@ -4282,7 +4288,7 @@ impl Shell {
             return None;
         }
         self.work_stale = false;
-        let mut work = ginka_ui::work::layout(blocks, &self.work_opened);
+        let mut work = ginka_ui::work::layout(blocks, &self.work_opened, self.settings.steps);
         // A turn that ends while the reader is up in its steps stays open:
         // folding it would take the line they are reading away.
         if !another && !self.transcript_follows && !self.work.is_empty() {
@@ -4299,7 +4305,7 @@ impl Shell {
                 .collect::<Vec<_>>();
             if !ended.is_empty() {
                 self.work_opened.turns.extend(ended);
-                work = ginka_ui::work::layout(blocks, &self.work_opened);
+                work = ginka_ui::work::layout(blocks, &self.work_opened, self.settings.steps);
             }
         }
         let first = ginka_ui::work::first_change(&self.work, &work);
@@ -7739,6 +7745,45 @@ impl Shell {
                     }),
             )
             .into_any_element();
+        let shown = self.settings.steps;
+        let steps_control = chrome::segmented(cx)
+            .children(
+                [
+                    (settings::Steps::All, "settings.steps.all"),
+                    (settings::Steps::Failed, "settings.steps.failed"),
+                    (settings::Steps::Hidden, "settings.steps.hidden"),
+                ]
+                .into_iter()
+                .map(|(steps, key)| {
+                    choice(
+                        format!("steps:{steps:?}"),
+                        rust_i18n::t!(key).to_string(),
+                        shown == steps,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_steps(steps, cx)))
+                }),
+            )
+            .into_any_element();
+        let drawing = self.settings.math;
+        let math_control = chrome::segmented(cx)
+            .children(
+                [(true, "settings.on"), (false, "settings.off")]
+                    .into_iter()
+                    .map(|(value, key)| {
+                        choice(
+                            format!("math:{value}"),
+                            rust_i18n::t!(key).to_string(),
+                            drawing == value,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.math = value;
+                            this.save_settings();
+                            ginka_ui::math::set_drawn(value);
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .into_any_element();
         let language_control = chrome::segmented(cx)
             .children(locales.into_iter().map(|(tag, label)| {
                 let on = locale.as_deref() == tag;
@@ -7776,6 +7821,18 @@ impl Shell {
                             rust_i18n::t!("settings.language").to_string(),
                             rust_i18n::t!("settings.language.note").to_string(),
                             language_control,
+                        ))
+                        .child(row(
+                            false,
+                            rust_i18n::t!("settings.steps").to_string(),
+                            rust_i18n::t!("settings.steps.note").to_string(),
+                            steps_control,
+                        ))
+                        .child(row(
+                            false,
+                            rust_i18n::t!("settings.math").to_string(),
+                            rust_i18n::t!("settings.math.note").to_string(),
+                            math_control,
                         ))
                         .child(row(
                             false,
@@ -8964,6 +9021,15 @@ impl Shell {
         self.toggle(Panel::Sidebar, cx);
     }
 
+    fn on_conversation_alone(
+        &mut self,
+        _: &ConversationAlone,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_conversation_alone(cx);
+    }
+
     fn on_toggle_right_panel(
         &mut self,
         _: &ToggleRightPanel,
@@ -9412,6 +9478,8 @@ impl Shell {
             Command::ShowSurface(surface) => self.show_surface(surface, cx),
             Command::RunQuick(command) => self.run_quick(command, window, cx),
             Command::ToggleAppearance => self.toggle_appearance(window, cx),
+            Command::ShowSteps(steps) => self.show_steps(steps, cx),
+            Command::ConversationAlone => self.toggle_conversation_alone(cx),
             Command::OpenHost(name) => {
                 if let Err(error) = crate::hosts::open_window(&name) {
                     self.show_notice(format!("{error:#}"), cx);
@@ -10817,7 +10885,7 @@ impl Shell {
                     .line_height(px(PROSE_LINE))
                     .text_color(tokens.colors().text_primary)
                     .child(
-                        TextView::markdown(("plan", index), plan.to_string())
+                        ginka_ui::math::view(("plan", index), plan)
                             .style(chrome::answer_style(cx))
                             .selectable(true),
                     ),
@@ -11418,12 +11486,13 @@ impl Shell {
                 } else {
                     (text.as_str(), "")
                 };
+                let formatted = ginka_ui::math::shown(formatted);
                 let linked = Arc::new(
                     self.session
                         .as_ref()
                         .map(|row| {
                             ginka_ui::transcript::link_file_locations(
-                                formatted,
+                                &formatted,
                                 &row.path,
                                 &other_roots(row),
                             )
@@ -11447,6 +11516,7 @@ impl Shell {
                     .when(role == Role::Aside, |this| this.opacity(0.72))
                     .children((!formatted.is_empty()).then(|| {
                         TextView::markdown(("assistant", index), linked.markdown.clone())
+                            .markdown_extensions(ginka_ui::math::extensions())
                             .style(chrome::answer_style(cx))
                             .selectable(true)
                             .on_link_click(move |href, event, window, cx| {
@@ -12203,7 +12273,7 @@ impl Shell {
                             .text_sm()
                             .text_color(tokens.colors().text_secondary)
                             .child(
-                                TextView::markdown(("compare-answer", index), answer)
+                                ginka_ui::math::view(("compare-answer", index), &answer)
                                     .style(chrome::answer_style(cx))
                                     .selectable(true),
                             )
@@ -12710,6 +12780,23 @@ impl Shell {
                     open,
                 )
             }
+            Heading::SoFar {
+                run,
+                steps,
+                failed,
+                open,
+            } => (
+                format!("so-far-{run}"),
+                rust_i18n::t!("transcript.work.so_far").to_string(),
+                match steps {
+                    0 => String::new(),
+                    1 => rust_i18n::t!("transcript.work.step").to_string(),
+                    _ => rust_i18n::t!("transcript.work.steps", count = steps).to_string(),
+                },
+                (failed > 0)
+                    .then(|| rust_i18n::t!("transcript.work.failed", count = failed).to_string()),
+                open,
+            ),
             Heading::Earlier { run, hidden } => (
                 format!("earlier-{run}"),
                 rust_i18n::t!("transcript.work.earlier", count = hidden).to_string(),
@@ -12733,7 +12820,7 @@ impl Shell {
                         .into_any_element()
                 })
                 .collect(),
-            Heading::Earlier { .. } => Vec::new(),
+            Heading::SoFar { .. } | Heading::Earlier { .. } => Vec::new(),
         };
         let button = Button::new(SharedString::from(id))
             .ghost()
@@ -12747,6 +12834,11 @@ impl Shell {
                     Heading::Work { turn, .. } => {
                         if !this.work_opened.turns.remove(&turn) {
                             this.work_opened.turns.insert(turn);
+                        }
+                    }
+                    Heading::SoFar { run, .. } => {
+                        if !this.work_opened.runs.remove(&run) {
+                            this.work_opened.runs.insert(run);
                         }
                     }
                     Heading::Earlier { run, .. } => {
@@ -12793,7 +12885,9 @@ impl Shell {
             );
         h_flex()
             .w_full()
-            .when(matches!(heading, Heading::Work { .. }), |this| this.mb_3())
+            .when(!matches!(heading, Heading::Earlier { .. }), |this| {
+                this.mb_3()
+            })
             .child(button)
             .into_any_element()
     }
@@ -16439,7 +16533,12 @@ impl Shell {
             }
             return;
         }
-        if self.workspace_sessions.is_empty() {
+        // One started a moment ago is listed by the next refresh.
+        if !self
+            .workspace_sessions
+            .iter()
+            .any(|known| known.id == session)
+        {
             return;
         }
         self.pending_conversation = None;
@@ -16504,10 +16603,14 @@ impl Shell {
                 this.sidebar
                     .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
                 if on_screen {
-                    this.show_pending_conversation(cx);
-                    if !prompt.is_empty() && !kept {
-                        this.fill_composer(prompt, window, cx);
-                    }
+                    // After what coming back from another place sets off,
+                    // which puts the workspace's newest conversation there.
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.show_pending_conversation(cx);
+                        if !prompt.is_empty() && !kept {
+                            this.fill_composer(prompt, window, cx);
+                        }
+                    });
                 }
                 // What a conversation runs on is its own; only what the
                 // reader would miss is said.
@@ -20343,6 +20446,7 @@ impl Render for Shell {
             // held the focus would take it from the composer at every press.
             .child(div().absolute().track_focus(&self.resting_focus))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_conversation_alone))
             .on_action(cx.listener(Self::on_toggle_right_panel))
             .on_action(cx.listener(Self::on_toggle_terminal_dock))
             .on_action(cx.listener(Self::on_toggle_palette))
@@ -20653,6 +20757,8 @@ fn palette_icon(command: &ginka_ui::palette::Command) -> Icon {
             Icon::new(IconName::Search)
         }
         Command::ToggleAppearance => Icon::new(IconName::Sun),
+        Command::ShowSteps(_) => Icon::new(IconName::Eye),
+        Command::ConversationAlone => Icon::new(IconName::Maximize),
         Command::OpenHost(_) => Icon::new(IconName::Globe),
         Command::AttachFiles => path(ginka_ui::assets::icon::PAPERCLIP),
         Command::CopyConversationLink | Command::CopyPromptLink(_) => {
@@ -21071,6 +21177,24 @@ impl Shell {
         sync_native_appearance(appearance, cx);
         apply_theme(ginka_ui::Mode::resolve(appearance, window.appearance()), cx);
         window.refresh();
+    }
+
+    /// Show this much of a turn that is still going, from now on.
+    fn show_steps(&mut self, steps: settings::Steps, cx: &mut Context<Self>) {
+        self.settings.steps = steps;
+        self.save_settings();
+        self.work_stale = true;
+        cx.notify();
+    }
+
+    /// Leave only the conversation in the window, or bring back the panels
+    /// that were put away for it.
+    fn toggle_conversation_alone(&mut self, cx: &mut Context<Self>) {
+        let (put_away, turned) = self.layout.alone(&self.put_away);
+        self.put_away = put_away;
+        for panel in turned {
+            self.toggle(panel, cx);
+        }
     }
 
     /// Switch to the other theme from the one on screen.

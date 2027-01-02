@@ -42,6 +42,7 @@ pub mod keymap;
 pub mod layout;
 pub mod links;
 pub mod markup;
+pub mod math;
 pub mod mcp_servers;
 pub mod mentions;
 pub mod models;
