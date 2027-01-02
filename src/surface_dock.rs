@@ -15,9 +15,11 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::dock::{
     AnyDrag, BasePanelView, DockArea, DockAreaRenderer, DockContext, DockSkin, DragPanel,
-    DropIndicator, PanelHandle, PanelState, TabGroupContext, TabGroupRenderer, TilesRenderer,
+    DropIndicator, PanelHandle, PanelId, PanelState, TabGroupContext, TabGroupRenderer,
+    TilesRenderer,
 };
 use gpui_component::h_flex;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -89,6 +91,8 @@ impl DockAreaRenderer for SurfaceSkin {
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
         Rc::new(SurfaceTabs {
             inner: self.inner.tab_group_renderer(),
+            scroll: ScrollHandle::new(),
+            shown: Cell::new(None),
         })
     }
 
@@ -101,6 +105,10 @@ impl DockAreaRenderer for SurfaceSkin {
 /// crate's tab bar.
 struct SurfaceTabs {
     inner: Rc<dyn TabGroupRenderer>,
+    scroll: ScrollHandle,
+    /// The tab the last frame had in front, how many there were and how wide
+    /// the strip was: a change in any of them scrolls it into view.
+    shown: Cell<Option<(PanelId, usize, Pixels)>>,
 }
 
 impl TabGroupRenderer for SurfaceTabs {
@@ -136,6 +144,20 @@ impl TabGroupRenderer for SurfaceTabs {
             .filter(|(_, panel)| panel.visible(cx))
             .map(|(ix, _)| ix)
             .collect();
+        let front = displayed.map(|id| (id, visible.len(), self.scroll.bounds().size.width));
+        if self.shown.replace(front) != front
+            && let Some(at) = visible
+                .iter()
+                .position(|ix| Some(group.panels()[*ix].panel_id(cx)) == displayed)
+        {
+            // After this frame: a tab that has just been added has no place to
+            // scroll to until it has been laid out once.
+            let scroll = self.scroll.clone();
+            window.on_next_frame(move |window, _| {
+                scroll.scroll_to_item(at);
+                window.refresh();
+            });
+        }
         let tabs: Vec<AnyElement> = visible
             .into_iter()
             .map(|ix| {
@@ -210,6 +232,7 @@ impl TabGroupRenderer for SurfaceTabs {
             .border_b_1()
             .border_color(tokens.colors().border_subtle)
             .overflow_x_scroll()
+            .track_scroll(&self.scroll)
             .children(tabs)
             // Past the last tab: somewhere to drop a tab so it goes last.
             .child(

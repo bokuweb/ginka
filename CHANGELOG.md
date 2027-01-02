@@ -8,6 +8,20 @@ Notable changes, newest first.
 - Drag the window from the top of any pane, including empty space in Notes.
   The sidebar footer now keeps Settings and the theme switch in one row.
   The composer still shows the agent and its usage.
+- The terminal can be read in the light theme, which now gives it a light
+  background.
+- Keys typed quickly into the terminal arrive in the order they were typed.
+- Terminal lines are no longer cut at the right edge or hidden below the bottom
+  one, and the terminal dock opens at the height you left it. File paths are
+  underlined when you point at them.
+- The command palette is grouped under headings, has an icon on every row, and
+  keeps the chosen row in view. Panel names follow the window's language.
+- Changing the language also changes the hints in the fields already on screen.
+- The Agents board lists only workspaces an agent has worked in.
+- A window that opens on the Files or Skills tab lists what is there instead of
+  saying there is nothing.
+- Opening a panel tab scrolls it into view, and the composer hides its usage and
+  branch when there is nothing to show.
 
 ### Workspace browser
 - On macOS, choose Annotate to mark up a screenshot and attach the PNG to the current draft.

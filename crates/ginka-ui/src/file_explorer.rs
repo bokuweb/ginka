@@ -137,10 +137,12 @@ impl Render for FileExplorer {
             .track_focus(&self.focus)
             .tab_stop(true)
             .border_1()
+            // The row the keys act on carries the full accent; the tree around
+            // it only says that it has them.
             .border_color(if focused {
-                tokens.colors().accent
+                tokens.colors().accent.opacity(0.35)
             } else {
-                tokens.colors().border_subtle
+                gpui::transparent_black()
             })
             .capture_key_down(cx.listener(Self::key_down))
             .children(self.truncated.then(|| {

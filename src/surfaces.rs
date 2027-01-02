@@ -438,6 +438,31 @@ pub enum SurfaceEvent {
 impl EventEmitter<SurfaceEvent> for SurfacePanel {}
 
 impl SurfacePanel {
+    /// Put the fields' placeholders in the language the window is now in.
+    /// A field keeps the text it was made with, so the rest of the window
+    /// changing language would leave these behind.
+    pub fn retranslate(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (field, key) in [
+            (&self.finder, "surface.files.search"),
+            (&self.diff_finder, "surface.git.filter"),
+            (&self.skill_finder, "surface.skills.search"),
+            (&self.skill_name, "surface.skills.create.name"),
+            (&self.skill_description, "surface.skills.create.description"),
+        ] {
+            let text = rust_i18n::t!(key).to_string();
+            field.update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+        let text = rust_i18n::t!("surface.skills.create.body").to_string();
+        self.skill_body
+            .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let text = rust_i18n::t!("surface.browser.feedback").to_string();
+            self.browser_feedback
+                .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>, local_paths: bool) -> Self {
         let finder = cx.new(|cx| {
             InputState::new(window, cx)
@@ -4986,8 +5011,24 @@ impl SurfacePanel {
     }
 
     /// The empty-query explorer, folded from the daemon's bounded catalogue.
-    fn file_tree(&self, _: &mut Context<Self>) -> impl IntoElement + use<> {
-        self.file_explorer.clone()
+    fn file_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.has_worktree {
+            return self.file_explorer.clone().into_any_element();
+        }
+        let tokens = Tokens::global(cx);
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("surface.files.no_worktree").to_string()),
+            )
+            .into_any_element()
     }
 
     /// One file, as it is on disk.

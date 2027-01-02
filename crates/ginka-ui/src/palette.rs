@@ -440,6 +440,82 @@ fn keys(mac: &'static str, elsewhere: &'static str) -> &'static str {
     }
 }
 
+/// What a run of the palette's lines acts on, in the order the runs are
+/// listed. Conversations are last: they are the longest run, and the one most
+/// likely to be reached by typing a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Group {
+    /// The window: its panels, surfaces, history, search and theme.
+    Window,
+    /// The open conversation, its composer and its worktree.
+    Workspace,
+    /// What the reader saved to run again.
+    Quick,
+    /// The workspace's shells.
+    Terminal,
+    /// The selected project.
+    Project,
+    /// Somewhere else to go.
+    Conversations,
+}
+
+impl Group {
+    /// The locale key of the heading over the group.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Window => "palette.group.window",
+            Self::Workspace => "palette.group.workspace",
+            Self::Quick => "palette.group.quick",
+            Self::Terminal => "palette.group.terminal",
+            Self::Project => "palette.group.project",
+            Self::Conversations => "palette.group.conversations",
+        }
+    }
+}
+
+impl Command {
+    /// The run this command is listed in.
+    pub fn group(&self) -> Group {
+        match self {
+            Self::TogglePanel(_)
+            | Self::ShowSurface(_)
+            | Self::OpenBoard
+            | Self::NextSession
+            | Self::PreviousSession
+            | Self::CloseAllTabs
+            | Self::NavigateBack
+            | Self::NavigateForward
+            | Self::SearchEverywhere
+            | Self::ImportFromCli
+            | Self::ToggleAppearance => Group::Window,
+            Self::Row(_)
+            | Self::QuoteTranscriptSelection
+            | Self::IndexWorkspace
+            | Self::AttachFiles
+            | Self::StashPrompt
+            | Self::FindTranscript
+            | Self::TogglePromptOutline
+            | Self::ResumeFromCli
+            | Self::OpenInCli
+            | Self::CopyCliCommand => Group::Workspace,
+            Self::RunQuick(_) => Group::Quick,
+            Self::NewTerminal
+            | Self::ToggleTerminalSplit
+            | Self::FocusOtherTerminalPane
+            | Self::FindTerminal
+            | Self::CopyTerminalOutput
+            | Self::CopyTerminalContext
+            | Self::QuoteTerminalSelection
+            | Self::NextTerminal
+            | Self::PreviousTerminal
+            | Self::TerminalToLive
+            | Self::CloseTerminal => Group::Terminal,
+            Self::Project(_) => Group::Project,
+            Self::Switch(_) | Self::SwitchConversation(_) => Group::Conversations,
+        }
+    }
+}
+
 /// One line of the palette.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -471,9 +547,9 @@ pub fn entries(
         all.push(Entry {
             id: format!("panel:{}", panel.label()),
             label: if open {
-                rust_i18n::t!("palette.panel.close", panel = panel.label()).to_string()
+                rust_i18n::t!("palette.panel.close", panel = panel.title()).to_string()
             } else {
-                rust_i18n::t!("palette.panel.open", panel = panel.label()).to_string()
+                rust_i18n::t!("palette.panel.open", panel = panel.title()).to_string()
             },
             hint: Some(shortcut(*panel).to_string()),
             command: Command::TogglePanel(*panel),
@@ -482,7 +558,7 @@ pub fn entries(
     for surface in Surface::ALL {
         all.push(Entry {
             id: format!("surface:{}", surface.label()),
-            label: rust_i18n::t!("palette.surface", surface = surface.label()).to_string(),
+            label: rust_i18n::t!("palette.surface", surface = surface.title()).to_string(),
             hint: None,
             command: Command::ShowSurface(*surface),
         });
@@ -616,11 +692,13 @@ pub fn entries(
 
 /// The entries that match `query`, best first.
 ///
-/// An empty query is the whole list in the order it was built: a palette that
-/// shuffled itself before anything was typed would be unreadable.
-pub fn filter(entries: Vec<Entry>, query: &str) -> Vec<Entry> {
+/// An empty query is the whole list, one [`Group`] after another and each in
+/// the order it was built: a palette that shuffled itself before anything was
+/// typed would be unreadable.
+pub fn filter(mut entries: Vec<Entry>, query: &str) -> Vec<Entry> {
     let query = query.trim();
     if query.is_empty() {
+        entries.sort_by_key(|entry| entry.command.group());
         return entries;
     }
     let mut matcher = Matcher::new(Config::DEFAULT);
@@ -930,6 +1008,32 @@ mod tests {
                 .map(|entry| entry.command)
                 .collect::<Vec<_>>(),
             vec![Command::QuoteTranscriptSelection]
+        );
+    }
+
+    #[test]
+    fn an_untyped_list_keeps_each_group_in_one_run() {
+        let rows = SessionRow::samples();
+        let mut all = entries(&layout(), &rows, Some(false), true, true, true);
+        // Added after the conversations, as the window does.
+        all.extend(row_entries(rows.first()));
+        all.extend(terminal_entries(TerminalActions {
+            tabs: 1,
+            ..Default::default()
+        }));
+        let count = all.len();
+        let listed = filter(all, "  ");
+        assert_eq!(listed.len(), count);
+        let mut runs: Vec<Group> = listed.iter().map(|entry| entry.command.group()).collect();
+        runs.dedup();
+        assert_eq!(
+            runs,
+            [
+                Group::Window,
+                Group::Workspace,
+                Group::Terminal,
+                Group::Conversations
+            ]
         );
     }
 
