@@ -32,6 +32,7 @@ use gpui_component::{
     Disableable as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _, h_flex,
     spinner::Spinner, v_flex,
 };
+use std::rc::Rc;
 
 /// Hover groups for the two kinds of row: a row's `…` shows while the pointer
 /// is on it and while its menu is open. The
@@ -276,7 +277,7 @@ impl EventEmitter<SidebarEvent> for SessionSidebar {}
 pub struct SessionSidebar {
     /// Every registered project, in the daemon's order.
     projects: Vec<ProjectRow>,
-    rows: Vec<SessionRow>,
+    rows: Rc<[SessionRow]>,
     /// The workspace the centre column is showing, if it is showing one.
     ///
     /// By id rather than by index: rows are sorted by attention, so an index
@@ -371,7 +372,7 @@ impl SessionSidebar {
     pub fn new(rows: Vec<SessionRow>, search: Entity<InputState>, host: Option<String>) -> Self {
         Self {
             projects: Vec::new(),
-            rows,
+            rows: rows.into(),
             selected: None,
             selected_project: None,
             unlisted: 0,
@@ -513,7 +514,7 @@ impl SessionSidebar {
         // looking; the rows on screen are laid out again anyway.
         self.session_list.remeasure();
         self.seen.observe(&rows);
-        self.rows = rows;
+        self.rows = rows.into();
         // What is on screen is being read: its latest ending is seen.
         if self.place == Place::Workspace
             && let Some(row) = self
@@ -667,6 +668,12 @@ impl SessionSidebar {
     /// The rows as they stand, for the palette to offer.
     pub fn rows(&self) -> &[SessionRow] {
         &self.rows
+    }
+
+    /// The same rows to hold on to while drawing with them, which copies
+    /// nothing.
+    pub fn shared_rows(&self) -> Rc<[SessionRow]> {
+        self.rows.clone()
     }
 
     /// Select a workspace by name, which is how the palette switches to one.

@@ -37,7 +37,7 @@ impl Checkpoints {
     pub(super) fn capture_index(&self) -> Result<String> {
         self.require_supported_index()?;
         let scratch = ScratchIndex::new(&self.git)?;
-        scratch.copy_current(&self.git)?;
+        scratch.copy_current()?;
         let tree = self.git.run_with_env(
             &["write-tree"],
             &[("GIT_INDEX_FILE", scratch.path.as_os_str())],
@@ -253,6 +253,7 @@ impl Checkpoints {
         if visible != invisible {
             bail!("cannot undo an index with intent-to-add entries");
         }
+        let mut asked = vec!["rev-parse", "--path-format=absolute"];
         for name in [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",
@@ -260,12 +261,11 @@ impl Checkpoints {
             "rebase-merge",
             "rebase-apply",
         ] {
-            let path =
-                self.git
-                    .run(&["rev-parse", "--path-format=absolute", "--git-path", name])?;
-            if Path::new(&path).exists() {
-                bail!("cannot undo during a Git merge, rebase or cherry-pick");
-            }
+            asked.extend(["--git-path", name]);
+        }
+        let paths = self.git.run(&asked)?;
+        if paths.lines().any(|path| Path::new(path).exists()) {
+            bail!("cannot undo during a Git merge, rebase or cherry-pick");
         }
         Ok(())
     }
@@ -297,23 +297,31 @@ impl Drop for IndexLock {
 pub(super) struct ScratchIndex {
     /// Path passed to Git through `GIT_INDEX_FILE`.
     pub(super) path: PathBuf,
+    /// The worktree's own index, which this one is copied from.
+    real: PathBuf,
     _dir: tempfile::TempDir,
 }
 impl ScratchIndex {
     /// Allocate a private directory without creating an invalid empty index.
     pub(super) fn new(git: &Git) -> Result<Self> {
-        let index = index_path(git)?;
-        let dir = tempfile::tempdir_in(index.parent().context("index has no parent directory")?)?;
+        let real = index_path(git)?;
+        let dir = tempfile::tempdir_in(real.parent().context("index has no parent directory")?)?;
         Ok(Self {
             path: dir.path().join("index"),
+            real,
             _dir: dir,
         })
     }
     /// Seed from the real index, including entries force-added despite ignores.
-    pub(super) fn copy_current(&self, git: &Git) -> Result<()> {
-        let index = index_path(git)?;
-        if index.exists() {
-            fs::copy(index, &self.path)?;
+    pub(super) fn copy_current(&self) -> Result<()> {
+        if self.real.exists() {
+            fs::copy(&self.real, &self.path)?;
+            // Git compares an index's own time with its entries' to tell a
+            // file written in the same instant, so the copy keeps it.
+            OpenOptions::new()
+                .write(true)
+                .open(&self.path)?
+                .set_modified(fs::metadata(&self.real)?.modified()?)?;
         }
         Ok(())
     }
