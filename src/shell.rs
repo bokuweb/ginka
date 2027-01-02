@@ -819,10 +819,6 @@ pub struct Shell {
     chosen_reasoning_effort: Option<String>,
     /// The service tier chosen for that model.
     chosen_service_tier: Option<String>,
-    /// What the next session's agent may touch. `None` is the daemon's
-    /// default, `ask`. Fixed for a conversation once it has started, so the
-    /// chip is only offered where a new session is about to be.
-    chosen_access: Option<ginka_protocol::AccessMode>,
     /// The login the user chose for that agent. `None` runs the provider's
     /// default, which is what one login per provider always is.
     chosen_account: Option<ginka_protocol::AccountId>,
@@ -2150,7 +2146,6 @@ impl Shell {
             chosen_model: None,
             chosen_reasoning_effort: None,
             chosen_service_tier: None,
-            chosen_access: None,
             chosen_account: None,
             add_account: None,
             add_project: None,
@@ -5853,7 +5848,7 @@ impl Shell {
             .unwrap_or_else(|| row.agent_to_start(&self.agents, self.chosen_agent.as_deref()));
         let model = self.model_to_start();
         let (reasoning_effort, service_tier) = self.model_options_to_start();
-        let access = self.chosen_access;
+        let access = Some(self.settings.recent_access());
         let account = self.account_to_start().map(|account| account.id.clone());
         let fresh = self.start_fresh;
         self.start_fresh = false;
@@ -14623,8 +14618,9 @@ impl Shell {
         }
         let open = self.picker == Some(Picker::Access);
         let flyout = open.then(|| chip_flyout(self.access_card(cx)));
-        let tokens = Tokens::global(cx);
-        let mode = self.chosen_access.unwrap_or_default();
+        let tokens = Tokens::global(cx).clone();
+        let mode = self.settings.recent_access();
+        let colour = access_colour(mode, tokens.colors().text_secondary, &tokens);
         Some(
             div().relative().children(flyout).child(
                 h_flex()
@@ -14647,15 +14643,11 @@ impl Shell {
                         this.picker_chip_hovered = *hovered;
                     }))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Picker::Access, cx)))
-                    .child(
-                        access_icon(mode)
-                            .size(px(13.))
-                            .text_color(tokens.colors().text_secondary),
-                    )
+                    .child(access_icon(mode).size(px(13.)).text_color(colour))
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(tokens.colors().text_secondary)
+                            .text_color(colour)
                             .child(access_label(mode)),
                     )
                     .child(
@@ -14675,7 +14667,7 @@ impl Shell {
     /// the choice is about consequences, so the consequence is on the row.
     fn access_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
-        let current = self.chosen_access.unwrap_or_default();
+        let current = self.settings.recent_access();
         let rows = ginka_protocol::AccessMode::ALL.into_iter().map(|mode| {
             let chosen = current == mode;
             h_flex()
@@ -14687,23 +14679,16 @@ impl Shell {
                 .px(px(10.))
                 .py(px(8.))
                 .gap(px(10.))
-                .items_start()
+                .items_center()
                 .rounded(px(tokens.radius.row))
                 .cursor_pointer()
-                .when(chosen, |this| this.bg(tokens.colors().row_hover()))
                 .hover(|this| this.bg(tokens.colors().row_active()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.chosen_access = Some(mode);
+                    this.settings.remember_access(mode);
+                    this.persist();
                     this.picker = None;
                     cx.notify();
                 }))
-                .child(
-                    div().pt(px(2.)).child(
-                        access_icon(mode)
-                            .size(px(15.))
-                            .text_color(tokens.colors().text_secondary),
-                    ),
-                )
                 .child(
                     v_flex()
                         .flex_1()
@@ -14713,22 +14698,29 @@ impl Shell {
                             div()
                                 .text_size(px(13.))
                                 .font_medium()
-                                .text_color(tokens.colors().text_primary)
+                                .text_color(access_colour(
+                                    mode,
+                                    tokens.colors().text_primary,
+                                    &tokens,
+                                ))
                                 .child(access_label(mode)),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
-                                .text_color(tokens.colors().text_muted)
+                                .text_color(access_colour(
+                                    mode,
+                                    tokens.colors().text_muted,
+                                    &tokens,
+                                ))
                                 .child(access_note(mode)),
                         ),
                 )
                 .children(chosen.then(|| {
-                    div().pt(px(2.)).child(
-                        Icon::new(IconName::Check)
-                            .size_3p5()
-                            .text_color(tokens.colors().text_secondary),
-                    )
+                    Icon::new(IconName::Check)
+                        .size_4()
+                        .flex_shrink_0()
+                        .text_color(access_colour(mode, tokens.colors().text_primary, &tokens))
                 }))
         });
         v_flex()
@@ -14746,6 +14738,15 @@ impl Shell {
                     cx.notify();
                 }
             }))
+            .child(
+                div()
+                    .px(px(10.))
+                    .pt(px(8.))
+                    .pb(px(4.))
+                    .text_size(px(12.))
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("composer.access.title").to_string()),
+            )
             .children(rows)
             .into_any_element()
     }
@@ -17754,6 +17755,15 @@ fn access_icon(mode: ginka_protocol::AccessMode) -> Icon {
         ginka_protocol::AccessMode::Ask => Icon::empty().path(ginka_ui::assets::icon::LOCK),
         ginka_protocol::AccessMode::Auto => Icon::empty().path(ginka_ui::assets::icon::LOCK_OPEN),
         ginka_protocol::AccessMode::Full => Icon::new(IconName::TriangleAlert),
+    }
+}
+
+/// Full access is coloured wherever it is named: it stays chosen from one
+/// conversation to the next, and must not be forgotten while it is.
+fn access_colour(mode: ginka_protocol::AccessMode, otherwise: Hsla, tokens: &Tokens) -> Hsla {
+    match mode {
+        ginka_protocol::AccessMode::Full => tokens.colors().status_attention,
+        _ => otherwise,
     }
 }
 

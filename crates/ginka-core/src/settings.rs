@@ -2,7 +2,7 @@
 //! `~/.ginka/settings.json`, loaded leniently and saved atomically.
 
 use anyhow::{Context, Result};
-use ginka_protocol::provider::{ProviderKind, ProviderModel};
+use ginka_protocol::provider::{AccessMode, ProviderKind, ProviderModel};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,10 @@ pub struct AppSettings {
     pub recent_models: BTreeMap<String, String>,
     /// Last non-default effort and tier per provider/model pair.
     pub recent_model_options: BTreeMap<String, RecentModelOptions>,
+    /// Last access mode picked, for the next conversation. Its word rather
+    /// than the mode, so that one this build does not know costs the choice
+    /// and not the whole file.
+    pub recent_access: Option<String>,
     /// Tell the desktop when an agent finishes, fails or needs the reader
     /// while the window is not the one in front.
     pub notifications: bool,
@@ -81,6 +85,7 @@ impl Default for AppSettings {
             locale: None,
             recent_models: BTreeMap::new(),
             recent_model_options: BTreeMap::new(),
+            recent_access: None,
             notifications: true,
             notification_sounds: true,
             open_tabs: Vec::new(),
@@ -194,6 +199,19 @@ impl Default for WorkspaceLayoutSettings {
 }
 
 impl AppSettings {
+    /// Remember what the next conversation's agent may touch.
+    pub fn remember_access(&mut self, mode: AccessMode) {
+        self.recent_access = Some(mode.as_str().to_string());
+    }
+
+    /// The access mode last picked, or the default.
+    pub fn recent_access(&self) -> AccessMode {
+        self.recent_access
+            .as_deref()
+            .and_then(AccessMode::parse)
+            .unwrap_or_default()
+    }
+
     /// Remember a model choice for the next conversation on `provider`.
     pub fn remember_model(&mut self, provider: impl Into<String>, model: impl Into<String>) {
         self.recent_models.insert(provider.into(), model.into());
@@ -686,6 +704,24 @@ mod tests {
         save(&path, &settings).unwrap();
         let restored: AppSettings = load(&path);
         assert_eq!(restored, settings);
+    }
+
+    #[test]
+    fn the_access_mode_picked_is_kept_and_an_unknown_one_is_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app.json");
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.recent_access(), AccessMode::Ask);
+        for mode in AccessMode::ALL {
+            settings.remember_access(mode);
+            save(&path, &settings).unwrap();
+            assert_eq!(load::<AppSettings>(&path).recent_access(), mode);
+        }
+
+        std::fs::write(&path, r#"{"recent_access":"later","locale":"ja"}"#).unwrap();
+        let loaded: AppSettings = load(&path);
+        assert_eq!(loaded.recent_access(), AccessMode::Ask);
+        assert_eq!(loaded.locale.as_deref(), Some("ja"));
     }
 
     #[test]
