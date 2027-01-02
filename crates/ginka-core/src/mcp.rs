@@ -329,6 +329,15 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "ginka_session_move",
+            description: "Carry an idle session on, in place, in another workspace, of any project. Its files stay where they are; the next turn is handed a digest of the transcript. Only when the user asked for it.",
+            schema: json!({
+                "type": "object",
+                "properties": {"session": {"type": "string"}, "workspace": workspace},
+                "required": ["session", "workspace"],
+            }),
+        },
+        Tool {
             name: "ginka_sessions",
             description: "List agent sessions, newest first.",
             schema: json!({
@@ -1337,6 +1346,10 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
             account: maybe("account").map(ginka_protocol::AccountId),
             agent: maybe("agent"),
             model: maybe("model"),
+        },
+        "ginka_session_move" => Request::MoveSession {
+            session: SessionId(text("session")?),
+            workspace: WorkspaceId(text("workspace")?),
         },
         "ginka_sessions" => Request::ListSessions {
             workspace: maybe("workspace").map(WorkspaceId),

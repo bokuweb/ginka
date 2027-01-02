@@ -980,6 +980,22 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Snapshot the workspace a conversation was just put in, so that its
+    /// next turn has a state to rewind to there.
+    pub fn arrived(&self, session: &SessionId, workspace_path: &Path, label: &str) {
+        let others = self.context.repositories(session);
+        self.context.checkpoint(
+            session,
+            workspace_path,
+            self.context.turns_completed(session),
+            label,
+            &checkpoint::TurnStarts {
+                own: None,
+                others: others.into_iter().map(|place| (place, None)).collect(),
+            },
+        );
+    }
+
     /// Send a follow-up.
     ///
     /// While a turn is running a capable transport receives the message in

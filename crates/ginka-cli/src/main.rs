@@ -1699,6 +1699,17 @@ enum SessionCommand {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Carry a conversation on, in place, in another workspace.
+    ///
+    /// The workspace may be of another project. What the agent changed stays
+    /// where it is; with its next prompt the agent is handed a digest of the
+    /// transcript.
+    Move {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// The workspace to go on in, as `project/name`.
+        workspace: String,
+    },
     /// Carry a session on in the agent's own CLI.
     ///
     /// Prints the command; `--run` runs it here. What is said there comes
@@ -2380,6 +2391,10 @@ fn request_for(command: Command) -> Result<Request> {
             account: account.map(AccountId),
             agent,
             model,
+        },
+        Command::Session(SessionCommand::Move { session, workspace }) => Request::MoveSession {
+            session: SessionId(session),
+            workspace: WorkspaceId(workspace),
         },
         Command::Session(SessionCommand::Resume { session, .. }) => Request::ResumeCommand {
             session: SessionId(session),

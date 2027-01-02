@@ -44,6 +44,7 @@ pub mod mcp_servers;
 pub mod mentions;
 pub mod models;
 pub mod motion;
+pub mod moving;
 pub mod navigation;
 pub mod notes;
 pub mod notify;

@@ -100,6 +100,20 @@ pub fn switch(conn: &Connection, session: &Session) -> Result<bool> {
     )? > 0)
 }
 
+/// Put a session in another workspace, at the top of it.
+pub fn relocate(
+    conn: &Connection,
+    id: &SessionId,
+    workspace: &WorkspaceId,
+    now: i64,
+) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE sessions SET workspace_id = ?2, subdirectory = NULL, updated_at = ?3
+         WHERE id = ?1",
+        rusqlite::params![id.0, workspace.0, now],
+    )? > 0)
+}
+
 /// Let go of the vendor's thread, so the next turn starts one of its own.
 pub fn drop_vendor_thread(conn: &Connection, id: &SessionId) -> Result<()> {
     conn.execute(

@@ -276,6 +276,7 @@ the same glance.
   2. *On the selected row only:* git-branch icon + branch name (truncated from
      the left) and the divergence. A workspace is named after the branch it was
      cut on, so for every other row this line would say the title twice.
+- **Moving a conversation** — *Move conversation to…* in the row menu opens a searchable picker under the row: other projects first, each with *new worktree* before its workspaces. The window goes along and says where the changed files stayed. Not offered while the agent works, nor for a conversation a chat channel is talking to.
 - **Snoozed rows** — *Snooze…* in the row menu turns the menu into the times to
   choose from (`ginka_ui::snooze`); each is a palette entry too. The rows leave
   the list, the board and keyboard stepping for a closed section above

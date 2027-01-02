@@ -6411,6 +6411,103 @@ fn a_cited_conversation_reaches_the_agent_and_the_transcript_keeps_the_citation(
 }
 
 #[test]
+fn a_conversation_goes_on_in_another_project_and_its_files_stay() {
+    let mut fixture = Fixture::new();
+    let root = fixture._work.path().join("orbit");
+    support::repository(&root);
+    fixture.ask(Request::AddProject {
+        path: root.clone(),
+        label: None,
+    });
+    let workspace = |fixture: &mut Fixture, project: &str, branch: &str| match fixture.ask(
+        Request::CreateWorkspace {
+            project: ProjectName(project.into()),
+            branch: branch.into(),
+            base: None,
+        },
+    ) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    let target = workspace(&mut fixture, "orbit", "landing");
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"one"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"It rounds twice."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"one"}"#,
+        ]
+        .join("\n"),
+        "why is the cart wrong?",
+    );
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    let home = fixture.workspace.clone();
+    let checkpoints = |fixture: &mut Fixture, workspace: &WorkspaceId| match fixture.ask(
+        Request::ListCheckpoints {
+            workspace: workspace.clone(),
+        },
+    ) {
+        Response::Checkpoints { checkpoints } => checkpoints,
+        other => panic!("expected checkpoints, got {other:?}"),
+    };
+    let before = checkpoints(&mut fixture, &home).len();
+
+    let moved = match fixture.ask(Request::MoveSession {
+        session: session.clone(),
+        workspace: target.id(),
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a session, got {other:?}"),
+    };
+    assert_eq!(moved.workspace, target.id());
+    assert_eq!(moved.vendor_session_id, None);
+    assert_eq!(checkpoints(&mut fixture, &home).len(), before);
+    let arrival = checkpoints(&mut fixture, &target.id());
+    assert_eq!(arrival.len(), 1);
+    assert_eq!(arrival[0].turn, 1, "its next turn can be rewound to it");
+
+    std::fs::write(
+        &fixture.script,
+        [
+            r#"{"type":"system","subtype":"init","session_id":"two"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{prompt_json}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"two"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "the same here?".into(),
+    });
+    fixture.wait_for(&session, |turns| turns.len() == 2);
+    let spoken = format!("{:?}", fixture.transcript(&session));
+    assert!(
+        spoken.contains("moved here from another workspace"),
+        "{spoken}"
+    );
+    assert!(
+        spoken.contains("comet"),
+        "it says where the work is: {spoken}"
+    );
+    assert!(spoken.contains("It rounds twice."), "{spoken}");
+    assert_eq!(checkpoints(&mut fixture, &target.id()).len(), 2);
+    assert_eq!(checkpoints(&mut fixture, &home).len(), before);
+
+    // An archived place is not one to go on in, nor one that is not there.
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: home.clone(),
+        archived: true,
+    });
+    for workspace in [home, WorkspaceId("orbit/none".into())] {
+        let refused = fixture.service.handle(Request::MoveSession {
+            session: session.clone(),
+            workspace,
+        });
+        assert!(refused.is_err());
+    }
+}
+
+#[test]
 fn a_file_of_another_repository_is_sent_as_its_path_in_this_workspace() {
     let mut fixture = Fixture::new();
     let (_, api) = in_two_repositories(&mut fixture);

@@ -149,6 +149,10 @@ Notable changes, newest first.
   appears in Ginka.
 
 ### Conversations
+- *Move conversation to…* in a row's menu and the palette, and `ginka session
+  move`, carry a conversation on in another workspace or a new worktree, of
+  any project. Changed files stay where they are; the agent is handed a digest
+  that says so.
 - `@` in the composer offers other conversations beside files, from any
   project; `@chat:` offers only them. The agent is given a digest of the one
   chosen. *Cite elsewhere* under a message copies a citation of that message

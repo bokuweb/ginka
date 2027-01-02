@@ -2025,6 +2025,18 @@ sidebar.action.setup:
 sidebar.action.edit_folders:
   en: Folders…
   ja: フォルダー…
+sidebar.action.move:
+  en: Move conversation to…
+  ja: 会話を移動…
+sidebar.move.placeholder:
+  en: Where to go on
+  ja: 移動先を選ぶ
+sidebar.move.new:
+  en: "%{project} — new worktree"
+  ja: "%{project} — 新しいワークツリー"
+sidebar.move.done:
+  en: "Moved. Files changed so far stay in %{from}; the agent gets a digest with your next message."
+  ja: "移動しました。これまでに変更したファイルは %{from} に残ります。エージェントには次のメッセージと一緒に要約を渡します。"
 sidebar.action.folder:
   en: Move to folder…
   ja: フォルダーへ移動…
@@ -2970,6 +2982,9 @@ surface.name.skills:
 palette.row.rename:
   en: Rename this conversation
   ja: この会話の名前を変更
+palette.row.move:
+  en: Move this conversation to another workspace
+  ja: この会話を別のワークスペースへ移動
 palette.row.folder:
   en: Move this workspace to a folder
   ja: このワークスペースをフォルダーへ移動

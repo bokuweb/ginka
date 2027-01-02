@@ -101,6 +101,8 @@ pub enum Command {
 pub enum RowAction {
     /// Give the selected conversation a title of the reader's own.
     Rename,
+    /// Carry the selected conversation on in another workspace.
+    Move,
     /// Write or clear the selected workspace's status note.
     StatusNote,
     /// Move the selected workspace to a named sidebar folder or ungroup it.
@@ -140,6 +142,9 @@ pub fn row_entries(row: Option<&SessionRow>) -> Vec<Entry> {
     }
     if row.session.is_some() {
         entries.push(entry("rename", "palette.row.rename", RowAction::Rename));
+    }
+    if crate::moving::can_move(row) {
+        entries.push(entry("move", "palette.row.move", RowAction::Move));
     }
     if row.session.is_some() {
         for (id, command) in [

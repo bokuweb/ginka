@@ -1732,6 +1732,7 @@ impl Service {
                 agent,
                 model,
             } => self.switch_session(&session, account, agent.as_deref(), model),
+            Request::MoveSession { session, workspace } => self.move_session(&session, &workspace),
             Request::SelectAccount { id } => {
                 crate::account::select(&mut self.settings, &id).map_err(account_error)?;
                 self.save_settings()?;
@@ -4270,6 +4271,76 @@ impl Service {
         Ok(Response::Session {
             session: self.session(id)?,
         })
+    }
+
+    /// Carry a conversation on, in place, in another workspace.
+    fn move_session(
+        &mut self,
+        id: &SessionId,
+        workspace: &WorkspaceId,
+    ) -> Result<Response, RpcError> {
+        let original = self.session(id)?;
+        if original.workspace == *workspace {
+            return Ok(Response::Session { session: original });
+        }
+        if self.sessions.is_running(id) {
+            return Err(RpcError::failed(
+                "the session is still working; move it once the turn ends",
+            ));
+        }
+        self.refuse_while_in_cli(id)?;
+        // Whoever writes in the thread was let into that workspace, not into
+        // whichever this is.
+        if original.origin.is_some() {
+            return Err(RpcError::failed(
+                "the session is answering a chat thread; fork it, or close its origin first",
+            ));
+        }
+        let target = self.worktree(workspace)?;
+        if target.archived {
+            return Err(RpcError::failed(format!(
+                "{workspace} is archived; restore it first"
+            )));
+        }
+        // Where the work was done, even when that folder is gone by now.
+        let from = project::find_worktree(&self.conn(), &original.workspace)
+            .map_err(failed)?
+            .map(|worktree| worktree.path)
+            .unwrap_or_else(|| original.workspace.0.clone().into());
+        if let Err(error) = self.catch_up(&original) {
+            tracing::warn!(%error, session = %id, "could not read what the CLI added");
+        }
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction().map_err(failed)?;
+            session::relocate(&tx, id, workspace, now()).map_err(failed)?;
+            // One whose context was cleared has nothing to be told.
+            let remembers = original.vendor_session_id.is_some()
+                || session::handoff(&tx, id).map_err(failed)?.is_some();
+            if remembers {
+                let digest = crate::handoff::relocated(
+                    &session::transcript(&tx, id, None, None).map_err(failed)?,
+                    &original.agent,
+                    &from,
+                    crate::handoff::DEFAULT_BUDGET,
+                );
+                session::drop_vendor_thread(&tx, id).map_err(failed)?;
+                session::set_handoff(&tx, id, &digest).map_err(failed)?;
+            }
+            tx.commit().map_err(failed)?;
+        }
+        // The pull request is of the branch left behind.
+        self.end_watches_of(id);
+        self.sessions.arrived(
+            id,
+            &target.path,
+            &format!("before: moved from {}", original.workspace),
+        );
+        let moved = self.session(id)?;
+        self.events.emit(DaemonEvent::SessionOptionsChanged {
+            session: Box::new(moved.clone()),
+        });
+        Ok(Response::Session { session: moved })
     }
 
     /// Edit a sent prompt and run the conversation again from it.

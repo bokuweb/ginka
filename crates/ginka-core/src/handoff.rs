@@ -211,6 +211,27 @@ pub fn digest(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String
     }
 }
 
+/// The digest an agent is handed when its conversation goes on in another
+/// workspace than the one at `from`, where the work it tells of was done.
+pub fn relocated(
+    entries: &[TranscriptEntry],
+    agent: &str,
+    from: &std::path::Path,
+    budget: usize,
+) -> String {
+    let preface = format!(
+        "This conversation was moved here from another workspace, {}. What follows is a digest \
+         of it, oldest first. The files it names, and the changes it describes, are in that \
+         workspace and not in the one you are in now: look at what is here before relying on \
+         any of it.\n\n",
+        from.display()
+    );
+    match summary(entries, agent, budget.saturating_sub(preface.len())) {
+        summary if summary.is_empty() => summary,
+        summary => format!("{preface}{summary}"),
+    }
+}
+
 /// [`digest`] without the words to an agent that takes the work over.
 pub fn summary(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String {
     let turns = fold(entries);

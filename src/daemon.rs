@@ -569,6 +569,20 @@ impl DaemonLink {
         }
     }
 
+    /// Carry an idle conversation on, in place, in another workspace.
+    pub async fn move_session(
+        &self,
+        session: &SessionId,
+        workspace: &WorkspaceId,
+    ) -> Result<(), String> {
+        self.ask_result(Request::MoveSession {
+            session: session.clone(),
+            workspace: workspace.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// The latest reading of every account's rate-limit windows.
     ///
     /// Comes with the usage report, of which the readings are the part the

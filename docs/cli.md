@@ -111,6 +111,7 @@ Start and steer agent sessions
 - `ginka session rename` — Rename a conversation (`ginka session rename <SESSION> <TITLE>`)
 - `ginka session remove` — Forget a session, its transcript and its checkpoints (`ginka session remove <SESSION>`)
 - `ginka session fork` — Take a copy of a conversation as it was, and carry on from there (`ginka session fork <SESSION>`). On the same agent from the end, the fork keeps the agent's memory and branches its thread on its first turn; from `--after` an earlier point, or onto `--agent` another, it starts fresh with the record. `ginka session send <SESSION> '/fork <message>'` does the same and sends the message to the branch
+- `ginka session move` — Carry a conversation on, in place, in another workspace, of any project (`ginka session move <SESSION> <WORKSPACE>`). What the agent changed stays where it is; with its next prompt it is handed a digest of the transcript
 - `ginka session switch` — Carry a conversation on, in place, on another login or agent (`ginka session switch <SESSION> --account <ID>`, `--agent`, `--model`). Between logins that share conversations the agent keeps its thread; otherwise it is handed a digest with its next prompt
 - `ginka session resume` — Print the command that carries a session on in the agent's own CLI, or run it here with `--run` (`ginka session resume <SESSION>`)
 - `ginka session sync` — Read what the agent's own CLI has added to a session's thread (`ginka session sync <SESSION>`). Sending a message, or opening the session in the window, does this too

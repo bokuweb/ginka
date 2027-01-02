@@ -647,6 +647,21 @@ pub enum Request {
         #[serde(default)]
         model: Option<String>,
     },
+    /// Carry a conversation on, in place, in another workspace — of its own
+    /// project or of another.
+    ///
+    /// The conversation moves, not its files: what the agent changed stays in
+    /// the workspace it was changed in, with the checkpoints of it. The
+    /// vendor's thread is about those files, so the next turn starts one of
+    /// its own, handed a digest that says where the earlier work is. Refused
+    /// while the agent is working, and for a conversation that is answering a
+    /// chat thread. Answers with the session as it now is.
+    MoveSession {
+        /// The conversation to move.
+        session: SessionId,
+        /// Where its later turns run.
+        workspace: WorkspaceId,
+    },
     /// Edit a prompt already sent and run the conversation again from it —
     /// MonoCode's edit-and-resend.
     ///
@@ -2270,6 +2285,10 @@ mod tests {
                 account: Some(AccountId("claude-work".into())),
                 agent: None,
                 model: None,
+            },
+            Request::MoveSession {
+                session: SessionId("s-1".into()),
+                workspace: WorkspaceId("orbit/main".into()),
             },
             Request::CliDirectories,
             Request::ImportCliSessions {

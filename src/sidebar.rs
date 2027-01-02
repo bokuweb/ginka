@@ -21,6 +21,7 @@ use ginka_protocol::{ProjectName, PullRequestState, SessionId, WorkspaceId};
 use ginka_ui::Tokens;
 use ginka_ui::chrome::{self, Tone};
 use ginka_ui::folders::{Destination, Selection};
+use ginka_ui::moving::MoveTo;
 use ginka_ui::workspace::{AgentState, ProjectRow, SessionRow};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -57,6 +58,26 @@ impl SelectItem for FolderOption {
     }
     fn value(&self) -> &Destination {
         &self.destination
+    }
+}
+
+/// A place to move a conversation to, as the picker words it.
+#[derive(Clone)]
+struct MoveOption {
+    title: SharedString,
+    place: MoveTo,
+}
+
+type MovePicker = Entity<SelectState<SearchableVec<MoveOption>>>;
+
+impl SelectItem for MoveOption {
+    type Value = MoveTo;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+    fn value(&self) -> &MoveTo {
+        &self.place
     }
 }
 
@@ -168,6 +189,15 @@ pub enum SidebarEvent {
     /// Forget a project; its checkout and worktrees stay on disk.
     RemoveProject {
         project: ProjectName,
+    },
+    /// Carry a conversation on in another workspace.
+    MoveSession {
+        session: SessionId,
+        /// Where it is, which keeps its files.
+        from: WorkspaceId,
+        to: MoveTo,
+        /// What a worktree made for it is cut on.
+        branch: String,
     },
     /// Forget a conversation, its transcript and checkpoints.
     RemoveSession {
@@ -321,6 +351,8 @@ pub struct SessionSidebar {
     /// The workspace whose sidebar folder is being edited, and its field.
     foldering: Option<(WorkspaceId, Entity<InputState>)>,
     /// The workspace choosing an existing folder or starting a new one.
+    /// The conversation being moved, the workspace it is in, and where to.
+    move_picker: Option<(SessionId, WorkspaceId, MovePicker)>,
     folder_picker: Option<(
         WorkspaceId,
         Entity<SelectState<SearchableVec<FolderOption>>>,
@@ -367,6 +399,7 @@ impl SessionSidebar {
             noting: None,
             foldering: None,
             folder_picker: None,
+            move_picker: None,
             removing: None,
         }
     }
@@ -678,6 +711,7 @@ impl SessionSidebar {
             self.batch = Selection::default();
             self.selecting = false;
             self.folder_picker = None;
+            self.move_picker = None;
             self.foldering = None;
             self.folder_targets.clear();
         }
@@ -706,6 +740,7 @@ impl SessionSidebar {
         self.batch = Selection::default();
         self.selecting = false;
         self.folder_picker = None;
+        self.move_picker = None;
         self.foldering = None;
         self.folder_targets.clear();
         cx.notify();
@@ -1739,6 +1774,7 @@ impl SessionSidebar {
     ) {
         self.foldering = None;
         self.folder_picker = None;
+        self.move_picker = None;
         self.folder_targets.clear();
         let field = cx.new(|cx| {
             let mut state = InputState::new(window, cx);
@@ -1846,6 +1882,7 @@ impl SessionSidebar {
                     );
                 }
             }
+            RowAction::Move => self.start_move(&row, window, cx),
             RowAction::Folder => {
                 self.start_folder_picker(row.workspace.clone(), row.folder.clone(), window, cx);
             }
@@ -1885,6 +1922,7 @@ impl SessionSidebar {
     ) {
         self.foldering = None;
         self.folder_picker = None;
+        self.move_picker = None;
         self.folder_targets.clear();
         let field = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
@@ -1963,6 +2001,7 @@ impl SessionSidebar {
                     this.batch.anchor(workspace);
                 }
                 this.folder_picker = None;
+                this.move_picker = None;
                 this.foldering = None;
                 this.folder_targets.clear();
                 cx.notify();
@@ -2026,6 +2065,7 @@ impl SessionSidebar {
                             this.batch = Selection::default();
                             this.selecting = false;
                             this.folder_picker = None;
+                            this.move_picker = None;
                             this.foldering = None;
                             this.folder_targets.clear();
                             cx.notify();
@@ -2075,6 +2115,7 @@ impl SessionSidebar {
                             this.batch = Selection::default();
                             this.selecting = false;
                             this.folder_picker = None;
+                            this.move_picker = None;
                             this.foldering = None;
                             this.folder_targets.clear();
                             cx.notify();
@@ -2101,6 +2142,68 @@ impl SessionSidebar {
             })
     }
 
+    /// Ask where the conversation in `row` is to go on.
+    fn start_move(&mut self, row: &SessionRow, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = row.session.clone() else {
+            return;
+        };
+        let options: Vec<MoveOption> =
+            ginka_ui::moving::destinations(&row.workspace, &self.projects, &self.rows)
+                .into_iter()
+                .map(|(place, label)| MoveOption {
+                    title: match &place {
+                        MoveTo::New(_) => {
+                            rust_i18n::t!("sidebar.move.new", project = label).to_string()
+                        }
+                        MoveTo::Workspace(_) => label,
+                    }
+                    .into(),
+                    place,
+                })
+                .collect();
+        let picker = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(options), None, window, cx).searchable(true)
+        });
+        self.foldering = None;
+        self.folder_picker = None;
+        self.folder_targets.clear();
+        self.noting = None;
+        self.renaming = None;
+        self.menu_for = None;
+        let title = row.title.clone();
+        cx.subscribe(
+            &picker,
+            move |this, source, event: &SelectEvent<SearchableVec<MoveOption>>, cx| {
+                let SelectEvent::Confirm(Some(to)) = event else {
+                    return;
+                };
+                let Some((session, from, _)) = this
+                    .move_picker
+                    .take_if(|(_, _, picker)| picker.entity_id() == source.entity_id())
+                else {
+                    return;
+                };
+                let branch = match to {
+                    MoveTo::New(project) => {
+                        ginka_ui::moving::branch(&title, &from, project, &this.rows)
+                    }
+                    MoveTo::Workspace(_) => String::new(),
+                };
+                cx.emit(SidebarEvent::MoveSession {
+                    session,
+                    from,
+                    to: to.clone(),
+                    branch,
+                });
+                cx.notify();
+            },
+        )
+        .detach();
+        self.move_picker = Some((session, row.workspace.clone(), picker.clone()));
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     /// Choose a destination from every registered workspace in the same project.
     fn start_folder_picker(
         &mut self,
@@ -2112,6 +2215,7 @@ impl SessionSidebar {
         let Some((project, _)) = workspace.parts() else {
             return;
         };
+        self.move_picker = None;
         self.folder_targets = vec![workspace.clone()];
         let options: Vec<FolderOption> = ginka_ui::folders::destinations(
             &project,
@@ -2182,6 +2286,7 @@ impl SessionSidebar {
         cx: &mut Context<Self>,
     ) {
         self.folder_picker = None;
+        self.move_picker = None;
         let field = cx.new(|cx| {
             let mut state = InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("sidebar.folder.placeholder").to_string());
@@ -2338,6 +2443,19 @@ impl SessionSidebar {
                 this.start_folder_picker(workspace.clone(), current.clone(), window, cx);
             }))
         };
+        let relocate = ginka_ui::moving::can_move(row).then(|| {
+            let row = row.clone();
+            menu_item(
+                &tokens,
+                format!("move:{key}"),
+                Icon::new(IconName::ArrowRight),
+                rust_i18n::t!("sidebar.action.move").to_string(),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.start_move(&row, window, cx);
+            }))
+        });
         // The id `ginka session …` and MCP take, for a reader driving this
         // conversation from a terminal or another agent.
         let copy_id = row.session.clone().map(|session| {
@@ -2447,6 +2565,7 @@ impl SessionSidebar {
                 .into_iter()
                 .chain(rename)
                 .chain([note, folder])
+                .chain(relocate)
                 .chain(copy_id)
                 .chain([pin, snooze, archive])
                 .chain(forget),
@@ -2660,13 +2779,37 @@ impl SessionSidebar {
             .as_ref()
             .filter(|(workspace, _)| workspace == &row.workspace)
             .map(|(_, picker)| picker.clone());
+        let move_picker = self
+            .move_picker
+            .as_ref()
+            .filter(|(_, workspace, _)| workspace == &row.workspace)
+            .map(|(_, _, picker)| picker.clone());
         let mut controls = Vec::new();
+        if let Some(picker) = move_picker {
+            controls.push(
+                div()
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.move_picker = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        Select::new(&picker)
+                            .placeholder(rust_i18n::t!("sidebar.move.placeholder").to_string())
+                            .accessibility_label(rust_i18n::t!("sidebar.action.move").to_string()),
+                    )
+                    .into_any_element(),
+            );
+        }
         if let Some(picker) = folder_picker {
             controls.push(
                 (div()
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                         if event.keystroke.key == "escape" {
                             this.folder_picker = None;
+                            this.move_picker = None;
                             this.folder_targets.clear();
                             cx.stop_propagation();
                             cx.notify();
@@ -2927,6 +3070,7 @@ impl Render for SessionSidebar {
             && !ginka_ui::folders::valid_targets(&self.folder_targets, &batch_order)
         {
             self.folder_picker = None;
+            self.move_picker = None;
             self.foldering = None;
             self.folder_targets.clear();
         }

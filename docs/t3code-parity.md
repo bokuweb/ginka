@@ -79,7 +79,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Search, pin, groups, archive | **Done** (folders are the groups). |
 | Snooze, woken early by a question, an error or a message | **Done**, *new*: for an hour, three, until tomorrow, next Monday or woken; the CLI takes any length. |
 | Settle, by hand and by rule | **Done** as archiving; the rules are *new*: idle for a number of days, or its pull request merged or closed. Off until turned on, where T3 Code's are on. No exception per thread other than a pin. |
-| Move a thread to another project | **Missing.** |
+| Move a thread to another project | **Done**, *new*, to any workspace or a new worktree. Files stay. |
 | Side-by-side threads, pop-out windows | **Partial**: compare view; no pop-out. |
 | Subagents shown and steered | **Partial**: Claude's are shown. |
 | Agents starting and steering other threads over MCP | **Done.** |
@@ -138,7 +138,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 ## Next, in order
 
-1. Move a conversation to another project.
+Nothing small is left. What the tables above call partial or missing is open.
 
 Each of the large ones — remote clients, workflows, devices, a worktree in
 every repository of a project — is a milestone and needs its own design.

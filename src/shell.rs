@@ -1701,16 +1701,24 @@ impl Shell {
                             cx,
                         );
                     }
+                    SidebarEvent::MoveSession {
+                        session,
+                        from,
+                        to,
+                        branch,
+                    } => this.move_session(
+                        session.clone(),
+                        from.clone(),
+                        to.clone(),
+                        branch.clone(),
+                        cx,
+                    ),
                     SidebarEvent::RemoveSession { session } => {
                         // The conversation on screen is going: drop what is
                         // drawn of it, so the refresh shows whatever the
                         // workspace holds next rather than a stale transcript.
                         if this.transcript_of.as_ref() == Some(session) {
-                            this.transcript = Transcript::new();
-                            this.transcript_of = None;
-                            this.transcript_search = None;
-                            this.session_state = None;
-                            this.follow_transcript();
+                            this.forget_transcript();
                         }
                         let (link, session) = (this.link.clone(), session.clone());
                         this.after_row_change(
@@ -6692,6 +6700,67 @@ impl Shell {
                 this.update(cx, |this, cx| this.show_notice(error, cx)).ok();
             }
             pull_rows(&this, &link, cx).await.ok();
+        })
+        .detach();
+    }
+
+    /// Drop what is drawn of a conversation that is no longer here.
+    fn forget_transcript(&mut self) {
+        self.transcript = Transcript::new();
+        self.transcript_of = None;
+        self.transcript_search = None;
+        self.session_state = None;
+        self.follow_transcript();
+    }
+
+    /// Carry a conversation on in another workspace, made first when it is to
+    /// have one of its own, and go there with it.
+    fn move_session(
+        &mut self,
+        session: ginka_protocol::SessionId,
+        from: WorkspaceId,
+        to: ginka_ui::moving::MoveTo,
+        branch: String,
+        cx: &mut Context<Self>,
+    ) {
+        use ginka_ui::moving::MoveTo;
+        if matches!(to, MoveTo::New(_)) {
+            self.show_notice(
+                rust_i18n::t!("sidebar.worktree.creating", branch = branch).to_string(),
+                cx,
+            );
+        }
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let moving = link.clone();
+            let moved = cx
+                .background_spawn(async move {
+                    let workspace = match to {
+                        MoveTo::Workspace(workspace) => workspace,
+                        MoveTo::New(project) => {
+                            moving.create_workspace(&project, branch).await?.id()
+                        }
+                    };
+                    moving.move_session(&session, &workspace).await?;
+                    Ok::<_, String>(workspace)
+                })
+                .await;
+            pull_rows(&this, &link, cx).await.ok();
+            this.update(cx, |this, cx| match moved {
+                Ok(workspace) => {
+                    this.sidebar
+                        .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
+                    this.show_notice(
+                        rust_i18n::t!("sidebar.move.done", from = from).to_string(),
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the daemon refused to move a conversation");
+                    this.show_notice(error, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -19205,6 +19274,16 @@ async fn pull_rows(
                         .find(|session| &session.id == selected)
                 {
                     row.select_session(session);
+                }
+                // The conversation on screen was moved or deleted from
+                // elsewhere, and the workspace has no other to show.
+                let shown = this.session.as_ref().and_then(|row| row.session.as_ref());
+                if !arrived
+                    && row.session.is_none()
+                    && shown.is_some()
+                    && shown == this.transcript_of.as_ref()
+                {
+                    this.forget_transcript();
                 }
                 this.session = Some(row);
                 if arrived {
