@@ -283,10 +283,6 @@ pub struct SessionSidebar {
     /// Counts moves, so each gets an animation of its own rather than one a
     /// row that moved before has already finished.
     moves: u64,
-    /// The login the next prompt runs on, and its headroom, for the footer
-    /// (`docs/accounts.md` §11). The shell decides both; the sidebar draws
-    /// them.
-    account: Option<(String, Option<String>)>,
     /// The session-list search field, owned by the shell so its events can
     /// update this view without putting decision logic in the binary crate.
     search: Entity<InputState>,
@@ -351,7 +347,6 @@ impl SessionSidebar {
             folder_targets: Vec::new(),
             moving: std::collections::HashMap::new(),
             moves: 0,
-            account: None,
             search,
             search_query: String::new(),
             local_paths,
@@ -456,19 +451,6 @@ impl SessionSidebar {
     pub fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
         if self.search_query != query {
             self.search_query = query;
-            cx.notify();
-        }
-    }
-
-    /// Say which login the next prompt runs on, and how much of its window
-    /// is left, for the footer. `None` when nothing is known yet.
-    pub fn set_account(
-        &mut self,
-        account: Option<(String, Option<String>)>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.account != account {
-            self.account = account;
             cx.notify();
         }
     }
@@ -2927,68 +2909,24 @@ impl SessionSidebar {
             .child(rust_i18n::t!("sidebar.empty.title").to_string())
     }
 
-    /// The plan label `docs/ui.md` §3.2 reserves: the login in use, and its
-    /// headroom under it. The device line stands in until a login is known.
+    /// Keep global controls in the same place regardless of the active agent.
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
         let light = tokens.colors().light();
-        let settings_open = self.place == Place::Settings;
-        let (title, detail) = match &self.account {
-            Some((label, headroom)) => (
-                label.clone(),
-                headroom
-                    .clone()
-                    .unwrap_or_else(|| rust_i18n::t!("sidebar.footer.device").to_string()),
-            ),
-            None => (
-                rust_i18n::t!("sidebar.footer.device").to_string(),
-                String::new(),
-            ),
-        };
         h_flex()
             .w_full()
-            .pl_3()
-            .pr_2()
-            .py_2()
-            .gap_2()
+            .flex_shrink_0()
+            .p_1p5()
+            .gap_1()
             .items_center()
             .border_t_1()
             .border_color(tokens.colors().border_subtle)
-            .child(
-                div()
-                    .size_6()
-                    .rounded_full()
-                    .bg(tokens.colors().row_active())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(tokens.colors().text_primary)
-                    .child("G"),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(tokens.colors().text_primary)
-                            .truncate()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(tokens.colors().text_muted)
-                            .truncate()
-                            .child(detail),
-                    ),
-            )
-            // The theme is changed often enough, and seen at once, that it has
-            // a button of its own: a moon while it is light, a sun while it is
-            // dark, the way the switch it makes reads.
+            .child(div().flex_1().min_w_0().child(self.place_row(
+                Place::Settings,
+                Icon::new(IconName::Settings),
+                rust_i18n::t!("nav.settings").to_string(),
+                cx,
+            )))
             .child(
                 Button::new("appearance-toggle")
                     .ghost()
@@ -2996,23 +2934,6 @@ impl SessionSidebar {
                     .icon(if light { IconName::Moon } else { IconName::Sun })
                     .tooltip(rust_i18n::t!("palette.appearance.toggle").to_string())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ToggleAppearance))),
-            )
-            .child(
-                Button::new("open-settings")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Settings)
-                    .selected(settings_open)
-                    .tooltip(format!(
-                        "{} {}",
-                        rust_i18n::t!("nav.settings"),
-                        if cfg!(target_os = "macos") {
-                            "⌘,"
-                        } else {
-                            "Ctrl ,"
-                        }
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| this.open(Place::Settings, cx))),
             )
     }
 }

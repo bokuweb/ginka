@@ -1917,6 +1917,55 @@ pub struct VisitedPage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum BrowserAction {
+    /// Capture the visible page and remember it for comparison.
+    Screenshot,
+    /// Return the last screenshot and a new one, in that order.
+    Compare,
+    /// Recent console messages and exceptions for this page.
+    Console,
+    /// Recent request outcomes without headers or bodies.
+    Network,
+    /// Click a point in the viewport.
+    ClickAt {
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+    },
+    /// Move the pointer to a point in the viewport.
+    Hover {
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+    },
+    /// Drag between two points in the viewport.
+    Drag {
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+        /// Final horizontal coordinate in CSS pixels.
+        to_x: u32,
+        /// Final vertical coordinate in CSS pixels.
+        to_y: u32,
+    },
+    /// List open tabs and the active tab.
+    Tabs,
+    /// Open a web address in a new tab.
+    NewTab {
+        /// An HTTP or HTTPS address.
+        url: String,
+    },
+    /// Select a tab by its stable number.
+    SwitchTab {
+        /// Tab number from the tab list.
+        tab: u32,
+    },
+    /// Close the active tab, keeping at least one.
+    CloseTab,
+    /// Stop agent control and return the browser to the user.
+    Handoff,
     /// Load an address.
     Open {
         /// An `http` or `https` address; a bare `localhost:3000` will do.
@@ -1988,6 +2037,9 @@ pub enum BrowserAction {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserPage {
+    /// Native viewport captures. A comparison returns the baseline first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<FileImage>,
     /// Its address.
     pub url: String,
     /// Its title.

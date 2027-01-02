@@ -60,6 +60,9 @@ pub fn agent_address(input: &str) -> Result<String, String> {
         format!("http://{input}")
     };
     let url = url::Url::parse(&url).map_err(|_| refused())?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("credentials in a browser URL are not supported".into());
+    }
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
         return Err(refused());
     }
@@ -153,6 +156,7 @@ impl AgentReply {
         }
         let page = self.page.ok_or("the page gave no answer")?;
         Ok(ginka_protocol::model::BrowserPage {
+            images: Vec::new(),
             url: cut(page.url, 4_096),
             title: cut(page.title, 512),
             text: cut(page.text, 32_000),
@@ -164,6 +168,12 @@ impl AgentReply {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_web_page_cannot_supply_native_screenshots() {
+        let reply = super::AgentReply::read(r#"{"kind":"ginka-agent","call":"9","page":{"images":[{"media_type":"image/png","data_base64":"abcd"}]}}"#).unwrap();
+        assert!(reply.outcome().unwrap().images.is_empty());
+    }
+
     use ginka_protocol::model::BrowserAction;
 
     #[test]
@@ -180,6 +190,7 @@ mod tests {
         );
         for input in [
             "file:///etc/passwd",
+            "https://name:password@example.com",
             "javascript:alert(1)",
             "data:text/html,x",
             "",

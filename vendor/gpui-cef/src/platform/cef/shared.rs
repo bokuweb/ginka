@@ -1,0 +1,540 @@
+//! State shared between CEF's callbacks and gpui's rendering.
+//!
+//! CEF runs with `external_message_pump` and a single-threaded message loop, so
+//! `RenderHandler` and friends are called on the same main thread as gpui.
+//! `Rc<RefCell<_>>` is therefore enough — and in fact preferable, since
+//! `CVPixelBuffer` is not `Send`.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
+
+use cef::{Browser, BrowserHost, ImplBrowser};
+use gpui::{px, size, Bounds, CursorStyle, Pixels, RenderImage, Size};
+
+/// The most recent frame handed over by CEF.
+pub(crate) enum Frame {
+    /// From `on_accelerated_paint`: a GPU texture referenced in place.
+    Accelerated(core_video::pixel_buffer::CVPixelBuffer),
+    /// From `on_paint`: BGRA pixels copied on the CPU.
+    Cpu(Arc<RenderImage>),
+}
+
+/// One layer's worth of frame bookkeeping. CEF paints the page and any popup
+/// (a `<select>` dropdown, say) as separate layers, and each needs the same
+/// "latest frame plus the texture gpui should now release" handling.
+#[derive(Default)]
+struct FrameSlot {
+    frame: RefCell<Option<Frame>>,
+    stale_cpu: RefCell<Option<Arc<RenderImage>>>,
+}
+
+impl FrameSlot {
+    fn put(&self, frame: Frame) {
+        // If the outgoing frame was a CPU one, it has to be dropped from gpui's
+        // texture cache, so remember it.
+        if let Some(Frame::Cpu(old)) = self.frame.replace(Some(frame)) {
+            *self.stale_cpu.borrow_mut() = Some(old);
+        }
+    }
+
+    fn clear(&self) {
+        if let Some(Frame::Cpu(old)) = self.frame.replace(None) {
+            *self.stale_cpu.borrow_mut() = Some(old);
+        }
+    }
+
+    fn take_stale(&self) -> Option<Arc<RenderImage>> {
+        self.stale_cpu.borrow_mut().take()
+    }
+}
+
+/// Shared state for one webview.
+pub(crate) struct Shared {
+    /// The rect gpui laid this out at, in window space. Used to translate mouse
+    /// positions into view space.
+    bounds: Cell<Bounds<Pixels>>,
+    /// The logical size (DIP) reported by `RenderHandler::get_view_rect`.
+    view_size: Cell<Size<Pixels>>,
+    /// The scale factor reported by `RenderHandler::get_screen_info`.
+    scale_factor: Cell<f32>,
+    /// The latest frame of the page itself.
+    view: FrameSlot,
+    /// The latest frame of the popup layer, and where to draw it.
+    popup: FrameSlot,
+    popup_visible: Cell<bool>,
+    popup_rect: Cell<Bounds<Pixels>>,
+    /// Set when a new frame arrives; the pump picks this up and calls `notify()`.
+    dirty: Cell<bool>,
+    /// Set when `view_size` changed; the pump picks this up and calls
+    /// `was_resized()`.
+    resized: Cell<bool>,
+    /// Page title and URL.
+    title: RefCell<String>,
+    url: RefCell<String>,
+    /// Whether a page is loading, as reported by CEF's `LoadHandler`.
+    is_loading: Cell<bool>,
+    /// Whether history navigation is possible.
+    can_go_back: Cell<bool>,
+    can_go_forward: Cell<bool>,
+    /// The cursor the page wants, as reported by CEF's `OnCursorChange`.
+    cursor: Cell<CursorStyle>,
+    /// The text the OS IME is currently composing. The page owns the real text;
+    /// this mirror exists only so the IME has something coherent to ask about.
+    composition: RefCell<String>,
+    /// Where CEF says the composition is on screen, in the webview's own
+    /// coordinate space. Used to place the candidate window.
+    composition_bounds: RefCell<Vec<Bounds<Pixels>>>,
+    /// Whether the first frame has arrived, purely so the log can confirm the
+    /// pipeline is alive.
+    received_frame: Cell<bool>,
+    /// The browser, kept here so the message pump can reach `BrowserHost`
+    /// without borrowing gpui's `App`.
+    browser: RefCell<Option<Browser>>,
+    pending_url: RefCell<Option<String>>,
+    closed: Cell<bool>,
+    /// Messages the page posted, waiting for the pump to emit them.
+    messages: RefCell<Vec<String>>,
+}
+
+impl Shared {
+    pub(crate) fn new(url: String) -> Rc<Self> {
+        Rc::new(Self {
+            bounds: Cell::new(Bounds::default()),
+            // CEF rejects a zero-sized view, so start out non-zero.
+            view_size: Cell::new(size(px(800.), px(600.))),
+            scale_factor: Cell::new(1.),
+            view: FrameSlot::default(),
+            popup: FrameSlot::default(),
+            popup_visible: Cell::new(false),
+            popup_rect: Cell::new(Bounds::default()),
+            dirty: Cell::new(false),
+            resized: Cell::new(false),
+            title: RefCell::new(String::new()),
+            url: RefCell::new(url),
+            is_loading: Cell::new(false),
+            can_go_back: Cell::new(false),
+            can_go_forward: Cell::new(false),
+            cursor: Cell::new(CursorStyle::Arrow),
+            composition: RefCell::new(String::new()),
+            composition_bounds: RefCell::new(Vec::new()),
+            received_frame: Cell::new(false),
+            browser: RefCell::new(None),
+            pending_url: RefCell::new(None),
+            closed: Cell::new(false),
+            messages: RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Queue a message the page posted; the pump emits it on its next pass.
+    pub(crate) fn push_message(&self, message: String) {
+        self.messages.borrow_mut().push(message);
+        self.dirty.set(true);
+    }
+
+    /// The messages posted since the last call.
+    pub(crate) fn take_messages(&self) -> Vec<String> {
+        std::mem::take(&mut *self.messages.borrow_mut())
+    }
+
+    /// Called from gpui's prepaint. Raises `resized` when the size changed.
+    pub(crate) fn set_layout(&self, bounds: Bounds<Pixels>, scale_factor: f32) {
+        self.bounds.set(bounds);
+
+        let new_size = size(
+            px(f32::from(bounds.size.width).max(1.)),
+            px(f32::from(bounds.size.height).max(1.)),
+        );
+        let old_size = self.view_size.get();
+        // Ignore sub-pixel differences, so was_resized() is not called every frame.
+        if (f32::from(old_size.width) - f32::from(new_size.width)).abs() >= 1.
+            || (f32::from(old_size.height) - f32::from(new_size.height)).abs() >= 1.
+            || (self.scale_factor.get() - scale_factor).abs() >= f32::EPSILON
+        {
+            self.view_size.set(new_size);
+            self.scale_factor.set(scale_factor);
+            self.resized.set(true);
+        }
+    }
+
+    pub(crate) fn created(&self, browser: Browser) {
+        use cef::{ImplBrowserHost, ImplFrame};
+        if self.closed.get() {
+            if let Some(host) = browser.host() {
+                host.close_browser(1);
+            }
+            return;
+        }
+        *self.browser.borrow_mut() = Some(browser.clone());
+        self.resized.set(true);
+        self.dirty.set(true);
+        let pending = self.pending_url.take();
+        if let (Some(url), Some(frame)) = (pending, browser.main_frame()) {
+            frame.load_url(Some(&url.as_str().into()));
+        }
+    }
+
+    pub(crate) fn browser(&self) -> Option<Browser> {
+        self.browser.borrow().clone()
+    }
+
+    pub(crate) fn queue_url(&self, url: &str) {
+        self.pending_url.replace(Some(url.to_owned()));
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.set(true);
+        self.browser.take();
+    }
+
+    pub(crate) fn host(&self) -> Option<BrowserHost> {
+        self.browser
+            .borrow()
+            .as_ref()
+            .and_then(|browser| browser.host())
+    }
+
+    pub(crate) fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds.get()
+    }
+
+    pub(crate) fn view_size(&self) -> Size<Pixels> {
+        self.view_size.get()
+    }
+
+    pub(crate) fn scale_factor(&self) -> f32 {
+        self.scale_factor.get()
+    }
+
+    pub(crate) fn put_frame(&self, frame: Frame) {
+        // One line in the log is enough to tell which path is live.
+        if !self.received_frame.replace(true) {
+            match &frame {
+                Frame::Accelerated(buffer) => log::info!(
+                    "first frame via shared IOSurface: {}x{}",
+                    buffer.get_width(),
+                    buffer.get_height()
+                ),
+                Frame::Cpu(image) => {
+                    let size = image.size(0);
+                    log::info!(
+                        "first frame via CPU copy: {}x{} (accelerated path unavailable)",
+                        size.width.0,
+                        size.height.0
+                    )
+                }
+            }
+        }
+
+        self.view.put(frame);
+        self.dirty.set(true);
+    }
+
+    /// The popup layer CEF paints for `<select>` dropdowns and the like.
+    pub(crate) fn put_popup_frame(&self, frame: Frame) {
+        log::debug!("popup frame");
+        self.popup.put(frame);
+        self.dirty.set(true);
+    }
+
+    pub(crate) fn set_popup_visible(&self, visible: bool) {
+        log::debug!("popup {}", if visible { "shown" } else { "hidden" });
+        self.popup_visible.set(visible);
+        if !visible {
+            // Keeping the last frame around would leave a ghost dropdown behind.
+            self.popup.clear();
+        }
+        self.dirty.set(true);
+    }
+
+    /// Where the popup goes, in the webview's own coordinate space.
+    pub(crate) fn set_popup_rect(&self, rect: Bounds<Pixels>) {
+        log::debug!("popup rect {rect:?}");
+        self.popup_rect.set(rect);
+        self.dirty.set(true);
+    }
+
+    pub(crate) fn with_frame<R>(&self, f: impl FnOnce(Option<&Frame>) -> R) -> R {
+        f(self.view.frame.borrow().as_ref())
+    }
+
+    /// Runs `f` with the popup frame and its rect, but only while it is showing.
+    pub(crate) fn with_popup<R>(&self, f: impl FnOnce(Option<(&Frame, Bounds<Pixels>)>) -> R) -> R {
+        if !self.popup_visible.get() {
+            return f(None);
+        }
+        let rect = self.popup_rect.get();
+        f(self
+            .popup
+            .frame
+            .borrow()
+            .as_ref()
+            .map(|frame| (frame, rect)))
+    }
+
+    /// Takes the stale frames that gpui should release from its texture cache.
+    pub(crate) fn take_stale_cpu_frames(&self) -> Vec<Arc<RenderImage>> {
+        [self.view.take_stale(), self.popup.take_stale()]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    pub(crate) fn take_dirty(&self) -> bool {
+        self.dirty.replace(false)
+    }
+
+    pub(crate) fn take_resized(&self) -> bool {
+        self.resized.replace(false)
+    }
+
+    pub(crate) fn set_title(&self, title: String) {
+        *self.title.borrow_mut() = title;
+        self.dirty.set(true);
+    }
+
+    pub(crate) fn set_url(&self, url: String) {
+        *self.url.borrow_mut() = url;
+        self.dirty.set(true);
+    }
+
+    pub(crate) fn set_load_state(&self, is_loading: bool, can_go_back: bool, can_go_forward: bool) {
+        self.is_loading.set(is_loading);
+        self.can_go_back.set(can_go_back);
+        self.can_go_forward.set(can_go_forward);
+        self.dirty.set(true);
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.is_loading.get()
+    }
+
+    pub(crate) fn can_go_back(&self) -> bool {
+        self.can_go_back.get()
+    }
+
+    pub(crate) fn can_go_forward(&self) -> bool {
+        self.can_go_forward.get()
+    }
+
+    pub(crate) fn set_cursor(&self, cursor: CursorStyle) {
+        if self.cursor.replace(cursor) != cursor {
+            // The cursor is applied while painting, so a repaint has to happen.
+            self.dirty.set(true);
+        }
+    }
+
+    pub(crate) fn cursor(&self) -> CursorStyle {
+        self.cursor.get()
+    }
+
+    /// Records the text the IME is composing, or clears it when `text` is empty.
+    pub(crate) fn set_composition(&self, text: &str) {
+        let mut composition = self.composition.borrow_mut();
+        composition.clear();
+        composition.push_str(text);
+    }
+
+    pub(crate) fn composition(&self) -> String {
+        self.composition.borrow().clone()
+    }
+
+    /// The per-character rects CEF reports through `OnImeCompositionRangeChanged`.
+    pub(crate) fn set_composition_bounds(&self, bounds: Vec<Bounds<Pixels>>) {
+        *self.composition_bounds.borrow_mut() = bounds;
+    }
+
+    /// The rect covering `range` of the composition, in the webview's own
+    /// coordinate space. Falls back to the whole composition when the range is
+    /// out of step with what CEF last reported.
+    pub(crate) fn composition_bounds(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<Bounds<Pixels>> {
+        let bounds = self.composition_bounds.borrow();
+        let slice = bounds.get(range).filter(|slice| !slice.is_empty());
+        let slice = match slice {
+            Some(slice) => slice,
+            None if !bounds.is_empty() => &bounds[..],
+            None => return None,
+        };
+        slice.iter().copied().reduce(|acc, rect| acc.union(&rect))
+    }
+
+    pub(crate) fn title(&self) -> String {
+        self.title.borrow().clone()
+    }
+
+    pub(crate) fn url(&self) -> String {
+        self.url.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, Bounds};
+
+    fn bounds(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        }
+    }
+
+    #[test]
+    fn first_layout_is_a_resize() {
+        let shared = Shared::new("about:blank".into());
+        shared.set_layout(bounds(0., 0., 640., 480.), 1.);
+
+        assert!(shared.take_resized());
+        assert_eq!(shared.view_size(), size(px(640.), px(480.)));
+        // Taking it clears it.
+        assert!(!shared.take_resized());
+    }
+
+    #[test]
+    fn sub_pixel_jitter_does_not_resize() {
+        let shared = Shared::new("about:blank".into());
+        shared.set_layout(bounds(0., 0., 640., 480.), 1.);
+        assert!(shared.take_resized());
+
+        // Layout rounding must not make us call was_resized() every frame.
+        shared.set_layout(bounds(0., 0., 640.4, 480.4), 1.);
+        assert!(!shared.take_resized());
+
+        shared.set_layout(bounds(0., 0., 642., 480.), 1.);
+        assert!(shared.take_resized());
+    }
+
+    #[test]
+    fn moving_without_resizing_updates_bounds_only() {
+        let shared = Shared::new("about:blank".into());
+        shared.set_layout(bounds(0., 0., 640., 480.), 1.);
+        assert!(shared.take_resized());
+
+        // Scrolling the webview around should not re-lay-out the page.
+        shared.set_layout(bounds(100., 50., 640., 480.), 1.);
+        assert!(!shared.take_resized());
+        assert_eq!(shared.bounds().origin, point(px(100.), px(50.)));
+    }
+
+    #[test]
+    fn scale_factor_change_is_a_resize() {
+        let shared = Shared::new("about:blank".into());
+        shared.set_layout(bounds(0., 0., 640., 480.), 1.);
+        assert!(shared.take_resized());
+
+        // Dragging the window to a Retina display has to reach CEF.
+        shared.set_layout(bounds(0., 0., 640., 480.), 2.);
+        assert!(shared.take_resized());
+        assert_eq!(shared.scale_factor(), 2.);
+    }
+
+    #[test]
+    fn zero_sized_layout_is_clamped() {
+        let shared = Shared::new("about:blank".into());
+        // A collapsed element must not ask CEF for a zero-sized view.
+        shared.set_layout(bounds(0., 0., 0., 0.), 1.);
+
+        assert_eq!(shared.view_size(), size(px(1.), px(1.)));
+    }
+
+    #[test]
+    fn cursor_only_dirties_on_change() {
+        let shared = Shared::new("about:blank".into());
+        shared.take_dirty();
+
+        shared.set_cursor(CursorStyle::PointingHand);
+        assert!(shared.take_dirty());
+        assert_eq!(shared.cursor(), CursorStyle::PointingHand);
+
+        // CEF reports the cursor on every move; repeats must not force repaints.
+        shared.set_cursor(CursorStyle::PointingHand);
+        assert!(!shared.take_dirty());
+    }
+
+    #[test]
+    fn title_and_url_track_the_page() {
+        let shared = Shared::new("https://example.com/".into());
+        assert_eq!(shared.url(), "https://example.com/");
+        assert_eq!(shared.title(), "");
+
+        shared.set_title("Example".into());
+        shared.set_url("https://example.com/next".into());
+        assert_eq!(shared.title(), "Example");
+        assert_eq!(shared.url(), "https://example.com/next");
+        assert!(shared.take_dirty());
+    }
+
+    #[test]
+    fn load_state_round_trips() {
+        let shared = Shared::new("about:blank".into());
+        assert!(!shared.is_loading());
+        assert!(!shared.can_go_back());
+
+        shared.set_load_state(true, true, false);
+        assert!(shared.is_loading());
+        assert!(shared.can_go_back());
+        assert!(!shared.can_go_forward());
+        assert!(shared.take_dirty());
+    }
+
+    #[test]
+    fn replacing_a_cpu_frame_hands_back_the_old_one() {
+        let shared = Shared::new("about:blank".into());
+        let first = cpu_frame(2, 2);
+        let second = cpu_frame(2, 2);
+
+        shared.put_frame(Frame::Cpu(first.clone()));
+        // Nothing to release yet: gpui never saw a previous frame.
+        assert!(shared.take_stale_cpu_frames().is_empty());
+
+        shared.put_frame(Frame::Cpu(second));
+        // The old texture has to come back so it can leave gpui's cache.
+        let stale = shared.take_stale_cpu_frames();
+        assert_eq!(stale.len(), 1);
+        assert!(Arc::ptr_eq(&stale[0], &first));
+        assert!(shared.take_stale_cpu_frames().is_empty());
+    }
+
+    #[test]
+    fn the_popup_is_only_drawn_while_it_is_showing() {
+        let shared = Shared::new("about:blank".into());
+        shared.put_popup_frame(Frame::Cpu(cpu_frame(4, 4)));
+        shared.set_popup_rect(bounds(10., 20., 100., 200.));
+
+        // CEF paints the popup layer before it announces it, so a frame alone
+        // must not put a stray dropdown on screen.
+        assert!(shared.with_popup(|popup| popup.is_none()));
+
+        shared.set_popup_visible(true);
+        let rect = shared.with_popup(|popup| popup.map(|(_, rect)| rect));
+        assert_eq!(rect, Some(bounds(10., 20., 100., 200.)));
+    }
+
+    #[test]
+    fn hiding_the_popup_releases_its_texture() {
+        let shared = Shared::new("about:blank".into());
+        let frame = cpu_frame(4, 4);
+        shared.put_popup_frame(Frame::Cpu(frame.clone()));
+        shared.set_popup_visible(true);
+        shared.take_stale_cpu_frames();
+
+        shared.set_popup_visible(false);
+
+        // Otherwise the dropdown would stay on screen after it closed, and its
+        // texture would leak in gpui's cache.
+        assert!(shared.with_popup(|popup| popup.is_none()));
+        let stale = shared.take_stale_cpu_frames();
+        assert_eq!(stale.len(), 1);
+        assert!(Arc::ptr_eq(&stale[0], &frame));
+    }
+
+    fn cpu_frame(width: u32, height: u32) -> Arc<RenderImage> {
+        let buffer = image::ImageBuffer::from_pixel(width, height, image::Rgba([0u8, 0, 0, 255]));
+        Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
+    }
+}

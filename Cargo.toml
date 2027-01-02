@@ -6,6 +6,7 @@ description = "An IDE-agnostic coding-agent orchestrator"
 publish = false
 
 [workspace]
+exclude = ["vendor/gpui-cef"]
 members = [
     "crates/aws",
     "crates/aws-sqs",
@@ -148,6 +149,7 @@ smol.workspace = true
 tracing.workspace = true
 lsp-types.workspace = true
 uuid.workspace = true
+url.workspace = true
 
 # The Dock badge (`ginka_ui::notify::badge`), through AppKit directly: GPUI
 # has no Dock API. The same versions GPUI and wry already link.
@@ -155,6 +157,8 @@ uuid.workspace = true
 # For `ginka-helper`, the program Chromium starts for its own processes; the
 # same version gpui-cef links.
 cef = "151"
+resvg.workspace = true
+sha2.workspace = true
 raw-window-handle = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder", "NSGraphics", "NSView", "NSWindow", "NSVisualEffectView"] }
@@ -162,7 +166,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 # The workspace browser: Chromium off-screen on macOS, WebView2 on Windows.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-gpui-cef = { git = "https://github.com/bokuweb/gpui-cef", tag = "v0.1.1" }
+gpui-cef = { path = "vendor/gpui-cef" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

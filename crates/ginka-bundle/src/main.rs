@@ -47,7 +47,21 @@ fn main() {
     }
     let info = BundleInfo::new(&executable, &identifier, "Ginka", "en", version);
     match bundle(&out, &binaries, &executable, &helper, None, info) {
-        Ok(app) => println!("{}", app.display()),
+        Ok(app) => {
+            // CEF opts every bundle into quarantine. The host also launches the
+            // daemon, whose tools must be able to run their own build outputs.
+            // Match the release plist's default and leave Chromium helpers alone.
+            let plist = app.join("Contents/Info.plist");
+            let status = std::process::Command::new("/usr/bin/plutil")
+                .args(["-replace", "LSFileQuarantineEnabled", "-bool", "false"])
+                .arg(&plist)
+                .status()
+                .unwrap_or_else(|error| fail(&format!("{}: {error}", plist.display())));
+            if !status.success() {
+                fail(&format!("updating {}: {status}", plist.display()));
+            }
+            println!("{}", app.display());
+        }
         Err(error) => fail(&format!("assembling the app: {error:?}")),
     }
 }

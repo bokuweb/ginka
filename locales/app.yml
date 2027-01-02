@@ -77,9 +77,6 @@ sidebar.empty.add:
 sidebar.empty.hint:
   en: ginka project add .
   ja: ginka project add .
-sidebar.footer.device:
-  en: Local
-  ja: ローカル
 
 navigation.back:
   en: Go back
@@ -538,9 +535,27 @@ surface.browser.viewport.desktop:
 surface.browser.viewport.turn:
   en: Turn
   ja: 縦横を入れ替え
+surface.browser.annotate:
+  en: Annotate
+  ja: 書き込む
+surface.browser.annotate_tip:
+  en: Capture this page and draw instructions for the agent
+  ja: 表示中のページを撮影してエージェントへの指示を書き込む
+surface.browser.capture_failed:
+  en: Could not capture this page. Try again after it finishes loading.
+  ja: ページを撮影できませんでした。読み込み後にもう一度お試しください。
+surface.browser.annotate_busy:
+  en: Finish the current attachment or reply before adding a screenshot.
+  ja: 添付処理または回答を終えてからスクリーンショットを追加してください。
+surface.browser.tab.new:
+  en: New tab
+  ja: 新しいタブ
+surface.browser.tab.close:
+  en: Close active tab
+  ja: 現在のタブを閉じる
 surface.browser.agent.ask:
-  en: "An agent wants to use this browser: read its pages, click and type, with the sign-ins you have here."
-  ja: "エージェントがこのブラウザを使おうとしています。ページの閲覧、クリック、入力を、ここでのログイン状態のまま行えます。"
+  en: "Allow agents in this workspace to control %{origin} with your sign-ins, capture the page and inspect logs?"
+  ja: "このワークスペースのエージェントに、ログイン中の %{origin} の操作、画面の撮影、ログの閲覧を許可しますか？"
 surface.browser.agent.allow:
   en: Allow
   ja: 許可

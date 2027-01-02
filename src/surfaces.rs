@@ -465,6 +465,9 @@ pub enum SurfaceEvent {
     /// Add one sanitized inspect-mode bundle to the active chat draft.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     AddBrowserContext(String),
+    /// Show a local viewport capture to the user before attaching anything.
+    #[cfg(target_os = "macos")]
+    AnnotateBrowser(std::sync::Arc<gpui::Image>, (u32, u32)),
     /// Read the selected project's skills plus the user's own.
     RefreshSkills,
     /// Create a shared skill in the user or selected project scope.
@@ -1777,8 +1780,8 @@ impl SurfacePanel {
         cx: &mut Context<Self>,
     ) {
         if !self.browser_tabs.contains_key(workspace) {
-            let created =
-                crate::browser::BrowserPane::create(window, cx).map_err(SharedString::from);
+            let created = crate::browser::BrowserPane::create(workspace, window, cx)
+                .map_err(SharedString::from);
             if let Ok(browser) = &created {
                 let expected = workspace.clone();
                 cx.subscribe(browser, move |this, _, event, cx| {
@@ -1786,6 +1789,10 @@ impl SurfacePanel {
                         return;
                     }
                     match event {
+                        #[cfg(target_os = "macos")]
+                        crate::browser::BrowserEvent::Annotate(image, size) => {
+                            cx.emit(SurfaceEvent::AnnotateBrowser(image.clone(), *size));
+                        }
                         crate::browser::BrowserEvent::Inspected(capture) => {
                             this.browser_capture = Some((**capture).clone());
                             cx.notify();
@@ -1815,6 +1822,7 @@ impl SurfacePanel {
     /// the user has still to allow it. `None` where there is no browser.
     pub fn browser_for_agent(
         &mut self,
+        action: &ginka_protocol::model::BrowserAction,
         workspace: &WorkspaceId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1826,11 +1834,11 @@ impl SurfacePanel {
             if self.browser_workspace.as_ref() != Some(workspace) {
                 browser.update(cx, |browser, cx| browser.set_visible(false, cx));
             }
-            Some(browser.read(cx).agents_need_leave())
+            Some(browser.read(cx).agents_need_leave(action, cx))
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = (workspace, window, cx);
+            let _ = (workspace, window, cx, action);
             None
         }
     }
