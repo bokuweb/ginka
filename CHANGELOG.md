@@ -80,6 +80,10 @@ Notable changes, newest first.
   the daemon was started from.
 
 ### Window
+- Corners are tighter and come in three sizes only, by what a thing is.
+- Creating a project asks for its name and then its source, with cloning a
+  repository in a menu. All dialogs are laid out alike and close with a cross.
+- Hints in empty fields are lighter than what you type.
 - The macOS sidebar uses a more transparent native sidebar material.
 - Drag the window from the top of any pane, including empty space in Notes.
   The sidebar footer now keeps Settings and the theme switch in one row.
