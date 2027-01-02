@@ -201,7 +201,7 @@ pub struct AcpState {
     /// The conversation to reload, when this turn continues one.
     resume: Option<String>,
     /// Answer permission requests without asking: the session was started in
-    /// [`AccessMode::Auto`].
+    /// [`AccessMode::Auto`] or [`AccessMode::Full`].
     auto_approve: bool,
     /// The model to run on, until the agent has been told.
     model: Option<String>,
@@ -684,7 +684,7 @@ impl AgentDriver for AcpDriver {
         acp.cwd = spec.workspace_path.display().to_string();
         acp.mcp_servers = Value::Array(servers).to_string();
         acp.resume = vendor_session_id.map(str::to_string);
-        acp.auto_approve = spec.access_mode == AccessMode::Auto;
+        acp.auto_approve = matches!(spec.access_mode, AccessMode::Auto | AccessMode::Full);
         let (id, line) = acp.request(
             "initialize",
             json!({

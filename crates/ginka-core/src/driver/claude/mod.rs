@@ -8,6 +8,7 @@
 
 mod control;
 mod limits;
+mod models;
 mod stream;
 
 use anyhow::Result;
@@ -17,7 +18,10 @@ use serde_json::{Value, json};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use super::{AgentDriver, CommandSpec, ParseState, PlanUsageProbe, ProviderModel, SessionSpec};
+use super::{
+    AgentDriver, CommandSpec, ModelCatalogueProbe, ParseState, PlanUsageProbe, ProviderModel,
+    SessionSpec,
+};
 use crate::account::share::{SharedRest, SharedState};
 use crate::driver::{AgentProcess, AgentSession, DriverError, ProcessSessionSpec};
 use ginka_protocol::model::PlanUsage;
@@ -82,6 +86,10 @@ impl ClaudeDriver {
             args.push("--model".to_string());
             args.push(model.clone());
         }
+        if let Some(effort) = &spec.reasoning_effort {
+            args.push("--effort".to_string());
+            args.push(effort.clone());
+        }
         // The mode is the whole of what the agent may do without asking
         // (§3.3 N2) — passed always, because the vendor's own default is
         // not ours. What it would ask about is asked over the same pipes
@@ -110,6 +118,18 @@ impl ClaudeDriver {
         }
         args
     }
+
+    /// The CLI waiting for control requests, with no turn to run.
+    fn control_command(&self) -> CommandSpec {
+        CommandSpec::new(&self.program).args([
+            "--print",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ])
+    }
 }
 
 impl AgentDriver for ClaudeDriver {
@@ -126,13 +146,13 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn models(&self) -> Vec<ProviderModel> {
-        // Aliases rather than dated ids: the CLI resolves them, so this list
-        // does not go stale every time a model ships. The labels carry no
-        // version for the same reason.
-        [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
-            .into_iter()
-            .map(|(id, label)| ProviderModel::new(id, label))
-            .collect()
+        // The fallback for a CLI that does not list its own (`models`).
+        models::with_opus_56(
+            [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                .into_iter()
+                .map(|(id, label)| ProviderModel::new(id, label))
+                .collect(),
+        )
     }
 
     fn apply_options(&self, _before: &SessionOptions, _after: &SessionOptions) -> OptionOutcome {
@@ -276,16 +296,22 @@ impl AgentDriver for ClaudeDriver {
         )
     }
 
+    fn model_catalogue_probe(&self) -> Option<ModelCatalogueProbe> {
+        Some(ModelCatalogueProbe {
+            command: self.control_command(),
+            input: models::request(),
+        })
+    }
+
+    fn parse_model_catalogue(&self, line: &str) -> Option<Vec<ProviderModel>> {
+        models::answer(line)
+            .filter(|rows| !rows.is_empty())
+            .map(models::with_opus_56)
+    }
+
     fn plan_usage_probe(&self) -> Option<PlanUsageProbe> {
         Some(PlanUsageProbe {
-            command: CommandSpec::new(&self.program).args([
-                "--print",
-                "--verbose",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-            ]),
+            command: self.control_command(),
             input: limits::request(),
         })
     }
@@ -405,6 +431,9 @@ impl ClaudeDriver {
         if let Some(model) = &spec.options.model {
             command.args(["--model", model]);
         }
+        if let Some(effort) = &spec.options.reasoning_effort {
+            command.args(["--effort", effort]);
+        }
         if let Some(session) = &spec.resume {
             command.args(["--resume", session]);
         }
@@ -439,7 +468,8 @@ fn permission_mode(access: AccessMode) -> &'static str {
         // headless, a command that would be asked about is refused. The
         // vendor's `default` mode would refuse the edits too.
         AccessMode::Ask => "acceptEdits",
-        AccessMode::Auto => "bypassPermissions",
+        // Claude Code has no sandbox of its own here to tell the two apart.
+        AccessMode::Auto | AccessMode::Full => "bypassPermissions",
     }
 }
 
@@ -615,6 +645,28 @@ mod tests {
                     .any(|(_, value)| value == "Bearer s3cret")
             );
         }
+    }
+
+    #[test]
+    fn a_chosen_effort_reaches_fresh_and_resumed_turns() {
+        let driver = ClaudeDriver::default();
+        let spec =
+            SessionSpec::new("/tmp/wt", "hello").with_reasoning_effort(Some("high".to_string()));
+        for command in [
+            driver.start_command(&spec),
+            driver.resume_command(&spec, "abc-123"),
+        ] {
+            assert!(
+                command
+                    .args
+                    .windows(2)
+                    .any(|pair| pair == ["--effort", "high"]),
+                "{:?}",
+                command.args
+            );
+        }
+        let bare = driver.start_command(&SessionSpec::new("/tmp/wt", "hello"));
+        assert!(!bare.args.iter().any(|arg| arg == "--effort"));
     }
 
     #[test]

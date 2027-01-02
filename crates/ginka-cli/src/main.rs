@@ -1336,8 +1336,8 @@ enum SessionCommand {
         #[arg(long)]
         account: Option<String>,
         /// What the agent may touch: read-only, ask (edit freely, and be
-        /// asked before a command runs) or auto (edit and run). Defaults to
-        /// ask.
+        /// asked about anything outside the worktree), auto (never ask) or
+        /// full (never ask, and no sandbox). Defaults to ask.
         #[arg(long, value_parser = parse_access)]
         access: Option<ginka_protocol::AccessMode>,
     },
@@ -3226,11 +3226,11 @@ fn workspace_index(paths: &Paths, workspace: &str) -> Result<()> {
     Ok(())
 }
 
-/// `--access` as clap reads it: the three words, with the vendors' nearest
+/// `--access` as clap reads it: the four words, with the vendors' nearest
 /// spellings accepted and the rest named in the refusal.
 fn parse_access(text: &str) -> Result<ginka_protocol::AccessMode, String> {
     ginka_protocol::AccessMode::parse(text)
-        .ok_or_else(|| format!("expected read-only, ask or auto, not {text:?}"))
+        .ok_or_else(|| format!("expected read-only, ask, auto or full, not {text:?}"))
 }
 
 /// Where state lives and whether it is healthy.

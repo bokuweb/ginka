@@ -18,7 +18,7 @@ use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::{ProjectName, SessionId, SubagentStepStatus, TaskStatus, WorkspaceId};
 use ginka_ui::Tokens;
 use ginka_ui::home;
-use ginka_ui::layout::{HEADER_HEIGHT, Layout, Panel, SIDEBAR_RANGE, TRAFFIC_LIGHT_INSET};
+use ginka_ui::layout::{HEADER_HEIGHT, Layout, Panel, SIDEBAR_RANGE, leading_inset};
 use ginka_ui::models::Pick;
 use ginka_ui::navigation::NavigationHistory;
 use ginka_ui::transcript::{
@@ -395,6 +395,9 @@ const COLUMN_MEASURE: f32 = TRANSCRIPT_MEASURE + 32.;
 /// The size a step of an agent's work is set in: under the conversation's,
 /// because it is the record of the work and not what came of it.
 const STEP_SIZE: f32 = 12.5;
+
+/// The line an approval card is set on.
+const ASK_LINE: f32 = 18.;
 
 /// The line a step is set on. Said outright because a button sets its own,
 /// tight enough to cut the tail off a `g`.
@@ -8587,14 +8590,14 @@ impl Shell {
     /// arrows. It sits on the sidebar while there is one and moves onto the
     /// centre column when the sidebar is closed, because the lights do not
     /// move with it.
-    fn window_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn window_controls(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (can_go_back, can_go_forward) = self.navigation_capabilities(cx);
 
         let strip = h_flex()
             .id("window-controls")
             .flex_shrink_0()
             .h(HEADER_HEIGHT)
-            .pl(TRAFFIC_LIGHT_INSET)
+            .pl(leading_inset(window.is_fullscreen()))
             .pr_2()
             .gap_1()
             .items_center()
@@ -8661,7 +8664,7 @@ impl Shell {
     ///
     /// It carries the window controls too when the sidebar is closed, which is
     /// the only arrangement where the centre column is the leading one.
-    fn column_header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn column_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // Copied out: the toggles below need `cx` mutably to bind their
         // listeners, and a borrow of the theme held across that is a borrow
         // held across the whole strip.
@@ -8740,7 +8743,9 @@ impl Shell {
             .pr_3()
             .gap_2()
             .items_center()
-            .when(leading, |this| this.pl(TRAFFIC_LIGHT_INSET))
+            .when(leading, |this| {
+                this.pl(leading_inset(window.is_fullscreen()))
+            })
             .when(!leading, |this| this.pl_4())
             .children(sidebar_toggle)
             .when(has_tabs, |this| {
@@ -9695,20 +9700,36 @@ impl Shell {
     /// a card that paraphrased what the reader chose would be answering a
     /// different question. Once answered it is history, and history is read
     /// rather than clicked.
-    fn asked(
-        &self,
-        index: usize,
-        id: &str,
-        question: &str,
-        options: &[String],
-        answered: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn asked(&self, index: usize, card: &TranscriptBlock, cx: &mut Context<Self>) -> AnyElement {
+        let TranscriptBlock::Question {
+            id,
+            question,
+            options,
+            answered,
+            chosen,
+            ..
+        } = card
+        else {
+            return div().into_any_element();
+        };
+        let (answered, chosen) = (*answered, chosen.as_deref());
         let tokens = Tokens::global(cx).clone();
+        // What is asked, then what it is asked about: the command or files,
+        // named as the reader knows them rather than from the disk's root.
+        let (asks, about) = question.split_once('\n').unwrap_or((question.as_str(), ""));
+        let worktree = self.session.as_ref().map(|row| row.path.clone());
+        let about = about
+            .lines()
+            .map(|line| match &worktree {
+                Some(worktree) => ginka_ui::work::relative(line, worktree),
+                None => line,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         v_flex()
             .w_full()
-            .p_4()
-            .gap_3()
+            .p_3()
+            .gap_2()
             .rounded(px(tokens.radius.card))
             .bg(tokens.colors().bg_surface)
             .border_1()
@@ -9717,17 +9738,22 @@ impl Shell {
             } else {
                 tokens.colors().status_attention.opacity(0.4)
             })
+            .text_size(px(STEP_SIZE))
+            .line_height(px(ASK_LINE))
             .child(
                 div()
-                    .text_size(px(PROSE_SIZE))
-                    .line_height(px(PROSE_LINE))
                     .text_color(if answered {
                         tokens.colors().text_secondary
                     } else {
                         tokens.colors().text_primary
                     })
-                    .child(question.to_string()),
+                    .child(asks.to_string()),
             )
+            .children((!about.trim().is_empty()).then(|| {
+                div()
+                    .text_color(tokens.colors().text_secondary)
+                    .child(about)
+            }))
             .child(
                 h_flex()
                     .flex_wrap()
@@ -9735,14 +9761,15 @@ impl Shell {
                     .children(options.iter().enumerate().map(|(at, option)| {
                         let answer = option.clone();
                         let asked = id.to_string();
+                        let picked = chosen == Some(option.as_str());
                         div()
                             .id(SharedString::from(format!("ask-{index}-{at}")))
-                            .px_3()
-                            .py_1p5()
+                            .px(px(10.))
+                            .py_1()
                             .rounded(px(tokens.radius.row))
-                            .text_sm()
                             .when(answered, |this| {
-                                this.text_color(tokens.colors().text_muted)
+                                this.when(picked, |this| this.bg(tokens.colors().row_active()))
+                                    .text_color(tokens.colors().text_muted)
                                     .border_1()
                                     .border_color(tokens.colors().border_subtle)
                             })
@@ -9856,6 +9883,7 @@ impl Shell {
         };
         let link = self.link.clone();
         let answered_request = request_id.clone();
+        let said = response.clone();
         cx.spawn(async move |this, cx| {
             let answered = cx
                 .background_spawn(
@@ -9864,7 +9892,7 @@ impl Shell {
                 .await;
             if answered.is_ok() {
                 this.update(cx, |this, cx| {
-                    this.transcript.answer(&answered_request);
+                    this.transcript.answer(&answered_request, &said);
                     cx.notify();
                 })
                 .ok();
@@ -10565,13 +10593,7 @@ impl Shell {
                         }),
                 )
                 .into_any_element(),
-            TranscriptBlock::Question {
-                id,
-                question,
-                options,
-                answered,
-                ..
-            } => self.asked(index, id, question, options, *answered, cx),
+            card @ TranscriptBlock::Question { .. } => self.asked(index, card, cx),
             TranscriptBlock::Plan { id, plan, answered } => {
                 self.proposed(index, id, plan, *answered, cx)
             }
@@ -12604,6 +12626,10 @@ impl Shell {
         );
         let picker = self.picker_panel(cx);
         let model_chip = self.model_chip_button(cx);
+        let model_flyout = (self.picker == Some(Picker::Model))
+            .then(|| self.model_picker_panel(cx))
+            .flatten()
+            .map(row_flyout);
         let effort_chip = self.reasoning_effort_chip_button(cx);
         let tier_chip = self.service_tier_chip_button(cx);
         let access_chip = self.access_chip_button(cx);
@@ -12854,12 +12880,14 @@ impl Shell {
                             // column and under whatever sits beside it.
                             .child(
                                 h_flex()
+                                    .relative()
                                     .flex_1()
                                     .min_w_0()
                                     .flex_wrap()
                                     .justify_end()
                                     .items_center()
                                     .gap_0p5()
+                                    .children(model_flyout)
                                     .children(model_chip)
                                     .children(effort_chip)
                                     .children(tier_chip)
@@ -13505,7 +13533,10 @@ impl Shell {
         Some(
             h_flex()
                 .w(px(440.))
-                .max_h(px(380.))
+                // One height for every provider and every search: the card
+                // grows upward, so a shorter list would move the rail from
+                // under the pointer that is choosing on it.
+                .h(px(320.))
                 .items_stretch()
                 .rounded(px(tokens.radius.card))
                 .bg(tokens.colors().popover())
@@ -13535,9 +13566,11 @@ impl Shell {
                     v_flex()
                         .flex_1()
                         .min_w_0()
+                        .h_full()
                         .child(
                             h_flex()
                                 .h(px(40.))
+                                .flex_shrink_0()
                                 .px_3()
                                 .gap_2()
                                 .items_center()
@@ -13560,7 +13593,8 @@ impl Shell {
                         .child(
                             v_flex()
                                 .id("model-options")
-                                .max_h(px(320.))
+                                .flex_1()
+                                .min_h_0()
                                 .p_1()
                                 .gap_0p5()
                                 .overflow_y_scroll()
@@ -13782,20 +13816,29 @@ impl Shell {
             .on_click(on_click)
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .text_size(px(13.))
                     .text_color(tokens.colors().text_primary)
                     .truncate()
                     .child(label),
             )
-            .children(note.map(|note| {
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.))
-                    .text_color(tokens.colors().text_muted)
-                    .child(note)
-            }))
+            // The name is what is being chosen, so a long note is cut before
+            // it is: the note gives up its width many times faster.
+            .child(
+                h_flex()
+                    .flex_grow(1.)
+                    .flex_shrink(1000.)
+                    .min_w_0()
+                    .justify_end()
+                    .children(note.map(|note| {
+                        div()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(tokens.colors().text_muted)
+                            .truncate()
+                            .child(note)
+                    })),
+            )
             .children(chosen.then(|| {
                 Icon::new(IconName::Check)
                     .size_3p5()
@@ -16514,6 +16557,8 @@ impl Shell {
             .and_then(|chosen| models.iter().find(|model| model.id == chosen));
         let label = selected
             .map(|model| model.label.clone())
+            // A model the agent no longer lists is still the one that runs.
+            .or_else(|| self.model_to_start())
             .unwrap_or_else(|| rust_i18n::t!("composer.model.default").to_string());
         let effort = self.model_options_to_start().0;
         let effort_label = selected
@@ -16523,14 +16568,10 @@ impl Shell {
             let agent = ginka_ui::workspace::Agent::from_id(&id);
             (agent.logo(), agent.brand_color())
         });
-        let flyout = (self.picker == Some(Picker::Model))
-            .then(|| self.model_picker_panel(cx))
-            .flatten()
-            .map(chip_flyout);
         let tokens = Tokens::global(cx);
 
         Some(
-            div().relative().children(flyout).child(
+            div().child(
                 h_flex()
                     .id("model-chip")
                     .h(px(28.))
@@ -17999,12 +18040,12 @@ impl Render for Shell {
                 .top_0()
                 .left_0()
                 .w_full()
-                .child(self.window_controls(cx))
+                .child(self.window_controls(window, cx))
                 .into_any_element()
         });
         let main: AnyElement = match place {
             crate::sidebar::Place::Workspace => {
-                let column_header = self.column_header(cx).into_any_element();
+                let column_header = self.column_header(window, cx).into_any_element();
                 let selected_text = TextSelection::selected_text(window, cx);
                 let selected_text =
                     ginka_ui::transcript::selected_quote(&selected_text).map(str::to_owned);
@@ -18362,13 +18403,32 @@ fn chip_flyout(card: AnyElement) -> Div {
     )
 }
 
+/// A picker card floating from the trailing end of the composer's chip row.
+///
+/// For a picker whose choices change the chips themselves: a chip moves as
+/// the labels in the row change width, and would take its card along.
+fn row_flyout(card: AnyElement) -> Div {
+    div().absolute().top_0().right_0().child(
+        deferred(
+            anchored()
+                .anchor(Anchor::BottomRight)
+                .offset(point(px(0.), px(-6.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(ginka_ui::motion::fade_in("row-flyout", div().child(card))),
+        )
+        .with_priority(1),
+    )
+}
+
 /// The mark each access mode is drawn with: an eye for looking only, a
-/// closed lock for asking first, an open one for asking nothing.
+/// closed lock for asking first, an open one for asking nothing, and a
+/// warning where nothing holds the agent back.
 fn access_icon(mode: ginka_protocol::AccessMode) -> Icon {
     match mode {
         ginka_protocol::AccessMode::ReadOnly => Icon::new(IconName::Eye),
         ginka_protocol::AccessMode::Ask => Icon::empty().path(ginka_ui::assets::icon::LOCK),
         ginka_protocol::AccessMode::Auto => Icon::empty().path(ginka_ui::assets::icon::LOCK_OPEN),
+        ginka_protocol::AccessMode::Full => Icon::new(IconName::TriangleAlert),
     }
 }
 
@@ -18377,6 +18437,7 @@ fn access_label(mode: ginka_protocol::AccessMode) -> String {
         ginka_protocol::AccessMode::ReadOnly => rust_i18n::t!("composer.access.read_only"),
         ginka_protocol::AccessMode::Ask => rust_i18n::t!("composer.access.ask"),
         ginka_protocol::AccessMode::Auto => rust_i18n::t!("composer.access.auto"),
+        ginka_protocol::AccessMode::Full => rust_i18n::t!("composer.access.full"),
     }
     .to_string()
 }
@@ -18387,6 +18448,7 @@ fn access_note(mode: ginka_protocol::AccessMode) -> String {
         ginka_protocol::AccessMode::ReadOnly => rust_i18n::t!("composer.access.read_only.note"),
         ginka_protocol::AccessMode::Ask => rust_i18n::t!("composer.access.ask.note"),
         ginka_protocol::AccessMode::Auto => rust_i18n::t!("composer.access.auto.note"),
+        ginka_protocol::AccessMode::Full => rust_i18n::t!("composer.access.full.note"),
     }
     .to_string()
 }
