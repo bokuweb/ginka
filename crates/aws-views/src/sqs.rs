@@ -1549,7 +1549,7 @@ impl Render for SqsView {
                                     .h(px(36.))
                                     .gap_2()
                                     .items_center()
-                                    .rounded(px(tokens.radius.row))
+                                    .rounded(px(tokens.radius.control))
                                     .bg(tokens.colors().row_active())
                                     .child(
                                         gpui_component::Icon::new(IconName::Inbox)
@@ -1569,7 +1569,7 @@ impl Render for SqsView {
                                         v_flex()
                                             .p_2()
                                             .gap_2()
-                                            .rounded(px(tokens.radius.row))
+                                            .rounded(px(tokens.radius.control))
                                             .hover(|panel| panel.bg(tokens.colors().row_hover()))
                                             .child(div().text_size(px(11.)).text_color(tokens.colors().text_muted)
                                                 .child(rust_i18n::t!("aws.connection").to_string()))
@@ -1720,7 +1720,7 @@ impl Render for SqsView {
                                                                                 .w_full()
                                                                                 .gap_2()
                                                                                 .p_1()
-                                                                                .rounded(px(tokens.radius.panel))
+                                                                                .rounded(px(tokens.radius.surface))
                                                                                 .bg(tokens.colors().bg_surface)
                                                                                 .child(
                                                                                     Button::new("aws-login-pkce")
@@ -1968,7 +1968,7 @@ impl Render for SqsView {
                                                     .h(px(34.))
                                                     .px_3()
                                                     .items_center()
-                                                    .rounded(px(tokens.radius.row))
+                                                    .rounded(px(tokens.radius.control))
                                                     .cursor_pointer()
                                                     .when(chosen, |row| row.bg(tokens.colors().row_active()))
                                                     .hover(|row| row.bg(tokens.colors().row_hover()))
@@ -2103,7 +2103,7 @@ impl Render for SqsView {
                                                         h_flex()
                                                             .gap_5()
                                                             .p_3()
-                                                            .rounded(px(tokens.radius.card))
+                                                            .rounded(px(tokens.radius.surface))
                                                             .bg(tokens.colors().bg_surface)
                                                             .child(format!(
                                                                 "{}: {}",
@@ -2169,7 +2169,7 @@ impl Render for SqsView {
                                                     v_flex()
                                                         .gap_2()
                                                         .p_3()
-                                                        .rounded(px(tokens.radius.card))
+                                                        .rounded(px(tokens.radius.surface))
                                                         .bg(tokens.colors().bg_surface)
                                                         .child(format!("{}: {}", rust_i18n::t!("aws.sqs.redrive_destination"), queue_name(&source.queue_url)))
                                                         .child(
@@ -2547,7 +2547,7 @@ impl Render for SqsView {
                                                     v_flex()
                                                         .p_3()
                                                         .gap_2()
-                                                        .rounded(px(tokens.radius.card))
+                                                        .rounded(px(tokens.radius.surface))
                                                         .bg(tokens.colors().bg_surface)
                                                         .child(
                                                             h_flex()

@@ -306,7 +306,7 @@ impl Shell {
                 .px_3()
                 .py_2()
                 .gap_2()
-                .rounded(px(tokens.radius.card))
+                .rounded(px(tokens.radius.surface))
                 .bg(colors.bg_surface)
                 .border_1()
                 .border_color(colors.border_subtle)
