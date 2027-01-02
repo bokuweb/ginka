@@ -247,7 +247,8 @@ and tier it already carries. A session records the id it started on, and every
 `ginka_session_switch`). Between logins that share conversations (§4.1) the
 vendor's thread simply goes on. Otherwise — an isolated login, or another
 agent — the next turn starts a new thread with a digest of the transcript in
-front of its prompt (`ginka-core::handoff`, roadmap §4.4). A session that is
+front of its prompt (`ginka-core::handoff`, roadmap §4.4), along with where to
+read the full record when the agent has Ginka's MCP bridge. A session that is
 still working is refused rather than restarted. A queue held by the old
 login's usage limit is let go, since the limit was that login's.
 

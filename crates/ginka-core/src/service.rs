@@ -571,6 +571,12 @@ impl Service {
         )
     }
 
+    /// `session`, when an agent started now could read its transcript: only
+    /// over the bridge, so only when agents are given one.
+    fn readable_record<'a>(&self, session: &'a SessionId) -> Option<&'a SessionId> {
+        crate::tools::offers_bridge(&self.settings.tools, self.cli.as_deref()).then_some(session)
+    }
+
     /// Open the database `paths` points at, running migrations, and build a
     /// service around it.
     ///
@@ -4034,8 +4040,12 @@ impl Service {
             session::copy_transcript(&tx, &original.id, &replacement.id, None).map_err(failed)?;
             session::copy_subdirectory(&tx, &original.id, &replacement.id).map_err(failed)?;
             let carried = session::transcript(&tx, &replacement.id, None, None).map_err(failed)?;
-            let digest =
-                crate::handoff::digest(&carried, &original.agent, crate::handoff::DEFAULT_BUDGET);
+            let digest = crate::handoff::digest(
+                &carried,
+                &original.agent,
+                crate::handoff::DEFAULT_BUDGET,
+                self.readable_record(&replacement.id),
+            );
             if !digest.is_empty() {
                 session::set_handoff(&tx, &replacement.id, &digest).map_err(failed)?;
             }
@@ -4171,6 +4181,9 @@ impl Service {
                     &carried,
                     &original.agent,
                     crate::handoff::DEFAULT_BUDGET,
+                    // The fork's own copy, not the original: it stops where
+                    // the fork was taken and outlives the original.
+                    self.readable_record(&fork.id),
                 );
                 if !digest.is_empty() {
                     session::set_handoff(&conn, &fork.id, &digest).map_err(failed)?;
@@ -4659,6 +4672,7 @@ impl Service {
                     &entries,
                     &original.agent,
                     crate::handoff::DEFAULT_BUDGET,
+                    self.readable_record(id),
                 );
                 session::drop_vendor_thread(&tx, id).map_err(failed)?;
                 if !digest.is_empty() {
@@ -4911,8 +4925,13 @@ impl Service {
                     return Err(RpcError::failed("/btw needs a question"));
                 }
                 let entries = session::transcript(&self.conn(), id, None, None).map_err(failed)?;
-                let digest =
-                    crate::handoff::digest(&entries, &stored.agent, crate::handoff::DEFAULT_BUDGET);
+                let digest = crate::handoff::digest(
+                    &entries,
+                    &stored.agent,
+                    crate::handoff::DEFAULT_BUDGET,
+                    // A side conversation holds no copy of the main one.
+                    self.readable_record(id),
+                );
                 let instruction = if is_btw {
                     "Answer this brief question using the main conversation as context. Do not change files or carry your answer back into the main conversation."
                 } else {
