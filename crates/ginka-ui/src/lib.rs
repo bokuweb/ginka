@@ -54,6 +54,7 @@ pub mod palette;
 pub mod provider_settings;
 pub mod pull_request_mentions;
 pub mod question_form;
+pub mod refresh;
 pub mod reports;
 pub mod resume;
 pub mod scheduled;

@@ -6938,3 +6938,48 @@ fn a_repository_the_turn_cannot_be_undone_in_keeps_the_whole_from_it() {
             .can_undo
     );
 }
+
+#[test]
+fn requests_are_answered_while_a_checkpoint_is_being_taken() {
+    // A snapshot takes as long as the repository is big. Here one file's
+    // clean filter takes two seconds, and nothing else may wait on it.
+    let mut fixture = Fixture::new();
+    let worktree = fixture.workspace_path();
+    support::git(&worktree, &["config", "filter.slow.clean", "sleep 2; cat"]);
+    std::fs::write(worktree.join(".gitattributes"), "slow.txt filter=slow\n").unwrap();
+    std::fs::write(worktree.join("slow.txt"), "slow\n").unwrap();
+
+    let id = fixture.start(
+        concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello"}]}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#,
+            "\n",
+        ),
+        "go",
+    );
+    let mut slowest = Duration::ZERO;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let asked = Instant::now();
+        let taken = fixture.checkpoints();
+        slowest = slowest.max(asked.elapsed());
+        if taken.iter().any(|taken| taken.turn == 1) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no checkpoint was taken");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fixture.settle(&id);
+    assert!(
+        slowest < Duration::from_millis(1_500),
+        "a request waited {slowest:?} on a snapshot"
+    );
+    assert!(
+        fixture
+            .checkpoints()
+            .iter()
+            .any(|taken| taken.turn == 1 && taken.has_turn_start),
+        "what the turn was handed is recorded with it"
+    );
+}

@@ -55,6 +55,7 @@ pub mod machine;
 pub mod mcp;
 pub mod mcp_inventory;
 pub mod notes;
+mod parallel;
 pub mod paths;
 pub mod pr_details;
 pub mod pr_watch;

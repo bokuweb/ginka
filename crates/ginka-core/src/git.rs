@@ -2291,7 +2291,58 @@ prunable
         repository(&root);
         snapshot(&root, REF, "checkpoint").unwrap();
         let git_dir = git(&root, &["rev-parse", "--absolute-git-dir"]).unwrap();
-        assert!(!Path::new(&git_dir).join("ginka-snapshot-index").exists());
+        let left: Vec<_> = std::fs::read_dir(git_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains("ginka"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_snapshot_reads_the_disk_and_not_what_the_index_says_of_it() {
+        // The snapshot starts from the worktree's own index, so everything
+        // that index can say that is not on disk has to be kept out of it.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        repository(&root);
+        for name in ["hidden.txt", "same-size.txt", "ignored.txt", "gone.txt"] {
+            std::fs::write(root.join(name), "one\n").unwrap();
+        }
+        git(&root, &["add", "-A"]).unwrap();
+        git(&root, &["commit", "-q", "-m", "files"]).unwrap();
+        // Written straight after the index was, at the same size.
+        std::fs::write(root.join("same-size.txt"), "two\n").unwrap();
+        // Staged, then changed again.
+        std::fs::write(root.join("staged.txt"), "staged\n").unwrap();
+        git(&root, &["add", "staged.txt"]).unwrap();
+        std::fs::write(root.join("staged.txt"), "on disk\n").unwrap();
+        // Tracked, and ignored since.
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "still kept\n").unwrap();
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+
+        let expected = |commit: &str| {
+            let show = |name: &str| git(&root, &["show", &format!("{commit}:{name}")]);
+            assert_eq!(show("same-size.txt").unwrap(), "two");
+            assert_eq!(show("staged.txt").unwrap(), "on disk");
+            assert_eq!(show("ignored.txt").unwrap(), "still kept");
+            assert!(show("gone.txt").is_err());
+        };
+        expected(&snapshot(&root, REF, "checkpoint").unwrap());
+
+        // A file git has been told not to look at is still the user's work.
+        git(&root, &["update-index", "--assume-unchanged", "hidden.txt"]).unwrap();
+        std::fs::write(root.join("hidden.txt"), "edited since\n").unwrap();
+        let commit = snapshot(&root, REF, "checkpoint").unwrap();
+        expected(&commit);
+        assert_eq!(
+            git(&root, &["show", &format!("{commit}:hidden.txt")]).unwrap(),
+            "edited since"
+        );
+        // And the user's own index is as they left it.
+        let status = git(&root, &["status", "--porcelain"]).unwrap();
+        assert!(status.contains("AM staged.txt"), "{status}");
     }
 
     #[test]
