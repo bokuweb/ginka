@@ -10,8 +10,8 @@ use crate::model::{
     Account, AgentStatus, Attachment, BranchInfo, ChangeSource, Changes, Checkpoint,
     CleanupCandidate, ConnectorState, ContentMatch, DiffSide, FileContent, FileEntry, GitCommit,
     MachineInfo, Note, PlanSnapshot, Project, ReviewComment, Session, SessionMatch, SessionOrigin,
-    Skill, SlashCommand, TerminalInfo, TranscriptEntry, UsageRow, WorkspaceContentMatch,
-    WorkspaceFileMatch, WorkspaceFolder, WorkspaceSummary,
+    Skill, SlashCommand, TerminalInfo, TerminalSizeMark, TranscriptEntry, UsageRow,
+    WorkspaceContentMatch, WorkspaceFileMatch, WorkspaceFolder, WorkspaceSummary,
 };
 use crate::provider::{AccessMode, ProviderKind};
 use serde::{Deserialize, Serialize};
@@ -1961,6 +1961,10 @@ pub enum Response {
     TerminalHistory {
         /// The retained output, escapes and all, oldest first.
         data: String,
+        /// The sizes it was written at, by ascending offset into `data`. The
+        /// first is at 0; empty when the sizes were not recorded.
+        #[serde(default)]
+        sizes: Vec<TerminalSizeMark>,
     },
     /// Answers [`Request::Usage`].
     Usage {

@@ -9,7 +9,7 @@ use ginka_protocol::event::{ActivityItem, SubagentStep, SubagentStepKind, Subage
 use ginka_protocol::event::{AgentEvent, ContextUsage, DaemonEvent, Usage};
 use ginka_protocol::model::{
     AgentStatus, FileContent, FileImage, ProjectKind, PullRequest, PullRequestState, SessionState,
-    TranscriptPayload,
+    TerminalSizeMark, TranscriptPayload,
 };
 use ginka_protocol::provider::{ProviderModel, ProviderOption};
 use ginka_protocol::rpc::{Request, Response};
@@ -19,6 +19,45 @@ use serde_json::{Value, json};
 
 fn wire<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).expect("serializes")
+}
+
+#[test]
+fn terminal_history_carries_the_sizes_it_was_written_at() {
+    let response = Response::TerminalHistory {
+        data: "wide\r\nnarrow".into(),
+        sizes: vec![
+            TerminalSizeMark {
+                offset: 0,
+                rows: 24,
+                cols: 80,
+            },
+            TerminalSizeMark {
+                offset: 6,
+                rows: 24,
+                cols: 40,
+            },
+        ],
+    };
+    let sent = wire(&response);
+    assert_eq!(sent["data"], "wide\r\nnarrow");
+    assert_eq!(
+        sent["sizes"],
+        json!([
+            {"offset": 0, "rows": 24, "cols": 80},
+            {"offset": 6, "rows": 24, "cols": 40},
+        ])
+    );
+
+    // A history kept before sizes were recorded still reads.
+    let mut old = sent;
+    old.as_object_mut().unwrap().remove("sizes");
+    assert_eq!(
+        serde_json::from_value::<Response>(old).unwrap(),
+        Response::TerminalHistory {
+            data: "wide\r\nnarrow".into(),
+            sizes: Vec::new(),
+        }
+    );
 }
 
 #[test]
