@@ -355,6 +355,9 @@ composer.access.pick:
 composer.access.title:
   en: How the agent's actions are approved
   ja: エージェントの操作の承認方法
+composer.access.next_turn:
+  en: The turn that is running keeps its mode. A change applies from the next one.
+  ja: 実行中のターンは今のモードのままです。変更は次のターンから適用されます。
 composer.access.read_only:
   en: Read-only
   ja: 読み取りのみ

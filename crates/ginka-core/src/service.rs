@@ -1668,6 +1668,10 @@ impl Service {
                 reasoning_effort,
                 service_tier,
             } => self.update_session_options(&session, model, reasoning_effort, service_tier),
+            Request::SetSessionAccess {
+                session,
+                access_mode,
+            } => self.set_session_access(&session, access_mode),
             Request::CloseSessionOrigin { session } => {
                 self.session(&session)?;
                 if !session::close_origin(&self.conn(), &session).map_err(failed)? {
@@ -3326,6 +3330,8 @@ impl Service {
         // The agent reads files, not URIs: an attachment the user mentioned
         // reaches it as a path on this host (§3.3 N6). The transcript keeps
         // the reference, so the window can still draw the attachment.
+        // A narrower first turn (`/plan`) never widens what was asked.
+        let narrower = first_turn.filter(|mode| mode.is_narrower_than(access_mode));
         let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&prompt))
             .with_attachments(self.paths.attachments())
             .with_preamble(preamble)
@@ -3334,12 +3340,8 @@ impl Service {
             .with_model(model)
             .with_reasoning_effort(reasoning_effort)
             .with_service_tier(service_tier)
-            // A narrower first turn (`/plan`) never widens what was asked.
-            .with_access_mode(
-                first_turn
-                    .filter(|mode| mode.is_narrower_than(access_mode))
-                    .unwrap_or(access_mode),
-            )
+            .with_access_mode(narrower.unwrap_or(access_mode))
+            .with_narrowed(narrower.is_some())
             .with_mcp_servers(self.mcp_servers(&worktree.path, &session.id));
         for (key, value) in self.account_layer(driver.as_ref(), &account)? {
             spec = spec.with_env(key, value);
@@ -3348,6 +3350,40 @@ impl Service {
             .start(session.id.clone(), driver, spec)
             .map_err(failed)?;
         Ok(Response::Session { session })
+    }
+
+    /// Run a conversation's later turns under another access mode.
+    ///
+    /// Every turn is a process launched with its mode, so the vendor's thread
+    /// is kept: the next process is simply started with the new one.
+    fn set_session_access(
+        &mut self,
+        id: &SessionId,
+        access_mode: AccessMode,
+    ) -> Result<Response, RpcError> {
+        let mut stored = self.session(id)?;
+        if stored.access_mode == access_mode {
+            return Ok(Response::Session { session: stored });
+        }
+        // Whoever can write in the channel drives this agent, so its mode is
+        // the binding's (`docs/connectors.md`) for as long as it lives.
+        if stored.origin.is_some() {
+            return Err(RpcError::failed(format!(
+                "session {id} came from a chat platform, whose channel sets its access mode"
+            )));
+        }
+        let updated_at = now();
+        if !session::update_access_mode(&self.conn(), id, access_mode, updated_at)
+            .map_err(failed)?
+        {
+            return Err(RpcError::not_found(format!("session {id}")));
+        }
+        stored.access_mode = access_mode;
+        stored.updated_at = updated_at;
+        self.events.emit(DaemonEvent::SessionOptionsChanged {
+            session: Box::new(stored.clone()),
+        });
+        Ok(Response::Session { session: stored })
     }
 
     /// Apply provider options to later turns without losing the vendor thread
@@ -4373,10 +4409,7 @@ impl Service {
                 None => instruction.to_string(),
             });
         }
-        let mode = match mode {
-            Some(narrower) if narrower.is_narrower_than(stored.access_mode) => narrower,
-            _ => stored.access_mode,
-        };
+        let narrower = mode.filter(|mode| mode.is_narrower_than(stored.access_mode));
         let place = self.session_dir(id, &worktree.path)?;
         let mut spec = SessionSpec::new(place, self.expand_attachments(&text))
             .with_attachments(self.paths.attachments())
@@ -4384,10 +4417,10 @@ impl Service {
             .with_model_added(self.is_added_model(&stored.agent, stored.model.as_deref()))
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
-            // The mode the conversation was started in, or a narrower one
-            // for this turn: a resume that widened it would be the change N2
-            // reserves for a new session.
-            .with_access_mode(mode)
+            // The conversation's mode, or a narrower one for this turn: only
+            // the user widens it, by changing the conversation's.
+            .with_access_mode(narrower.unwrap_or(stored.access_mode))
+            .with_narrowed(narrower.is_some())
             .with_preamble(preamble)
             .with_skills(self.skill_calls(&worktree, &stored.account))
             .with_mcp_servers(self.mcp_servers(&worktree.path, id))
