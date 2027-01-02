@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 const MODELS: &str = "models";
 
 /// Keep an explicit version available even on CLIs with an older Opus alias.
+///
+/// Where the CLI's own alias already stands for that version the two rows
+/// would read the same, so the explicit one says what sets it apart: it stays
+/// on this version when the alias moves on.
 pub(super) fn with_opus_56(mut rows: Vec<ProviderModel>) -> Vec<ProviderModel> {
     const ID: &str = "claude-opus-5-6";
     if let Some(model) = rows.iter_mut().find(|row| row.id == ID) {
@@ -23,9 +27,14 @@ pub(super) fn with_opus_56(mut rows: Vec<ProviderModel>) -> Vec<ProviderModel> {
         }
     } else {
         let efforts = ["low", "medium", "high", "xhigh", "max"];
+        let label = if rows.iter().any(|row| row.label == "Opus 5.6") {
+            "Opus 5.6 (pinned)"
+        } else {
+            "Opus 5.6"
+        };
         rows.insert(
             0,
-            ProviderModel::new(ID, "Opus 5.6")
+            ProviderModel::new(ID, label)
                 .with_reasoning_efforts(efforts.map(|level| ProviderOption::new(level, level))),
         );
     }
@@ -115,6 +124,16 @@ mod tests {
         let listed = driver.parse_model_catalogue(current).unwrap();
         assert_eq!(listed[0].reasoning_efforts.len(), 1);
         assert!(listed[0].supports_reasoning_effort("high"));
+    }
+
+    #[test]
+    fn a_pinned_version_does_not_read_like_the_alias_beside_it() {
+        let rows = with_opus_56(vec![
+            ProviderModel::new("opus", "Opus 5.6"),
+            ProviderModel::new("haiku", "Haiku 4.5"),
+        ]);
+        let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["Opus 5.6 (pinned)", "Opus 5.6", "Haiku 4.5"]);
     }
 
     #[test]
