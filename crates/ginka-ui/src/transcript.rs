@@ -345,6 +345,12 @@ impl Transcript {
         self.turn_times.get(&index).copied()
     }
 
+    /// How long the turn being answered has been going at `now`, in Unix
+    /// seconds. `None` between turns, and when its prompt was not recorded.
+    pub fn working_for(&self, now: i64) -> Option<u64> {
+        self.asked_at.map(|asked| (now - asked).max(0) as u64)
+    }
+
     /// An empty transcript, positioned before the first entry.
     pub fn new() -> Self {
         Self::default()
@@ -559,7 +565,9 @@ impl Transcript {
         self.changed_from.take()
     }
 
-    fn touch(&mut self, index: usize) {
+    /// Note that block `index` is drawn differently now, for a list that
+    /// measures again from the first block that changed.
+    pub fn touch(&mut self, index: usize) {
         self.changed_from = Some(self.changed_from.map_or(index, |from| from.min(index)));
     }
 

@@ -327,7 +327,7 @@ pub fn terminal_entries(state: TerminalActions) -> Vec<Entry> {
         Entry {
             id: "terminal:find".into(),
             label: rust_i18n::t!("terminal.search.open").to_string(),
-            hint: Some(terminal_find_shortcut().into()),
+            hint: Some(keys("⌘F", "Ctrl+F").into()),
             command: Command::FindTerminal,
         },
         Entry {
@@ -385,13 +385,13 @@ pub fn terminal_entries(state: TerminalActions) -> Vec<Entry> {
             Entry {
                 id: "terminal:next".into(),
                 label: rust_i18n::t!("palette.terminal.next").to_string(),
-                hint: Some(next_terminal_shortcut().into()),
+                hint: Some(keys("⌘⇧]", "Ctrl+PageDown").into()),
                 command: Command::NextTerminal,
             },
             Entry {
                 id: "terminal:previous".into(),
                 label: rust_i18n::t!("palette.terminal.previous").to_string(),
-                hint: Some(previous_terminal_shortcut().into()),
+                hint: Some(keys("⌘⇧[", "Ctrl+PageUp").into()),
                 command: Command::PreviousTerminal,
             },
         ]);
@@ -420,34 +420,13 @@ pub fn transcript_entries(has_selection: bool) -> Vec<Entry> {
         .collect()
 }
 
-#[cfg(target_os = "macos")]
-fn terminal_find_shortcut() -> &'static str {
-    "⌘F"
-}
-
-#[cfg(not(target_os = "macos"))]
-fn terminal_find_shortcut() -> &'static str {
-    "Ctrl+F"
-}
-
-#[cfg(target_os = "macos")]
-fn next_terminal_shortcut() -> &'static str {
-    "⌘⇧]"
-}
-
-#[cfg(not(target_os = "macos"))]
-fn next_terminal_shortcut() -> &'static str {
-    "Ctrl+PageDown"
-}
-
-#[cfg(target_os = "macos")]
-fn previous_terminal_shortcut() -> &'static str {
-    "⌘⇧["
-}
-
-#[cfg(not(target_os = "macos"))]
-fn previous_terminal_shortcut() -> &'static str {
-    "Ctrl+PageUp"
+/// A shortcut as this platform's keyboard and its `bind_keys` have it.
+fn keys(mac: &'static str, elsewhere: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        elsewhere
+    }
 }
 
 /// One line of the palette.
@@ -502,13 +481,13 @@ pub fn entries(
         all.push(Entry {
             id: "session:next".into(),
             label: rust_i18n::t!("palette.session.next").to_string(),
-            hint: Some("⌥⌘↓".into()),
+            hint: Some(keys("⌥⌘↓", "Alt+Shift+↓").into()),
             command: Command::NextSession,
         });
         all.push(Entry {
             id: "session:previous".into(),
             label: rust_i18n::t!("palette.session.previous").to_string(),
-            hint: Some("⌥⌘↑".into()),
+            hint: Some(keys("⌥⌘↑", "Alt+Shift+↑").into()),
             command: Command::PreviousSession,
         });
     }
@@ -528,7 +507,7 @@ pub fn entries(
         all.push(Entry {
             id: "navigation:back".into(),
             label: rust_i18n::t!("palette.navigation.back").to_string(),
-            hint: Some("⌘[".into()),
+            hint: Some(keys("⌘[", "Ctrl+Alt+↑").into()),
             command: Command::NavigateBack,
         });
     }
@@ -536,7 +515,7 @@ pub fn entries(
         all.push(Entry {
             id: "navigation:forward".into(),
             label: rust_i18n::t!("palette.navigation.forward").to_string(),
-            hint: Some("⌘]".into()),
+            hint: Some(keys("⌘]", "Ctrl+Alt+↓").into()),
             command: Command::NavigateForward,
         });
     }
@@ -551,14 +530,7 @@ pub fn entries(
     all.push(Entry {
         id: "search:everywhere".into(),
         label: rust_i18n::t!("palette.search.everywhere").to_string(),
-        hint: Some(
-            if cfg!(target_os = "macos") {
-                "⌘⇧F"
-            } else {
-                "Ctrl+Shift+F"
-            }
-            .into(),
-        ),
+        hint: Some(keys("⌘⇧F", "Ctrl+Shift+F").into()),
         command: Command::SearchEverywhere,
     });
     // Only where there is a workspace: its directory is what is looked in.
@@ -610,7 +582,7 @@ pub fn entries(
         all.push(Entry {
             id: "transcript:find".into(),
             label: rust_i18n::t!("palette.transcript.find").to_string(),
-            hint: Some(rust_i18n::t!("palette.transcript.find.hint").to_string()),
+            hint: Some(keys("⌘F", "Ctrl+F").to_string()),
             command: Command::FindTranscript,
         });
         all.push(Entry {
@@ -663,9 +635,9 @@ pub fn filter(entries: Vec<Entry>, query: &str) -> Vec<Entry> {
 /// The keystroke that toggles a panel, as `docs/ui.md` §6 assigns them.
 fn shortcut(panel: Panel) -> &'static str {
     match panel {
-        Panel::Sidebar => "⌘B",
-        Panel::RightPanel => "⌘⌥B",
-        Panel::TerminalDock => "⌘J",
+        Panel::Sidebar => keys("⌘B", "Ctrl+B"),
+        Panel::RightPanel => keys("⌘⌥B", "Ctrl+Alt+B"),
+        Panel::TerminalDock => keys("⌘J", "Ctrl+J"),
     }
 }
 
