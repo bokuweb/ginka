@@ -1563,6 +1563,15 @@ enum SessionCommand {
         #[arg(long)]
         service_tier: Option<String>,
     },
+    /// Change what a conversation's agent may do without asking, from its next
+    /// turn on.
+    Access {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// `read-only`, `ask`, `auto` or `full`.
+        #[arg(value_parser = parse_access)]
+        mode: ginka_protocol::AccessMode,
+    },
     /// Stop an agent's process tree.
     Cancel {
         /// The session id, as shown by `session list`.
@@ -3016,6 +3025,10 @@ fn request_for(command: Command) -> Result<Request> {
             model,
             reasoning_effort,
             service_tier,
+        },
+        Command::Session(SessionCommand::Access { session, mode }) => Request::SetSessionAccess {
+            session: SessionId(session),
+            access_mode: mode,
         },
         Command::Session(SessionCommand::Cancel { session }) => Request::CancelSession {
             session: SessionId(session),

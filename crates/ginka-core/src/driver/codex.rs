@@ -99,24 +99,20 @@ impl CodexDriver {
         if let Some(tier) = &spec.service_tier {
             args.extend(["-c".to_string(), format!("service_tier=\"{tier}\"")]);
         }
-        // Our access modes in the vendor's vocabulary, only when they are
-        // not what `codex exec` does on its own.
-        match spec.access_mode {
-            ginka_protocol::provider::AccessMode::Ask => {}
-            ginka_protocol::provider::AccessMode::ReadOnly => {
-                args.push("--sandbox".to_string());
-                args.push("read-only".to_string());
-            }
-            // `exec` never asks, so the sandbox is the whole of the mode.
-            // `--full-auto` said this until Codex dropped it.
-            ginka_protocol::provider::AccessMode::Auto => {
-                args.extend(["--sandbox".to_string(), "workspace-write".to_string()]);
-            }
-            ginka_protocol::provider::AccessMode::Full => {
-                args.extend(["--sandbox".to_string(), "danger-full-access".to_string()]);
-            }
-        }
         args
+    }
+
+    /// Our access modes as `codex exec` sandboxes, only when they are not what
+    /// it does on its own. It never asks, so the sandbox is the whole mode.
+    fn sandbox(mode: ginka_protocol::provider::AccessMode) -> Option<&'static str> {
+        use ginka_protocol::provider::AccessMode;
+        match mode {
+            AccessMode::Ask => None,
+            AccessMode::ReadOnly => Some("read-only"),
+            // `--full-auto` said this until Codex dropped it.
+            AccessMode::Auto => Some("workspace-write"),
+            AccessMode::Full => Some("danger-full-access"),
+        }
     }
 }
 
@@ -293,6 +289,9 @@ impl AgentDriver for CodexDriver {
             .arg("--json")
             .args(Self::model_args(spec))
             .args(Self::mcp_args(spec));
+        if let Some(sandbox) = Self::sandbox(spec.access_mode) {
+            command = command.args(["--sandbox", sandbox]);
+        }
         command.args.push(spec.agent_prompt());
         let headers = crate::tools::header_env(&spec.mcp_servers);
         for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
@@ -313,6 +312,10 @@ impl AgentDriver for CodexDriver {
             .arg("--json")
             .args(Self::model_args(spec))
             .args(Self::mcp_args(spec));
+        // `exec resume` has no `--sandbox`, and refuses one.
+        if let Some(sandbox) = Self::sandbox(spec.access_mode) {
+            command = command.args(["-c".to_string(), format!("sandbox_mode=\"{sandbox}\"")]);
+        }
         command.args.push(spec.agent_prompt());
         let headers = crate::tools::header_env(&spec.mcp_servers);
         for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
@@ -1119,7 +1122,7 @@ mod tests {
             resumed
                 .args
                 .windows(2)
-                .any(|pair| pair == ["--sandbox", "read-only"])
+                .any(|pair| pair == ["-c", "sandbox_mode=\"read-only\""])
         );
     }
 
@@ -1207,6 +1210,20 @@ mod tests {
     }
 
     #[test]
+    fn a_resume_says_its_sandbox_the_way_the_vendor_takes_it() {
+        let driver = CodexDriver::default().with_exec();
+        let spec = SessionSpec::new("/tmp/wt", "go").with_access_mode(AccessMode::Auto);
+        let args = driver.resume_command(&spec, "01H").args;
+        // `codex exec resume` refuses `--sandbox`.
+        assert!(!args.iter().any(|arg| arg == "--sandbox"), "{args:?}");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "sandbox_mode=\"workspace-write\""]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
     fn a_resume_names_the_session_before_the_prompt() {
         let driver = CodexDriver::default().with_exec();
         let command = driver.resume_command(&SessionSpec::new("/tmp/wt", "carry on"), "01H");
@@ -1250,7 +1267,8 @@ mod tests {
                     {"id":"gpt-next","displayName":"GPT Next","hidden":false,"isDefault":true,
                      "supportedReasoningEfforts":[
                        {"reasoningEffort":"low","description":"Fast"},
-                       {"reasoningEffort":"high","description":"Deep"}],
+                       {"reasoningEffort":"high","description":"Deep"},
+                       {"reasoningEffort":"persistent","description":"Persistent"}],
                      "serviceTiers":[{"id":"priority","name":"Fast","description":"Faster"}]},
                     {"id":"retired","displayName":"Retired","hidden":true,"isDefault":false,
                      "supportedReasoningEfforts":[],"serviceTiers":[]}
@@ -1263,6 +1281,7 @@ mod tests {
         assert_eq!(models[0].label, "GPT Next");
         assert!(models[0].is_default);
         assert!(models[0].supports_reasoning_effort("high"));
+        assert!(models[0].supports_reasoning_effort("persistent"));
         assert!(models[0].supports_service_tier("priority"));
     }
 

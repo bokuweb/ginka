@@ -152,6 +152,18 @@ fn an_existing_sessions_provider_options_cross_the_wire() {
 }
 
 #[test]
+fn an_access_change_crosses_the_wire() {
+    let request = Request::SetSessionAccess {
+        session: SessionId("session-1".into()),
+        access_mode: ginka_protocol::AccessMode::Full,
+    };
+    let wired = wire(&request);
+    assert_eq!(wired["method"], "set_session_access");
+    assert_eq!(wired["access_mode"], "full");
+    assert_eq!(serde_json::from_value::<Request>(wired).unwrap(), request);
+}
+
+#[test]
 fn a_response_is_tagged_by_result() {
     assert_eq!(wire(&Response::Ack), json!({ "result": "ack" }));
 }
