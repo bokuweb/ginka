@@ -112,6 +112,20 @@ impl Shared {
         }
     }
 
+    /// What was said before the message just recorded, for an agent that does
+    /// not remember it.
+    fn said_before(&self, session: &SessionId) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let agent = session::get(&conn, session).ok()??.agent;
+        let mut entries = session::transcript(&conn, session, None, None).ok()?;
+        let asked = entries
+            .iter()
+            .rposition(|entry| matches!(entry.payload, TranscriptPayload::User { .. }))?;
+        entries.truncate(asked);
+        let said = crate::handoff::recalled(&entries, &agent, crate::handoff::DEFAULT_BUDGET);
+        (!said.is_empty()).then_some(said)
+    }
+
     /// Where what the user allowed for good holds for a turn. Nowhere for a
     /// read-only one, which may run nothing, nor for one that works below
     /// its workspace, where the same command is another.
@@ -1250,6 +1264,14 @@ impl Supervisor {
         mut spec: SessionSpec,
         vendor_session_id: Option<String>,
     ) {
+        let forgotten = vendor_session_id.is_some() && !driver.remembers();
+        let vendor_session_id = vendor_session_id.filter(|_| !forgotten);
+        if forgotten && let Some(said) = self.context.said_before(&session) {
+            spec.preamble = Some(match spec.preamble.take() {
+                Some(preamble) => format!("{said}\n\n{preamble}"),
+                None => said,
+            });
+        }
         spec.resolved_prompt = Some(spec.skills.resolve(
             driver.as_ref(),
             &spec.prompt,

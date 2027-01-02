@@ -817,6 +817,8 @@ pub struct Shell {
     mcp_servers: Vec<ginka_protocol::model::McpServerEntry>,
     /// The other machines there are, and the settings that list them.
     hosts: Entity<crate::hosts::HostsView>,
+    /// The settings' list of the ACP registry's agents.
+    registry: Entity<crate::registry::RegistryView>,
     /// The daemon's on/off settings the page offers, as last read.
     daemon_toggles: Vec<(&'static str, bool)>,
     /// After how many idle days the daemon archives a workspace, and the
@@ -1116,6 +1118,27 @@ impl Shell {
         let link = crate::daemon::DaemonLink::new(&home, host);
         let local_paths = link.allows_local_paths();
         let hosts = cx.new(|cx| crate::hosts::HostsView::new(home, host_name.clone(), window, cx));
+        let registry = cx.new(|cx| crate::registry::RegistryView::new(link.clone(), window, cx));
+        let registry_sign_in = cx.subscribe_in(
+            &registry,
+            window,
+            |this, _, event: &crate::registry::SignIn, window, cx| {
+                if !this.show_sign_in_dock(cx) {
+                    return;
+                }
+                let id = event.0.clone();
+                this.open_sign_in(
+                    |workspace, rows, cols| ginka_protocol::Request::LoginRegistryAgent {
+                        id,
+                        workspace,
+                        rows,
+                        cols,
+                    },
+                    window,
+                    cx,
+                );
+            },
+        );
         sync_native_appearance(settings.appearance, cx);
         // The window knows the real system appearance; the App-level default
         // applied at startup was a guess made before any window existed.
@@ -2477,10 +2500,12 @@ impl Shell {
             cron_form,
             mcp_form,
             hosts,
+            registry,
             #[cfg(feature = "github")]
             inbox: None,
             _subscriptions: vec![
                 appearance,
+                registry_sign_in,
                 selection,
                 submitted,
                 committing,
@@ -5415,33 +5440,56 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_sign_in(
+            |workspace, rows, cols| ginka_protocol::Request::LoginAccount {
+                id: account,
+                workspace,
+                rows,
+                cols,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Open the terminal a sign-in runs in, in the dock on screen.
+    fn open_sign_in(
+        &mut self,
+        request: impl FnOnce(WorkspaceId, u16, u16) -> ginka_protocol::Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
             return;
         };
         let (rows, cols) = self.dock_size();
         let link = self.link.clone();
+        let request = request(workspace, rows, cols);
         self.terminal_focus.focus(window, cx);
         cx.spawn(async move |this, cx| {
             let opened = cx
-                .background_spawn(async move {
-                    link.login_account(&account, &workspace, rows, cols).await
-                })
+                .background_spawn(async move { link.login(request).await })
                 .await;
-            if let Some(terminal) = opened {
-                this.update(cx, |this, cx| {
-                    let title = this.terminals.tabs().len() + 1;
-                    this.terminal_search = None;
-                    this.terminals
-                        .open(terminal, format!("shell {title}"), rows, cols);
-                    this.resize_terminal(cx);
-                    this.persist();
-                    // Adopted straight afterwards so the tab takes the name
-                    // the daemon gave it, which says whose sign-in it is.
-                    this.adopt_terminals(cx);
-                    cx.notify();
-                })
-                .ok();
-            }
+            let terminal = match opened {
+                Ok(terminal) => terminal,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.show_notice(error, cx)).ok();
+                    return;
+                }
+            };
+            this.update(cx, |this, cx| {
+                let title = this.terminals.tabs().len() + 1;
+                this.terminal_search = None;
+                this.terminals
+                    .open(terminal, format!("shell {title}"), rows, cols);
+                this.resize_terminal(cx);
+                this.persist();
+                // Adopted straight afterwards so the tab takes the name
+                // the daemon gave it, which says whose sign-in it is.
+                this.adopt_terminals(cx);
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -7651,6 +7699,10 @@ impl Shell {
             (
                 "settings.providers",
                 Some(provider_section.into_any_element()),
+            ),
+            (
+                "settings.registry",
+                Some(self.registry.clone().into_any_element()),
             ),
             ("settings.logins", Some(logins_section.into_any_element())),
             (
@@ -14336,6 +14388,7 @@ impl Shell {
                 div()
                     .id(SharedString::from(format!("model-provider:{id}")))
                     .size(px(32.))
+                    .flex_none()
                     .rounded(px(tokens.radius.control()))
                     .flex()
                     .items_center()
@@ -14347,21 +14400,36 @@ impl Shell {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_model_tab(Some(id.clone()), window, cx);
                     }))
-                    .child(
+                    .child({
                         // The vendor's mark in its own colour; the rail is where
                         // a reader picks a vendor, and a mark is read at a glance.
                         // Unchosen marks recede, and a signed-out one further.
-                        agent.logo().size_4().text_color(
-                            agent
-                                .brand_color()
-                                .unwrap_or(tokens.colors().text_primary)
-                                .opacity(match (selected, signed_out) {
-                                    (_, true) => 0.35,
-                                    (true, false) => 1.0,
-                                    (false, false) => 0.6,
-                                }),
-                        ),
-                    )
+                        let color = agent
+                            .brand_color()
+                            .unwrap_or(tokens.colors().text_primary)
+                            .opacity(match (selected, signed_out) {
+                                (_, true) => 0.35,
+                                (true, false) => 1.0,
+                                (false, false) => 0.6,
+                            });
+                        match agent {
+                            // Several of these would all have the same mark.
+                            ginka_ui::workspace::Agent::Other(_) => div()
+                                .text_size(px(13.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .child(
+                                    provider
+                                        .display_name
+                                        .chars()
+                                        .take(1)
+                                        .flat_map(char::to_uppercase)
+                                        .collect::<String>(),
+                                )
+                                .into_any_element(),
+                            _ => agent.logo().size_4().text_color(color).into_any_element(),
+                        }
+                    })
             })
             .collect();
 
@@ -14495,7 +14563,10 @@ impl Shell {
                 }))
                 .child(
                     v_flex()
+                        .id("model-providers")
                         .w(px(48.))
+                        .h_full()
+                        .overflow_y_scroll()
                         .p_2()
                         .gap_1()
                         .items_center()
@@ -17944,7 +18015,12 @@ impl Shell {
     /// showing nothing would suggest something was broken.
     fn model_chip_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let models = self.models();
-        if models.is_empty() {
+        // An agent whose models are not known has none to choose from, but a
+        // new conversation can still go to another agent.
+        if models.is_empty()
+            && !(self.starting_new_session()
+                && !ginka_ui::models::available_providers(&self.agents).is_empty())
+        {
             return None;
         }
         let selected = self
@@ -21583,19 +21659,27 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.show_sign_in_dock(cx) {
+            self.sign_in(account, window, cx);
+        }
+    }
+
+    /// Leave the settings for the dock a sign-in is about to open in. `false`
+    /// when there is no workspace to have one, which the reader is told.
+    fn show_sign_in_dock(&mut self, cx: &mut Context<Self>) -> bool {
         if self.session.is_none() {
             self.show_notice(
                 rust_i18n::t!("settings.logins.no_workspace").to_string(),
                 cx,
             );
-            return;
+            return false;
         }
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_place(crate::sidebar::Place::Workspace, cx)
         });
         self.bring_terminals_on_screen(cx);
-        self.sign_in(account, window, cx);
         cx.notify();
+        true
     }
 }
 

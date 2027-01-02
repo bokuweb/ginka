@@ -335,7 +335,7 @@ pub fn relative_age(now: i64, then: i64) -> String {
 /// recognisable at 12px where text is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
-    /// Anthropic's Claude Code; also what an unknown driver id reads as.
+    /// Anthropic's Claude Code.
     Claude,
     /// OpenAI's Codex CLI.
     Codex,
@@ -353,16 +353,16 @@ pub enum Agent {
     Qwen,
     /// Ginka's own.
     Ginka,
+    /// Any other, by its driver id: one installed from the ACP registry, or
+    /// one this build does not know.
+    Other(&'static str),
 }
 
 impl Agent {
     /// The agent a driver id names.
-    ///
-    /// An id this build has no glyph for reads as Claude rather than as
-    /// nothing: a row with no mark is harder to scan than a row with the wrong
-    /// one, and the agent's name is on the row's detail anyway.
     pub fn from_id(id: &str) -> Self {
         match id {
+            "claude" => Self::Claude,
             "codex" => Self::Codex,
             "gemini" => Self::Gemini,
             "opencode" => Self::OpenCode,
@@ -371,20 +371,14 @@ impl Agent {
             "kimi" => Self::Kimi,
             "qwen" => Self::Qwen,
             "ginka" => Self::Ginka,
-            _ => Self::Claude,
+            other => Self::Other(ginka_protocol::ids::intern(other)),
         }
     }
 
     /// What to call the agent a driver id names: its product name, or the id
-    /// itself for one this build does not know. Unlike a mark, a wrong name
-    /// says something untrue.
-    pub fn name_of(id: &str) -> &str {
-        let agent = Self::from_id(id);
-        if agent.driver_id() == id {
-            agent.label()
-        } else {
-            id
-        }
+    /// itself for one this build does not know.
+    pub fn name_of(id: &str) -> &'static str {
+        Self::from_id(id).label()
     }
 
     /// The driver id this agent is started with.
@@ -402,6 +396,7 @@ impl Agent {
             Self::Kimi => "kimi",
             Self::Qwen => "qwen",
             Self::Ginka => "ginka",
+            Self::Other(id) => id,
         }
     }
 
@@ -417,6 +412,7 @@ impl Agent {
             Self::Kimi => icon::AGENT_KIMI,
             Self::Qwen => icon::AGENT_QWEN,
             Self::Ginka => icon::GINKA_MARK,
+            Self::Other(_) => icon::AGENT_OTHER,
         })
     }
 
@@ -434,6 +430,7 @@ impl Agent {
             Self::Kimi => icon::AGENT_KIMI,
             Self::Qwen => icon::AGENT_QWEN,
             Self::Ginka => icon::GINKA_MARK,
+            Self::Other(_) => icon::AGENT_OTHER,
         })
     }
 
@@ -446,7 +443,12 @@ impl Agent {
             Self::Claude => Some(gpui::rgb(0xd97757).into()),
             Self::Codex => Some(gpui::rgb(0x6f7df7).into()),
             Self::Gemini => Some(gpui::rgb(0x4796e3).into()),
-            Self::OpenCode | Self::Copilot | Self::Grok | Self::Kimi | Self::Ginka => None,
+            Self::OpenCode
+            | Self::Copilot
+            | Self::Grok
+            | Self::Kimi
+            | Self::Ginka
+            | Self::Other(_) => None,
             Self::Qwen => Some(gpui::rgb(0x615ced).into()),
         }
     }
@@ -463,6 +465,7 @@ impl Agent {
             Self::Kimi => "Kimi Code",
             Self::Qwen => "Qwen Code",
             Self::Ginka => "Ginka",
+            Self::Other(id) => id,
         }
     }
 }
@@ -1352,8 +1355,10 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_this_build_has_no_glyph_for_still_marks_its_row() {
-        assert_eq!(Agent::from_id("amp"), Agent::Claude);
+    fn an_agent_this_build_does_not_know_is_still_itself() {
+        // What the row's agent is started with, so never another's id.
+        assert_eq!(Agent::from_id("junie").driver_id(), "junie");
+        assert_eq!(Agent::name_of("junie"), "junie");
         assert_eq!(Agent::from_id("codex"), Agent::Codex);
     }
 

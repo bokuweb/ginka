@@ -99,6 +99,22 @@ impl fmt::Display for TerminalId {
 #[cfg_attr(feature = "export", ts(type = "string"))]
 pub struct AccountId(pub String);
 
+/// One copy of `text` for as long as the process lives.
+///
+/// Drivers and marks are named by `&'static str`; an agent the user installed
+/// gets its name at run time. There are as many copies as there are agents.
+pub fn intern(text: &str) -> &'static str {
+    static KNOWN: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(kept) = known.get(text) {
+        return kept;
+    }
+    let kept: &'static str = Box::leak(text.to_string().into_boxed_str());
+    known.insert(kept);
+    kept
+}
+
 impl AccountId {
     /// The implicit account of a provider: its own home, as it is today.
     pub fn default_for(provider: crate::provider::ProviderKind) -> Self {

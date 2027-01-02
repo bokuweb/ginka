@@ -199,6 +199,8 @@ pub struct Service {
     /// Workspaces whose worktree is being deleted or rewound off the lock,
     /// and which; closed to every other request until that is done.
     busy: std::collections::HashMap<WorkspaceId, &'static str>,
+    /// The registry agents being installed, each by one request at a time.
+    installing: std::collections::HashSet<String>,
     /// The last probe of the agent CLIs, and when it was taken.
     ///
     /// Probing runs two subprocesses per agent, and the sidebar asks on every
@@ -300,6 +302,7 @@ impl Service {
             agents: None,
             machine: None,
             asked_for_models: None,
+            installing: Default::default(),
             settings,
             accounts: None,
             rates,
@@ -570,6 +573,10 @@ impl Service {
             Ok(swept) if swept > 0 => tracing::info!(swept, "swept old usage"),
             Err(error) => tracing::warn!(%error, "could not sweep old usage"),
             _ => {}
+        }
+        // Releases an update left because a turn was running them.
+        for (id, agent) in &settings.acp_agents {
+            crate::acp_registry::prune(&paths.acp_agents(), id, Some(agent));
         }
         Ok(Self::new(paths, conn, events))
     }
@@ -1120,6 +1127,36 @@ impl Service {
                     })
                 }))
             }
+            Request::ListRegistryAgents => Step::Away(Box::new(move || {
+                let fetched = crate::acp_registry::Registry::fetch();
+                Box::new(move |service: &mut Service| {
+                    let (registry, error) = match fetched {
+                        Ok(registry) => (registry, None),
+                        Err(error) => (Default::default(), Some(format!("{error:#}"))),
+                    };
+                    Ok(Response::RegistryAgents {
+                        agents: registry.listing(&service.settings.acp_agents),
+                        error,
+                    })
+                })
+            })),
+            Request::InstallRegistryAgent { id } => {
+                if !self.installing.insert(id.clone()) {
+                    return Step::Done(Err(RpcError::failed(format!(
+                        "{id} is already being installed"
+                    ))));
+                }
+                let root = self.paths.acp_agents();
+                Step::Away(Box::new(move || {
+                    let installed = crate::acp_registry::Registry::fetch()
+                        .and_then(|registry| crate::acp_registry::install(&registry, &id, &root));
+                    Box::new(move |service: &mut Service| {
+                        service.installing.remove(&id);
+                        let agent = installed.map_err(failed_because)?;
+                        service.registry_agent_installed(id, agent)
+                    })
+                }))
+            }
             Request::PublishProject {
                 project,
                 repository,
@@ -1221,6 +1258,8 @@ impl Service {
             | Request::WatchPullRequest { .. }
             | Request::CloneProject { .. }
             | Request::PublishProject { .. }
+            | Request::ListRegistryAgents
+            | Request::InstallRegistryAgent { .. }
             | Request::CreateWorkspace { .. }
             | Request::FanOut { .. }
             | Request::CheckoutBranch { .. }
@@ -1610,11 +1649,12 @@ impl Service {
 
             Request::CheckAgentUpdates => {
                 let agents = self.agents();
+                let from_registry = self.settings.acp_agents.clone();
                 let events = self.events.clone();
                 // The registry is the network: never under the service's
                 // lock, and a slow answer only delays its own event.
                 std::thread::spawn(move || {
-                    let updates = crate::agent_updates::check(&agents, |url| {
+                    let mut updates = crate::agent_updates::check(&agents, |url| {
                         Ok(ureq::get(url)
                             .call()?
                             .body_mut()
@@ -1622,10 +1662,26 @@ impl Service {
                             .limit(256 * 1024)
                             .read_to_string()?)
                     });
+                    if !from_registry.is_empty() {
+                        let registry = crate::acp_registry::Registry::fetch()
+                            .inspect_err(|error| tracing::warn!("{error:#}"))
+                            .ok();
+                        updates.extend(crate::agent_updates::check_registry(
+                            &from_registry,
+                            registry.as_ref(),
+                        ));
+                    }
                     events.emit(DaemonEvent::AgentUpdatesChecked { updates });
                 });
                 Ok(Response::Ack)
             }
+            Request::RemoveRegistryAgent { id } => self.remove_registry_agent(&id),
+            Request::LoginRegistryAgent {
+                id,
+                workspace,
+                rows,
+                cols,
+            } => self.login_registry_agent(&id, &workspace, rows, cols),
             Request::ListAgents => Ok(Response::Agents {
                 agents: self.agents(),
             }),
@@ -3209,6 +3265,113 @@ impl Service {
                 Ok(Response::Ack)
             })
         }))
+    }
+
+    /// Keep what installing a registry agent came to, and run it from now on.
+    fn registry_agent_installed(
+        &mut self,
+        id: String,
+        agent: crate::settings::AcpAgentSettings,
+    ) -> Result<Response, RpcError> {
+        let mut settings = self.settings.clone();
+        settings.acp_agents.insert(id.clone(), agent.clone());
+        self.keep_registry_agents(settings)?;
+        // Asked anew: another release may have other models.
+        if let Some(asked) = &mut self.asked_for_models {
+            asked.remove(&id);
+        }
+        // A turn goes on with the release it began with, whose files go the
+        // next time the daemon starts.
+        if !self.is_agent_working(&id)? {
+            crate::acp_registry::prune(&self.paths.acp_agents(), &id, Some(&agent));
+        }
+        Ok(Response::Ack)
+    }
+
+    /// Forget an agent installed from the ACP registry, and delete it.
+    fn remove_registry_agent(&mut self, id: &str) -> Result<Response, RpcError> {
+        let mut settings = self.settings.clone();
+        if settings.acp_agents.remove(id).is_none() {
+            return Err(RpcError::not_found(format!(
+                "{id} is not installed from the ACP registry"
+            )));
+        }
+        if self.installing.contains(id) {
+            return Err(RpcError::failed(format!("{id} is being installed")));
+        }
+        if self.is_agent_working(id)? {
+            return Err(RpcError::failed(format!(
+                "{id} is working in a conversation; stop it first"
+            )));
+        }
+        self.keep_registry_agents(settings)?;
+        crate::acp_registry::prune(&self.paths.acp_agents(), id, None);
+        Ok(Response::Ack)
+    }
+
+    /// Save these settings, run with them, and say the agents changed.
+    fn keep_registry_agents(
+        &mut self,
+        settings: crate::settings::DaemonSettings,
+    ) -> Result<(), RpcError> {
+        crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+        self.take_settings(settings);
+        self.events.emit(DaemonEvent::AgentsChanged);
+        Ok(())
+    }
+
+    /// Whether a turn of this agent is running.
+    fn is_agent_working(&self, agent: &str) -> Result<bool, RpcError> {
+        let sessions = session::list(&self.conn(), None).map_err(failed)?;
+        Ok(sessions
+            .iter()
+            .any(|session| session.agent == *agent && self.sessions.is_running(&session.id)))
+    }
+
+    /// Sign in to a registry agent, in a terminal in the workspace's dock.
+    /// The agent says how when it is asked, so what runs there is the `ginka`
+    /// command, which asks it.
+    fn login_registry_agent(
+        &mut self,
+        id: &str,
+        workspace: &WorkspaceId,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Response, RpcError> {
+        let worktree = self.worktree(workspace)?;
+        let agent = self.settings.acp_agents.get(id).ok_or_else(|| {
+            RpcError::not_found(format!("{id} is not installed from the ACP registry"))
+        })?;
+        let cli = self
+            .cli
+            .as_ref()
+            .ok_or_else(|| RpcError::failed("the ginka command was not found beside the daemon"))?;
+        let events = self.events.clone();
+        let terminal = self
+            .terminals
+            .open_command(
+                workspace,
+                &worktree.path,
+                crate::terminal::TerminalCommand {
+                    program: cli.to_string_lossy().into_owned(),
+                    args: vec![
+                        "agents".into(),
+                        "login".into(),
+                        id.to_string(),
+                        "--hold".into(),
+                    ],
+                    env: vec![(
+                        "GINKA_HOME".into(),
+                        self.paths.root().to_string_lossy().into_owned(),
+                    )],
+                    title: format!("sign in: {}", agent.name),
+                    on_exit: Some(Box::new(move || events.emit(DaemonEvent::AgentsChanged))),
+                },
+                rows,
+                cols,
+            )
+            .map_err(failed)?;
+        Ok(Response::Terminal { terminal })
     }
 
     /// Run the vendor's own sign-in for an account, in a terminal in the

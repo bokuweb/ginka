@@ -232,6 +232,18 @@ pub fn relocated(
     }
 }
 
+/// The digest an agent is handed on every turn when it cannot pick up its own
+/// conversation in another process.
+pub fn recalled(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String {
+    let preface = "This is the conversation so far between you and the user, oldest first. You \
+                   have no memory of it, so it is repeated here. The message after it is the \
+                   one to answer.\n\n";
+    match summary(entries, agent, budget.saturating_sub(preface.len())) {
+        summary if summary.is_empty() => summary,
+        summary => format!("{preface}{summary}"),
+    }
+}
+
 /// [`digest`] without the words to an agent that takes the work over.
 pub fn summary(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String {
     let turns = fold(entries);

@@ -154,11 +154,19 @@ pub fn probe_driver(driver: &dyn AgentDriver) -> AgentStatus {
 /// The same, under an account's environment (`docs/accounts.md` §4): what
 /// the CLI says about itself when pointed at that login's directory.
 pub fn probe_driver_with_env(driver: &dyn AgentDriver, env: &[(String, String)]) -> AgentStatus {
-    let version_output = run(&driver.probe_command(), env);
-    let installed = version_output.is_some();
-    let version = version_output
-        .as_deref()
-        .and_then(|output| driver.parse_version(output));
+    let (installed, version) = match driver.release() {
+        Some(release) => (
+            is_executable(std::path::Path::new(driver.program())),
+            Some(release.to_string()),
+        ),
+        None => {
+            let output = run(&driver.probe_command(), env);
+            let version = output
+                .as_deref()
+                .and_then(|output| driver.parse_version(output));
+            (output.is_some(), version)
+        }
+    };
 
     // Only worth asking if the binary answered at all.
     let (authenticated, detail) = match (installed, driver.auth_command()) {

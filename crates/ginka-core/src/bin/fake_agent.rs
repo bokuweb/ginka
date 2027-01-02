@@ -181,7 +181,12 @@ fn acp_agent() {
         let id = message["id"].clone();
         match message["method"].as_str() {
             Some("initialize") => send(json!({"jsonrpc": "2.0", "id": id, "result": {
-                "protocolVersion": 1, "agentCapabilities": {"loadSession": true}}})),
+                "protocolVersion": 1,
+                "authMethods": [{"id": "web", "name": "Browser"}],
+                // Some agents cannot open a conversation again.
+                "agentCapabilities": {
+                    "loadSession": std::env::var_os("GINKA_FAKE_AGENT_FORGETS").is_none()}}})),
+            Some("authenticate") => send(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
             Some("session/new") => send(json!({"jsonrpc": "2.0", "id": id, "result": {
                     "sessionId": "acp-1", "configOptions": options(&model, &effort)}})),
             Some("session/load") => {
