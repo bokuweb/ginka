@@ -181,6 +181,8 @@ Notable changes, newest first.
   still running after it is done.
 
 ### Packaging
+- The macOS development app no longer marks local build outputs as downloads.
+  This prevents repeated Gatekeeper prompts when agents run Rust build scripts.
 - The logo sits small and dim beside the name at the top of the sidebar.
 - Ginka has a logo and an app icon: six prompt chevrons set as a silver
   flower. The macOS bundle and the Linux desktop entry both carry it.
