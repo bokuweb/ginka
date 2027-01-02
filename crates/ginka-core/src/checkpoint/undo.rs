@@ -116,6 +116,18 @@ impl Checkpoints {
         Ok(())
     }
 
+    /// Whether two snapshots hold the same files.
+    pub(super) fn same_tree(&self, one: &str, other: &str) -> Result<bool> {
+        Ok(self.tree(one)? == self.tree(other)?)
+    }
+
+    /// Everything [`Checkpoints::undo_turn`] refuses for, changing nothing.
+    /// A turn in several repositories is undone in all of them or in none.
+    pub fn check_undo(&self, state: &UndoState) -> Result<()> {
+        self.validate_undo(state)?;
+        self.refuse_restoration_collisions(state)
+    }
+
     /// Undo only if HEAD, branch, index and files still match the completed
     /// turn. The caller must exclude active agents in overlapping directories
     /// and retain a recovery checkpoint first. Ignored files are untouched.

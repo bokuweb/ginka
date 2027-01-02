@@ -174,7 +174,7 @@ fn bridge_tools() -> Vec<Tool> {
 pub fn tools() -> Vec<Tool> {
     let workspace = json!({
         "type": "string",
-        "description": "The workspace id, as ginka_workspaces lists them",
+        "description": "The workspace id, as ginka_workspaces lists them. The Git and file tools also take the id of one of its `repositories`",
     });
     vec![
         Tool {
@@ -428,6 +428,15 @@ pub fn tools() -> Vec<Tool> {
                     "model": {"type": "string"},
                 },
                 "required": ["session"],
+            }),
+        },
+        Tool {
+            name: "ginka_session_move",
+            description: "Carry an idle session on, in place, in another workspace, of any project. Its files stay where they are; the next turn is handed a digest of the transcript. Only when the user asked for it.",
+            schema: json!({
+                "type": "object",
+                "properties": {"session": {"type": "string"}, "workspace": workspace},
+                "required": ["session", "workspace"],
             }),
         },
         Tool {
@@ -858,6 +867,18 @@ pub fn tools() -> Vec<Tool> {
             schema: json!({
                 "type": "object",
                 "properties": {"workspace": workspace},
+                "required": ["workspace"],
+            }),
+        },
+        Tool {
+            name: "ginka_watch_pr",
+            description: "Watch the pull request open from a workspace's branch: when its checks fail or all pass, someone who can push reviews or comments, or it comes to conflict with its base, this conversation is sent a message, so end your turn instead of waiting or polling. Goes on until it is merged, closed or stopped. `watch: false` stops it.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "workspace": workspace,
+                    "watch": {"type": "boolean", "description": "Defaults to true."},
+                },
                 "required": ["workspace"],
             }),
         },
@@ -1429,6 +1450,10 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
             agent: maybe("agent"),
             model: maybe("model"),
         },
+        "ginka_session_move" => Request::MoveSession {
+            session: SessionId(text("session")?),
+            workspace: WorkspaceId(text("workspace")?),
+        },
         "ginka_sessions" => Request::ListSessions {
             workspace: maybe("workspace").map(WorkspaceId),
             origin: None,
@@ -1700,6 +1725,14 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
         },
         "ginka_pr_checks" => Request::PullRequestChecks {
             workspace: WorkspaceId(text("workspace")?),
+        },
+        "ginka_watch_pr" => Request::WatchPullRequest {
+            workspace: WorkspaceId(text("workspace")?),
+            watch: arguments
+                .get("watch")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            session: caller.cloned(),
         },
         "ginka_fix_checks" => Request::FixFailingChecks {
             workspace: WorkspaceId(text("workspace")?),
@@ -2902,6 +2935,15 @@ mod tests {
                 title: "Fix README".into(),
                 summary: String::new(),
                 prompt: "Update README.md".into(),
+            }
+        );
+        // The agent that asks for a watch is the one it wakes.
+        assert_eq!(
+            request_as("ginka_watch_pr", &json!({"workspace": "a/b"}), Some(&me)).unwrap(),
+            Request::WatchPullRequest {
+                workspace: WorkspaceId("a/b".into()),
+                watch: true,
+                session: Some(me.clone()),
             }
         );
         assert!(

@@ -32,6 +32,14 @@ description: Drive a task to done with another agent through Ginka — start it,
    ginka pr <workspace>                 # push and open a pull request with gh
    ```
 
+   Then let Ginka watch it rather than waiting for CI: the workspace's
+   conversation is sent a message when checks fail or pass, or a reviewer
+   writes.
+
+   ```bash
+   ginka watch-pr <workspace>           # --off stops
+   ```
+
    Several attempts from a fan-out? Merge the one that won:
    `ginka workspace merge <workspace> --message "<message>"`.
 

@@ -4,6 +4,42 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Pull requests and repositories
+- A pull request can be watched: *Watch PR* in the Git surface,
+  `ginka watch-pr <workspace>`, or an agent asking with `ginka_watch_pr`. When
+  checks fail or all pass, someone who can push reviews or comments, or it
+  comes to conflict, the conversation is sent a message and goes on working.
+  It ends when the pull request is merged or closed, the conversation is
+  stopped, or the workspace is archived.
+- A project can have several folders. Pick them together in the add-project
+  dialog, or later with *Folders…* in the project's menu or
+  `ginka project folders`. Agents read and change all of them.
+- A new worktree in such a project comes with a worktree of every Git
+  repository in it, on a branch of the same name. The Git surface switches
+  between them for changes, commits, pushes and pull requests, the Files
+  surface for browsing, searching and editing, `@` in the composer offers the
+  files of all of them, and undoing or
+  rewinding a turn covers them all. The project's own checkout, and worktrees
+  made before a folder was added, go on using the folder itself.
+- A repository's setup commands, in `.ginka/config.json`, no longer run before
+  you have seen them. A new worktree whose repository asks for some says so
+  over the composer; allow them once and every later worktree is set up by
+  itself, until the file changes. Commands that ran without asking before are
+  asked about once.
+- *Worktree setup…* in a project's menu edits that file: the commands to run
+  and the untracked files to copy. `ginka project setup` shows it, and
+  `--allow` allows it. A file that cannot be read is now reported there
+  instead of only in the log.
+- The add-project dialog is smaller and calmer, and needs no name: the folder's
+  is used.
+- A project can be cloned: paste a Git address, or `owner/name`, under *Clone*
+  in the add-project dialog, or use `ginka project clone`.
+- A project with no remote can be published as a private GitHub repository
+  from the Git surface, or with `ginka project publish` (`--public`, `--name`).
+- `ginka checks` no longer fails on a pull request that has no checks yet.
+- `ginka project add .` adds the directory the command runs in, not the one
+  the daemon was started from.
+
 ### Window
 - The macOS sidebar uses a more transparent native sidebar material.
 - Drag the window from the top of any pane, including empty space in Notes.
@@ -21,7 +57,7 @@ Notable changes, newest first.
 - On macOS, each workspace starts with its own Chromium profile. Sign in again
   or import Chrome cookies into the workspaces that need them. Agents can compare
   screenshots, move the pointer, drag, and inspect console and HTTP activity.
-  Update the window, CLI and daemon together for protocol 58.
+  Update the window, CLI and daemon together for protocol 59.
 
 ### Terminals
 - Reopening a workspace with a terminal area of another width no longer loses
@@ -29,6 +65,8 @@ Notable changes, newest first.
   new width.
 
 ### Agents
+- Choosing a file, command or skill in the composer leaves the caret after it
+  instead of at the start.
 - Ginka comes with an agent of its own, for an OpenAI API key and no other CLI.
   Enter the key on the home screen or with `ginka account api-key ginka`. It
   reads, edits and searches the worktree and runs commands, with the same
@@ -119,6 +157,14 @@ Notable changes, newest first.
   appears in Ginka.
 
 ### Conversations
+- *Move conversation to…* in a row's menu and the palette, and `ginka session
+  move`, carry a conversation on in another workspace or a new worktree, of
+  any project. Changed files stay where they are; the agent is handed a digest
+  that says so.
+- `@` in the composer offers other conversations beside files, from any
+  project; `@chat:` offers only them. The agent is given a digest of the one
+  chosen. *Cite elsewhere* under a message copies a citation of that message
+  alone, to paste into another conversation.
 - `/clear` starts the agent afresh without leaving the conversation.
 - `ginka session switch --agent` moves a conversation to another agent in
   place, with a digest of what was said.

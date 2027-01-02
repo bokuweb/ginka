@@ -345,6 +345,19 @@ enum Command {
         #[arg(long, requires = "fix")]
         agent: Option<String>,
     },
+    /// Watch the pull request open from a workspace's branch, and send its
+    /// conversation a message when checks fail or all pass, someone who can
+    /// push reviews or comments, or it comes to conflict with its base.
+    WatchPr {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// Stop watching.
+        #[arg(long)]
+        off: bool,
+        /// Tell this conversation instead of the workspace's latest one.
+        #[arg(long, conflicts_with = "off")]
+        session: Option<String>,
+    },
     /// Hand a stopped merge, rebase or cherry-pick's conflicts to an agent
     /// to resolve and finish.
     Resolve {
@@ -479,6 +492,29 @@ enum ProjectCommand {
         #[arg(long)]
         label: Option<String>,
     },
+    /// Clone a repository and register it.
+    Clone {
+        /// What `git clone` takes, or `owner/name` for one on GitHub.
+        url: String,
+        /// The directory to make for it; one named after the repository in
+        /// the current directory when omitted.
+        path: Option<PathBuf>,
+        /// Reader-facing name; the stable project key still follows the folder.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Make a GitHub repository for a project that has no `origin` and push
+    /// its current branch there, with `gh`. Private unless `--public`.
+    Publish {
+        /// The project's name, as shown by `project list`.
+        project: String,
+        /// `name`, or `owner/name`; the folder's name when omitted.
+        #[arg(long)]
+        name: Option<String>,
+        /// Let anyone read it.
+        #[arg(long)]
+        public: bool,
+    },
     /// List registered projects.
     List,
     /// Find literal source lines across every active workspace.
@@ -503,6 +539,30 @@ enum ProjectCommand {
         /// The new label.
         label: String,
     },
+    /// The other folders a project's agents may read and change, and have in
+    /// each new worktree. A new workspace gets a worktree of every one that
+    /// is a repository; any other folder is changed where it is.
+    Folders {
+        /// The project's name, as shown by `project list`.
+        project: String,
+        /// A folder to add; repeat for several.
+        #[arg(long, value_name = "FOLDER")]
+        add: Vec<PathBuf>,
+        /// A folder to take out again; its files are left alone.
+        #[arg(long, value_name = "FOLDER")]
+        remove: Vec<PathBuf>,
+    },
+    /// What each of a project's repositories wants done in a new worktree, by
+    /// its `.ginka/config.json`. Its commands run only once you allow them,
+    /// and a changed file is asked about again.
+    Setup {
+        /// The project's name, as shown by `project list`.
+        project: String,
+        /// Let the commands run: now in the workspaces that wait for them,
+        /// and from here on in every new worktree.
+        #[arg(long)]
+        allow: bool,
+    },
     /// Put a project at a position in the order, 0 first.
     Move {
         /// The project's name, as shown by `project list`.
@@ -519,6 +579,11 @@ enum WorkspaceCommand {
     Folders {
         /// The project's name, as shown by `project list`.
         project: String,
+    },
+    /// Leave a workspace without the setup it waits for.
+    SkipSetup {
+        /// The workspace's id, as shown by `workspace list`.
+        workspace: String,
     },
     /// Say what the cleanup rule would do with each archived workspace's
     /// folder, and why one stays. Removes nothing.
@@ -1663,6 +1728,17 @@ enum SessionCommand {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Carry a conversation on, in place, in another workspace.
+    ///
+    /// The workspace may be of another project. What the agent changed stays
+    /// where it is; with its next prompt the agent is handed a digest of the
+    /// transcript.
+    Move {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// The workspace to go on in, as `project/name`.
+        workspace: String,
+    },
     /// Carry a session on in the agent's own CLI.
     ///
     /// Prints the command; `--run` runs it here. What is said there comes
@@ -1846,7 +1922,30 @@ fn main() -> Result<()> {
         if let Command::Project(ProjectCommand::Add { path, .. }) = &cli.command {
             hosts::check_path(path.as_deref())?;
         }
+        if let Command::Project(ProjectCommand::Clone {
+            path: Some(path), ..
+        }) = &cli.command
+        {
+            hosts::check_path(Some(path))?;
+        }
+        if let Command::Project(ProjectCommand::Folders { add, remove, .. }) = &cli.command {
+            for path in add.iter().chain(remove) {
+                hosts::check_path(Some(path))?;
+            }
+        }
     }
+    // Left out, the folder is that machine's to choose, and the address is
+    // not read as a path of this one.
+    let clone_there = match &cli.command {
+        Command::Project(ProjectCommand::Clone { url, path, label }) if host.is_some() => {
+            Some(Request::CloneProject {
+                url: url.clone(),
+                into: path.clone(),
+                label: label.clone(),
+            })
+        }
+        _ => None,
+    };
     let at = Discovery::new(paths.daemon_handshake())
         .with_home(paths.root())
         .on_host(host);
@@ -1923,9 +2022,19 @@ fn main() -> Result<()> {
                 ),
                 _ => None,
             };
-            let request = request_for(command)?;
+            let allowing = matches!(
+                command,
+                Command::Project(ProjectCommand::Setup { allow: true, .. })
+            );
+            let mut request = match clone_there {
+                Some(request) => request,
+                None => request_for(command)?,
+            };
             let response = smol::block_on(async {
                 let client = connect(&at).await?;
+                if let (true, Request::ProjectSetup { project }) = (allowing, &request) {
+                    request = allow_setups(&client, project.clone()).await?;
+                }
                 client
                     .request(request)
                     .await
@@ -2023,11 +2132,35 @@ fn body_or_stdin(body: Option<String>) -> Result<String> {
 fn request_for(command: Command) -> Result<Request> {
     Ok(match command {
         Command::Project(ProjectCommand::Add { path, label }) => Request::AddProject {
-            path: match path {
-                Some(path) => path,
-                None => std::env::current_dir()?,
-            },
+            // From here: the daemon would read `.` from where it was started.
+            path: std::env::current_dir()?.join(path.unwrap_or_default()),
             label,
+        },
+        Command::Project(ProjectCommand::Clone { url, path, label }) => {
+            let here = std::env::current_dir()?;
+            let into = match path {
+                Some(path) => here.join(path),
+                None => here.join(ginka_core::clone::folder_for(&url)?),
+            };
+            // A path names a repository here, not where the daemon runs.
+            let url = match std::path::Path::new(&url).canonicalize() {
+                Ok(path) => path.display().to_string(),
+                Err(_) => url,
+            };
+            Request::CloneProject {
+                url,
+                into: Some(into),
+                label,
+            }
+        }
+        Command::Project(ProjectCommand::Publish {
+            project,
+            name,
+            public,
+        }) => Request::PublishProject {
+            project: ProjectName(project),
+            repository: name,
+            public,
         },
         Command::Project(ProjectCommand::List) => Request::ListProjects,
         Command::Project(ProjectCommand::Search {
@@ -2045,6 +2178,26 @@ fn request_for(command: Command) -> Result<Request> {
         Command::Project(ProjectCommand::Label { project, label }) => Request::SetProjectLabel {
             project: ProjectName(project),
             label,
+        },
+        Command::Project(ProjectCommand::Folders {
+            project,
+            add,
+            remove,
+        }) => {
+            let here = std::env::current_dir()?;
+            let from_here =
+                |paths: Vec<PathBuf>| paths.into_iter().map(|path| here.join(path)).collect();
+            Request::EditProjectFolders {
+                project: ProjectName(project),
+                add: from_here(add),
+                remove: from_here(remove),
+            }
+        }
+        Command::Project(ProjectCommand::Setup { project, .. }) => Request::ProjectSetup {
+            project: ProjectName(project),
+        },
+        Command::Workspace(WorkspaceCommand::SkipSetup { workspace }) => Request::SkipSetup {
+            workspace: WorkspaceId(workspace),
         },
         Command::Project(ProjectCommand::Move { project, index }) => Request::MoveProject {
             project: ProjectName(project),
@@ -2201,6 +2354,10 @@ fn request_for(command: Command) -> Result<Request> {
             account: account.map(AccountId),
             agent,
             model,
+        },
+        Command::Session(SessionCommand::Move { session, workspace }) => Request::MoveSession {
+            session: SessionId(session),
+            workspace: WorkspaceId(workspace),
         },
         Command::Session(SessionCommand::Resume { session, .. }) => Request::ResumeCommand {
             session: SessionId(session),
@@ -2533,6 +2690,15 @@ fn request_for(command: Command) -> Result<Request> {
         } => Request::FixFailingChecks {
             workspace: WorkspaceId(workspace),
             agent,
+        },
+        Command::WatchPr {
+            workspace,
+            off,
+            session,
+        } => Request::WatchPullRequest {
+            workspace: WorkspaceId(workspace),
+            watch: !off,
+            session: session.map(SessionId),
         },
         Command::Resolve { workspace, agent } => Request::ResolveConflicts {
             workspace: WorkspaceId(workspace),
@@ -3550,6 +3716,7 @@ fn print(response: Response, patch: bool) {
         Response::Ack => println!("{}", rust_i18n::t!("cli.done")),
         Response::Projects { projects } => print_projects(&projects),
         Response::Project { project } => print_projects(std::slice::from_ref(&project)),
+        Response::ProjectSetup { setups } => print_setups(&setups),
         Response::Workspaces { workspaces } => print_workspaces(&workspaces),
         Response::WorkspaceFolders { folders } => {
             if folders.is_empty() {
@@ -3573,7 +3740,7 @@ fn print(response: Response, patch: bool) {
         Response::Machine { machine } => println!("{}", machine.summary()),
         Response::Accounts { accounts } => print_accounts(&accounts, &[]),
         Response::Connectors { connectors } => print_connectors(&connectors),
-        Response::PullRequest { url } => println!("{url}"),
+        Response::PullRequest { url } | Response::Published { url } => println!("{url}"),
         Response::Synced { pulled, pushed } => match (pulled, pushed) {
             (false, false) => println!("already in step with the remote"),
             (true, false) => println!("pulled"),
@@ -4010,6 +4177,61 @@ fn print(response: Response, patch: bool) {
     }
 }
 
+/// Allow every setup of a project that is not allowed yet, and ask for them
+/// again.
+async fn allow_setups(client: &Client, project: ProjectName) -> Result<Request> {
+    let asked = Request::ProjectSetup {
+        project: project.clone(),
+    };
+    let answer = client.request(asked.clone()).await;
+    let Response::ProjectSetup { setups } = answer.map_err(|error| anyhow::anyhow!("{error}"))?
+    else {
+        anyhow::bail!("unexpected answer");
+    };
+    for setup in setups {
+        if setup.problem.is_some() || (setup.allowed && setup.waiting.is_empty()) {
+            continue;
+        }
+        client
+            .request(Request::AllowSetup {
+                project: project.clone(),
+                folder: setup.folder,
+                commands: setup.commands,
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    Ok(asked)
+}
+
+fn print_setups(setups: &[ginka_protocol::model::FolderSetup]) {
+    for setup in setups {
+        println!("{}", setup.folder.display());
+        if let Some(problem) = &setup.problem {
+            println!("  {problem}");
+            continue;
+        }
+        if setup.commands.is_empty() && setup.copy.is_empty() {
+            println!("  {}", rust_i18n::t!("cli.setup.none"));
+        }
+        for path in &setup.copy {
+            println!("  {}", rust_i18n::t!("cli.setup.copy", path = path));
+        }
+        for command in &setup.commands {
+            println!("  $ {command}");
+        }
+        if !setup.allowed {
+            println!("  {}", rust_i18n::t!("cli.setup.asks"));
+        }
+        for workspace in &setup.waiting {
+            println!(
+                "  {}",
+                rust_i18n::t!("cli.setup.waiting", workspace = workspace.0)
+            );
+        }
+    }
+}
+
 fn print_projects(projects: &[Project]) {
     if projects.is_empty() {
         println!("{}", rust_i18n::t!("cli.projects.empty"));
@@ -4027,6 +4249,9 @@ fn print_projects(projects: &[Project]) {
                 .map(|label| format!("  [{label}]"))
                 .unwrap_or_default()
         );
+        for folder in &project.folders {
+            println!("{:<31} + {}", "", folder.display());
+        }
     }
 }
 
@@ -4049,6 +4274,20 @@ fn print_workspaces(workspaces: &[WorkspaceSummary]) {
                 .map(|folder| format!("  [{folder}]"))
                 .unwrap_or_default()
         );
+        for repository in &summary.repositories {
+            println!(
+                "  {:<30} {:<24} {:<10} {}{}",
+                format!("@{}", repository.name),
+                repository.branch,
+                ginka_cli_format::status_label(&repository.status),
+                repository.path.display(),
+                if repository.own {
+                    String::new()
+                } else {
+                    format!("  ({})", rust_i18n::t!("cli.workspace.shared_folder"))
+                }
+            );
+        }
         if let Some(until) = summary.worktree.snoozed_until {
             use chrono::TimeZone as _;
             let until = (until != ginka_protocol::model::SNOOZED_INDEFINITELY)

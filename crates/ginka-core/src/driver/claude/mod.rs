@@ -98,6 +98,10 @@ impl ClaudeDriver {
         args.push(permission_mode(spec.access_mode).to_string());
         args.push("--permission-prompt-tool".to_string());
         args.push("stdio".to_string());
+        for folder in &spec.folders {
+            args.push("--add-dir".to_string());
+            args.push(folder.display().to_string());
+        }
         if !spec.mcp_servers.is_empty() {
             // As a JSON string rather than a file: nothing is written into
             // the user's home for one session. The user's own servers still

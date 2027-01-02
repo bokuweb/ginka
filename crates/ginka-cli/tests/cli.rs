@@ -1021,6 +1021,61 @@ fn a_one_time_job_can_be_added_with_at_but_not_two_schedules() {
 }
 
 #[test]
+fn a_relative_path_is_read_from_where_the_command_runs() {
+    let home = Home::new();
+    // The daemon is started from elsewhere, and so has another `.`.
+    home.ok(&["daemon", "start"]);
+    let repository = home.repository("comet");
+    for args in [
+        &["project", "add", "."][..],
+        &["project", "clone", ".", "../copy"],
+    ] {
+        let output = Command::new(CLI)
+            .args(args)
+            .current_dir(&repository)
+            .env("GINKA_HOME", home.root())
+            .env("HOME", home.dir.path())
+            .output()
+            .expect("the CLI runs");
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let listed = home.ok(&["project", "list"]);
+    assert!(
+        listed.contains("comet") && listed.contains("copy"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn a_project_is_cloned_into_the_directory_named_or_the_current_one() {
+    let home = Home::new();
+    let source = home.repository("comet");
+    let into = source.with_file_name("copy");
+    home.ok(&[
+        "project",
+        "clone",
+        source.to_str().unwrap(),
+        into.to_str().unwrap(),
+        "--label",
+        "The copy",
+    ]);
+    assert!(into.join(".git").exists());
+    assert!(home.ok(&["project", "list"]).contains("The copy"));
+    // Again: what is there is not cloned over.
+    let again = home.run(&[
+        "project",
+        "clone",
+        source.to_str().unwrap(),
+        into.to_str().unwrap(),
+    ]);
+    assert!(!again.status.success());
+}
+
+#[test]
 fn a_project_can_be_labelled_and_moved() {
     let home = Home::new();
     for name in ["comet", "aurora"] {
@@ -1455,6 +1510,30 @@ fn another_machines_daemon_is_used_as_if_it_were_here() {
     // "." is this directory, which means nothing there.
     let bare = desk.run(&["--host", "gaming", "project", "add"]);
     assert!(!bare.status.success());
+
+    // Nor does a folder beside a project's, or one to clone into. With none
+    // named, the clone goes where that machine keeps its own.
+    for command in [
+        &[
+            "--host", "gaming", "project", "folders", "comet", "--add", "x",
+        ][..],
+        &["--host", "gaming", "project", "clone", path, "x"],
+    ] {
+        assert!(!desk.run(command).status.success(), "{command:?}");
+    }
+    let beside = pc.repository("orbit");
+    desk.ok(&[
+        "--host",
+        "gaming",
+        "project",
+        "clone",
+        beside.to_str().unwrap(),
+    ]);
+    let listed = pc.ok(&["project", "list"]);
+    assert!(
+        listed.contains("orbit") && listed.contains("repositories"),
+        "{listed}"
+    );
 
     // What is done in the terminal is done in a terminal there.
     let report = desk.ok(&["--host", "gaming", "doctor"]);

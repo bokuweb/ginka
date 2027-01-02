@@ -57,6 +57,9 @@ pub struct AcpDriver {
     login: &'static str,
     /// Whether it sets a model it does not list rather than refusing it.
     takes_unlisted_models: bool,
+    /// The flag that lets it into another folder, for one that does not take
+    /// them over the protocol.
+    folder_flag: Option<&'static str>,
     env: Vec<(String, String)>,
 }
 
@@ -65,6 +68,7 @@ impl AcpDriver {
     pub fn gemini() -> Self {
         Self {
             takes_unlisted_models: true,
+            folder_flag: Some("--include-directories"),
             ..Self::new("gemini", "Gemini", &["--experimental-acp"], "gemini")
         }
     }
@@ -76,7 +80,10 @@ impl AcpDriver {
 
     /// GitHub Copilot CLI.
     pub fn copilot() -> Self {
-        Self::new("copilot", "GitHub Copilot", &["--acp"], "copilot login")
+        Self {
+            folder_flag: Some("--add-dir"),
+            ..Self::new("copilot", "GitHub Copilot", &["--acp"], "copilot login")
+        }
     }
 
     /// Grok Build. A shared leader process, which its settings can ask for,
@@ -98,12 +105,15 @@ impl AcpDriver {
     /// Qwen Code. Its own default has a model decide what runs unasked, so
     /// the mode that asks is named.
     pub fn qwen() -> Self {
-        Self::new(
-            "qwen",
-            "Qwen Code",
-            &["--acp", "--approval-mode", "default"],
-            "qwen",
-        )
+        Self {
+            folder_flag: Some("--include-directories"),
+            ..Self::new(
+                "qwen",
+                "Qwen Code",
+                &["--acp", "--approval-mode", "default"],
+                "qwen",
+            )
+        }
     }
 
     /// Ginka's own agent, which ships beside the daemon and is found there
@@ -155,6 +165,7 @@ impl AcpDriver {
             args: args.iter().map(|arg| arg.to_string()).collect(),
             login,
             takes_unlisted_models: false,
+            folder_flag: None,
             env: Vec::new(),
         }
     }
@@ -194,6 +205,9 @@ pub struct AcpState {
     /// What `session/prompt` sends, once there is a session to send it to.
     prompt: String,
     cwd: String,
+    /// The project's other folders, for an agent that takes them.
+    folders: Vec<std::path::PathBuf>,
+    takes_folders: bool,
     /// The `mcpServers` array, already in ACP's shape.
     mcp_servers: String,
     /// Whether the agent takes MCP servers over HTTP.
@@ -391,6 +405,16 @@ impl AcpState {
         Value::Array(servers)
     }
 
+    /// `params` with where the conversation takes place and what it has there.
+    fn placed(&self, mut params: Value) -> Value {
+        params["cwd"] = json!(self.cwd);
+        params["mcpServers"] = self.mcp_servers();
+        if self.takes_folders && !self.folders.is_empty() {
+            params["additionalDirectories"] = json!(self.folders);
+        }
+        params
+    }
+
     /// Open the conversation: reload it when the agent can, start one when
     /// it cannot.
     fn open(&mut self, can_load: bool, state: &mut ParseState) {
@@ -399,17 +423,11 @@ impl AcpState {
                 self.loading = true;
                 self.replaying = true;
                 state.vendor_session_id = Some(session.clone());
-                self.request(
-                    "session/load",
-                    json!({"sessionId": session, "cwd": self.cwd, "mcpServers": self.mcp_servers()}),
-                )
+                self.request("session/load", self.placed(json!({"sessionId": session})))
             }
             None => {
                 self.loading = false;
-                self.request(
-                    "session/new",
-                    json!({"cwd": self.cwd, "mcpServers": self.mcp_servers()}),
-                )
+                self.request("session/new", self.placed(json!({})))
             }
         };
         self.open = Some(id);
@@ -629,6 +647,11 @@ impl AgentDriver for AcpDriver {
         if self.is_built_in() {
             command = command.arg("--access").arg(spec.access_mode.as_str());
         }
+        if let Some(flag) = self.folder_flag {
+            for folder in &spec.folders {
+                command = command.arg(flag).arg(folder.display().to_string());
+            }
+        }
         for (key, value) in self.env.iter().chain(spec.env.iter()) {
             command = command.env(key, value);
         }
@@ -674,7 +697,11 @@ impl AgentDriver for AcpDriver {
         acp.built_in = self.is_built_in();
         acp.model_added = spec.model_added;
         acp.effort = spec.reasoning_effort.clone();
-        acp.prompt = spec.agent_prompt();
+        acp.prompt = match vendor_session_id {
+            Some(_) => spec.agent_prompt(),
+            None => spec.prompt_naming_folders(),
+        };
+        acp.folders = spec.folders.clone();
         acp.attached = spec
             .attachments
             .as_ref()
@@ -825,6 +852,9 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
         state.acp.can_delete = result
             .pointer("/agentCapabilities/sessionCapabilities/delete")
             .is_some_and(|delete| !delete.is_null());
+        state.acp.takes_folders = result
+            .pointer("/agentCapabilities/sessionCapabilities/additionalDirectories")
+            .is_some_and(|taken| !taken.is_null());
         let mut acp = std::mem::take(&mut state.acp);
         acp.open(can_load, state);
         state.acp = acp;
@@ -1391,6 +1421,47 @@ mod tests {
             );
             assert_eq!(sent(&mut state)[0]["params"]["mcpServers"], handed);
         }
+    }
+
+    #[test]
+    fn other_folders_go_over_the_protocol_or_as_the_agents_own_flag() {
+        let spec = SessionSpec::new("/w", "go").with_folders(vec!["/a b".into(), "/c".into()]);
+        for (capabilities, handed) in [
+            (json!({"additionalDirectories": {}}), json!(["/a b", "/c"])),
+            (json!({}), Value::Null),
+        ] {
+            let driver = AcpDriver::kimi();
+            let mut state = ParseState::default();
+            driver.begin(&spec, None, &mut state);
+            feed(
+                &driver,
+                &mut state,
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {"sessionCapabilities": capabilities}}}),
+            );
+            assert_eq!(
+                sent(&mut state)[0]["params"]["additionalDirectories"],
+                handed
+            );
+        }
+        let flags = |driver: AcpDriver| {
+            let args = driver.start_command(&spec).args;
+            args[args.len().saturating_sub(4)..].to_vec()
+        };
+        for driver in [AcpDriver::gemini(), AcpDriver::qwen()] {
+            assert_eq!(
+                flags(driver),
+                [
+                    "--include-directories",
+                    "/a b",
+                    "--include-directories",
+                    "/c"
+                ]
+            );
+        }
+        assert_eq!(
+            flags(AcpDriver::copilot()),
+            ["--add-dir", "/a b", "--add-dir", "/c"]
+        );
     }
 
     #[test]

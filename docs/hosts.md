@@ -44,7 +44,8 @@ ginka --host gaming-pc session start comet/kernel "train it" --agent claude
 ginka --host gaming-pc session wait <session>
 ```
 
-Paths are that machine's, so a project is added by its full path. Commands that
+Paths are that machine's, so a project's folders, and the one to clone into,
+are given by their full path; the window has a field to type them in. Commands that
 happen in your terminal (`doctor`, `account login`, `workspace index`,
 `session resume --run`) run in a terminal there.
 

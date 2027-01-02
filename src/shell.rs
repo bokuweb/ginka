@@ -31,7 +31,7 @@ use ginka_ui::transcript::{
 };
 use ginka_ui::work::{Heading, Role};
 use ginka_ui::workspace::{
-    ProjectDraftError, ProjectRow, SessionRow, validate_project_draft, workspace_for_new_chat,
+    ProjectFolders, ProjectRow, SessionRow, folder_name, short_path, workspace_for_new_chat,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -42,8 +42,7 @@ use gpui_component::slider::{SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, Sizable as _,
-    StyledExt as _,
+    Disableable as _, ElementExt as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -833,7 +832,7 @@ pub struct Shell {
     /// hand: the last few are too short to reach the top of it.
     settings_picked: Option<usize>,
     /// The files offered for the mention being typed, if one is.
-    mentions: Vec<ginka_protocol::model::FileEntry>,
+    mentions: Vec<ginka_ui::mentions::Mention>,
     /// The commands offered for the `/` being typed, if one is.
     commands: Vec<ginka_protocol::model::SlashCommand>,
     /// Follow-ups waiting behind the selected session's active turn.
@@ -897,6 +896,11 @@ pub struct Shell {
     login_key: Option<LoginKey>,
     /// The add-project dialog, while it is open.
     add_project: Option<AddProject>,
+    /// The setup dialog, while it is open.
+    setup_dialog: Option<SetupDialog>,
+    /// What the repositories of the project in the composer want done in a
+    /// new worktree.
+    setups: Vec<ginka_protocol::model::FolderSetup>,
     /// Set when the next prompt should open a new conversation rather than
     /// continue the one on screen.
     start_fresh: bool,
@@ -1202,6 +1206,14 @@ impl Shell {
             window,
             |this, _, event, window, cx| match event {
                 crate::surfaces::SurfaceEvent::UsageModelsChanged => this.refresh_usage(cx),
+                crate::surfaces::SurfaceEvent::RepositoryChanged => {
+                    this.refresh_changes(cx);
+                    let link = this.link.clone();
+                    cx.spawn(async move |this, cx| {
+                        pull_rows(&this, &link, cx).await.ok();
+                    })
+                    .detach();
+                }
                 crate::surfaces::SurfaceEvent::DiffContextChanged { commit, turn } => {
                     this.refresh_changes(cx);
                     if let Some(commit) = commit {
@@ -1309,8 +1321,7 @@ impl Shell {
                     old_path,
                     source,
                 } => {
-                    if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
-                    {
+                    if let Some(workspace) = this.repository_target(cx) {
                         let (link, surfaces) = (this.link.clone(), this.surfaces.clone());
                         let (path, old_path, source) =
                             (path.clone(), old_path.clone(), source.clone());
@@ -1330,8 +1341,7 @@ impl Shell {
                     }
                 }
                 crate::surfaces::SurfaceEvent::LoadChecks => {
-                    if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
-                    {
+                    if let Some(workspace) = this.repository_target(cx) {
                         let link = this.link.clone();
                         let surfaces = this.surfaces.clone();
                         cx.spawn(async move |_, cx| {
@@ -1350,8 +1360,7 @@ impl Shell {
                     }
                 }
                 crate::surfaces::SurfaceEvent::FixChecks => {
-                    if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
-                    {
+                    if let Some(workspace) = this.repository_target(cx) {
                         let link = this.link.clone();
                         let surfaces = this.surfaces.clone();
                         cx.spawn(async move |this, cx| {
@@ -1377,9 +1386,19 @@ impl Shell {
                         .detach();
                     }
                 }
-                crate::surfaces::SurfaceEvent::FixCommit { message, output } => {
+                crate::surfaces::SurfaceEvent::WatchPullRequest(watch) => {
                     if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
                     {
+                        let (link, watch) = (this.link.clone(), *watch);
+                        this.after_row_change(
+                            async move { link.watch_pull_request(&workspace, watch).await },
+                            cx,
+                        );
+                    }
+                }
+                crate::surfaces::SurfaceEvent::Publish => this.publish_project(cx),
+                crate::surfaces::SurfaceEvent::FixCommit { message, output } => {
+                    if let Some(workspace) = this.repository_target(cx) {
                         let (link, message, output) =
                             (this.link.clone(), message.clone(), output.clone());
                         this.after_row_change(
@@ -1415,8 +1434,8 @@ impl Shell {
                 crate::surfaces::SurfaceEvent::FindFiles(query) => {
                     this.find_files(query.clone(), cx)
                 }
-                crate::surfaces::SurfaceEvent::OpenFile(path) => {
-                    this.open_file(path.clone(), false, window, cx)
+                crate::surfaces::SurfaceEvent::OpenFile(place) => {
+                    this.open_file_in(place.clone(), false, window, cx)
                 }
                 crate::surfaces::SurfaceEvent::OpenWorkspaceFile { workspace, path } => {
                     this.open_workspace_file(workspace.clone(), path.clone(), window, cx)
@@ -1424,8 +1443,8 @@ impl Shell {
                 crate::surfaces::SurfaceEvent::OpenDefinition { workspace, target } => {
                     this.open_definition(workspace, target.clone(), window, cx)
                 }
-                crate::surfaces::SurfaceEvent::OpenFileFromHistory(path) => {
-                    this.open_file(path.clone(), true, window, cx)
+                crate::surfaces::SurfaceEvent::OpenFileFromHistory(place) => {
+                    this.open_file_in(place.clone(), true, window, cx)
                 }
                 crate::surfaces::SurfaceEvent::SaveFile {
                     workspace,
@@ -1530,6 +1549,12 @@ impl Shell {
                 |this, sidebar, event, window, cx| match event {
                     // The window's own way in; see `add_project`.
                     SidebarEvent::AddProjectRequested => this.open_add_project(window, cx),
+                    SidebarEvent::EditProjectRequested { project } => {
+                        this.open_edit_project(project, window, cx)
+                    }
+                    SidebarEvent::ProjectSetupRequested { project } => {
+                        this.open_setup(project.clone(), None, window, cx)
+                    }
                     // A new conversation in whatever is selected: the project
                     // itself, the project of the selected workspace, or none
                     // at all. The column clears and the next message opens a
@@ -1700,16 +1725,24 @@ impl Shell {
                             cx,
                         );
                     }
+                    SidebarEvent::MoveSession {
+                        session,
+                        from,
+                        to,
+                        branch,
+                    } => this.move_session(
+                        session.clone(),
+                        from.clone(),
+                        to.clone(),
+                        branch.clone(),
+                        cx,
+                    ),
                     SidebarEvent::RemoveSession { session } => {
                         // The conversation on screen is going: drop what is
                         // drawn of it, so the refresh shows whatever the
                         // workspace holds next rather than a stale transcript.
                         if this.transcript_of.as_ref() == Some(session) {
-                            this.transcript = Transcript::new();
-                            this.transcript_of = None;
-                            this.transcript_search = None;
-                            this.session_state = None;
-                            this.follow_transcript();
+                            this.forget_transcript();
                         }
                         let (link, session) = (this.link.clone(), session.clone());
                         this.after_row_change(
@@ -1857,8 +1890,9 @@ impl Shell {
                             this.find_files(String::new(), cx);
                         }
                         if let Some((workspace, path)) = this.pending_file_open.take() {
-                            if this.session.as_ref().map(|row| &row.workspace) == Some(&workspace) {
-                                this.open_file(path, false, window, cx);
+                            if this.repository_root(&workspace).is_some() {
+                                let place = ginka_ui::editor::FilePlace { workspace, path };
+                                this.open_file_in(place, false, window, cx);
                             } else {
                                 this.pending_file_open = Some((workspace, path));
                             }
@@ -2145,9 +2179,7 @@ impl Shell {
                             error,
                         } => this
                             .update(cx, |this, cx| {
-                                if this.session.as_ref().map(|row| &row.workspace)
-                                    == Some(&workspace)
-                                {
+                                if this.repository_target(cx) == Some(workspace) {
                                     let result = url.ok_or_else(|| error.unwrap_or_default());
                                     this.surfaces.update(cx, |surfaces, cx| {
                                         surfaces.set_pull_request(result, cx)
@@ -2169,9 +2201,7 @@ impl Shell {
                             error,
                         } => this
                             .update(cx, |this, cx| {
-                                if this.session.as_ref().map(|row| &row.workspace)
-                                    == Some(&workspace)
-                                {
+                                if this.repository_target(cx) == Some(workspace) {
                                     this.surfaces.update(cx, |surfaces, cx| {
                                         surfaces.set_generated(
                                             generation_id.as_deref(),
@@ -2330,6 +2360,8 @@ impl Shell {
             add_account: None,
             login_key: None,
             add_project: None,
+            setup_dialog: None,
+            setups: Vec::new(),
             projects: Vec::new(),
             target_project: None,
             board_one_project: false,
@@ -2420,80 +2452,73 @@ impl Shell {
     /// machine, which is a daemon-host path only while the daemon is here
     /// (`docs/roadmap.md` §4.1); for one elsewhere the path is typed.
     fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = (!self.local_paths).then(|| {
-            cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder(rust_i18n::t!("project.add.source.typed").to_string())
-            })
+        let dialog = AddProject::new(self.local_paths, window, cx);
+        self.add_project = Some(dialog);
+        self.project_sources_changed(window, cx);
+    }
+
+    /// The same dialog over a project that exists: its name, and the folders
+    /// beside its own.
+    fn open_edit_project(
+        &mut self,
+        project: &ProjectName,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.sidebar.read(cx).project(&project.0).cloned() else {
+            return;
+        };
+        let mut dialog = AddProject::new(self.local_paths, window, cx);
+        dialog.edit(&row);
+        dialog.name.update(cx, |name, cx| {
+            name.set_value(row.label.clone(), window, cx);
+            name.focus(window, cx);
         });
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(rust_i18n::t!("project.add.name.placeholder").to_string())
-        });
-        let name_changed = cx.subscribe(&name, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
-        name.read(cx).focus_handle(cx).focus(window, cx);
-        self.add_project = Some(AddProject {
-            name,
-            path: None,
-            _path_changed: typed.as_ref().map(|typed| {
-                cx.subscribe(typed, |this, field, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change)
-                        && let Some(dialog) = this.add_project.as_mut()
-                    {
-                        let path = field.read(cx).value().trim().to_string();
-                        dialog.path = (!path.is_empty()).then(|| PathBuf::from(path));
-                        cx.notify();
-                    }
-                })
-            }),
-            typed,
-            error: None,
-            busy: false,
-            _name_changed: name_changed,
-        });
+        self.add_project = Some(dialog);
+        self.project_sources_changed(window, cx);
+    }
+
+    /// Redraw the project dialog, showing in the empty name what the project
+    /// would be called.
+    fn project_sources_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = &self.add_project {
+            let name = dialog.default_name(cx);
+            dialog
+                .name
+                .update(cx, |field, cx| field.set_placeholder(name, window, cx));
+        }
         cx.notify();
     }
 
-    /// Ask the platform for the source folder while keeping the project dialog open.
-    fn choose_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ask the platform for folders while keeping the project dialog open:
+    /// the project's, or the one a clone goes into.
+    fn choose_project_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cloning) = self.add_project.as_ref().map(|dialog| dialog.cloning) else {
+            return;
+        };
         let chosen = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
-            // A project is a directory: a repository, or a folder to work in.
             directories: true,
-            multiple: false,
-            prompt: Some(
-                rust_i18n::t!("project.add.source.choose")
-                    .to_string()
-                    .into(),
-            ),
+            multiple: !cloning,
+            prompt: Some(rust_i18n::t!("project.add.folders.pick").to_string().into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             // Cancelled, or the platform refused to ask: either way there is
-            // nothing to register.
+            // nothing to add.
             let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
                 let Some(dialog) = this.add_project.as_mut() else {
                     return;
                 };
-                if dialog.name.read(cx).value().trim().is_empty()
-                    && let Some(folder) = path.file_name().and_then(|name| name.to_str())
-                {
-                    dialog
-                        .name
-                        .update(cx, |name, cx| name.set_value(folder, window, cx));
+                if cloning {
+                    dialog.into = paths.into_iter().next();
+                } else {
+                    dialog.folders.add(paths);
                 }
-                dialog.path = Some(path);
                 dialog.error = None;
-                cx.notify();
+                this.project_sources_changed(window, cx);
             })
             .ok();
         })
@@ -2918,7 +2943,7 @@ impl Shell {
         .detach();
     }
 
-    /// Register the folder selected in the add-project dialog.
+    /// Do what the project dialog says: register, clone or change a project.
     fn submit_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.add_project.as_mut() else {
             return;
@@ -2926,43 +2951,132 @@ impl Shell {
         if dialog.busy {
             return;
         }
-        let draft = match validate_project_draft(
-            dialog.name.read(cx).value().as_ref(),
-            dialog.path.clone(),
-        ) {
-            Ok(draft) => draft,
-            Err(ProjectDraftError::MissingName) => {
-                dialog.error = Some(rust_i18n::t!("project.add.name.required").to_string());
+        if dialog.cloning {
+            let url = dialog.url.read(cx).value().trim().to_string();
+            if url.is_empty() {
+                dialog.error = Some(rust_i18n::t!("project.add.url.required").to_string());
                 cx.notify();
                 return;
             }
-            Err(ProjectDraftError::MissingSource) => {
-                dialog.error = Some(rust_i18n::t!("project.add.source.required").to_string());
-                cx.notify();
-                return;
-            }
+            return self.submit_clone(url, window, cx);
+        }
+        // Typed and submitted at once, as one folder usually is.
+        dialog.add_typed(window, cx);
+        let Some(main) = dialog.folders.main().cloned() else {
+            dialog.error = Some(rust_i18n::t!("project.add.source.required").to_string());
+            cx.notify();
+            return;
         };
+        let typed = dialog.name.read(cx).value().trim().to_string();
+        let editing = dialog.editing.clone();
+        let (add, remove) = dialog
+            .folders
+            .changes(editing.as_ref().map_or(&[], |row| row.folders.as_slice()));
         dialog.busy = true;
         dialog.error = None;
         cx.notify();
 
         let link = self.link.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let added = cx
-                .background_spawn(
-                    async move { link.add_project(draft.path, Some(draft.label)).await },
-                )
+            let done = cx
+                .background_spawn(async move {
+                    let Some(row) = editing else {
+                        let label = if typed.is_empty() {
+                            folder_name(&main)
+                        } else {
+                            typed
+                        };
+                        let name = link.add_project(main, Some(label)).await?.name;
+                        let refused = match add.is_empty() {
+                            true => None,
+                            false => link
+                                .edit_project_folders(&name, add, remove)
+                                .await
+                                .err()
+                                .map(|error| {
+                                    rust_i18n::t!("project.add.folders.unadded", error = error)
+                                        .to_string()
+                                }),
+                        };
+                        return Ok((Some(name), refused));
+                    };
+                    if !add.is_empty() || !remove.is_empty() {
+                        link.edit_project_folders(&row.name, add, remove).await?;
+                    }
+                    if typed != row.label.as_ref() {
+                        link.set_project_label(&row.name, typed).await?;
+                    }
+                    Ok((None, None))
+                })
                 .await;
-            this.update_in(cx, |this, window, cx| match added {
-                Ok(project) => {
+            this.update_in(cx, |this, window, cx| match done {
+                Ok((made, refused)) => {
                     this.add_project = None;
-                    this.start_new_chat(Some(project.name), window, cx);
+                    if let Some(project) = made {
+                        this.start_new_chat(Some(project), window, cx);
+                    }
+                    if let Some(refused) = refused {
+                        this.show_notice(refused, cx);
+                    }
+                    cx.notify();
                 }
-                Err(why) => {
+                Err(error) => {
                     if let Some(dialog) = this.add_project.as_mut() {
                         dialog.busy = false;
-                        dialog.error =
-                            Some(format!("{}: {why}", rust_i18n::t!("project.add.failed")));
+                        dialog.error = Some(error);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Clone what the dialog names, into the folder it chose or Ginka's own.
+    fn submit_clone(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.add_project.as_mut() else {
+            return;
+        };
+        let into = match (
+            dialog.into.clone(),
+            ginka_core::clone::folder_for(&url).map_err(|error| error.to_string()),
+        ) {
+            (_, Err(error)) => {
+                dialog.error = Some(error);
+                cx.notify();
+                return;
+            }
+            (folder, Ok(name)) => folder.map(|folder| folder.join(name)),
+        };
+        let label =
+            Some(dialog.name.read(cx).value().trim().to_string()).filter(|label| !label.is_empty());
+        dialog.busy = true;
+        dialog.error = None;
+        cx.notify();
+
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let cloned = cx
+                .background_spawn(async move { link.clone_project(url, into, label).await })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                // Closed while it was cloning: the project is in the list,
+                // and the reader is left where they went.
+                let Some(dialog) = this.add_project.as_mut() else {
+                    if let Err(error) = cloned {
+                        this.show_notice(error, cx);
+                    }
+                    return;
+                };
+                match cloned {
+                    Ok(project) => {
+                        this.add_project = None;
+                        this.start_new_chat(Some(project.name), window, cx);
+                    }
+                    Err(error) => {
+                        dialog.busy = false;
+                        dialog.error = Some(error);
                         cx.notify();
                     }
                 }
@@ -3093,6 +3207,143 @@ impl Shell {
                     this.quick_commands = commands;
                     cx.notify();
                 }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh_setups(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.target_project.clone() else {
+            self.setups.clear();
+            return;
+        };
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = project.clone();
+            let found = cx
+                .background_spawn(async move { link.project_setup(&asked).await })
+                .await
+                .unwrap_or_default();
+            this.update(cx, |this, cx| {
+                if this.target_project.as_ref() == Some(&project) && this.setups != found {
+                    this.setups = found;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open what a project wants done in a new worktree, at `folder` if it is
+    /// one of its repositories.
+    fn open_setup(
+        &mut self,
+        project: ProjectName,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let asked = project.clone();
+            let found = cx
+                .background_spawn(async move { link.project_setup(&asked).await })
+                .await;
+            this.update_in(cx, |this, window, cx| match found {
+                Ok(setups) if !setups.is_empty() => {
+                    let dialog = SetupDialog::new(project, setups, folder, window, cx);
+                    dialog.focus(window, cx);
+                    this.setup_dialog = Some(dialog);
+                    cx.notify();
+                }
+                Ok(_) => {}
+                Err(error) => this.show_notice(error, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Save or allow the setup on show. Another repository's that still asks
+    /// for an answer comes next; only what was on show is ever allowed.
+    fn submit_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.setup_dialog.as_mut().filter(|dialog| !dialog.busy) else {
+            return;
+        };
+        let form = &dialog.forms[dialog.at];
+        let (project, folder) = (dialog.project.clone(), form.shown.folder.clone());
+        let request = match form.submit(cx) {
+            ginka_ui::setup::Submit::Nothing => return,
+            ginka_ui::setup::Submit::Allow => ginka_protocol::Request::AllowSetup {
+                project,
+                folder,
+                commands: form.shown.commands.clone(),
+            },
+            ginka_ui::setup::Submit::Save => ginka_protocol::Request::SaveSetup {
+                project,
+                folder,
+                copy: ginka_ui::setup::lines(&form.copy.read(cx).value()),
+                commands: ginka_ui::setup::lines(&form.commands.read(cx).value()),
+            },
+        };
+        dialog.busy = true;
+        dialog.error = None;
+        cx.notify();
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = cx
+                .background_spawn(async move { link.setups(request).await })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.refresh_setups(cx);
+                cx.notify();
+                let Some(dialog) = this.setup_dialog.as_mut() else {
+                    return;
+                };
+                dialog.busy = false;
+                match answer {
+                    Ok(setups) => {
+                        let at = dialog.at;
+                        if let Some(now) = setups
+                            .into_iter()
+                            .find(|setup| setup.folder == dialog.forms[at].shown.folder)
+                        {
+                            dialog.forms[at].shown = now;
+                        }
+                        let next = dialog
+                            .forms
+                            .iter()
+                            .position(|form| form.submit(cx) != ginka_ui::setup::Submit::Nothing);
+                        match next {
+                            Some(next) => {
+                                dialog.at = next;
+                                dialog.focus(window, cx);
+                            }
+                            None => this.setup_dialog = None,
+                        }
+                    }
+                    Err(error) => dialog.error = Some(error),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Leave the workspace on screen without its setup.
+    fn skip_setup(&mut self, workspace: WorkspaceId, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { link.skip_setup(workspace).await })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.show_notice(error, cx);
+                }
+                this.refresh_setups(cx);
             })
             .ok();
         })
@@ -3972,6 +4223,21 @@ impl Shell {
         .detach();
     }
 
+    /// What the Git and Files surfaces work on: the workspace on screen, or the one of
+    /// its other repositories chosen there.
+    fn repository_target(&self, cx: &App) -> Option<WorkspaceId> {
+        let workspace = &self.session.as_ref()?.workspace;
+        let chosen = self.surfaces.read(cx).shown_repository();
+        Some(
+            chosen
+                .map(|known| &known.id)
+                // The surface hears of another workspace when it is drawn.
+                .filter(|id| id.workspace() == *workspace)
+                .unwrap_or(workspace)
+                .clone(),
+        )
+    }
+
     /// Commit the workspace's work, and say so if git would not.
     fn commit(
         &mut self,
@@ -3983,7 +4249,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use crate::surfaces::CommitThen;
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4026,7 +4292,7 @@ impl Shell {
 
     /// Synchronize the selected branch through the daemon-owned git path.
     fn sync_git(&mut self, action: RemoteAction, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4064,7 +4330,7 @@ impl Shell {
         paths: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4088,7 +4354,7 @@ impl Shell {
 
     /// Put a file into the next commit, or take it back out.
     fn stage(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4103,7 +4369,7 @@ impl Shell {
 
     /// Move one exact hunk across the index boundary and surface stale views.
     fn stage_hunk(&mut self, path: String, header: String, staged: bool, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4124,7 +4390,7 @@ impl Shell {
 
     /// Permanently discard one exact unstaged hunk and surface stale views.
     fn revert_hunk(&mut self, path: String, header: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4143,7 +4409,7 @@ impl Shell {
 
     /// Throw away a file's uncommitted work.
     fn revert(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4162,7 +4428,7 @@ impl Shell {
         self.surfaces.update(cx, |surfaces, cx| {
             surfaces.set_has_worktree(has_worktree, cx)
         });
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4191,9 +4457,7 @@ impl Shell {
                 })
                 .await;
             let still_shown = this
-                .read_with(cx, |this, _| {
-                    this.session.as_ref().map(|row| &row.workspace) == Some(&asked)
-                })
+                .read_with(cx, |this, cx| this.repository_target(cx) == Some(asked))
                 .unwrap_or(false);
             if !still_shown {
                 return;
@@ -4218,7 +4482,7 @@ impl Shell {
     /// Refresh bounded history only while the reader has expanded it.
     /// Read what one commit did, for the Git surface's commit view.
     fn open_commit(&mut self, commit: ginka_protocol::model::GitCommit, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4256,9 +4520,7 @@ impl Shell {
 
     /// Read one checkpoint's saved turn snapshots for the Git surface.
     fn open_turn(&mut self, checkpoint: ginka_protocol::model::Checkpoint, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
-            return;
-        };
+        let workspace = checkpoint.workspace.clone();
         let link = self.link.clone();
         let surfaces = self.surfaces.clone();
         let context_lines = surfaces.read(cx).diff_context();
@@ -4287,7 +4549,7 @@ impl Shell {
     /// Only a refusal to start comes back here; the outcome is the
     /// `PullRequestOpened` event.
     fn create_generated_pull_request(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_pull_request(
                     Err(rust_i18n::t!("surface.git.create_pr.no_workspace").to_string()),
@@ -4312,7 +4574,7 @@ impl Shell {
     }
 
     fn create_pull_request(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_pull_request(
                     Err(rust_i18n::t!("surface.git.create_pr.no_workspace").to_string()),
@@ -4332,8 +4594,24 @@ impl Shell {
         .detach();
     }
 
+    /// Put the project on GitHub, and say where it is.
+    fn publish_project(&mut self, cx: &mut Context<Self>) {
+        let Some((project, _)) = self.session.as_ref().and_then(|row| row.workspace.parts()) else {
+            return;
+        };
+        let link = self.link.clone();
+        let surfaces = self.surfaces.clone();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_spawn(async move { link.publish_project(project).await })
+                .await;
+            surfaces.update(cx, |surfaces, cx| surfaces.set_published(result, cx));
+        })
+        .detach();
+    }
+
     fn refresh_history(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -4349,7 +4627,7 @@ impl Shell {
 
     /// Find the workspace's files that match what was typed into the finder.
     fn find_files(&mut self, query: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let scope = self.surfaces.read(cx).file_search_scope();
@@ -4398,7 +4676,8 @@ impl Shell {
             .detach();
             return;
         }
-        cx.spawn(async move |_, cx| {
+        let asked = workspace.clone();
+        cx.spawn(async move |this, cx| {
             let (found, matched) = cx
                 .background_spawn(async move {
                     // Both at once: a reader who knows what the code says and
@@ -4408,6 +4687,13 @@ impl Shell {
                     (found, matched)
                 })
                 .await;
+            // What is found is opened in the repository that is shown.
+            let still_shown = this
+                .read_with(cx, |this, cx| this.repository_target(cx) == Some(asked))
+                .unwrap_or(false);
+            if !still_shown {
+                return;
+            }
             surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_files(found, cx);
                 surfaces.set_matches(matched, cx);
@@ -4424,88 +4710,142 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.session.as_ref().map(|row| &row.workspace) == Some(&workspace) {
-            self.open_file(path, false, window, cx);
+        if self.repository_root(&workspace).is_some() {
+            let place = ginka_ui::editor::FilePlace { workspace, path };
+            self.open_file_in(place, false, window, cx);
             return;
         }
-        self.pending_file_open = Some((workspace.clone(), path));
+        let switch_to = workspace.workspace();
+        self.pending_file_open = Some((workspace, path));
         self.sidebar
-            .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
+            .update(cx, |sidebar, cx| sidebar.select_workspace(&switch_to, cx));
+    }
+
+    /// Where the workspace on screen has a repository, if `id` is one of its.
+    fn repository_root(&self, id: &WorkspaceId) -> Option<std::path::PathBuf> {
+        let row = self.session.as_ref()?;
+        if row.workspace == *id {
+            return Some(row.path.clone());
+        }
+        row.repositories
+            .iter()
+            .find(|known| known.id == *id)
+            .map(|known| known.path.clone())
+    }
+
+    /// Which repository of the workspace on screen a path an agent named is
+    /// in. A relative one is in the workspace's own, where the agent works.
+    fn place_of(&self, path: String) -> Option<ginka_ui::editor::FilePlace> {
+        let row = self.session.as_ref()?;
+        let named = std::path::Path::new(&path);
+        let (workspace, path) = std::iter::once((&row.workspace, &row.path))
+            .chain(
+                row.repositories
+                    .iter()
+                    .map(|known| (&known.id, &known.path)),
+            )
+            .find_map(|(id, root)| {
+                let inside = named.strip_prefix(root).ok()?;
+                Some((id, inside.to_string_lossy().into_owned()))
+            })
+            .unwrap_or((&row.workspace, path));
+        Some(ginka_ui::editor::FilePlace {
+            workspace: workspace.clone(),
+            path,
+        })
+    }
+
+    /// Show a file the conversation or a terminal named.
+    fn open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(place) = self.place_of(path) {
+            self.open_file_in(place, false, window, cx);
+        }
+    }
+
+    /// Show a file the conversation or a terminal named, at `range`.
+    fn open_file_at(
+        &mut self,
+        path: String,
+        range: lsp_types::Range,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(place) = self.place_of(path) {
+            let target = ginka_ui::editor::DefinitionTarget {
+                path: place.path,
+                range,
+            };
+            self.open_definition(&place.workspace, target, window, cx);
+        }
     }
 
     /// Read a file and show it in the files surface.
-    fn open_file(
+    fn open_file_in(
         &mut self,
-        path: String,
+        place: ginka_ui::editor::FilePlace,
         from_history: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(root) = self.repository_root(&place.workspace) else {
             return;
         };
-        let worktree = self
-            .session
-            .as_ref()
-            .map(|row| row.path.clone())
-            .expect("the selected session has a worktree");
-        let link = self.link.clone();
-        let surfaces = self.surfaces.clone();
-        let should_read = surfaces.update(cx, |surfaces, cx| {
-            surfaces.begin_file_open(workspace.clone(), path.clone(), from_history, cx)
+        let should_read = self.surfaces.update(cx, |surfaces, cx| {
+            surfaces.begin_file_open(
+                place.workspace.clone(),
+                place.path.clone(),
+                from_history,
+                cx,
+            )
         });
-        if !should_read {
-            return;
+        if should_read {
+            self.read_file_in(place, root, window, cx);
         }
-        let read_workspace = workspace.clone();
-        let read_path = path.clone();
-        cx.spawn_in(window, async move |_, cx| {
-            let file = cx
-                .background_spawn(async move { link.read_file(&read_workspace, &read_path).await })
-                .await;
-            let _ = surfaces.update_in(cx, |surfaces, window, cx| {
-                surfaces.set_file(workspace, worktree, path, file, window, cx)
-            });
-        })
-        .detach();
     }
 
-    /// Open a language-server definition in this workspace and select it.
+    /// Open a language-server definition in the repository it was asked from
+    /// and select it.
     fn open_definition(
         &mut self,
-        source_workspace: &WorkspaceId,
+        workspace: &WorkspaceId,
         target: ginka_ui::editor::DefinitionTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(root) = self.repository_root(workspace) else {
             return;
         };
-        if &workspace != source_workspace {
-            return;
-        }
-        let worktree = self
-            .session
-            .as_ref()
-            .map(|row| row.path.clone())
-            .expect("the selected session has a worktree");
-        let link = self.link.clone();
-        let surfaces = self.surfaces.clone();
-        let path = target.path.clone();
-        let should_read = surfaces.update(cx, |surfaces, cx| {
+        let place = ginka_ui::editor::FilePlace {
+            workspace: workspace.clone(),
+            path: target.path.clone(),
+        };
+        let should_read = self.surfaces.update(cx, |surfaces, cx| {
             surfaces.begin_definition_open(workspace.clone(), target, window, cx)
         });
-        if !should_read {
-            return;
+        if should_read {
+            self.read_file_in(place, root, window, cx);
         }
-        let read_workspace = workspace.clone();
-        let read_path = path.clone();
+    }
+
+    /// Read a file the surface is waiting for, and hand it over.
+    fn read_file_in(
+        &mut self,
+        place: ginka_ui::editor::FilePlace,
+        root: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let link = self.link.clone();
+        let surfaces = self.surfaces.clone();
+        let asked = place.clone();
         cx.spawn_in(window, async move |_, cx| {
             let file = cx
-                .background_spawn(async move { link.read_file(&read_workspace, &read_path).await })
+                .background_spawn(
+                    async move { link.read_file(&asked.workspace, &asked.path).await },
+                )
                 .await;
             let _ = surfaces.update_in(cx, |surfaces, window, cx| {
-                surfaces.set_file(workspace, worktree, path, file, window, cx)
+                surfaces.set_file(place.workspace, root, place.path, file, window, cx)
             });
         })
         .detach();
@@ -4572,8 +4912,7 @@ impl Shell {
     fn add_file_reference(&mut self, reference: &str, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.composer.read(cx).value();
         let draft = ginka_ui::editor::append_reference(&draft, reference);
-        self.composer
-            .update(cx, |state, cx| state.set_value(draft, window, cx));
+        self.fill_composer(draft, window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
@@ -4582,8 +4921,7 @@ impl Shell {
     fn add_browser_context(&mut self, context: &str, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.composer.read(cx).value();
         let draft = ginka_ui::browser::append_context(&draft, context);
-        self.composer
-            .update(cx, |state, cx| state.set_value(draft, window, cx));
+        self.fill_composer(draft, window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
@@ -4591,8 +4929,7 @@ impl Shell {
     fn quote_in_composer(&mut self, message: &str, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.composer.read(cx).value();
         let draft = ginka_ui::composer::append_quote(&draft, message);
-        self.composer
-            .update(cx, |state, cx| state.set_value(draft, window, cx));
+        self.fill_composer(draft, window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
@@ -4635,6 +4972,12 @@ impl Shell {
     ) -> Stateful<Div> {
         let copied = message.to_string();
         let quoted = message.to_string();
+        let citation = self.session.as_ref().and_then(|row| {
+            let seq = self.transcript.seq_for_block(index)?;
+            let title = row.title.as_ref();
+            let cited = ginka_ui::mentions::citation(row.session.as_ref()?, title, Some(seq));
+            Some(format!("@{cited} "))
+        });
         h_flex()
             .id(SharedString::from(format!("actions-{role}-{index}")))
             .gap_0p5()
@@ -4664,6 +5007,18 @@ impl Shell {
                         this.quote_in_composer(target, window, cx)
                     })),
             )
+            .children(citation.map(|citation| {
+                Button::new(SharedString::from(format!("cite-{role}-{index}")))
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path(ginka_ui::assets::icon::AT_SIGN))
+                    .accessibility_label(rust_i18n::t!("transcript.cite").to_string())
+                    .tooltip(rust_i18n::t!("transcript.cite.tooltip").to_string())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(citation.clone()));
+                        this.show_notice(rust_i18n::t!("transcript.cite.copied").to_string(), cx);
+                    }))
+            }))
     }
 
     /// Start a shell in the workspace on screen.
@@ -5587,7 +5942,7 @@ impl Shell {
         text: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -5607,7 +5962,7 @@ impl Shell {
 
     /// Take a waiting comment back.
     fn remove_comment(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
+        let Some(workspace) = self.repository_target(cx) else {
             return;
         };
         let link = self.link.clone();
@@ -5627,7 +5982,7 @@ impl Shell {
     /// Send the waiting comments to the agent as one message.
     fn send_review(&mut self, cx: &mut Context<Self>) {
         let (Some(workspace), Some(session)) = (
-            self.session.as_ref().map(|row| row.workspace.clone()),
+            self.repository_target(cx),
             self.session.as_ref().and_then(|row| row.session.clone()),
         ) else {
             return;
@@ -6382,6 +6737,67 @@ impl Shell {
                 this.update(cx, |this, cx| this.show_notice(error, cx)).ok();
             }
             pull_rows(&this, &link, cx).await.ok();
+        })
+        .detach();
+    }
+
+    /// Drop what is drawn of a conversation that is no longer here.
+    fn forget_transcript(&mut self) {
+        self.transcript = Transcript::new();
+        self.transcript_of = None;
+        self.transcript_search = None;
+        self.session_state = None;
+        self.follow_transcript();
+    }
+
+    /// Carry a conversation on in another workspace, made first when it is to
+    /// have one of its own, and go there with it.
+    fn move_session(
+        &mut self,
+        session: ginka_protocol::SessionId,
+        from: WorkspaceId,
+        to: ginka_ui::moving::MoveTo,
+        branch: String,
+        cx: &mut Context<Self>,
+    ) {
+        use ginka_ui::moving::MoveTo;
+        if matches!(to, MoveTo::New(_)) {
+            self.show_notice(
+                rust_i18n::t!("sidebar.worktree.creating", branch = branch).to_string(),
+                cx,
+            );
+        }
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let moving = link.clone();
+            let moved = cx
+                .background_spawn(async move {
+                    let workspace = match to {
+                        MoveTo::Workspace(workspace) => workspace,
+                        MoveTo::New(project) => {
+                            moving.create_workspace(&project, branch).await?.id()
+                        }
+                    };
+                    moving.move_session(&session, &workspace).await?;
+                    Ok::<_, String>(workspace)
+                })
+                .await;
+            pull_rows(&this, &link, cx).await.ok();
+            this.update(cx, |this, cx| match moved {
+                Ok(workspace) => {
+                    this.sidebar
+                        .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
+                    this.show_notice(
+                        rust_i18n::t!("sidebar.move.done", from = from).to_string(),
+                        cx,
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the daemon refused to move a conversation");
+                    this.show_notice(error, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -10745,7 +11161,13 @@ impl Shell {
                 let linked = Arc::new(
                     self.session
                         .as_ref()
-                        .map(|row| ginka_ui::transcript::link_file_locations(formatted, &row.path))
+                        .map(|row| {
+                            ginka_ui::transcript::link_file_locations(
+                                formatted,
+                                &row.path,
+                                &other_roots(row),
+                            )
+                        })
                         .unwrap_or_else(|| ginka_ui::transcript::LinkedMarkdown {
                             markdown: formatted.to_string(),
                             targets: Vec::new(),
@@ -10777,21 +11199,10 @@ impl Shell {
                                 };
                                 let path = target.path.clone();
                                 let _ = shell.update(cx, |this, cx| {
-                                    if let Some(range) = target.selection_range()
-                                        && let Some(workspace) =
-                                            this.session.as_ref().map(|row| row.workspace.clone())
-                                    {
-                                        this.open_definition(
-                                            &workspace,
-                                            ginka_ui::editor::DefinitionTarget {
-                                                path: path.clone(),
-                                                range,
-                                            },
-                                            window,
-                                            cx,
-                                        );
+                                    if let Some(range) = target.selection_range() {
+                                        this.open_file_at(path.clone(), range, window, cx);
                                     } else {
-                                        this.open_file(path.clone(), false, window, cx);
+                                        this.open_file(path.clone(), window, cx);
                                     }
                                 });
                             })
@@ -12331,7 +12742,7 @@ impl Shell {
                             .justify_start()
                             .rounded(px(tokens.radius.row))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_file(path.clone(), false, window, cx)
+                                this.open_file(path.clone(), window, cx)
                             }))
                             .child(
                                 h_flex()
@@ -12732,6 +13143,78 @@ impl Shell {
         )
     }
 
+    /// Says over the composer that this worktree has not been set up, because
+    /// the commands for it have not been allowed.
+    fn setup_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let workspace = self.session.as_ref()?.workspace.clone();
+        let setup = ginka_ui::setup::awaited(&self.setups, &workspace).next()?;
+        let project = workspace.parts()?.0;
+        let folder = setup.folder.clone();
+        let tokens = Tokens::global(cx).clone();
+        let colors = tokens.colors();
+        let (title, note) = match (&setup.problem, setup.commands.first()) {
+            (None, Some(command)) => ("setup.waiting", command.clone()),
+            _ => (
+                "setup.waiting.problem",
+                setup.problem.clone().unwrap_or_default(),
+            ),
+        };
+        Some(
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .rounded(px(tokens.radius.card))
+                .bg(colors.bg_surface)
+                .border_1()
+                .border_color(colors.border_subtle)
+                .child(
+                    Icon::empty()
+                        .path(ginka_ui::assets::icon::HAMMER)
+                        .size_3p5()
+                        .text_color(colors.text_secondary),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(colors.text_primary)
+                        .child(rust_i18n::t!(title).to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(colors.text_muted)
+                        .child(note),
+                )
+                .child(
+                    Button::new("setup-review")
+                        .primary()
+                        .compact()
+                        .label(rust_i18n::t!("setup.review").to_string())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_setup(project.clone(), Some(folder.clone()), window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("setup-skip")
+                        .ghost()
+                        .compact()
+                        .tooltip(rust_i18n::t!("setup.skip").to_string())
+                        .child(Icon::new(IconName::Close).size_3())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.skip_setup(workspace.clone(), cx)
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The editable FIFO shown above the composer while a turn is active.
     fn queue_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.queued_messages.is_empty() && self.queue_error.is_none() {
@@ -12995,6 +13478,7 @@ impl Shell {
         let compact_chip = self.compact_context_button(cx);
         let queue_panel = self.queue_panel(cx);
         let ticket_panel = self.ticket_panel(cx);
+        let setup_panel = self.setup_panel(cx);
         let prompt_editing = self.editing_prompt.map(|_| {
             h_flex()
                 .w_full()
@@ -13103,6 +13587,7 @@ impl Shell {
             .gap_2()
             .relative()
             .children(completions)
+            .children(setup_panel)
             .children(ticket_panel)
             .children(queue_panel)
             .child(
@@ -13558,16 +14043,20 @@ impl Shell {
                 .mentions
                 .iter()
                 .enumerate()
-                .map(|(at, file)| {
-                    let path = file.path.clone();
+                .map(|(at, mention)| {
+                    let path = mention.text();
                     self.picker_row(
-                        SharedString::from(format!("mention:{}", file.path)),
-                        file.name.clone(),
-                        // The directory, quietly, because two files with the
-                        // same name are told apart by where they are.
-                        file.path
-                            .rsplit_once('/')
-                            .map(|(directory, _)| directory.to_string()),
+                        SharedString::from(format!("mention:{path}")),
+                        mention.name(),
+                        // Quietly, because two files with the same name are
+                        // told apart by where they are.
+                        match mention {
+                            ginka_ui::mentions::Mention::Conversation { workspace, .. } => Some(
+                                rust_i18n::t!("mention.conversation", workspace = workspace)
+                                    .to_string(),
+                            ),
+                            file => file.place(),
+                        },
                         at == self.picker_at,
                         cx.listener(move |this, _, window, cx| {
                             this.choose_mention(&path.clone(), window, cx)
@@ -14857,7 +15346,9 @@ impl Shell {
             return self.save_composer_draft(text, cx);
         }
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
-            return;
+            // Nothing to look for files in yet, but other conversations can
+            // be cited from the first message on.
+            return self.offer_mentions(&text, None, cx);
         };
         self.save_composer_draft(text.clone(), cx);
         // A command takes the whole prompt, so it is asked about first.
@@ -14888,21 +15379,59 @@ impl Shell {
             self.commands.clear();
         }
 
-        match ginka_ui::transcript::mention_being_typed(&text) {
+        self.offer_mentions(&text, Some(workspace), cx);
+    }
+
+    /// Offer what the `@` being typed could name: the files of `workspace`,
+    /// when there is one, and other conversations.
+    fn offer_mentions(
+        &mut self,
+        text: &str,
+        workspace: Option<WorkspaceId>,
+        cx: &mut Context<Self>,
+    ) {
+        match ginka_ui::transcript::mention_being_typed(text) {
             Some(query) => {
                 let query = query.to_string();
+                let asked = query.clone();
                 let link = self.link.clone();
+                let current = self.session.as_ref().and_then(|row| row.session.clone());
+                let others: Vec<(WorkspaceId, String)> = self
+                    .session
+                    .iter()
+                    .flat_map(|row| &row.repositories)
+                    .map(|known| (known.id.clone(), known.name.clone()))
+                    .collect();
                 cx.spawn(async move |this, cx| {
                     let found = cx
-                        .background_spawn(async move { link.files(&workspace, &query).await })
+                        .background_spawn(async move {
+                            let mut found = Vec::new();
+                            if let Some(workspace) = &workspace {
+                                found.push((None, false, link.files(workspace, &query).await));
+                            }
+                            for (id, name) in others {
+                                let (query, named) = ginka_ui::mentions::query_in(&query, &name);
+                                let files = link.files(&id, query).await;
+                                found.push((Some(name), named, files));
+                            }
+                            let (title, wanted) = ginka_ui::mentions::conversation_query(&query);
+                            ginka_ui::mentions::with_conversations(
+                                ginka_ui::mentions::ranked(found),
+                                link.find_sessions(title).await,
+                                wanted,
+                                current.as_ref(),
+                            )
+                        })
                         .await;
                     this.update(cx, |this, cx| {
-                        // Only if a mention is still being typed: the answer
-                        // may arrive after the user finished the word.
-                        let still = ginka_ui::transcript::mention_being_typed(
-                            &this.composer.read(cx).value(),
-                        )
-                        .is_some();
+                        // Only what was asked last: an answer may arrive after
+                        // more was typed, or after the word was finished.
+                        let text = this.composer.read(cx).value();
+                        let typed = ginka_ui::transcript::mention_being_typed(&text);
+                        if typed.is_some_and(|typed| typed != asked) {
+                            return;
+                        }
+                        let still = typed.is_some();
                         this.mentions = found;
                         this.highlight(0);
                         this.picker = (still && !this.mentions.is_empty())
@@ -14961,8 +15490,7 @@ impl Shell {
             .as_ref()
             .map(|(_, prompt)| prompt.clone())
             .unwrap_or_default();
-        self.composer
-            .update(cx, |state, cx| state.set_value(shown, window, cx));
+        self.fill_composer(shown, window, cx);
         cx.notify();
     }
 
@@ -15313,8 +15841,7 @@ impl Shell {
     fn choose_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         let completed = ginka_ui::transcript::complete_command(&text, name);
-        self.composer
-            .update(cx, |state, cx| state.set_value(completed, window, cx));
+        self.fill_composer(completed, window, cx);
         self.picker = None;
         self.commands.clear();
         cx.notify();
@@ -15324,8 +15851,7 @@ impl Shell {
     fn choose_skill(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         let completed = ginka_ui::transcript::complete_skill(&text, name);
-        self.composer
-            .update(cx, |state, cx| state.set_value(completed, window, cx));
+        self.fill_composer(completed, window, cx);
         self.picker = None;
         self.skills.clear();
         cx.notify();
@@ -15362,7 +15888,7 @@ impl Shell {
                 }
             }
             Some(Picker::Mention) => {
-                if let Some(path) = self.mentions.get(at).map(|entry| entry.path.clone()) {
+                if let Some(path) = self.mentions.get(at).map(ginka_ui::mentions::Mention::text) {
                     self.choose_mention(&path, window, cx);
                 }
             }
@@ -15380,12 +15906,21 @@ impl Shell {
         }
     }
 
+    /// Put `text` in the composer with the caret after it, where the reader
+    /// goes on typing.
+    fn fill_composer(&self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |state, cx| {
+            let end = text.len();
+            state.set_value(text, window, cx);
+            state.set_selected_range(end..end, cx);
+        });
+    }
+
     /// Put a chosen file into the prompt in place of what was typed.
     fn choose_mention(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         let completed = ginka_ui::transcript::complete_mention(&text, path);
-        self.composer
-            .update(cx, |state, cx| state.set_value(completed, window, cx));
+        self.fill_composer(completed, window, cx);
         self.picker = None;
         self.mentions.clear();
         cx.notify();
@@ -16443,26 +16978,261 @@ impl Shell {
         )
     }
 
-    /// Project name and source-folder selection, drawn as one modal workflow.
-    fn add_project_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The project dialog: what it is made from, and what it is called.
+    ///
+    /// One card of rows per choice, as in Settings, rather than a stack of
+    /// outlined boxes: the folders are the objects here and the fields are
+    /// lines of text beside their names.
+    fn add_project_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.add_project.as_ref()?;
         let tokens = Tokens::global(cx).clone();
-        let source = dialog
-            .path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| rust_i18n::t!("project.add.source.empty").to_string());
+        let colors = tokens.colors();
+        let (editing, cloning) = (dialog.editing.is_some(), dialog.cloning);
         let ready = !dialog.busy
-            && validate_project_draft(dialog.name.read(cx).value().as_ref(), dialog.path.clone())
-                .is_ok();
-        // The box is the field's border, so it is the box that shows focus;
-        // the field inside draws none of its own.
-        let name_focused = dialog
-            .name
-            .read(cx)
-            .focus_handle(cx)
-            .contains_focused(window, cx);
+            && if cloning {
+                !dialog.url.read(cx).value().trim().is_empty()
+            } else {
+                dialog.folders.main().is_some() || dialog.typed_folder(cx).is_some()
+            };
+        // Shortens paths of this machine only.
+        let home = std::env::home_dir().filter(|_| self.local_paths);
+        let line = || {
+            h_flex()
+                .w_full()
+                .min_h(px(40.))
+                .pl(px(12.))
+                .pr(px(8.))
+                .gap(px(10.))
+                .items_center()
+                .text_size(px(13.))
+        };
+        let ruled = |row: gpui::Div| row.border_t_1().border_color(colors.border_subtle);
+        let named = |label: &str| {
+            line().child(
+                div()
+                    .w(px(84.))
+                    .flex_shrink_0()
+                    .text_color(colors.text_muted)
+                    .child(rust_i18n::t!(label).to_string()),
+            )
+        };
+        let typed = |field: &Entity<InputState>| {
+            div().flex_1().min_w_0().child(
+                Input::new(field)
+                    .appearance(false)
+                    .focus_bordered(false)
+                    .disabled(dialog.busy)
+                    .px_0()
+                    .text_size(px(13.)),
+            )
+        };
 
+        let several = !dialog.folders.others().is_empty();
+        let sources = if cloning {
+            let into = dialog.into.as_ref().map_or_else(
+                || rust_i18n::t!("project.add.url.into.own").to_string(),
+                |path| short_path(path, home.as_deref()),
+            );
+            chrome::card(cx)
+                .child(named("project.add.url.label").child(typed(&dialog.url)))
+                .child(
+                    ruled(named("project.add.url.into"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(colors.text_secondary)
+                                .child(into),
+                        )
+                        // Nobody can point at a folder of another machine.
+                        .when(self.local_paths, |this| {
+                            this.child(
+                                Button::new("choose-clone-folder")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(rust_i18n::t!("project.add.url.choose").to_string())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_project_folders(window, cx)
+                                    })),
+                            )
+                        }),
+                )
+        } else {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for (index, path) in dialog.folders.paths().iter().enumerate() {
+                let group = SharedString::from(format!("project-folder-{index}"));
+                let parent = path.parent().unwrap_or(path);
+                let row = line()
+                    .group(group.clone())
+                    .child(chrome::icon_tile(Icon::new(IconName::Folder), cx))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_baseline()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(200.))
+                                    .truncate()
+                                    .font_medium()
+                                    .text_color(colors.text_primary)
+                                    .child(folder_name(path)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(colors.text_muted)
+                                    .child(short_path(parent, home.as_deref())),
+                            ),
+                    )
+                    // Which one is the main one only matters beside another.
+                    .when(index == 0 && several, |this| {
+                        this.child(chrome::pill(
+                            rust_i18n::t!("project.add.folders.main").to_string(),
+                            Tone::Quiet,
+                            cx,
+                        ))
+                    })
+                    .when(index > 0 && !editing, |this| {
+                        this.child(
+                            div()
+                                .opacity(0.)
+                                .group_hover(group, |this| this.opacity(1.))
+                                .child(
+                                    Button::new(("make-main-folder", index))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(
+                                            rust_i18n::t!("project.add.folders.make_main")
+                                                .to_string(),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(dialog) = this.add_project.as_mut() {
+                                                dialog.folders.make_main(index);
+                                                this.project_sources_changed(window, cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                    })
+                    // A project that exists keeps the folder it is keyed by.
+                    .when(index > 0 || !editing, |this| {
+                        this.child(
+                            Button::new(("remove-folder", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Close).text_color(colors.text_muted))
+                                .tooltip(rust_i18n::t!("project.add.folders.remove").to_string())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(dialog) = this.add_project.as_mut() {
+                                        dialog.folders.remove(index);
+                                        this.project_sources_changed(window, cx);
+                                    }
+                                })),
+                        )
+                    });
+                rows.push(if index > 0 {
+                    ruled(row).into_any_element()
+                } else {
+                    row.into_any_element()
+                });
+            }
+            let empty = rows.is_empty();
+            let hover = colors.row_hover();
+            let ring = colors.accent.opacity(0.55);
+            let add = if empty { line() } else { ruled(line()) };
+            if let Some(field) = &dialog.typed {
+                rows.push(
+                    add.child(typed(field))
+                        .child(
+                            Button::new("add-typed-folder")
+                                .ghost()
+                                .xsmall()
+                                .label(rust_i18n::t!("project.add.folders.add").to_string())
+                                .disabled(dialog.typed_folder(cx).is_none())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(dialog) = this.add_project.as_mut() {
+                                        dialog.add_typed(window, cx);
+                                        this.project_sources_changed(window, cx);
+                                    }
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            } else {
+                rows.push(
+                    // The card rounds its corners but does not clip to them.
+                    add.id("choose-project-folders")
+                        .rounded_b(px(tokens.radius.card))
+                        .when(empty, |this| this.rounded(px(tokens.radius.card)))
+                        .tab_index(0)
+                        .focus_visible(move |this| this.bg(ring.opacity(0.2)))
+                        .cursor_pointer()
+                        .hover(move |this| this.bg(hover))
+                        .text_color(colors.text_secondary)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            // Return in a field submits; here it opens the picker.
+                            cx.stop_propagation();
+                            this.choose_project_folders(window, cx)
+                        }))
+                        .child(
+                            div()
+                                .w(px(24.))
+                                .flex()
+                                .justify_center()
+                                .child(Icon::new(IconName::Plus).with_size(px(14.))),
+                        )
+                        .child(
+                            rust_i18n::t!(if empty {
+                                "project.add.folders.choose"
+                            } else {
+                                "project.add.folders.add"
+                            })
+                            .to_string(),
+                        )
+                        .into_any_element(),
+                );
+            }
+            chrome::card(cx).overflow_hidden().child(
+                v_flex()
+                    .id("project-folders")
+                    .max_h(px(246.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+        };
+
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.add_project = None;
+            cx.notify();
+        };
+        let hint = (!cloning).then(|| {
+            rust_i18n::t!(if several {
+                "project.add.folders.hint.several"
+            } else {
+                "project.add.folders.hint"
+            })
+            .to_string()
+        });
+        let choice = |id: &'static str, label: &str, clone: bool, cx: &mut Context<Self>| {
+            chrome::segment(id, rust_i18n::t!(label).to_string(), cloning == clone, cx).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    if let Some(dialog) = this.add_project.as_mut().filter(|dialog| !dialog.busy) {
+                        dialog.cloning = clone;
+                        dialog.error = None;
+                        let field = if clone { &dialog.url } else { &dialog.name };
+                        field.read(cx).focus_handle(cx).focus(window, cx);
+                        this.project_sources_changed(window, cx);
+                    }
+                }),
+            )
+        };
         Some(
             div()
                 .absolute()
@@ -16470,174 +17240,271 @@ impl Shell {
                 .left_0()
                 .size_full()
                 .flex()
-                .items_center()
                 .justify_center()
-                .bg(tokens.colors().bg_window.opacity(0.72))
+                .items_start()
+                .occlude()
+                .bg(colors.bg_window.opacity(0.5))
                 .child(
                     v_flex()
                         .id("add-project-dialog")
-                        .w(px(620.))
-                        .p_5()
-                        .gap_4()
-                        .rounded(px(tokens.radius.card))
-                        .bg(tokens.colors().popover())
+                        .occlude()
+                        .mt(px(120.))
+                        .w(px(480.))
+                        .p_4()
+                        .gap_3()
+                        .rounded(px(tokens.radius.card + 4.))
+                        .bg(colors.popover())
                         .border_1()
-                        .border_color(tokens.colors().border_strong)
-                        .shadow(tokens.colors().float_shadow())
+                        .border_color(colors.border_strong)
+                        .shadow(colors.float_shadow())
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             this.add_project_key(event, window, cx)
                         }))
                         .child(
                             h_flex()
                                 .w_full()
+                                .min_h(px(28.))
                                 .items_center()
                                 .child(
                                     div()
                                         .flex_1()
-                                        .text_xl()
-                                        .font_semibold()
-                                        .text_color(tokens.colors().text_primary)
-                                        .child(rust_i18n::t!("project.add.title").to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .id("add-project-close")
-                                        .p_1()
-                                        .rounded(px(tokens.radius.control()))
-                                        .cursor_pointer()
-                                        .hover(|this| this.bg(tokens.colors().row_hover()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.add_project = None;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            Icon::new(IconName::Close)
-                                                .size_4()
-                                                .text_color(tokens.colors().text_secondary),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .h(px(46.))
-                                .px_3()
-                                .gap_2()
-                                .items_center()
-                                .rounded(px(tokens.radius.control()))
-                                .border_1()
-                                .border_color(if name_focused {
-                                    cx.theme().ring
-                                } else {
-                                    tokens.colors().border_strong
-                                })
-                                .child(
-                                    Icon::new(IconName::Folder)
-                                        .size_4()
-                                        .text_color(tokens.colors().text_secondary),
-                                )
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&dialog.name)
-                                            .appearance(false)
-                                            .focus_bordered(false),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(tokens.colors().text_secondary)
-                                .child(rust_i18n::t!("project.add.source.label").to_string()),
-                        )
-                        .child(match &dialog.typed {
-                            Some(typed) => ginka_ui::field::input(typed).into_any_element(),
-                            None => v_flex()
-                                .id("choose-project-folder")
-                                .w_full()
-                                .h(px(118.))
-                                .px_4()
-                                .gap_2()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(tokens.radius.control()))
-                                .border_1()
-                                .border_color(tokens.colors().border_subtle)
-                                .cursor_pointer()
-                                .hover(|this| this.bg(tokens.colors().row_hover()))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_project_folder(window, cx)
-                                }))
-                                .child(
-                                    Icon::new(IconName::Folder)
-                                        .size_5()
-                                        .text_color(tokens.colors().text_muted),
-                                )
-                                .child(
-                                    div()
                                         .text_sm()
-                                        .text_color(tokens.colors().text_primary)
-                                        .child(source),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(tokens.colors().text_muted)
+                                        .font_semibold()
+                                        .text_color(colors.text_primary)
                                         .child(
-                                            rust_i18n::t!("project.add.source.hint").to_string(),
+                                            rust_i18n::t!(if editing {
+                                                "project.add.title.edit"
+                                            } else {
+                                                "project.add.title"
+                                            })
+                                            .to_string(),
                                         ),
                                 )
-                                .into_any_element(),
-                        })
+                                .when(!editing, |this| {
+                                    let folders = choice(
+                                        "project-from-folders",
+                                        "project.add.from.folders",
+                                        false,
+                                        cx,
+                                    );
+                                    let clone = choice(
+                                        "project-from-clone",
+                                        "project.add.from.clone",
+                                        true,
+                                        cx,
+                                    );
+                                    this.child(chrome::segmented(cx).child(folders).child(clone))
+                                }),
+                        )
+                        .child(sources)
+                        .child(
+                            chrome::card(cx)
+                                .child(named("project.add.name.label").child(typed(&dialog.name))),
+                        )
+                        .children(hint.map(|hint| {
+                            div()
+                                .px(px(2.))
+                                .text_xs()
+                                .text_color(colors.text_muted)
+                                .child(hint)
+                        }))
                         .children(dialog.error.clone().map(|error| {
                             div()
+                                .px(px(2.))
                                 .text_xs()
-                                .text_color(tokens.colors().status_error)
+                                .text_color(colors.status_error)
                                 .child(error)
                         }))
                         .child(
                             h_flex()
                                 .w_full()
+                                .pt_1()
                                 .justify_end()
                                 .gap_2()
                                 .child(
-                                    div()
-                                        .id("add-project-cancel")
-                                        .px_3()
-                                        .py_2()
-                                        .rounded(px(tokens.radius.row))
-                                        .text_sm()
-                                        .text_color(tokens.colors().text_secondary)
-                                        .cursor_pointer()
-                                        .hover(|this| this.bg(tokens.colors().row_hover()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.add_project = None;
-                                            cx.notify();
-                                        }))
-                                        .child(rust_i18n::t!("project.add.cancel").to_string()),
+                                    Button::new("add-project-cancel")
+                                        .ghost()
+                                        .compact()
+                                        .label(rust_i18n::t!("project.add.cancel").to_string())
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| close(this, cx)),
+                                        ),
                                 )
                                 .child(
-                                    div()
-                                        .id("add-project-submit")
-                                        .px_4()
-                                        .py_2()
-                                        .rounded(px(tokens.radius.row))
-                                        .bg(tokens.colors().accent.opacity(if ready {
-                                            0.7
-                                        } else {
-                                            0.2
-                                        }))
-                                        .text_sm()
-                                        .text_color(if ready {
-                                            tokens.colors().text_primary
-                                        } else {
-                                            tokens.colors().text_muted
-                                        })
-                                        .cursor_pointer()
+                                    Button::new("add-project-submit")
+                                        .primary()
+                                        .compact()
+                                        .disabled(!ready)
+                                        .label(
+                                            rust_i18n::t!(match (cloning, dialog.busy) {
+                                                (true, true) => "project.add.url.working",
+                                                (true, false) => "project.add.url.submit",
+                                                _ if editing => "project.add.submit.edit",
+                                                _ => "project.add.submit",
+                                            })
+                                            .to_string(),
+                                        )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_add_project(window, cx)
-                                        }))
-                                        .child(rust_i18n::t!("project.add.submit").to_string()),
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The setup dialog: what runs in a new worktree and which files come
+    /// along, for one repository at a time.
+    fn setup_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use ginka_ui::setup::Submit;
+        let dialog = self.setup_dialog.as_ref()?;
+        let form = &dialog.forms[dialog.at];
+        let tokens = Tokens::global(cx).clone();
+        let colors = tokens.colors();
+        let submit = form.submit(cx);
+        let note = |text: String, color: gpui::Hsla| {
+            div().px(px(2.)).text_xs().text_color(color).child(text)
+        };
+        let field = |label: &str, state: &Entity<TextareaState>| {
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    div()
+                        .px(px(2.))
+                        .text_xs()
+                        .text_color(colors.text_secondary)
+                        .child(rust_i18n::t!(label).to_string()),
+                )
+                .child(
+                    chrome::card(cx).px(px(10.)).py(px(4.)).child(
+                        Textarea::new(state)
+                            .appearance(false)
+                            .disabled(dialog.busy || form.shown.problem.is_some())
+                            .font_family(cx.theme_mono_font())
+                            .text_size(px(12.5)),
+                    ),
+                )
+        };
+        let repositories = (dialog.forms.len() > 1).then(|| {
+            h_flex().w_full().child(chrome::segmented(cx).children(
+                dialog.forms.iter().enumerate().map(|(at, form)| {
+                    chrome::segment(
+                        ("setup-repository", at),
+                        folder_name(&form.shown.folder),
+                        at == dialog.at,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(dialog) =
+                            this.setup_dialog.as_mut().filter(|dialog| !dialog.busy)
+                        {
+                            dialog.at = at;
+                            dialog.error = None;
+                            dialog.focus(window, cx);
+                            cx.notify();
+                        }
+                    }))
+                }),
+            ))
+        });
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_start()
+                .occlude()
+                .bg(colors.bg_window.opacity(0.5))
+                .child(
+                    v_flex()
+                        .id("setup-dialog")
+                        .occlude()
+                        .mt(px(120.))
+                        .w(px(520.))
+                        .p_4()
+                        .gap_3()
+                        .rounded(px(tokens.radius.card + 4.))
+                        .bg(colors.popover())
+                        .border_1()
+                        .border_color(colors.border_strong)
+                        .shadow(colors.float_shadow())
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.setup_dialog = None;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(colors.text_primary)
+                                .child(rust_i18n::t!("setup.title").to_string()),
+                        )
+                        .children(repositories)
+                        .when(
+                            !form.shown.allowed && form.shown.problem.is_none(),
+                            |this| {
+                                this.child(note(
+                                    rust_i18n::t!("setup.ask").to_string(),
+                                    colors.text_primary,
+                                ))
+                            },
+                        )
+                        .child(field("setup.commands", &form.commands))
+                        .child(field("setup.copy", &form.copy))
+                        .child(note(
+                            rust_i18n::t!("setup.hint").to_string(),
+                            colors.text_muted,
+                        ))
+                        .children(
+                            form.shown
+                                .problem
+                                .clone()
+                                .or_else(|| dialog.error.clone())
+                                .map(|error| note(error, colors.status_error)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .pt_1()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("setup-cancel")
+                                        .ghost()
+                                        .compact()
+                                        .label(rust_i18n::t!("project.add.cancel").to_string())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.setup_dialog = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("setup-submit")
+                                        .primary()
+                                        .compact()
+                                        .disabled(dialog.busy || submit == Submit::Nothing)
+                                        .label(
+                                            rust_i18n::t!(match (
+                                                submit,
+                                                form.shown.waiting.is_empty()
+                                            ) {
+                                                (Submit::Allow, true) => "setup.allow",
+                                                (Submit::Allow, false) => "setup.allow.run",
+                                                (_, false) => "setup.save.run",
+                                                _ => "project.add.submit.edit",
+                                            })
+                                            .to_string(),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_setup(window, cx)
+                                        })),
                                 ),
                         ),
                 )
@@ -18003,6 +18870,7 @@ impl Shell {
             .filter(|drag| drag.terminal == *terminal)
             .map(|drag| drag.selection);
         let worktree = self.session.as_ref().map(|row| row.path.clone());
+        let others = self.session.as_ref().map(other_roots).unwrap_or_default();
         let active = self.terminals.active_id().as_ref() == Some(terminal);
         let focus_terminal = terminal.clone();
         let drag_terminal = terminal.clone();
@@ -18050,7 +18918,7 @@ impl Shell {
                 let text = row.iter().map(|cell| cell.text).collect::<String>();
                 let links = worktree
                     .as_deref()
-                    .map(|root| ginka_ui::terminal::file_links(&text, root))
+                    .map(|root| ginka_ui::terminal::file_links(&text, root, &others))
                     .unwrap_or_default();
                 let mut elements = Vec::new();
                 let mut column = 0;
@@ -18096,21 +18964,10 @@ impl Shell {
                                 ),
                             ))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(range) = click_link.selection_range()
-                                    && let Some(workspace) =
-                                        this.session.as_ref().map(|row| row.workspace.clone())
-                                {
-                                    this.open_definition(
-                                        &workspace,
-                                        ginka_ui::editor::DefinitionTarget {
-                                            path: path.clone(),
-                                            range,
-                                        },
-                                        window,
-                                        cx,
-                                    );
+                                if let Some(range) = click_link.selection_range() {
+                                    this.open_file_at(path.clone(), range, window, cx);
                                 } else {
-                                    this.open_file(path.clone(), false, window, cx);
+                                    this.open_file(path.clone(), window, cx);
                                 }
                             }))
                             .into_any_element(),
@@ -18259,6 +19116,14 @@ fn terminal_cell(
         .into_any_element()
 }
 
+/// Where a workspace's other repositories are.
+fn other_roots(row: &ginka_ui::workspace::SessionRow) -> Vec<std::path::PathBuf> {
+    row.repositories
+        .iter()
+        .map(|known| known.path.clone())
+        .collect()
+}
+
 /// Re-read the workspaces and hand back the selected session, if any.
 ///
 /// `Err` means the window has gone, which is how both loops know to stop.
@@ -18270,12 +19135,13 @@ async fn pull_rows(
     let listing = link.clone();
     // A request to the daemon, which does the storage and one `git status` per
     // worktree: off the main thread, or the window stalls on every refresh.
-    let (showing, wants_changes, wants_usage, usage_models, wants_history, context_lines) = this
-        .update(cx, |this, cx| {
+    let (showing, target, wants_changes, wants_usage, usage_models, wants_history, context_lines) =
+        this.update(cx, |this, cx| {
             let surfaces = this.surfaces.read(cx);
             let git = surfaces.shows(ginka_ui::surface::Surface::Git);
             (
                 this.session.as_ref().map(|row| row.workspace.clone()),
+                this.repository_target(cx),
                 // Only while the surface that shows them is on screen: reading
                 // a diff runs git over the whole worktree, and a panel nobody
                 // is looking at is not worth that on every tick.
@@ -18288,6 +19154,7 @@ async fn pull_rows(
         })
         .map_err(|_| ())?;
     let requested_workspace = showing.clone();
+    let requested_target = target.clone();
     let (
         rows,
         projects,
@@ -18297,6 +19164,7 @@ async fn pull_rows(
         plans,
         usage,
         checkpoints,
+        target_checkpoints,
         workspace_sessions,
         changes,
         staged_changes,
@@ -18325,11 +19193,15 @@ async fn pull_rows(
                 Some(workspace) => listing.checkpoints(workspace).await,
                 None => Vec::new(),
             };
+            let target_checkpoints = match &target {
+                Some(target) if target.repository().is_some() => listing.checkpoints(target).await,
+                _ => checkpoints.clone(),
+            };
             let workspace_sessions = match &showing {
                 Some(workspace) => listing.sessions(workspace.clone()).await,
                 None => Vec::new(),
             };
-            let (changes, staged_changes, comments) = match (&showing, wants_changes) {
+            let (changes, staged_changes, comments) = match (&target, wants_changes) {
                 (Some(workspace), true) => (
                     listing
                         .changes_with_context(
@@ -18349,7 +19221,7 @@ async fn pull_rows(
                 ),
                 _ => (None, None, Vec::new()),
             };
-            let history = match (&showing, wants_history) {
+            let history = match (&target, wants_history) {
                 (Some(workspace), true) => listing.history(workspace, 50).await,
                 _ => Vec::new(),
             };
@@ -18362,6 +19234,7 @@ async fn pull_rows(
                 plans,
                 usage,
                 checkpoints,
+                target_checkpoints,
                 workspace_sessions,
                 changes,
                 staged_changes,
@@ -18396,10 +19269,16 @@ async fn pull_rows(
         if this.session.as_ref().map(|row| &row.workspace) == requested_workspace.as_ref() {
             this.workspace_sessions = workspace_sessions;
         }
+        // Turned to another repository since, it has been read for already.
+        let still_shown = this.repository_target(cx) == requested_target;
+        if still_shown {
+            this.surfaces.update(cx, |surfaces, cx| {
+                surfaces.set_checkpoints(target_checkpoints, cx)
+            });
+        }
         let has_worktree = this.session.is_some();
         this.surfaces.update(cx, |surfaces, cx| {
-            surfaces.set_checkpoints(this.checkpoints.clone(), cx);
-            surfaces.set_has_worktree(has_worktree, cx);
+            surfaces.set_has_worktree(has_worktree, cx)
         });
         if let Some(usage) = usage {
             this.surfaces
@@ -18412,7 +19291,7 @@ async fn pull_rows(
             sidebar.set_projects(listed, cx);
             sidebar.set_trouble(trouble, cx);
         });
-        if wants_changes {
+        if wants_changes && still_shown {
             this.surfaces.update(cx, |surfaces, cx| {
                 if surfaces.diff_context() != context_lines {
                     return;
@@ -18458,6 +19337,7 @@ async fn pull_rows(
         }
         // The saved commands follow the project on screen, on the same tick.
         this.refresh_quick_commands(cx);
+        this.refresh_setups(cx);
         this.refresh_cron_jobs(cx);
         match this.sidebar.read(cx).selected_row().cloned() {
             Some(mut row) => {
@@ -18484,6 +19364,16 @@ async fn pull_rows(
                         .find(|session| &session.id == selected)
                 {
                     row.select_session(session);
+                }
+                // The conversation on screen was moved or deleted from
+                // elsewhere, and the workspace has no other to show.
+                let shown = this.session.as_ref().and_then(|row| row.session.as_ref());
+                if !arrived
+                    && row.session.is_none()
+                    && shown.is_some()
+                    && shown == this.transcript_of.as_ref()
+                {
+                    this.forget_transcript();
                 }
                 this.session = Some(row);
                 if arrived {
@@ -18611,8 +19501,23 @@ impl Render for Shell {
         if let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) {
             // Whether the branch has an open pull request whose checks the
             // Git surface can offer to fix.
+            let repositories = self
+                .session
+                .as_ref()
+                .map(|row| row.repositories.clone())
+                .unwrap_or_default();
+            let own_dirty = self.session.as_ref().is_some_and(|row| row.status.dirty);
+            let target = self.repository_target(cx);
+            let other = repositories
+                .iter()
+                .find(|known| Some(&known.id) == target.as_ref())
+                .cloned();
             let open_pull_request = self.session.as_ref().is_some_and(|row| {
-                row.pull_request.as_ref().is_some_and(|pull_request| {
+                let pull_request = match &other {
+                    Some(other) => &other.pull_request,
+                    None => &row.pull_request,
+                };
+                pull_request.as_ref().is_some_and(|pull_request| {
                     matches!(
                         pull_request.state,
                         ginka_protocol::model::PullRequestState::Open
@@ -18620,9 +19525,23 @@ impl Render for Shell {
                     )
                 })
             });
+            let watch = self
+                .session
+                .as_ref()
+                .filter(|_| other.is_none())
+                .and_then(|row| row.pull_request_watch.clone());
+            let unpublished = other.is_none()
+                && workspace.parts().is_some_and(|(name, _)| {
+                    self.projects
+                        .iter()
+                        .any(|project| project.name == name && project.unpublished)
+                });
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_workspace(workspace, window, cx);
+                surfaces.set_repositories(repositories, own_dirty, cx);
                 surfaces.set_open_pull_request(open_pull_request);
+                surfaces.set_pull_request_watch(watch);
+                surfaces.set_unpublished(unpublished);
             });
         }
         // Copied out: the headers below bind listeners through `cx`, and a
@@ -18838,7 +19757,8 @@ impl Render for Shell {
                     .map(|view| overlay_fade("image-markup", view)),
             )
             .children(
-                self.add_project_view(window, cx)
+                self.add_project_view(cx)
+                    .or_else(|| self.setup_view(cx))
                     .map(|view| overlay_fade("add-project", view)),
             )
             .children(
@@ -19003,23 +19923,197 @@ struct LoginKey {
     busy: bool,
 }
 
-/// The add-project modal's state while it is open.
+/// The setup dialog's state while it is open.
+struct SetupDialog {
+    /// Whose setup it is.
+    project: ProjectName,
+    /// One for each of its repositories; never empty.
+    forms: Vec<SetupForm>,
+    /// The one on show.
+    at: usize,
+    /// What the daemon refused.
+    error: Option<String>,
+    /// Set while the daemon is being asked.
+    busy: bool,
+}
+
+/// One repository's setup, with an entry on each line of a field.
+struct SetupForm {
+    /// The file as the fields were filled from it.
+    shown: ginka_protocol::model::FolderSetup,
+    commands: Entity<TextareaState>,
+    copy: Entity<TextareaState>,
+    /// Redraw as the fields change what submitting does.
+    _changed: [Subscription; 2],
+}
+
+impl SetupForm {
+    fn submit(&self, cx: &App) -> ginka_ui::setup::Submit {
+        ginka_ui::setup::submit(
+            &self.shown,
+            &self.copy.read(cx).value(),
+            &self.commands.read(cx).value(),
+        )
+    }
+}
+
+impl SetupDialog {
+    fn new(
+        project: ProjectName,
+        setups: Vec<ginka_protocol::model::FolderSetup>,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) -> Self {
+        let at = folder
+            .and_then(|folder| setups.iter().position(|setup| setup.folder == folder))
+            .unwrap_or_default();
+        let forms = setups
+            .into_iter()
+            .map(|shown| {
+                let mut field = |text: String, hint: &str, rows| {
+                    cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .placeholder(rust_i18n::t!("setup.example", text = hint).to_string())
+                            .auto_grow(rows, 10)
+                            .default_value(text)
+                    })
+                };
+                let commands = field(shown.commands.join("\n"), "pnpm install", 3);
+                let copy = field(shown.copy.join("\n"), ".env", 2);
+                let changed = [&commands, &copy].map(|field| {
+                    cx.subscribe(field, |_, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    })
+                });
+                SetupForm {
+                    shown,
+                    commands,
+                    copy,
+                    _changed: changed,
+                }
+            })
+            .collect();
+        Self {
+            project,
+            forms,
+            at,
+            error: None,
+            busy: false,
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut Context<Shell>) {
+        let commands = self.forms[self.at].commands.clone();
+        commands.update(cx, |field, cx| field.focus(window, cx));
+    }
+}
+
+/// The project dialog's state while it is open.
 struct AddProject {
+    /// The project being edited; none while one is being added.
+    editing: Option<ProjectRow>,
+    /// Clone a repository rather than use folders that are here.
+    cloning: bool,
     /// Reader-facing name stored separately from the stable path-derived key.
     name: Entity<InputState>,
-    /// Source folder, chosen through the platform picker or typed.
-    path: Option<PathBuf>,
-    /// Where it is typed, for a daemon on another machine: this one's picker
-    /// cannot see the folders there.
+    /// The repository to clone.
+    url: Entity<InputState>,
+    /// Where the clone goes; Ginka's own directory when nothing is chosen.
+    into: Option<PathBuf>,
+    /// The project's folders, its own one first.
+    folders: ProjectFolders,
+    /// Where a folder is typed, for a daemon on another machine: this one's
+    /// picker cannot see the folders there.
     typed: Option<Entity<InputState>>,
-    /// Keeps the typed path and `path` the same thing.
-    _path_changed: Option<Subscription>,
     /// What validation or the daemon refused.
     error: Option<String>,
     /// Set while the daemon is being asked, so Return twice is one request.
     busy: bool,
-    /// Keeps the name field driving the modal's validation state.
-    _name_changed: Subscription,
+    /// Redraw as the fields change what can be submitted.
+    _changed: Vec<Subscription>,
+}
+
+impl AddProject {
+    fn new(local_paths: bool, window: &mut Window, cx: &mut Context<Shell>) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx));
+        let typed = (!local_paths).then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(rust_i18n::t!("project.add.source.typed").to_string())
+            })
+        });
+        let url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(rust_i18n::t!("project.add.url.placeholder").to_string())
+        });
+        let changed = [Some(&name), Some(&url), typed.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|field| {
+                cx.subscribe_in(field, window, |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.project_sources_changed(window, cx);
+                    }
+                })
+            })
+            .collect();
+        let first = typed.as_ref().unwrap_or(&name);
+        first.read(cx).focus_handle(cx).focus(window, cx);
+        Self {
+            editing: None,
+            cloning: false,
+            name,
+            url,
+            into: None,
+            folders: ProjectFolders::default(),
+            typed,
+            error: None,
+            busy: false,
+            _changed: changed,
+        }
+    }
+
+    /// Show what `row` has now.
+    fn edit(&mut self, row: &ProjectRow) {
+        self.folders = ProjectFolders::of(PathBuf::from(row.path.to_string()), row.folders.clone());
+        self.editing = Some(row.clone());
+    }
+
+    /// The folder typed and not added yet.
+    fn typed_folder(&self, cx: &App) -> Option<PathBuf> {
+        let typed = self.typed.as_ref()?.read(cx).value().trim().to_string();
+        (!typed.is_empty()).then(|| PathBuf::from(typed))
+    }
+
+    /// Add the typed folder to the others, and empty its field.
+    fn add_typed(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
+        if let Some(folder) = self.typed_folder(cx) {
+            self.folders.add([folder]);
+        }
+        if let Some(typed) = &self.typed {
+            typed.update(cx, |typed, cx| typed.set_value("", window, cx));
+        }
+    }
+
+    /// What the project is called when no name is typed.
+    fn default_name(&self, cx: &App) -> String {
+        if let Some(row) = &self.editing {
+            return row.name.0.clone();
+        }
+        let from = if self.cloning {
+            ginka_core::clone::folder_for(&self.url.read(cx).value()).ok()
+        } else {
+            let typed = self.typed_folder(cx);
+            self.folders
+                .main()
+                .or(typed.as_ref())
+                .map(|path| folder_name(path))
+        };
+        from.unwrap_or_else(|| rust_i18n::t!("project.add.name.optional").to_string())
+    }
 }
 
 /// The palette's own state while it is open.

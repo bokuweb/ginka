@@ -46,6 +46,33 @@ pub struct Project {
     /// `None` means "not probed yet", and is treated as `true` so the first CI
     /// poll after a cold boot still runs.
     pub has_origin: Option<bool>,
+    /// The other folders its agents may read and change. A new worktree
+    /// workspace has a worktree of each that is a repository
+    /// ([`WorkspaceSummary::repositories`]); any other is worked in where it is.
+    /// Worktrees, git and checkpoints stay with `path`.
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
+}
+
+/// What one repository of a project wants done in a new worktree, as its
+/// `.ginka/config.json` says.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSetup {
+    /// The repository; the project's own folder or one of its others.
+    pub folder: PathBuf,
+    /// Untracked files to copy into the worktree, relative to the folder.
+    pub copy: Vec<String>,
+    /// Shell commands to run in the worktree, in order.
+    pub commands: Vec<String>,
+    /// Whether the user allowed exactly these commands, or there are none.
+    pub allowed: bool,
+    /// Why the file could not be read, when it could not.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// The project's workspaces that were made without running the commands.
+    #[serde(default)]
+    pub waiting: Vec<crate::WorkspaceId>,
 }
 
 /// Whether a project has git features at all.
@@ -165,6 +192,10 @@ pub struct WorkspaceFolder {
 impl Worktree {
     /// The id everything else in the system hangs off.
     pub fn workspace_id(&self) -> WorkspaceId {
+        // One standing in for a repository beside the workspace's own.
+        if let Some((workspace, repository)) = self.name.split_once('@') {
+            return WorkspaceId::new(&self.project, workspace).in_repository(repository);
+        }
         WorkspaceId::new(&self.project, &self.name)
     }
 }
@@ -221,6 +252,39 @@ pub struct PullRequest {
     /// When it was merged or closed, in Unix seconds, when the host said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<i64>,
+}
+
+/// A pull request whose news is sent to a conversation as it happens.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestWatch {
+    /// The pull request's number.
+    pub number: u32,
+    /// The conversation that is told.
+    pub session: SessionId,
+    /// Why it stopped; `None` while it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<WatchEnd>,
+}
+
+/// Why a [`PullRequestWatch`] stopped by itself.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchEnd {
+    /// The pull request was merged.
+    Merged,
+    /// It was closed without being merged.
+    Closed,
+    /// Its workspace was archived.
+    Archived,
+    /// Someone stopped the conversation that was told.
+    Stopped,
+    /// Too many messages in a row were about comments alone.
+    OnlyComments,
+    /// It could not be read, or the conversation not reached, too many times
+    /// in a row.
+    Unreadable,
 }
 
 /// One agent conversation, scoped to one workspace and one driver.
@@ -1484,6 +1548,36 @@ pub struct WorkspaceSummary {
     /// MCP, or by a person — and when. Orca's worktree comment.
     #[serde(default)]
     pub status_note: Option<StatusNote>,
+    /// The watch on its pull request, going on or ended; `None` when none
+    /// was ever asked for, or it was turned off.
+    #[serde(default)]
+    pub pull_request_watch: Option<PullRequestWatch>,
+    /// The project's other repositories, as this workspace has them.
+    #[serde(default)]
+    pub repositories: Vec<WorkspaceRepository>,
+}
+
+/// One of the project's other repositories in a workspace.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRepository {
+    /// What the Git and file requests take to work in it; see
+    /// [`WorkspaceId::in_repository`].
+    pub id: WorkspaceId,
+    /// Its name within the workspace.
+    pub name: String,
+    /// Where the workspace's agents work on it. A daemon-host path.
+    pub path: PathBuf,
+    /// The live branch; `HEAD` when detached.
+    pub branch: String,
+    /// Whether `path` is a worktree of the workspace's own. When not, it is
+    /// the project's folder itself, changed in place and left out of undo.
+    pub own: bool,
+    /// How it stands against its upstream.
+    pub status: BranchStatus,
+    /// The pull request opened from its branch, when the daemon has seen one.
+    #[serde(default)]
+    pub pull_request: Option<PullRequest>,
 }
 
 /// The provider word for the MCP servers Ginka hands to every agent it
@@ -1789,6 +1883,8 @@ mod tests {
             queued: 0,
             pull_request: None,
             status_note: None,
+            pull_request_watch: None,
+            repositories: Vec::new(),
         };
         assert!(summary.needs_attention());
         assert_eq!(summary.id().0, "comet/bright-harbor");
@@ -1837,6 +1933,8 @@ mod tests {
             queued: 0,
             pull_request: None,
             status_note: None,
+            pull_request_watch: None,
+            repositories: Vec::new(),
         })
         .unwrap();
         let mut object = json.as_object().unwrap().clone();

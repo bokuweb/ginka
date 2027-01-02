@@ -16,23 +16,28 @@ use crate::checkpoint;
 use crate::connector::{self, ConnectorControl};
 use crate::driver::{AgentDriver, Registry, SessionSpec};
 use crate::registry;
+use crate::repositories::{self, Repository};
+use crate::setup_trust;
 use crate::{Paths, git, project, session};
 use anyhow::{Context as _, Result};
 use ginka_protocol::event::{AgentEvent, DaemonEvent};
 use ginka_protocol::ids::slugify;
 use ginka_protocol::model::TranscriptPayload;
 use ginka_protocol::model::{
-    AgentStatus, ChangeSource, Changes, EVERY_AGENT, Project, ProjectKind, Session, SessionOrigin,
-    SessionState, WorkspaceSummary, Worktree,
+    AgentStatus, ChangeSource, Changes, Checkpoint, EVERY_AGENT, Project, ProjectKind, Session,
+    SessionOrigin, SessionState, WorkspaceRepository, WorkspaceSummary, Worktree,
 };
 use ginka_protocol::provider::{AccessMode, OptionOutcome, ProviderKind, SessionOptions};
 use ginka_protocol::rpc::{ProviderSetting, Request, Response};
 use ginka_protocol::{CheckpointId, ProjectName, RpcError, SessionId, WorkspaceId};
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod cleanup;
+mod pr_watch;
 pub use cleanup::clean_up_shared;
+pub use pr_watch::{WatchPlan, poll_watches_shared};
 
 /// Where the service announces things that happened.
 ///
@@ -66,45 +71,10 @@ enum Step {
     Away(Box<dyn FnOnce() -> Finish + Send>),
 }
 
-/// Check out `branch` from `base` as a new worktree at `path`, with the
-/// ignored files the repository asks every worktree to start with. Returns
-/// the path as git records it, which on macOS differs from the one asked for
-/// (/var against /private/var).
-fn check_out(
-    project: &std::path::Path,
-    path: &std::path::Path,
-    branch: &str,
-    base: &str,
-) -> Result<std::path::PathBuf> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    git::add_worktree(project, path, branch, base)?;
-    // `.worktreeinclude`, best-effort: a missing `.env` should not cost the
-    // reader the worktree itself.
-    match crate::worktree_include::copy_included(project, path) {
-        Ok(copied) if !copied.is_empty() => {
-            tracing::info!(count = copied.len(), "copied .worktreeinclude files");
-        }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "could not copy .worktreeinclude files"),
-    }
-    // …and the heavy ignored directories it shares rather than copies
-    // (`.worktreeshare`), on the same terms.
-    match crate::worktree_include::link_shared(project, path) {
-        Ok(linked) if !linked.is_empty() => {
-            tracing::info!(?linked, "linked .worktreeshare directories");
-        }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "could not link .worktreeshare directories"),
-    }
-    Ok(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
-}
-
-/// Search a project's worktrees for paths and lines matching `query`, up
+/// Search the checkouts of a project for paths and lines matching `query`, up
 /// to `limit` of each across all of them, in the order given.
 fn search_worktrees(
-    worktrees: &[Worktree],
+    checkouts: &[(WorkspaceId, std::path::PathBuf)],
     query: &str,
     limit: Option<u32>,
 ) -> Result<(
@@ -118,13 +88,12 @@ fn search_worktrees(
     let mut remaining_matches = limit;
     let mut files = Vec::new();
     let mut matches = Vec::new();
-    for worktree in worktrees {
+    for (workspace, path) in checkouts {
         if remaining_files == 0 && remaining_matches == 0 {
             break;
         }
-        let workspace = worktree.workspace_id();
         if remaining_files > 0 {
-            let paths = crate::files::list(&worktree.path)?;
+            let paths = crate::files::list(path)?;
             let found = crate::files::search(&paths, query, remaining_files);
             remaining_files = remaining_files.saturating_sub(found.len());
             files.extend(
@@ -136,7 +105,7 @@ fn search_worktrees(
                     }),
             );
         }
-        let found = crate::files::search_content(&worktree.path, query, remaining_matches)?;
+        let found = crate::files::search_content(path, query, remaining_matches)?;
         remaining_matches = remaining_matches.saturating_sub(found.len());
         matches.extend(
             found
@@ -732,18 +701,19 @@ impl Service {
                 into,
                 message,
             } => {
-                let planned = self.worktree(&workspace).and_then(|worktree| {
-                    let project = self.project(&worktree.project)?;
-                    Ok((worktree, project))
+                let planned = self.checkout_of(&workspace).and_then(|worktree| {
+                    let root = self.root_of(&worktree)?;
+                    let base = self.default_branch_of(&worktree)?;
+                    Ok((worktree, root, base))
                 });
-                let (worktree, project) = match planned {
+                let (worktree, root, default_branch) = match planned {
                     Ok(planned) => planned,
                     Err(error) => return Step::Done(Err(error)),
                 };
                 let into = into
                     .filter(|branch| !branch.trim().is_empty())
-                    .or_else(|| git::current_branch(&project.path))
-                    .unwrap_or_else(|| project.default_branch.clone());
+                    .or_else(|| git::current_branch(&root))
+                    .unwrap_or(default_branch);
                 if into == worktree.branch {
                     return Step::Done(Err(RpcError::failed(format!(
                         "{into} is this workspace's own branch; choose another to merge into"
@@ -761,7 +731,7 @@ impl Service {
                                 )?;
                             git::commit(&worktree.path, &message, true)?;
                         }
-                        git::merge_into(&project.path, &worktree.branch, &into)
+                        git::merge_into(&root, &worktree.branch, &into)
                     })();
                     Box::new(move |service: &mut Service| {
                         let outcome = merged.map_err(failed)?;
@@ -835,18 +805,12 @@ impl Service {
                 query,
                 limit,
             } => {
-                let planned = self
-                    .project(&project)
-                    .and_then(|_| project::list_worktrees(&self.conn(), &project).map_err(failed));
-                let worktrees: Vec<Worktree> = match planned {
-                    Ok(worktrees) => worktrees
-                        .into_iter()
-                        .filter(|worktree| !worktree.archived)
-                        .collect(),
+                let checkouts = match self.checkouts_of(&project) {
+                    Ok(checkouts) => checkouts,
                     Err(error) => return Step::Done(Err(error)),
                 };
                 Step::Away(Box::new(move || {
-                    let found = search_worktrees(&worktrees, &query, limit);
+                    let found = search_worktrees(&checkouts, &query, limit);
                     Box::new(move |_: &mut Service| {
                         let (files, matches) = found.map_err(failed)?;
                         Ok(Response::WorkspaceMatches { files, matches })
@@ -866,9 +830,13 @@ impl Service {
                     let mut worktrees = Vec::new();
                     for project in &projects {
                         registry::sync_worktrees(&self.conn(), project).map_err(failed)?;
-                        worktrees.extend(
-                            project::list_worktrees(&self.conn(), &project.name).map_err(failed)?,
-                        );
+                        let listed =
+                            project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
+                        for worktree in listed {
+                            let others = repositories::list(&self.conn(), project, &worktree)
+                                .map_err(failed)?;
+                            worktrees.push((worktree, others));
+                        }
                     }
                     Ok(worktrees)
                 })();
@@ -877,10 +845,13 @@ impl Service {
                     Err(error) => return Step::Done(Err(error)),
                 };
                 Step::Away(Box::new(move || {
+                    // Folders worked in where they are, which every workspace
+                    // shares, are read once.
+                    let mut shared = HashMap::new();
                     let read: Vec<(Worktree, GitState)> = worktrees
                         .into_iter()
-                        .map(|worktree| {
-                            let state = GitState::read(&worktree);
+                        .map(|(worktree, others)| {
+                            let state = GitState::read(&worktree, others, &mut shared);
                             (worktree, state)
                         })
                         .collect();
@@ -925,7 +896,6 @@ impl Service {
                         project.name
                     ))));
                 }
-                let base = base.unwrap_or_else(|| project.default_branch.clone());
                 // Worktrees live under Ginka's own directory rather than beside
                 // the user's checkout, so the app never litters the repository
                 // it was pointed at.
@@ -952,10 +922,11 @@ impl Service {
                     Err(error) => return Step::Done(Err(error)),
                 }
                 Step::Away(Box::new(move || {
-                    let checked_out = check_out(&project.path, &path, &branch, &base);
+                    let checked_out =
+                        repositories::check_out_all(&project, &path, &branch, base.as_deref());
                     Box::new(move |service: &mut Service| {
-                        let path = checked_out.map_err(failed)?;
-                        service.adopt_worktree(&project, &path, &branch)
+                        let made = checked_out.map_err(failed_because)?;
+                        service.adopt_worktree(&project, &made, &branch)
                     })
                 }))
             }
@@ -1012,15 +983,28 @@ impl Service {
                 let planned = self.worktree(&workspace).and_then(|worktree| {
                     self.refuse_while_running(|running| *running == workspace)?;
                     let project = self.project(&worktree.project)?;
-                    Ok((worktree, project))
+                    let others = repositories::own(&self.conn(), &worktree).map_err(failed)?;
+                    Ok((worktree, project, others))
                 });
-                let (worktree, project) = match planned {
+                let (worktree, project, others) = match planned {
                     Ok(planned) => planned,
                     Err(error) => return Step::Done(Err(error)),
                 };
                 self.busy.insert(workspace.clone(), "being removed");
                 Step::Away(Box::new(move || {
-                    let removed = git::remove_worktree(&project.path, &worktree.path, force);
+                    // Nothing goes while any of it would be refused. Its own
+                    // worktree first: a workspace without the others would
+                    // have its agents work in the project's folders.
+                    let removed = (|| {
+                        if !force && let Some(reason) = repositories::unsaved(&others)? {
+                            anyhow::bail!("{reason}; remove it with force to lose them");
+                        }
+                        git::remove_worktree(&project.path, &worktree.path, force)
+                    })();
+                    let left = match &removed {
+                        Ok(()) => repositories::remove(&others, force),
+                        Err(_) => Ok(()),
+                    };
                     Box::new(move |service: &mut Service| {
                         service.busy.remove(&workspace);
                         removed.map_err(failed)?;
@@ -1028,6 +1012,7 @@ impl Service {
                         service.events.emit(DaemonEvent::WorkspacesChanged {
                             project: project.name,
                         });
+                        left.map_err(failed_because)?;
                         Ok(Response::Ack)
                     })
                 }))
@@ -1093,6 +1078,72 @@ impl Service {
                     Ok(Response::Checks { checks })
                 })
             }
+            Request::WatchPullRequest {
+                workspace,
+                watch: true,
+                ..
+            } if workspace.repository().is_some() => Step::Done(Err(RpcError::failed(
+                "only the pull request of the workspace's own repository can be watched",
+            ))),
+            Request::WatchPullRequest {
+                workspace,
+                watch: true,
+                session,
+            } => self.away_in(
+                &workspace,
+                crate::pr_watch::open_from,
+                move |service, worktree, (number, url)| {
+                    service.watch_pull_request(&worktree.workspace_id(), session, number, &url)
+                },
+            ),
+            Request::WatchPullRequest {
+                workspace,
+                watch: false,
+                ..
+            } => Step::Done(self.unwatch_pull_request(&workspace)),
+            // A clone takes as long as the repository is large.
+            Request::CloneProject { url, into, label } => {
+                let taken: Vec<String> = match self.projects() {
+                    Ok(projects) => projects.into_iter().map(|known| known.name.0).collect(),
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                let planned = crate::clone::plan(&url, into, &self.paths.repositories(), &taken);
+                let (url, into) = match planned {
+                    Ok(planned) => planned,
+                    Err(error) => return Step::Done(Err(failed(error))),
+                };
+                Step::Away(Box::new(move || {
+                    let cloned = crate::clone::clone(&url, &into);
+                    Box::new(move |service: &mut Service| {
+                        cloned.map_err(failed)?;
+                        service.add_project(&into, label.as_deref())
+                    })
+                }))
+            }
+            Request::PublishProject {
+                project,
+                repository,
+                public,
+            } => {
+                let project = match self.project(&project) {
+                    Ok(project) => project,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                Step::Away(Box::new(move || {
+                    let published =
+                        crate::clone::publish(&project.path, repository.as_deref(), public);
+                    Box::new(move |service: &mut Service| {
+                        let url = published.map_err(failed)?;
+                        project::set_has_origin(&service.conn(), &project.name, true)
+                            .map_err(failed)?;
+                        service.events.emit(DaemonEvent::ProjectsChanged);
+                        service.events.emit(DaemonEvent::WorkspacesChanged {
+                            project: project.name,
+                        });
+                        Ok(Response::Published { url })
+                    })
+                }))
+            }
             Request::FixFailingChecks { workspace, agent } => self.away_in(
                 &workspace,
                 crate::checks::read,
@@ -1103,14 +1154,16 @@ impl Service {
                             "no check on {workspace}'s pull request has failed"
                         )));
                     };
-                    service.hand_to_agent(workspace, agent, prompt)
+                    let prompt = in_checkout(&worktree, prompt);
+                    service.hand_to_agent(workspace.workspace(), agent, prompt)
                 },
             ),
             other => Step::Done(self.answer(other)),
         }
     }
 
-    /// Plan network work on a workspace's worktree: the worktree is resolved
+    /// Plan network work on a workspace's worktree, or on one of its other
+    /// repositories: the worktree is resolved
     /// now, under the lock; `work` runs on its path without it; `finish`
     /// takes the lock back to record what came of it. A failed `work` is the
     /// request's error and `finish` does not run.
@@ -1120,7 +1173,7 @@ impl Service {
         work: impl FnOnce(&std::path::Path) -> Result<T> + Send + 'static,
         finish: impl FnOnce(&mut Service, Worktree, T) -> Result<Response, RpcError> + Send + 'static,
     ) -> Step {
-        let worktree = match self.worktree(workspace) {
+        let worktree = match self.checkout_of(workspace) {
             Ok(worktree) => worktree,
             Err(error) => return Step::Done(Err(error)),
         };
@@ -1131,6 +1184,21 @@ impl Service {
                 finish(service, worktree, outcome)
             })
         }))
+    }
+
+    /// Register a folder and adopt the worktrees it has.
+    fn add_project(
+        &mut self,
+        path: &std::path::Path,
+        label: Option<&str>,
+    ) -> Result<Response, RpcError> {
+        let project = registry::register_project_as(&self.conn(), path, label).map_err(failed)?;
+        registry::sync_worktrees(&self.conn(), &project).map_err(failed)?;
+        self.events.emit(DaemonEvent::ProjectsChanged);
+        self.events.emit(DaemonEvent::WorkspacesChanged {
+            project: project.name.clone(),
+        });
+        Ok(Response::Project { project })
     }
 
     /// Answer a request that needs nothing from the network, start to end
@@ -1150,6 +1218,9 @@ impl Service {
             | Request::CreatePullRequest { .. }
             | Request::PullRequestChecks { .. }
             | Request::FixFailingChecks { .. }
+            | Request::WatchPullRequest { .. }
+            | Request::CloneProject { .. }
+            | Request::PublishProject { .. }
             | Request::CreateWorkspace { .. }
             | Request::FanOut { .. }
             | Request::CheckoutBranch { .. }
@@ -1183,6 +1254,64 @@ impl Service {
                 self.events.emit(DaemonEvent::ProjectsChanged);
                 Ok(Response::Ack)
             }
+            Request::EditProjectFolders {
+                project,
+                add,
+                remove,
+            } => {
+                let mut project = self.project(&project)?;
+                let folders = project::edited_folders(&project, &add, &remove)
+                    .map_err(|error| RpcError::failed(format!("{error:#}")))?;
+                if folders != project.folders {
+                    project::set_project_folders(&self.conn(), &project.name, &folders)
+                        .map_err(failed)?;
+                    project.folders = folders;
+                    self.events.emit(DaemonEvent::ProjectsChanged);
+                }
+                Ok(Response::Project { project })
+            }
+            Request::ProjectSetup { project } => self.project_setup(&project),
+            Request::AllowSetup {
+                project,
+                folder,
+                commands,
+            } => {
+                self.setup_folder(&project, &folder)?;
+                let setup = crate::setup::read(&folder)
+                    .map_err(|error| RpcError::failed(format!("{error:#}")))?;
+                if setup.commands != commands {
+                    return Err(RpcError::failed(
+                        "the setup has changed since it was shown; look at it again",
+                    ));
+                }
+                self.allow_setup(&folder, &commands)?;
+                self.project_setup(&project)
+            }
+            Request::SaveSetup {
+                project,
+                folder,
+                copy,
+                commands,
+            } => {
+                self.setup_folder(&project, &folder)?;
+                let setup = crate::setup::Setup {
+                    copy: filled(copy),
+                    commands: filled(commands),
+                };
+                crate::setup::write(&folder, &setup)
+                    .map_err(|error| RpcError::failed(format!("{error:#}")))?;
+                self.allow_setup(&folder, &setup.commands)?;
+                self.project_setup(&project)
+            }
+            Request::SkipSetup { workspace } => {
+                let worktree = self.worktree(&workspace)?;
+                setup_trust::skip(&self.conn(), &worktree.project, &worktree.name)
+                    .map_err(failed)?;
+                self.events.emit(DaemonEvent::WorkspacesChanged {
+                    project: worktree.project,
+                });
+                Ok(Response::Ack)
+            }
             Request::MoveProject { project, index } => {
                 if !project::move_to(&self.conn(), &project, index as usize).map_err(failed)? {
                     return Err(RpcError::not_found(format!("no project named {project}")));
@@ -1190,16 +1319,7 @@ impl Service {
                 self.events.emit(DaemonEvent::ProjectsChanged);
                 Ok(Response::Ack)
             }
-            Request::AddProject { path, label } => {
-                let project = registry::register_project_as(&self.conn(), &path, label.as_deref())
-                    .map_err(failed)?;
-                registry::sync_worktrees(&self.conn(), &project).map_err(failed)?;
-                self.events.emit(DaemonEvent::ProjectsChanged);
-                self.events.emit(DaemonEvent::WorkspacesChanged {
-                    project: project.name.clone(),
-                });
-                Ok(Response::Project { project })
-            }
+            Request::AddProject { path, label } => self.add_project(&path, label.as_deref()),
             Request::RemoveProject { project } => {
                 self.refuse_while_running(|workspace| {
                     workspace.parts().is_some_and(|(owner, _)| owner == project)
@@ -1622,6 +1742,7 @@ impl Service {
                 agent,
                 model,
             } => self.switch_session(&session, account, agent.as_deref(), model),
+            Request::MoveSession { session, workspace } => self.move_session(&session, &workspace),
             Request::SelectAccount { id } => {
                 crate::account::select(&mut self.settings, &id).map_err(account_error)?;
                 self.save_settings()?;
@@ -1844,6 +1965,10 @@ impl Service {
                 agent,
                 vendor_session_id,
             } => self.adopt_cli_session(&workspace, &agent, &vendor_session_id),
+            Request::FindSessions { query, limit } => Ok(Response::Sessions {
+                sessions: session::find_by_title(&self.conn(), &query, limit.unwrap_or(20))
+                    .map_err(failed)?,
+            }),
             Request::SearchSessions {
                 workspace,
                 query,
@@ -1860,6 +1985,7 @@ impl Service {
             Request::CancelSession { session } => {
                 self.session(&session)?;
                 self.sessions.cancel(&session);
+                self.end_watches_of(&session);
                 Ok(Response::Ack)
             }
             Request::SessionTranscriptTail {
@@ -1895,7 +2021,7 @@ impl Service {
                 path,
                 staged,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 if staged {
                     git::stage(&worktree.path, &path).map_err(failed)?;
                 } else {
@@ -1909,7 +2035,7 @@ impl Service {
                 header,
                 staged,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 git::stage_hunk(&worktree.path, &path, &header, staged).map_err(failed)?;
                 Ok(Response::Ack)
             }
@@ -1918,7 +2044,7 @@ impl Service {
                 path,
                 header,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 git::revert_hunk(&worktree.path, &path, &header).map_err(failed)?;
                 self.events.emit(DaemonEvent::WorkspacesChanged {
                     project: worktree.project.clone(),
@@ -1926,7 +2052,7 @@ impl Service {
                 Ok(Response::Ack)
             }
             Request::RevertFile { workspace, path } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 git::revert_file(&worktree.path, &path).map_err(failed)?;
                 // The file is back to what it was, so the sidebar's count of
                 // what is uncommitted is stale.
@@ -2357,7 +2483,7 @@ impl Service {
                 agent,
             } => self.create_generated_pull_request(workspace, agent.as_deref(), draft),
             Request::ListBranches { workspace } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 Ok(Response::Branches {
                     branches: git::list_branches(&worktree.path).map_err(failed)?,
                 })
@@ -2446,7 +2572,7 @@ impl Service {
                 side,
                 text,
             } => {
-                self.worktree(&workspace)?;
+                self.checkout_of(&workspace)?;
                 if text.trim().is_empty() {
                     return Err(RpcError::failed(
                         "a comment with nothing in it says nothing",
@@ -2475,15 +2601,15 @@ impl Service {
                 Ok(Response::Ack)
             }
             Request::ResolveConflicts { workspace, agent } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 let conflicts = crate::conflicts::read(&worktree.path).map_err(failed)?;
                 if conflicts.paths.is_empty() {
                     return Err(RpcError::failed(format!(
                         "nothing is conflicted in {workspace}"
                     )));
                 }
-                let prompt = crate::conflicts::prompt(&conflicts);
-                self.hand_to_agent(workspace, agent, prompt)
+                let prompt = in_checkout(&worktree, crate::conflicts::prompt(&conflicts));
+                self.hand_to_agent(workspace.workspace(), agent, prompt)
             }
             Request::ImageDiff {
                 workspace,
@@ -2491,7 +2617,7 @@ impl Service {
                 path,
                 old_path,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 let old_path = old_path.as_deref();
                 // Sources that name a checkpoint or a base are resolved to
                 // commits here, where the database and the project are.
@@ -2526,7 +2652,7 @@ impl Service {
                     ChangeSource::Branch { base } => {
                         let base = match base {
                             Some(base) => base.clone(),
-                            None => self.project(&worktree.project)?.default_branch,
+                            None => self.default_branch_of(&worktree)?,
                         };
                         let fork = git::fork_point(&worktree.path, &base).map_err(failed)?;
                         between(&fork, None)?
@@ -2579,20 +2705,22 @@ impl Service {
                 output,
                 agent,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 if output.trim().is_empty() {
                     return Err(RpcError::failed("there is no failure to hand over"));
                 }
                 let staged = crate::commit_failure::staged_paths(&worktree.path).map_err(failed)?;
                 let prompt = crate::commit_failure::prompt(&message, &output, &staged);
-                self.hand_to_agent(workspace, agent, prompt)
+                let prompt = in_checkout(&worktree, prompt);
+                self.hand_to_agent(workspace.workspace(), agent, prompt)
             }
             Request::SendReviewComments { workspace, session } => {
                 let comments = crate::comments::list(&self.conn(), &workspace).map_err(failed)?;
                 if comments.is_empty() {
                     return Err(RpcError::failed("there are no comments to send"));
                 }
-                let message = crate::comments::compose(&comments);
+                let worktree = self.checkout_of(&workspace)?;
+                let message = in_checkout(&worktree, crate::comments::compose(&comments));
                 self.send_message(&session, message)?;
                 // Cleared only once the agent has them: a batch that vanished
                 // into a failed send would be a review done twice.
@@ -2600,7 +2728,7 @@ impl Service {
                 Ok(Response::Ack)
             }
             Request::ListCheckpoints { workspace } => {
-                self.worktree(&workspace)?;
+                self.checkout_of(&workspace)?;
                 Ok(Response::Checkpoints {
                     checkpoints: checkpoint::list(&self.conn(), &workspace).map_err(failed)?,
                 })
@@ -2651,7 +2779,7 @@ impl Service {
                 Ok(Response::Terminal { terminal })
             }
             Request::ReadFile { workspace, path } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 Ok(Response::FileContent {
                     file: crate::files::read(&worktree.path, &path).map_err(failed)?,
                 })
@@ -2661,7 +2789,7 @@ impl Service {
                 path,
                 line,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 crate::external_editor::open(&worktree.path, &path, line).map_err(failed)?;
                 Ok(Response::Ack)
             }
@@ -2671,7 +2799,7 @@ impl Service {
                 text,
                 expected_revision,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 Ok(Response::FileContent {
                     file: crate::files::write(&worktree.path, &path, &text, &expected_revision)
                         .map_err(failed)?,
@@ -3349,13 +3477,14 @@ impl Service {
         let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&prompt))
             .with_attachments(self.paths.attachments())
             .with_preamble(preamble)
-            .with_skills(self.skill_calls(&worktree, &account))
+            .with_skills(self.skill_calls(&worktree, &session))
             .with_model_added(self.is_added_model(agent, model.as_deref()))
             .with_model(model)
             .with_reasoning_effort(reasoning_effort)
             .with_service_tier(service_tier)
             .with_access_mode(narrower.unwrap_or(access_mode))
             .with_narrowed(narrower.is_some())
+            .with_folders(self.folders_of(&worktree)?)
             .with_mcp_servers(self.mcp_servers(&worktree.path, &session.id));
         for (key, value) in self.account_layer(driver.as_ref(), &account)? {
             spec = spec.with_env(key, value);
@@ -3906,6 +4035,23 @@ impl Service {
             .unwrap_or_else(|| worktree.to_path_buf()))
     }
 
+    /// The other folders an agent in `worktree` is let into: the workspace's
+    /// own worktree of each, or the folder itself. One that is gone, or on a
+    /// disk that is not mounted, is left out rather than failing the turn.
+    fn folders_of(&self, worktree: &Worktree) -> Result<Vec<std::path::PathBuf>, RpcError> {
+        let project = self.project(&worktree.project)?;
+        let mut folders =
+            repositories::folders(&self.conn(), &project, worktree).map_err(failed)?;
+        folders.retain(|folder| {
+            let there = folder.is_dir();
+            if !there {
+                tracing::warn!(folder = %folder.display(), "a project's folder is not there");
+            }
+            there
+        });
+        Ok(folders)
+    }
+
     /// What a person would type to carry a session on in the vendor's CLI.
     fn resume_command(
         &self,
@@ -4139,6 +4285,76 @@ impl Service {
         Ok(Response::Session {
             session: self.session(id)?,
         })
+    }
+
+    /// Carry a conversation on, in place, in another workspace.
+    fn move_session(
+        &mut self,
+        id: &SessionId,
+        workspace: &WorkspaceId,
+    ) -> Result<Response, RpcError> {
+        let original = self.session(id)?;
+        if original.workspace == *workspace {
+            return Ok(Response::Session { session: original });
+        }
+        if self.sessions.is_running(id) {
+            return Err(RpcError::failed(
+                "the session is still working; move it once the turn ends",
+            ));
+        }
+        self.refuse_while_in_cli(id)?;
+        // Whoever writes in the thread was let into that workspace, not into
+        // whichever this is.
+        if original.origin.is_some() {
+            return Err(RpcError::failed(
+                "the session is answering a chat thread; fork it, or close its origin first",
+            ));
+        }
+        let target = self.worktree(workspace)?;
+        if target.archived {
+            return Err(RpcError::failed(format!(
+                "{workspace} is archived; restore it first"
+            )));
+        }
+        // Where the work was done, even when that folder is gone by now.
+        let from = project::find_worktree(&self.conn(), &original.workspace)
+            .map_err(failed)?
+            .map(|worktree| worktree.path)
+            .unwrap_or_else(|| original.workspace.0.clone().into());
+        if let Err(error) = self.catch_up(&original) {
+            tracing::warn!(%error, session = %id, "could not read what the CLI added");
+        }
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction().map_err(failed)?;
+            session::relocate(&tx, id, workspace, now()).map_err(failed)?;
+            // One whose context was cleared has nothing to be told.
+            let remembers = original.vendor_session_id.is_some()
+                || session::handoff(&tx, id).map_err(failed)?.is_some();
+            if remembers {
+                let digest = crate::handoff::relocated(
+                    &session::transcript(&tx, id, None, None).map_err(failed)?,
+                    &original.agent,
+                    &from,
+                    crate::handoff::DEFAULT_BUDGET,
+                );
+                session::drop_vendor_thread(&tx, id).map_err(failed)?;
+                session::set_handoff(&tx, id, &digest).map_err(failed)?;
+            }
+            tx.commit().map_err(failed)?;
+        }
+        // The pull request is of the branch left behind.
+        self.end_watches_of(id);
+        self.sessions.arrived(
+            id,
+            &target.path,
+            &format!("before: moved from {}", original.workspace),
+        );
+        let moved = self.session(id)?;
+        self.events.emit(DaemonEvent::SessionOptionsChanged {
+            session: Box::new(moved.clone()),
+        });
+        Ok(Response::Session { session: moved })
     }
 
     /// Edit a sent prompt and run the conversation again from it.
@@ -4436,7 +4652,8 @@ impl Service {
             .with_access_mode(narrower.unwrap_or(stored.access_mode))
             .with_narrowed(narrower.is_some())
             .with_preamble(preamble)
-            .with_skills(self.skill_calls(&worktree, &stored.account))
+            .with_skills(self.skill_calls(&worktree, &stored))
+            .with_folders(self.folders_of(&worktree)?)
             .with_mcp_servers(self.mcp_servers(&worktree.path, id))
             // A fork's first turn branches the thread it shares with the
             // original instead of continuing it.
@@ -4642,6 +4859,7 @@ impl Service {
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
             .with_access_mode(stored.access_mode)
+            .with_folders(self.folders_of(&worktree)?)
             .with_mcp_servers(self.mcp_servers(&worktree.path, id));
         for (key, value) in self.account_layer(driver.as_ref(), &stored.account)? {
             spec = spec.with_env(key, value);
@@ -4664,23 +4882,40 @@ impl Service {
     /// Reserve every overlapping workspace while a guarded undo runs off the
     /// service lock. An alias or nested workspace cannot start a writer meanwhile.
     fn plan_undo(&mut self, id: &CheckpointId) -> Result<Step, RpcError> {
-        let checkpoint = checkpoint::get(&self.conn(), id)
-            .map_err(failed)?
-            .ok_or_else(|| RpcError::not_found(format!("no checkpoint with id {}", id.0)))?;
-        let evidence = checkpoint::undo_state(&self.conn(), id)
-            .map_err(failed)?
-            .ok_or_else(|| {
-                RpcError::failed("this checkpoint has no supported turn undo evidence")
-            })?;
-        let worktree = self.worktree(&checkpoint.workspace)?;
-        let mut affected = vec![checkpoint.workspace.clone()];
+        let (worktree, parts) = self.parts_of(id)?;
+        let mut evidence = Vec::new();
+        for (index, (part, path)) in parts.iter().enumerate() {
+            match checkpoint::undo_state(&self.conn(), &part.id).map_err(failed)? {
+                Some(state) => evidence.push((path.clone(), state)),
+                None if index == 0 => {
+                    return Err(RpcError::failed(
+                        "this checkpoint has no supported turn undo evidence",
+                    ));
+                }
+                // It was taken with the rest only because the turn left this
+                // repository as it was ([`checkpoint::take_all`]).
+                None => {}
+            }
+        }
+        let own = worktree.workspace_id();
+        let mut affected = vec![own.clone()];
         for project in self.projects()? {
             // Drop the database guard before looking up each workspace again.
             let worktrees = project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
             for other in worktrees {
-                if other.cleaned_at.is_none()
-                    && checkpoint::undo::paths_overlap(&worktree.path, &other.path)
-                {
+                if other.cleaned_at.is_some() {
+                    continue;
+                }
+                // An agent can also be at work here from a project that has
+                // this folder among its own.
+                let folders =
+                    repositories::folders(&self.conn(), &project, &other).map_err(failed)?;
+                let reaches = |root: &std::path::PathBuf| {
+                    parts
+                        .iter()
+                        .any(|(_, path)| checkpoint::undo::paths_overlap(path, root))
+                };
+                if reaches(&other.path) || folders.iter().any(reaches) {
                     let workspace = other.workspace_id();
                     self.worktree(&workspace)?;
                     if !affected.contains(&workspace) {
@@ -4693,35 +4928,31 @@ impl Service {
         for workspace in &affected {
             self.busy.insert(workspace.clone(), "being undone");
         }
+        let whole = parts[0].0.id.clone();
         Ok(Step::Away(Box::new(move || {
-            let kept = checkpoint::snapshot(
-                &worktree.path,
-                checkpoint::TurnRef {
-                    workspace: &checkpoint.workspace,
-                    session: &checkpoint.session,
-                    turn: checkpoint.turn,
-                },
-                &format!("before undoing: {}", checkpoint.label),
-                now(),
-            );
-            let undone = match &kept {
-                Ok(_) => checkpoint::Checkpoints::new(&worktree.path).undo_turn(&evidence),
-                Err(_) => Ok(()),
+            // Every repository is asked before any is changed.
+            let checked = evidence.iter().try_for_each(|(path, state)| {
+                checkpoint::Checkpoints::new(path)
+                    .check_undo(state)
+                    .with_context(|| format!("in {}", path.display()))
+            });
+            let kept = match checked {
+                Ok(()) => keep_parts(&parts, "before undoing"),
+                Err(error) => (Vec::new(), Err(error)),
             };
+            let undone = kept.1.and_then(|()| {
+                each_repository(&evidence, |path, state| {
+                    checkpoint::Checkpoints::new(path).undo_turn(state)
+                })
+            });
+            let kept = kept.0;
             Box::new(move |service: &mut Service| {
                 for workspace in affected {
                     service.busy.remove(&workspace);
                 }
-                let kept = kept.map_err(failed)?;
-                checkpoint::insert(&service.conn(), &kept).map_err(failed)?;
-                undone.map_err(failed)?;
-                service
-                    .conn()
-                    .execute(
-                        "UPDATE checkpoints SET undo_state = NULL WHERE id = ?1",
-                        [&checkpoint.id.0],
-                    )
-                    .map_err(failed)?;
+                store_parts(&service.conn(), &kept).map_err(failed)?;
+                undone.map_err(failed_because)?;
+                checkpoint::forget_undo(&service.conn(), &whole).map_err(failed)?;
                 service.events.emit(DaemonEvent::WorkspacesChanged {
                     project: worktree.project.clone(),
                 });
@@ -4730,7 +4961,42 @@ impl Service {
         })))
     }
 
-    /// Put a workspace back to the state a checkpoint captured.
+    /// The checkpoint `id` belongs to, one part for each repository the
+    /// workspace has a worktree of, and where each of them is. The first is
+    /// the workspace's own.
+    #[allow(clippy::type_complexity)]
+    fn parts_of(
+        &self,
+        id: &CheckpointId,
+    ) -> Result<(Worktree, Vec<(Checkpoint, std::path::PathBuf)>), RpcError> {
+        let parts = checkpoint::together(&self.conn(), id).map_err(failed)?;
+        let first = parts
+            .first()
+            .ok_or_else(|| RpcError::not_found(format!("no checkpoint with id {}", id.0)))?;
+        let worktree = self.worktree(&first.workspace)?;
+        let own = repositories::own(&self.conn(), &worktree).map_err(failed)?;
+        let parts = parts
+            .into_iter()
+            .map(|part| {
+                let path = match part.workspace.repository() {
+                    None => worktree.path.clone(),
+                    Some(name) => own
+                        .iter()
+                        .find(|known| known.name == name)
+                        .filter(|known| repositories::is_checked_out(&known.path))
+                        .map(|known| known.path.clone())
+                        .ok_or_else(|| {
+                            RpcError::failed(format!("{} is not there any more", part.workspace))
+                        })?,
+                };
+                Ok((part, path))
+            })
+            .collect::<Result<_, RpcError>>()?;
+        Ok((worktree, parts))
+    }
+
+    /// Put a workspace back to the state a checkpoint captured, in every
+    /// repository it has a worktree of.
     ///
     /// Restoring is destructive — files written since are removed — so the
     /// state being replaced is snapshotted first. A rewind must never be the
@@ -4741,33 +5007,23 @@ impl Service {
     /// restored" to every other request meanwhile, and the snapshot is stored
     /// afterwards — even if the rewind then failed.
     fn plan_restore(&mut self, id: &CheckpointId) -> Result<Step, RpcError> {
-        let checkpoint = checkpoint::get(&self.conn(), id)
-            .map_err(failed)?
-            .ok_or_else(|| RpcError::not_found(format!("no checkpoint with id {}", id.0)))?;
-        let worktree = self.worktree(&checkpoint.workspace)?;
-        self.busy
-            .insert(checkpoint.workspace.clone(), "being restored");
+        let (worktree, parts) = self.parts_of(id)?;
+        let workspace = worktree.workspace_id();
+        self.busy.insert(workspace.clone(), "being restored");
         Ok(Step::Away(Box::new(move || {
-            let kept = checkpoint::snapshot(
-                &worktree.path,
-                checkpoint::TurnRef {
-                    workspace: &checkpoint.workspace,
-                    session: &checkpoint.session,
-                    turn: checkpoint.turn,
-                },
-                &format!("before restoring: {}", checkpoint.label),
-                now(),
-            );
+            let (kept, all_kept) = keep_parts(&parts, "before restoring");
             // Nothing is rewound unless what it replaces was kept.
-            let restored = match &kept {
-                Ok(_) => git::restore_snapshot(&worktree.path, &checkpoint.commit),
-                Err(_) => Ok(()),
-            };
+            let restored = all_kept.and_then(|()| {
+                let commits: Vec<_> = parts
+                    .into_iter()
+                    .map(|(part, path)| (path, part.commit))
+                    .collect();
+                each_repository(&commits, |path, commit| git::restore_snapshot(path, commit))
+            });
             Box::new(move |service: &mut Service| {
-                service.busy.remove(&checkpoint.workspace);
-                let kept = kept.map_err(failed)?;
-                checkpoint::insert(&service.conn(), &kept).map_err(failed)?;
-                restored.map_err(failed)?;
+                service.busy.remove(&workspace);
+                store_parts(&service.conn(), &kept).map_err(failed)?;
+                restored.map_err(failed_because)?;
                 service.events.emit(DaemonEvent::WorkspacesChanged {
                     project: worktree.project.clone(),
                 });
@@ -4785,9 +5041,10 @@ impl Service {
         agent: Option<&str>,
         draft: bool,
     ) -> Result<Response, RpcError> {
-        let worktree = self.worktree(&workspace)?;
-        let base = self.project(&worktree.project)?.default_branch;
-        let latest = session::latest_for_workspace(&self.conn(), &workspace).map_err(failed)?;
+        let worktree = self.checkout_of(&workspace)?;
+        let base = self.default_branch_of(&worktree)?;
+        let latest =
+            session::latest_for_workspace(&self.conn(), &workspace.workspace()).map_err(failed)?;
         let agent = agent
             .map(str::to_string)
             .or_else(|| latest.as_ref().map(|session| session.agent.clone()))
@@ -4849,8 +5106,9 @@ impl Service {
                 "selected files cannot be combined with staged-only",
             ));
         }
-        let worktree = self.worktree(&workspace)?;
-        let latest = session::latest_for_workspace(&self.conn(), &workspace).map_err(failed)?;
+        let worktree = self.checkout_of(&workspace)?;
+        let latest =
+            session::latest_for_workspace(&self.conn(), &workspace.workspace()).map_err(failed)?;
         let agent = agent
             .map(str::to_string)
             .or_else(|| latest.as_ref().map(|session| session.agent.clone()))
@@ -4895,16 +5153,36 @@ impl Service {
         )
     }
 
-    /// The skills a prompt to `driver` in `worktree` can call.
+    /// The skills a prompt to `session` in `worktree` can call, and the
+    /// repositories and conversations it can name.
     fn skill_calls(
         &self,
         worktree: &Worktree,
-        account: &ginka_protocol::AccountId,
+        session: &Session,
     ) -> crate::skill_calls::SkillCalls {
+        let account = &session.account;
+        // On its own, so the connection is let go of before it is next asked.
+        let database = self.conn().path().map(std::path::PathBuf::from);
+        let citations = database
+            .filter(|path| !path.as_os_str().is_empty() && session.origin.is_none())
+            .map(|database| crate::citations::Citations {
+                database,
+                session: session.id.clone(),
+            });
         crate::skill_calls::SkillCalls {
             roots: self.skill_roots(worktree),
             login_home: (!account.is_default())
                 .then(|| crate::account::home(&self.settings, &self.paths, account)),
+            citations,
+            repositories: self
+                .repositories_of(worktree)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not read the repositories a prompt may name");
+                    Vec::new()
+                })
+                .into_iter()
+                .map(|known| (known.name, known.path))
+                .collect(),
         }
     }
 
@@ -4936,14 +5214,15 @@ impl Service {
     }
 
     /// Resolve a session, or say it is not there.
-    /// Record a worktree [`check_out`] made, set it up as the project asks,
-    /// and answer with its summary.
+    /// Record the worktrees [`repositories::check_out_all`] made, set each up
+    /// as its repository asks, and answer with the workspace's summary.
     fn adopt_worktree(
         &mut self,
         project: &Project,
-        path: &std::path::Path,
+        made: &repositories::CheckedOut,
         branch: &str,
     ) -> Result<Response, RpcError> {
+        let path = made.path.as_path();
         registry::sync_worktrees(&self.conn(), project).map_err(failed)?;
         self.events.emit(DaemonEvent::WorkspacesChanged {
             project: project.name.clone(),
@@ -4958,7 +5237,11 @@ impl Service {
                     path.display()
                 ))
             })?;
-        self.set_up(&project.path, &worktree.path, &worktree.workspace_id());
+        repositories::record(&self.conn(), &worktree, &made.repositories).map_err(failed)?;
+        self.set_up(&project.path, &worktree.path, &worktree)?;
+        for repository in &made.repositories {
+            self.set_up(&repository.folder, &repository.path, &worktree)?;
+        }
         Ok(Response::Workspace {
             workspace: self.summarize(worktree),
         })
@@ -4976,7 +5259,7 @@ impl Service {
         if context_lines > 25 {
             return Err(RpcError::failed("diff context exceeds 25 lines"));
         }
-        let worktree = self.worktree(&workspace)?;
+        let worktree = self.checkout_of(&workspace)?;
         let checkpoint_in_workspace = |checkpoint: &CheckpointId| {
             checkpoint::get(&self.conn(), checkpoint)
                 .map_err(failed)?
@@ -5008,7 +5291,7 @@ impl Service {
             }
             ChangeSource::Branch { base } => DiffPlan::ForkOf(match base {
                 Some(base) => base.clone(),
-                None => self.project(&worktree.project)?.default_branch,
+                None => self.default_branch_of(&worktree)?,
             }),
             other => DiffPlan::Worktree(other.clone()),
         };
@@ -5551,6 +5834,89 @@ impl Service {
         Ok(worktree)
     }
 
+    /// What a Git or file request works in: a workspace's worktree, or, with
+    /// an id of [`WorkspaceId::in_repository`], that repository as the
+    /// workspace has it, standing in for a worktree. Anything about a
+    /// conversation resolves with [`Service::worktree`], which knows no such
+    /// id.
+    fn checkout_of(&self, workspace: &WorkspaceId) -> Result<Worktree, RpcError> {
+        let Some(name) = workspace.repository() else {
+            return self.worktree(workspace);
+        };
+        let worktree = self.worktree(&workspace.workspace())?;
+        let repository = self
+            .repositories_of(&worktree)?
+            .into_iter()
+            .find(|known| known.name == name)
+            .ok_or_else(|| RpcError::not_found(format!("no repository named {workspace}")))?;
+        if !repositories::is_checked_out(&repository.path) {
+            return Err(RpcError::failed(format!(
+                "{} is not there any more",
+                repository.path.display()
+            )));
+        }
+        Ok(Worktree {
+            name: format!("{}@{name}", worktree.name),
+            branch: git::current_branch(&repository.path).unwrap_or_else(|| "HEAD".into()),
+            head: git::head_commit(&repository.path),
+            path: repository.path,
+            ..worktree
+        })
+    }
+
+    /// A workspace's repositories beside its project's own.
+    fn repositories_of(&self, worktree: &Worktree) -> Result<Vec<Repository>, RpcError> {
+        let project = self.project(&worktree.project)?;
+        repositories::list(&self.conn(), &project, worktree).map_err(failed)
+    }
+
+    /// Every checkout of the project's active workspaces, each repository's
+    /// included. A folder several of them work in where it is comes once.
+    fn checkouts_of(
+        &self,
+        project: &ProjectName,
+    ) -> Result<Vec<(WorkspaceId, std::path::PathBuf)>, RpcError> {
+        let project = self.project(project)?;
+        let worktrees = project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
+        let mut found: Vec<(WorkspaceId, std::path::PathBuf)> = Vec::new();
+        for worktree in worktrees.into_iter().filter(|worktree| !worktree.archived) {
+            let id = worktree.workspace_id();
+            let others = repositories::list(&self.conn(), &project, &worktree).map_err(failed)?;
+            found.push((id.clone(), worktree.path));
+            for other in others {
+                if repositories::is_checked_out(&other.path)
+                    && !found.iter().any(|(_, path)| *path == other.path)
+                {
+                    found.push((id.in_repository(&other.name), other.path));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The checkout that what [`Service::checkout_of`] answered is a worktree
+    /// of, which is where its branch is merged.
+    fn root_of(&self, worktree: &Worktree) -> Result<std::path::PathBuf, RpcError> {
+        let id = worktree.workspace_id();
+        let Some(name) = id.repository() else {
+            return Ok(self.project(&worktree.project)?.path);
+        };
+        let workspace = self.worktree(&id.workspace())?;
+        self.repositories_of(&workspace)?
+            .into_iter()
+            .find(|known| known.name == name)
+            .map(|known| known.folder)
+            .ok_or_else(|| RpcError::not_found(format!("no repository named {id}")))
+    }
+
+    /// The branch work in that checkout is compared with and merged into.
+    fn default_branch_of(&self, worktree: &Worktree) -> Result<String, RpcError> {
+        if worktree.workspace_id().repository().is_none() {
+            return Ok(self.project(&worktree.project)?.default_branch);
+        }
+        Ok(git::default_branch(&self.root_of(worktree)?))
+    }
+
     /// The workspace whose worktree holds `path` — the innermost one, since
     /// a scratch or nested worktree can sit inside another's directory.
     ///
@@ -5562,14 +5928,19 @@ impl Service {
         let mut best: Option<(usize, WorkspaceId)> = None;
         for project in project::list_projects(&conn).map_err(failed)? {
             for worktree in project::list_worktrees(&conn, &project.name).map_err(failed)? {
-                let root = std::fs::canonicalize(&worktree.path).unwrap_or(worktree.path.clone());
-                let inside = path.starts_with(&worktree.path)
-                    || canonical
-                        .as_ref()
-                        .is_some_and(|path| path.starts_with(&root));
-                let depth = root.components().count();
-                if inside && best.as_ref().is_none_or(|(deepest, _)| depth > *deepest) {
-                    best = Some((depth, worktree.workspace_id()));
+                let id = worktree.workspace_id();
+                let own = repositories::own(&conn, &worktree).map_err(failed)?;
+                let roots = std::iter::once(worktree.path).chain(own.into_iter().map(|o| o.path));
+                for given in roots {
+                    let root = std::fs::canonicalize(&given).unwrap_or(given.clone());
+                    let inside = path.starts_with(&given)
+                        || canonical
+                            .as_ref()
+                            .is_some_and(|path| path.starts_with(&root));
+                    let depth = root.components().count();
+                    if inside && best.as_ref().is_none_or(|(deepest, _)| depth > *deepest) {
+                        best = Some((depth, id.clone()));
+                    }
                 }
             }
         }
@@ -5585,7 +5956,8 @@ impl Service {
     /// has been deleted under us reports a default status rather than failing
     /// the whole listing.
     fn summarize(&self, worktree: Worktree) -> WorkspaceSummary {
-        let state = GitState::read(&worktree);
+        let others = self.repositories_of(&worktree).unwrap_or_default();
+        let state = GitState::read(&worktree, others, &mut HashMap::new());
         self.summarize_with(worktree, state)
     }
 
@@ -5596,6 +5968,7 @@ impl Service {
             status,
             last_commit_at,
             indexed,
+            repositories,
         } = state;
         let session = session::latest_for_workspace(&self.conn(), &worktree.workspace_id())
             .unwrap_or_default();
@@ -5604,6 +5977,15 @@ impl Service {
             .map(|session| self.sessions.queued_count(&session.id))
             .unwrap_or(0);
         let id = worktree.workspace_id();
+        // Bound first: a guard in the literal below is held to its end, and
+        // a second one there would wait on it forever.
+        let (status_note, pull_request_watch) = {
+            let conn = self.conn();
+            (
+                project::status_note(&conn, &id).unwrap_or_default(),
+                crate::pr_watch::shown(&conn, &id).unwrap_or_default(),
+            )
+        };
         WorkspaceSummary {
             indexed,
             worktree,
@@ -5612,9 +5994,100 @@ impl Service {
             last_commit_at,
             queued,
             pull_request: self.pull_requests.get(&id).cloned(),
-            status_note: project::status_note(&self.conn(), &id).unwrap_or_default(),
+            status_note,
+            pull_request_watch,
+            repositories: repositories
+                .into_iter()
+                .map(|(repository, branch, status)| {
+                    let id = id.in_repository(&repository.name);
+                    WorkspaceRepository {
+                        pull_request: self.pull_requests.get(&id).cloned(),
+                        id,
+                        name: repository.name,
+                        path: repository.path,
+                        branch,
+                        own: repository.own,
+                        status,
+                    }
+                })
+                .collect(),
         }
     }
+}
+
+/// Say which repository a prompt is about, when it is not the one the agent
+/// runs in: the paths in it are relative to that one.
+fn in_checkout(worktree: &Worktree, prompt: String) -> String {
+    match worktree.workspace_id().repository() {
+        None => prompt,
+        Some(_) => format!(
+            "This is about the repository at {}; the paths below are relative to it.\n\n{prompt}",
+            worktree.path.display()
+        ),
+    }
+}
+
+/// Snapshot every part of a checkpoint as it is now, before it is changed.
+/// What was taken comes back also when one could not be.
+fn keep_parts(
+    parts: &[(Checkpoint, std::path::PathBuf)],
+    why: &str,
+) -> (Vec<Checkpoint>, Result<()>) {
+    let (mut kept, at) = (Vec::new(), now());
+    for (part, path) in parts {
+        let taken = checkpoint::snapshot(
+            path,
+            checkpoint::TurnRef {
+                workspace: &part.workspace,
+                session: &part.session,
+                turn: part.turn,
+            },
+            &format!("{why}: {}", part.label),
+            at,
+        );
+        match taken {
+            Ok(taken) => kept.push(taken),
+            Err(error) => return (kept, Err(error)),
+        }
+    }
+    (kept, Ok(()))
+}
+
+/// Store what [`keep_parts`] took, as one checkpoint.
+fn store_parts(conn: &Connection, kept: &[Checkpoint]) -> Result<()> {
+    for part in kept {
+        checkpoint::insert(conn, part)?;
+        if part.id != kept[0].id {
+            checkpoint::join(conn, part, &kept[0])?;
+        }
+    }
+    Ok(())
+}
+
+/// Do something in one repository after the other, and say which were done
+/// already when one fails.
+fn each_repository<T>(
+    places: &[(std::path::PathBuf, T)],
+    act: impl Fn(&std::path::Path, &T) -> Result<()>,
+) -> Result<()> {
+    for (index, (path, what)) in places.iter().enumerate() {
+        act(path, what).with_context(|| {
+            let done: Vec<_> = places[..index]
+                .iter()
+                .map(|(path, _)| path.display().to_string())
+                .collect();
+            if done.is_empty() {
+                format!("in {}", path.display())
+            } else {
+                format!(
+                    "stopped at {}, after {}; a checkpoint holds what was there",
+                    path.display(),
+                    done.join(", ")
+                )
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// Which revisions a diff compares.
@@ -5744,22 +6217,49 @@ struct GitState {
     status: ginka_protocol::model::BranchStatus,
     last_commit_at: Option<i64>,
     indexed: bool,
+    /// The other repositories, each with its live branch and status.
+    repositories: Vec<(Repository, String, ginka_protocol::model::BranchStatus)>,
 }
 
 impl GitState {
-    fn read(worktree: &Worktree) -> Self {
+    /// `shared` keeps what was read of folders several workspaces work in.
+    fn read(
+        worktree: &Worktree,
+        others: Vec<Repository>,
+        shared: &mut HashMap<std::path::PathBuf, (String, ginka_protocol::model::BranchStatus)>,
+    ) -> Self {
         if worktree.cleaned_at.is_some() {
             return Self {
                 status: Default::default(),
                 last_commit_at: None,
                 indexed: false,
+                repositories: Vec::new(),
             };
         }
+        let look = |path: &std::path::Path| {
+            let branch = git::current_branch(path).unwrap_or_else(|| "HEAD".into());
+            (branch, git::branch_status(path).unwrap_or_default())
+        };
+        let repositories = others
+            .into_iter()
+            .map(|repository| {
+                let (branch, status) = if repository.own {
+                    look(&repository.path)
+                } else {
+                    shared
+                        .entry(repository.path.clone())
+                        .or_insert_with_key(|path| look(path))
+                        .clone()
+                };
+                (repository, branch, status)
+            })
+            .collect();
         let worktree = worktree.path.as_path();
         Self {
             status: git::branch_status(worktree).unwrap_or_default(),
             last_commit_at: git::last_commit_time(worktree),
             indexed: crate::tools::is_indexed(worktree),
+            repositories,
         }
     }
 }
@@ -5872,7 +6372,6 @@ impl Service {
                 project.name
             ))));
         }
-        let base = base.unwrap_or_else(|| project.default_branch.clone());
         let planned: Vec<(String, std::path::PathBuf, ginka_protocol::rpc::Attempt)> = attempts
             .into_iter()
             .enumerate()
@@ -5905,7 +6404,8 @@ impl Service {
             let checked_out: Vec<_> = planned
                 .into_iter()
                 .map(|(branch, path, attempt)| {
-                    let outcome = check_out(&project.path, &path, &branch, &base);
+                    let outcome =
+                        repositories::check_out_all(&project, &path, &branch, base.as_deref());
                     (branch, outcome, attempt)
                 })
                 .collect();
@@ -5914,11 +6414,13 @@ impl Service {
                 let mut failed = Vec::new();
                 for (branch, outcome, attempt) in checked_out {
                     let workspace =
-                        match outcome.map_err(|error| error.to_string()).and_then(|path| {
-                            service
-                                .adopt_worktree(&project, &path, &branch)
-                                .map_err(|error| error.message)
-                        }) {
+                        match outcome
+                            .map_err(|error| format!("{error:#}"))
+                            .and_then(|made| {
+                                service
+                                    .adopt_worktree(&project, &made, &branch)
+                                    .map_err(|error| error.message)
+                            }) {
                             Ok(Response::Workspace { workspace }) => workspace,
                             Ok(other) => {
                                 failed.push(format!("{branch}: unexpected answer {other:?}"));
@@ -6013,7 +6515,15 @@ impl Service {
             .filter_map(|project| project::list_worktrees(&self.conn(), &project.name).ok())
             .flatten()
             .filter(|worktree| worktree.cleaned_at.is_none())
-            .map(|worktree| (worktree.workspace_id(), worktree.path))
+            .flat_map(|worktree| {
+                let id = worktree.workspace_id();
+                let own = repositories::own(&self.conn(), &worktree).unwrap_or_default();
+                let others: Vec<_> = own
+                    .into_iter()
+                    .map(|known| (id.in_repository(&known.name), known.path))
+                    .collect();
+                std::iter::once((id, worktree.path)).chain(others)
+            })
             .collect()
     }
 
@@ -6042,7 +6552,8 @@ impl Service {
     }
 
     /// The projects whose pull requests the poller should read: each one's
-    /// root and the branch every workspace in it is on.
+    /// root and the branch every workspace in it is on, then the same of the
+    /// other repositories workspaces have worktrees of.
     ///
     /// A plain folder has nothing to ask GitHub about. Whether a repository
     /// has a remote is the poller's to look up, outside the service's lock.
@@ -6059,11 +6570,30 @@ impl Service {
                     .iter()
                     .map(|worktree| (worktree.workspace_id(), worktree.branch.clone()))
                     .collect();
-                Some(PullRequestPlan {
+                let mut plans = vec![PullRequestPlan {
                     root: project.path,
                     branches,
-                })
+                }];
+                for worktree in worktrees.iter().filter(|known| known.cleaned_at.is_none()) {
+                    let id = worktree.workspace_id();
+                    let own = repositories::own(&self.conn(), worktree).unwrap_or_default();
+                    for known in own {
+                        let Some(branch) = git::current_branch(&known.path) else {
+                            continue;
+                        };
+                        let branch = (id.in_repository(&known.name), branch);
+                        match plans.iter_mut().find(|plan| plan.root == known.folder) {
+                            Some(plan) => plan.branches.push(branch),
+                            None => plans.push(PullRequestPlan {
+                                root: known.folder,
+                                branches: vec![branch],
+                            }),
+                        }
+                    }
+                }
+                Some(plans)
             })
+            .flatten()
             .collect()
     }
 
@@ -6105,52 +6635,158 @@ impl Service {
     /// reason that has nothing to do with its task. What went wrong is logged
     /// rather than returned: the worktree exists by now, and removing it
     /// because an install failed would throw away the branch the user asked
-    /// for.
+    /// for. Commands the user has not allowed, and a file that cannot be read,
+    /// leave the workspace waiting for an answer.
     fn set_up(
         &self,
-        project: &std::path::Path,
-        worktree: &std::path::Path,
-        workspace: &WorkspaceId,
-    ) {
-        let setup = match crate::setup::read(project) {
+        folder: &std::path::Path,
+        path: &std::path::Path,
+        worktree: &Worktree,
+    ) -> Result<(), RpcError> {
+        let setup = match crate::setup::read(folder) {
             Ok(setup) => setup,
             Err(error) => {
                 tracing::warn!(%error, "a project's setup file could not be read");
-                return;
+                return setup_trust::wait(&self.conn(), worktree, folder).map_err(failed);
             }
         };
-        if setup.copy.is_empty() && setup.commands.is_empty() {
-            return;
-        }
         // The files first, before anything can start in the worktree.
+        self.copy_setup_files(folder, path, &setup);
+        if setup_trust::allows(&self.conn(), folder, &setup.commands).map_err(failed)? {
+            self.run_setup(path, &setup.commands, &worktree.workspace_id());
+            Ok(())
+        } else {
+            setup_trust::wait(&self.conn(), worktree, folder).map_err(failed)
+        }
+    }
+
+    /// Bring across the untracked files a repository's setup names.
+    fn copy_setup_files(
+        &self,
+        folder: &std::path::Path,
+        path: &std::path::Path,
+        setup: &crate::setup::Setup,
+    ) {
         let copying = crate::setup::Setup {
             copy: setup.copy.clone(),
             commands: Vec::new(),
         };
-        let report = crate::setup::run(project, worktree, &copying);
-        for problem in &report.problems {
-            tracing::warn!(problem, worktree = %worktree.display(), "setting up the worktree");
+        for problem in crate::setup::run(folder, path, &copying).problems {
+            tracing::warn!(problem, worktree = %path.display(), "setting up the worktree");
         }
-        // The commands in a terminal of the workspace's own, as Orca runs
-        // its setup script: an install is minutes, and the reader should see
-        // it happen rather than wait on a request that says nothing.
-        if !setup.commands.is_empty() {
-            let command = crate::terminal::TerminalCommand {
-                program: "sh".to_string(),
-                args: crate::setup::terminal_args(&setup.commands),
-                env: Vec::new(),
-                title: "setup".to_string(),
-                on_exit: None,
-            };
-            if let Err(error) = self
-                .terminals
-                .open_command(workspace, worktree, command, 24, 100)
-            {
-                tracing::warn!(%error, "could not start the project's setup");
-            }
-        }
-        tracing::info!(copied = report.copied.len(), "set up the worktree");
     }
+
+    /// Run setup commands in a terminal of the workspace's own, as Orca runs
+    /// its setup script: an install is minutes, and the reader should see it
+    /// happen rather than wait on a request that says nothing.
+    fn run_setup(&self, path: &std::path::Path, commands: &[String], workspace: &WorkspaceId) {
+        if commands.is_empty() {
+            return;
+        }
+        let command = crate::terminal::TerminalCommand {
+            program: "sh".to_string(),
+            args: crate::setup::terminal_args(commands),
+            env: Vec::new(),
+            title: "setup".to_string(),
+            on_exit: None,
+        };
+        if let Err(error) = self
+            .terminals
+            .open_command(workspace, path, command, 24, 100)
+        {
+            tracing::warn!(%error, "could not start the project's setup");
+        }
+    }
+
+    /// The folders of a project that new worktrees are made of.
+    fn setup_folders(&self, project: &Project) -> Vec<std::path::PathBuf> {
+        if project.kind != ginka_protocol::model::ProjectKind::Git {
+            return Vec::new();
+        }
+        std::iter::once(&project.path)
+            .chain(&project.folders)
+            .filter(|folder| repositories::is_root(folder))
+            .cloned()
+            .collect()
+    }
+
+    /// Refuse a folder that is not one of the project's repositories.
+    fn setup_folder(
+        &self,
+        project: &ProjectName,
+        folder: &std::path::Path,
+    ) -> Result<(), RpcError> {
+        let project = self.project(project)?;
+        if self
+            .setup_folders(&project)
+            .iter()
+            .any(|known| known == folder)
+        {
+            return Ok(());
+        }
+        Err(RpcError::not_found(format!(
+            "{} is not a repository of {}",
+            folder.display(),
+            project.name
+        )))
+    }
+
+    fn project_setup(&self, project: &ProjectName) -> Result<Response, RpcError> {
+        let project = self.project(project)?;
+        let conn = self.conn();
+        let setups = self
+            .setup_folders(&project)
+            .iter()
+            .map(|folder| setup_trust::describe(&conn, &project.name, folder))
+            .collect::<anyhow::Result<_>>()
+            .map_err(failed)?;
+        Ok(Response::ProjectSetup { setups })
+    }
+
+    /// Let `folder`'s commands run, and run them where they are waited for.
+    fn allow_setup(
+        &mut self,
+        folder: &std::path::Path,
+        commands: &[String],
+    ) -> Result<(), RpcError> {
+        setup_trust::allow(&self.conn(), folder, commands).map_err(failed)?;
+        let waiting = setup_trust::take_waiting(&self.conn(), folder).map_err(failed)?;
+        let setup =
+            crate::setup::read(folder).map_err(|error| RpcError::failed(format!("{error:#}")))?;
+        for (project, name) in waiting {
+            let workspace = WorkspaceId::new(&project, &name);
+            let Ok(worktree) = self.worktree(&workspace) else {
+                continue;
+            };
+            let path = if self.project(&project)?.path == folder {
+                worktree.path.clone()
+            } else {
+                match repositories::own(&self.conn(), &worktree)
+                    .map_err(failed)?
+                    .into_iter()
+                    .find(|known| known.folder == folder)
+                {
+                    Some(known) => known.path,
+                    None => continue,
+                }
+            };
+            // An archived workspace's worktree may have been cleaned up.
+            if path.is_dir() {
+                self.run_setup(&path, &setup.commands, &workspace);
+            }
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
+        }
+        Ok(())
+    }
+}
+
+/// The lines that say something, without the space around them.
+fn filled(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 /// Turn a domain failure into the protocol's generic failure.
@@ -6165,6 +6801,11 @@ fn account_error(error: crate::account::AccountError) -> RpcError {
         crate::account::AccountError::Unknown(_) => RpcError::not_found(error.to_string()),
         other => RpcError::failed(other.to_string()),
     }
+}
+
+/// [`failed`] with everything that led to it.
+fn failed_because(error: anyhow::Error) -> RpcError {
+    RpcError::failed(format!("{error:#}"))
 }
 
 fn failed(error: impl std::fmt::Display) -> RpcError {
