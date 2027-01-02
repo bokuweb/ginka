@@ -101,7 +101,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Linear and Jira | **Out** (§3.2). |
 | Several repositories in one project | **Done**, *new*: a new workspace has a worktree of every repository in its project; diffs, files, search, commits, pull requests and undo cover each. Only the project's own pull request can be watched. |
 | Submodules; sparse checkout; custom layout scripts | **Missing.** |
-| Setup scripts on a new worktree | **Done** per project; not read from a file in the repository. |
+| Setup scripts on a new worktree | **Done**: read from `.ginka/config.json` in each repository, edited in the window, and run once the user has allowed them, *new*. |
 | Worktree cleanup rules | **Done**, *new*: `cleanup_archived_days`, off by default; only what loses nothing, and restoring makes the folder again. |
 | Clone or publish a repository | **Done**, *new*: `project clone`, `project publish`, the add-project dialog and the Git surface. Publishing is to GitHub only. |
 
@@ -140,9 +140,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 1. `@` a conversation, and cite a reply: what one conversation learned is
    retyped into the next.
-2. Setup read from a file in the repository, so a clone is ready to work in.
-   It runs what the repository says, so it needs a trust question first.
-3. Move a conversation to another project.
+2. Move a conversation to another project.
 
 Each of the large ones — remote clients, workflows, devices, a worktree in
 every repository of a project — is a milestone and needs its own design.

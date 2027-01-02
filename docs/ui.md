@@ -242,7 +242,7 @@ the same glance.
   folders can be picked at once; the first is the main one, and *Make main*
   on another's row changes that. Successful registration selects the new
   project immediately. Escape and Cancel dismiss it. *Folders…* in a project's
-  menu opens the same modal over that project, whose main folder is fixed.
+  menu opens the same modal over that project, whose main folder is fixed. *Worktree setup…* beside it opens the setup modal: for one repository at a time, the commands to run in a new worktree and the untracked files to copy, an entry on each line, kept in its `.ginka/config.json`. Submitting allows or saves only the repository on show, then turns to the next that still asks.
   The `+` and the equivalent composer row are absent for an externally
   addressed daemon: a folder picked on the client is not a path on that
   daemon's host.

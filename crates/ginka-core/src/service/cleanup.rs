@@ -359,16 +359,15 @@ impl Service {
                     service.busy.remove(&workspace);
                     let made =
                         made.and_then(|()| project::set_cleaned(&service.conn(), &workspace, None));
-                    match made {
-                        Ok(()) => {
-                            service.set_up(&project.path, &worktree.path, &workspace);
-                            for other in &others {
-                                service.set_up(&other.folder, &other.path, &workspace);
-                            }
-                        }
-                        Err(error) => problems.push(format!(
+                    if let Err(error) = made {
+                        problems.push(format!(
                             "could not make the folder of {workspace} again: {error:#}"
-                        )),
+                        ));
+                    } else {
+                        service.set_up(&project.path, &worktree.path, &worktree)?;
+                        for other in &others {
+                            service.set_up(&other.folder, &other.path, &worktree)?;
+                        }
                     }
                     service.events.emit(DaemonEvent::WorkspacesChanged {
                         project: project.name,

@@ -17,6 +17,7 @@ use crate::connector::{self, ConnectorControl};
 use crate::driver::{AgentDriver, Registry, SessionSpec};
 use crate::registry;
 use crate::repositories::{self, Repository};
+use crate::setup_trust;
 use crate::{Paths, git, project, session};
 use anyhow::{Context as _, Result};
 use ginka_protocol::event::{AgentEvent, DaemonEvent};
@@ -1265,6 +1266,48 @@ impl Service {
                     self.events.emit(DaemonEvent::ProjectsChanged);
                 }
                 Ok(Response::Project { project })
+            }
+            Request::ProjectSetup { project } => self.project_setup(&project),
+            Request::AllowSetup {
+                project,
+                folder,
+                commands,
+            } => {
+                self.setup_folder(&project, &folder)?;
+                let setup = crate::setup::read(&folder)
+                    .map_err(|error| RpcError::failed(format!("{error:#}")))?;
+                if setup.commands != commands {
+                    return Err(RpcError::failed(
+                        "the setup has changed since it was shown; look at it again",
+                    ));
+                }
+                self.allow_setup(&folder, &commands)?;
+                self.project_setup(&project)
+            }
+            Request::SaveSetup {
+                project,
+                folder,
+                copy,
+                commands,
+            } => {
+                self.setup_folder(&project, &folder)?;
+                let setup = crate::setup::Setup {
+                    copy: filled(copy),
+                    commands: filled(commands),
+                };
+                crate::setup::write(&folder, &setup)
+                    .map_err(|error| RpcError::failed(format!("{error:#}")))?;
+                self.allow_setup(&folder, &setup.commands)?;
+                self.project_setup(&project)
+            }
+            Request::SkipSetup { workspace } => {
+                let worktree = self.worktree(&workspace)?;
+                setup_trust::skip(&self.conn(), &worktree.project, &worktree.name)
+                    .map_err(failed)?;
+                self.events.emit(DaemonEvent::WorkspacesChanged {
+                    project: worktree.project,
+                });
+                Ok(Response::Ack)
             }
             Request::MoveProject { project, index } => {
                 if !project::move_to(&self.conn(), &project, index as usize).map_err(failed)? {
@@ -5096,10 +5139,9 @@ impl Service {
                 ))
             })?;
         repositories::record(&self.conn(), &worktree, &made.repositories).map_err(failed)?;
-        let workspace = worktree.workspace_id();
-        self.set_up(&project.path, &worktree.path, &workspace);
+        self.set_up(&project.path, &worktree.path, &worktree)?;
         for repository in &made.repositories {
-            self.set_up(&repository.folder, &repository.path, &workspace);
+            self.set_up(&repository.folder, &repository.path, &worktree)?;
         }
         Ok(Response::Workspace {
             workspace: self.summarize(worktree),
@@ -6494,52 +6536,158 @@ impl Service {
     /// reason that has nothing to do with its task. What went wrong is logged
     /// rather than returned: the worktree exists by now, and removing it
     /// because an install failed would throw away the branch the user asked
-    /// for.
+    /// for. Commands the user has not allowed, and a file that cannot be read,
+    /// leave the workspace waiting for an answer.
     fn set_up(
         &self,
-        project: &std::path::Path,
-        worktree: &std::path::Path,
-        workspace: &WorkspaceId,
-    ) {
-        let setup = match crate::setup::read(project) {
+        folder: &std::path::Path,
+        path: &std::path::Path,
+        worktree: &Worktree,
+    ) -> Result<(), RpcError> {
+        let setup = match crate::setup::read(folder) {
             Ok(setup) => setup,
             Err(error) => {
                 tracing::warn!(%error, "a project's setup file could not be read");
-                return;
+                return setup_trust::wait(&self.conn(), worktree, folder).map_err(failed);
             }
         };
-        if setup.copy.is_empty() && setup.commands.is_empty() {
-            return;
-        }
         // The files first, before anything can start in the worktree.
+        self.copy_setup_files(folder, path, &setup);
+        if setup_trust::allows(&self.conn(), folder, &setup.commands).map_err(failed)? {
+            self.run_setup(path, &setup.commands, &worktree.workspace_id());
+            Ok(())
+        } else {
+            setup_trust::wait(&self.conn(), worktree, folder).map_err(failed)
+        }
+    }
+
+    /// Bring across the untracked files a repository's setup names.
+    fn copy_setup_files(
+        &self,
+        folder: &std::path::Path,
+        path: &std::path::Path,
+        setup: &crate::setup::Setup,
+    ) {
         let copying = crate::setup::Setup {
             copy: setup.copy.clone(),
             commands: Vec::new(),
         };
-        let report = crate::setup::run(project, worktree, &copying);
-        for problem in &report.problems {
-            tracing::warn!(problem, worktree = %worktree.display(), "setting up the worktree");
+        for problem in crate::setup::run(folder, path, &copying).problems {
+            tracing::warn!(problem, worktree = %path.display(), "setting up the worktree");
         }
-        // The commands in a terminal of the workspace's own, as Orca runs
-        // its setup script: an install is minutes, and the reader should see
-        // it happen rather than wait on a request that says nothing.
-        if !setup.commands.is_empty() {
-            let command = crate::terminal::TerminalCommand {
-                program: "sh".to_string(),
-                args: crate::setup::terminal_args(&setup.commands),
-                env: Vec::new(),
-                title: "setup".to_string(),
-                on_exit: None,
-            };
-            if let Err(error) = self
-                .terminals
-                .open_command(workspace, worktree, command, 24, 100)
-            {
-                tracing::warn!(%error, "could not start the project's setup");
-            }
-        }
-        tracing::info!(copied = report.copied.len(), "set up the worktree");
     }
+
+    /// Run setup commands in a terminal of the workspace's own, as Orca runs
+    /// its setup script: an install is minutes, and the reader should see it
+    /// happen rather than wait on a request that says nothing.
+    fn run_setup(&self, path: &std::path::Path, commands: &[String], workspace: &WorkspaceId) {
+        if commands.is_empty() {
+            return;
+        }
+        let command = crate::terminal::TerminalCommand {
+            program: "sh".to_string(),
+            args: crate::setup::terminal_args(commands),
+            env: Vec::new(),
+            title: "setup".to_string(),
+            on_exit: None,
+        };
+        if let Err(error) = self
+            .terminals
+            .open_command(workspace, path, command, 24, 100)
+        {
+            tracing::warn!(%error, "could not start the project's setup");
+        }
+    }
+
+    /// The folders of a project that new worktrees are made of.
+    fn setup_folders(&self, project: &Project) -> Vec<std::path::PathBuf> {
+        if project.kind != ginka_protocol::model::ProjectKind::Git {
+            return Vec::new();
+        }
+        std::iter::once(&project.path)
+            .chain(&project.folders)
+            .filter(|folder| repositories::is_root(folder))
+            .cloned()
+            .collect()
+    }
+
+    /// Refuse a folder that is not one of the project's repositories.
+    fn setup_folder(
+        &self,
+        project: &ProjectName,
+        folder: &std::path::Path,
+    ) -> Result<(), RpcError> {
+        let project = self.project(project)?;
+        if self
+            .setup_folders(&project)
+            .iter()
+            .any(|known| known == folder)
+        {
+            return Ok(());
+        }
+        Err(RpcError::not_found(format!(
+            "{} is not a repository of {}",
+            folder.display(),
+            project.name
+        )))
+    }
+
+    fn project_setup(&self, project: &ProjectName) -> Result<Response, RpcError> {
+        let project = self.project(project)?;
+        let conn = self.conn();
+        let setups = self
+            .setup_folders(&project)
+            .iter()
+            .map(|folder| setup_trust::describe(&conn, &project.name, folder))
+            .collect::<anyhow::Result<_>>()
+            .map_err(failed)?;
+        Ok(Response::ProjectSetup { setups })
+    }
+
+    /// Let `folder`'s commands run, and run them where they are waited for.
+    fn allow_setup(
+        &mut self,
+        folder: &std::path::Path,
+        commands: &[String],
+    ) -> Result<(), RpcError> {
+        setup_trust::allow(&self.conn(), folder, commands).map_err(failed)?;
+        let waiting = setup_trust::take_waiting(&self.conn(), folder).map_err(failed)?;
+        let setup =
+            crate::setup::read(folder).map_err(|error| RpcError::failed(format!("{error:#}")))?;
+        for (project, name) in waiting {
+            let workspace = WorkspaceId::new(&project, &name);
+            let Ok(worktree) = self.worktree(&workspace) else {
+                continue;
+            };
+            let path = if self.project(&project)?.path == folder {
+                worktree.path.clone()
+            } else {
+                match repositories::own(&self.conn(), &worktree)
+                    .map_err(failed)?
+                    .into_iter()
+                    .find(|known| known.folder == folder)
+                {
+                    Some(known) => known.path,
+                    None => continue,
+                }
+            };
+            // An archived workspace's worktree may have been cleaned up.
+            if path.is_dir() {
+                self.run_setup(&path, &setup.commands, &workspace);
+            }
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
+        }
+        Ok(())
+    }
+}
+
+/// The lines that say something, without the space around them.
+fn filled(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 /// Turn a domain failure into the protocol's generic failure.

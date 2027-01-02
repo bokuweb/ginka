@@ -534,6 +534,17 @@ enum ProjectCommand {
         #[arg(long, value_name = "FOLDER")]
         remove: Vec<PathBuf>,
     },
+    /// What each of a project's repositories wants done in a new worktree, by
+    /// its `.ginka/config.json`. Its commands run only once you allow them,
+    /// and a changed file is asked about again.
+    Setup {
+        /// The project's name, as shown by `project list`.
+        project: String,
+        /// Let the commands run: now in the workspaces that wait for them,
+        /// and from here on in every new worktree.
+        #[arg(long)]
+        allow: bool,
+    },
     /// Put a project at a position in the order, 0 first.
     Move {
         /// The project's name, as shown by `project list`.
@@ -550,6 +561,11 @@ enum WorkspaceCommand {
     Folders {
         /// The project's name, as shown by `project list`.
         project: String,
+    },
+    /// Leave a workspace without the setup it waits for.
+    SkipSetup {
+        /// The workspace's id, as shown by `workspace list`.
+        workspace: String,
     },
     /// Say what the cleanup rule would do with each archived workspace's
     /// folder, and why one stays. Removes nothing.
@@ -1903,9 +1919,16 @@ fn main() -> Result<()> {
                 ),
                 _ => None,
             };
-            let request = request_for(command)?;
+            let allowing = matches!(
+                command,
+                Command::Project(ProjectCommand::Setup { allow: true, .. })
+            );
+            let mut request = request_for(command)?;
             let response = smol::block_on(async {
                 let client = connect(&paths).await?;
+                if let (true, Request::ProjectSetup { project }) = (allowing, &request) {
+                    request = allow_setups(&client, project.clone()).await?;
+                }
                 client
                     .request(request)
                     .await
@@ -2191,6 +2214,12 @@ fn request_for(command: Command) -> Result<Request> {
                 remove: from_here(remove),
             }
         }
+        Command::Project(ProjectCommand::Setup { project, .. }) => Request::ProjectSetup {
+            project: ProjectName(project),
+        },
+        Command::Workspace(WorkspaceCommand::SkipSetup { workspace }) => Request::SkipSetup {
+            workspace: WorkspaceId(workspace),
+        },
         Command::Project(ProjectCommand::Move { project, index }) => Request::MoveProject {
             project: ProjectName(project),
             index,
@@ -3615,6 +3644,7 @@ fn print(response: Response, patch: bool) {
         Response::Ack => println!("{}", rust_i18n::t!("cli.done")),
         Response::Projects { projects } => print_projects(&projects),
         Response::Project { project } => print_projects(std::slice::from_ref(&project)),
+        Response::ProjectSetup { setups } => print_setups(&setups),
         Response::Workspaces { workspaces } => print_workspaces(&workspaces),
         Response::WorkspaceFolders { folders } => {
             if folders.is_empty() {
@@ -4070,6 +4100,61 @@ fn print(response: Response, patch: bool) {
                     }
                 );
             }
+        }
+    }
+}
+
+/// Allow every setup of a project that is not allowed yet, and ask for them
+/// again.
+async fn allow_setups(client: &Client, project: ProjectName) -> Result<Request> {
+    let asked = Request::ProjectSetup {
+        project: project.clone(),
+    };
+    let answer = client.request(asked.clone()).await;
+    let Response::ProjectSetup { setups } = answer.map_err(|error| anyhow::anyhow!("{error}"))?
+    else {
+        anyhow::bail!("unexpected answer");
+    };
+    for setup in setups {
+        if setup.problem.is_some() || (setup.allowed && setup.waiting.is_empty()) {
+            continue;
+        }
+        client
+            .request(Request::AllowSetup {
+                project: project.clone(),
+                folder: setup.folder,
+                commands: setup.commands,
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    Ok(asked)
+}
+
+fn print_setups(setups: &[ginka_protocol::model::FolderSetup]) {
+    for setup in setups {
+        println!("{}", setup.folder.display());
+        if let Some(problem) = &setup.problem {
+            println!("  {problem}");
+            continue;
+        }
+        if setup.commands.is_empty() && setup.copy.is_empty() {
+            println!("  {}", rust_i18n::t!("cli.setup.none"));
+        }
+        for path in &setup.copy {
+            println!("  {}", rust_i18n::t!("cli.setup.copy", path = path));
+        }
+        for command in &setup.commands {
+            println!("  $ {command}");
+        }
+        if !setup.allowed {
+            println!("  {}", rust_i18n::t!("cli.setup.asks"));
+        }
+        for workspace in &setup.waiting {
+            println!(
+                "  {}",
+                rust_i18n::t!("cli.setup.waiting", workspace = workspace.0)
+            );
         }
     }
 }

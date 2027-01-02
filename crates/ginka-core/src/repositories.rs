@@ -123,7 +123,7 @@ pub fn holds(conn: &Connection, path: &Path) -> Result<bool> {
 }
 
 /// Whether `folder` is the top of a checkout, rather than inside one.
-fn is_root(folder: &Path) -> bool {
+pub(crate) fn is_root(folder: &Path) -> bool {
     folder.join(".git").exists()
 }
 

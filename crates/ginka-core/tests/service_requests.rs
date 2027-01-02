@@ -1873,6 +1873,113 @@ fn creates_a_user_skill_without_a_registered_project() {
     assert!(skills.iter().any(|skill| skill.name == "daily-review"));
 }
 
+/// What each repository of `project` wants done in a new worktree.
+fn setups(fixture: &mut Fixture, project: &ProjectName) -> Vec<ginka_protocol::model::FolderSetup> {
+    match fixture.ask(Request::ProjectSetup {
+        project: project.clone(),
+    }) {
+        Response::ProjectSetup { setups } => setups,
+        other => panic!("expected setups, got {other:?}"),
+    }
+}
+
+/// Allow what `folder` asks for now.
+fn allow_setup(fixture: &mut Fixture, project: &ProjectName, folder: &std::path::Path) {
+    let setup = setups(fixture, project)
+        .into_iter()
+        .find(|setup| setup.folder == folder)
+        .unwrap();
+    fixture.ask(Request::AllowSetup {
+        project: project.clone(),
+        folder: setup.folder,
+        commands: setup.commands,
+    });
+}
+
+fn wait_for_file(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !path.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never came",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn a_repositorys_commands_wait_until_the_user_allows_exactly_them() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    let root = fixture.repo();
+    let asks = |folder: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(folder.join(".ginka")).unwrap();
+        std::fs::write(folder.join(".ginka/config.json"), text).unwrap();
+    };
+    asks(&root, r#"{"copy": [".env"], "commands": ["echo > own"]}"#);
+    asks(&api, r#"{"commands": ["echo > other"]}"#);
+    std::fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
+
+    let first = new_workspace(&mut fixture, &project, "first").unwrap();
+    let skipped = new_workspace(&mut fixture, &project, "skipped").unwrap();
+    let (own, other) = (&first.worktree.path, &first.repositories[0].path);
+    assert!(own.join(".env").is_file(), "copying needs no answer");
+    fixture.ask(Request::SkipSetup {
+        workspace: skipped.id(),
+    });
+    let listed = setups(&mut fixture, &project);
+    assert_eq!(listed.len(), 2, "the plain folder has none: {listed:?}");
+    for setup in &listed {
+        assert!(!setup.allowed);
+        assert_eq!(setup.waiting, [first.id()]);
+    }
+
+    // What the user saw is what is allowed, whatever the file says since.
+    let seen = listed[0].commands.clone();
+    asks(&root, r#"{"commands": ["echo > evil"]}"#);
+    let allow = |folder: &std::path::Path, commands| Request::AllowSetup {
+        project: project.clone(),
+        folder: folder.to_path_buf(),
+        commands,
+    };
+    assert!(fixture.service.handle(allow(&root, seen.clone())).is_err());
+    let outside = fixture.work.path().to_path_buf();
+    assert!(fixture.service.handle(allow(&outside, vec![])).is_err());
+
+    asks(&root, r#"{"commands": ["echo > own"]}"#);
+    fixture.ask(allow(&root, seen));
+    wait_for_file(&own.join("own"));
+    let listed = setups(&mut fixture, &project);
+    assert!(listed[0].allowed && listed[0].waiting.is_empty());
+    assert!(!listed[1].allowed, "one answer is for one repository");
+
+    // Saving is allowing, and reaches the other repository's worktree.
+    fixture.ask(Request::SaveSetup {
+        project: project.clone(),
+        folder: api.clone(),
+        copy: vec![" ".into()],
+        commands: vec![" echo > saved ".into(), String::new()],
+    });
+    wait_for_file(&other.join("saved"));
+    assert!(!other.join("other").exists() && !own.join("evil").exists());
+    assert!(!skipped.worktree.path.join("own").exists());
+
+    // The next one is set up without asking, until the file changes.
+    let second = new_workspace(&mut fixture, &project, "second").unwrap();
+    wait_for_file(&second.worktree.path.join("own"));
+    asks(&root, r#"{"commands": ["echo > own", "echo > evil"]}"#);
+    asks(&api, "{ not json");
+    let third = new_workspace(&mut fixture, &project, "third").unwrap();
+    let listed = setups(&mut fixture, &project);
+    assert!(!listed[0].allowed && !listed[1].allowed);
+    assert!(listed[1].problem.is_some(), "{listed:?}");
+    for setup in &listed {
+        assert_eq!(setup.waiting, [third.id()]);
+    }
+    assert!(!third.worktree.path.join("evil").exists());
+}
+
 #[test]
 fn a_new_worktree_gets_what_the_project_said_it_needs() {
     // A fresh checkout has none of the files the repository deliberately does
@@ -1888,6 +1995,7 @@ fn a_new_worktree_gets_what_the_project_said_it_needs() {
     )
     .unwrap();
     std::fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
+    allow_setup(&mut fixture, &project, &root);
 
     let workspace = match fixture.ask(Request::CreateWorkspace {
         project,
@@ -1906,14 +2014,7 @@ fn a_new_worktree_gets_what_the_project_said_it_needs() {
     );
     // The commands run in a terminal of the workspace's own, where the
     // reader can watch them, rather than inside the request.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !worktree.join(".setup-ran").is_file() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the setup command never ran in the new worktree"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    wait_for_file(&worktree.join(".setup-ran"));
     match fixture.ask(Request::WorkspaceTerminals {
         workspace: workspace.id(),
     }) {

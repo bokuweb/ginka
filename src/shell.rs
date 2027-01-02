@@ -894,6 +894,11 @@ pub struct Shell {
     login_key: Option<LoginKey>,
     /// The add-project dialog, while it is open.
     add_project: Option<AddProject>,
+    /// The setup dialog, while it is open.
+    setup_dialog: Option<SetupDialog>,
+    /// What the repositories of the project in the composer want done in a
+    /// new worktree.
+    setups: Vec<ginka_protocol::model::FolderSetup>,
     /// Set when the next prompt should open a new conversation rather than
     /// continue the one on screen.
     start_fresh: bool,
@@ -1502,6 +1507,9 @@ impl Shell {
                     SidebarEvent::AddProjectRequested => this.open_add_project(window, cx),
                     SidebarEvent::EditProjectRequested { project } => {
                         this.open_edit_project(project, window, cx)
+                    }
+                    SidebarEvent::ProjectSetupRequested { project } => {
+                        this.open_setup(project.clone(), None, window, cx)
                     }
                     // A new conversation in whatever is selected: the project
                     // itself, the project of the selected workspace, or none
@@ -2295,6 +2303,8 @@ impl Shell {
             add_account: None,
             login_key: None,
             add_project: None,
+            setup_dialog: None,
+            setups: Vec::new(),
             projects: Vec::new(),
             target_project: None,
             board_one_project: false,
@@ -3128,6 +3138,143 @@ impl Shell {
                     this.quick_commands = commands;
                     cx.notify();
                 }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh_setups(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.target_project.clone() else {
+            self.setups.clear();
+            return;
+        };
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = project.clone();
+            let found = cx
+                .background_spawn(async move { link.project_setup(&asked).await })
+                .await
+                .unwrap_or_default();
+            this.update(cx, |this, cx| {
+                if this.target_project.as_ref() == Some(&project) && this.setups != found {
+                    this.setups = found;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open what a project wants done in a new worktree, at `folder` if it is
+    /// one of its repositories.
+    fn open_setup(
+        &mut self,
+        project: ProjectName,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let asked = project.clone();
+            let found = cx
+                .background_spawn(async move { link.project_setup(&asked).await })
+                .await;
+            this.update_in(cx, |this, window, cx| match found {
+                Ok(setups) if !setups.is_empty() => {
+                    let dialog = SetupDialog::new(project, setups, folder, window, cx);
+                    dialog.focus(window, cx);
+                    this.setup_dialog = Some(dialog);
+                    cx.notify();
+                }
+                Ok(_) => {}
+                Err(error) => this.show_notice(error, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Save or allow the setup on show. Another repository's that still asks
+    /// for an answer comes next; only what was on show is ever allowed.
+    fn submit_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.setup_dialog.as_mut().filter(|dialog| !dialog.busy) else {
+            return;
+        };
+        let form = &dialog.forms[dialog.at];
+        let (project, folder) = (dialog.project.clone(), form.shown.folder.clone());
+        let request = match form.submit(cx) {
+            ginka_ui::setup::Submit::Nothing => return,
+            ginka_ui::setup::Submit::Allow => ginka_protocol::Request::AllowSetup {
+                project,
+                folder,
+                commands: form.shown.commands.clone(),
+            },
+            ginka_ui::setup::Submit::Save => ginka_protocol::Request::SaveSetup {
+                project,
+                folder,
+                copy: ginka_ui::setup::lines(&form.copy.read(cx).value()),
+                commands: ginka_ui::setup::lines(&form.commands.read(cx).value()),
+            },
+        };
+        dialog.busy = true;
+        dialog.error = None;
+        cx.notify();
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = cx
+                .background_spawn(async move { link.setups(request).await })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.refresh_setups(cx);
+                cx.notify();
+                let Some(dialog) = this.setup_dialog.as_mut() else {
+                    return;
+                };
+                dialog.busy = false;
+                match answer {
+                    Ok(setups) => {
+                        let at = dialog.at;
+                        if let Some(now) = setups
+                            .into_iter()
+                            .find(|setup| setup.folder == dialog.forms[at].shown.folder)
+                        {
+                            dialog.forms[at].shown = now;
+                        }
+                        let next = dialog
+                            .forms
+                            .iter()
+                            .position(|form| form.submit(cx) != ginka_ui::setup::Submit::Nothing);
+                        match next {
+                            Some(next) => {
+                                dialog.at = next;
+                                dialog.focus(window, cx);
+                            }
+                            None => this.setup_dialog = None,
+                        }
+                    }
+                    Err(error) => dialog.error = Some(error),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Leave the workspace on screen without its setup.
+    fn skip_setup(&mut self, workspace: WorkspaceId, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { link.skip_setup(workspace).await })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.show_notice(error, cx);
+                }
+                this.refresh_setups(cx);
             })
             .ok();
         })
@@ -12824,6 +12971,78 @@ impl Shell {
         )
     }
 
+    /// Says over the composer that this worktree has not been set up, because
+    /// the commands for it have not been allowed.
+    fn setup_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let workspace = self.session.as_ref()?.workspace.clone();
+        let setup = ginka_ui::setup::awaited(&self.setups, &workspace).next()?;
+        let project = workspace.parts()?.0;
+        let folder = setup.folder.clone();
+        let tokens = Tokens::global(cx).clone();
+        let colors = tokens.colors();
+        let (title, note) = match (&setup.problem, setup.commands.first()) {
+            (None, Some(command)) => ("setup.waiting", command.clone()),
+            _ => (
+                "setup.waiting.problem",
+                setup.problem.clone().unwrap_or_default(),
+            ),
+        };
+        Some(
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .rounded(px(tokens.radius.card))
+                .bg(colors.bg_surface)
+                .border_1()
+                .border_color(colors.border_subtle)
+                .child(
+                    Icon::empty()
+                        .path(ginka_ui::assets::icon::HAMMER)
+                        .size_3p5()
+                        .text_color(colors.text_secondary),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(colors.text_primary)
+                        .child(rust_i18n::t!(title).to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(colors.text_muted)
+                        .child(note),
+                )
+                .child(
+                    Button::new("setup-review")
+                        .primary()
+                        .compact()
+                        .label(rust_i18n::t!("setup.review").to_string())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_setup(project.clone(), Some(folder.clone()), window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("setup-skip")
+                        .ghost()
+                        .compact()
+                        .tooltip(rust_i18n::t!("setup.skip").to_string())
+                        .child(Icon::new(IconName::Close).size_3())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.skip_setup(workspace.clone(), cx)
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The editable FIFO shown above the composer while a turn is active.
     fn queue_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.queued_messages.is_empty() && self.queue_error.is_none() {
@@ -13087,6 +13306,7 @@ impl Shell {
         let compact_chip = self.compact_context_button(cx);
         let queue_panel = self.queue_panel(cx);
         let ticket_panel = self.ticket_panel(cx);
+        let setup_panel = self.setup_panel(cx);
         let prompt_editing = self.editing_prompt.map(|_| {
             h_flex()
                 .w_full()
@@ -13195,6 +13415,7 @@ impl Shell {
             .gap_2()
             .relative()
             .children(completions)
+            .children(setup_panel)
             .children(ticket_panel)
             .children(queue_panel)
             .child(
@@ -16910,6 +17131,164 @@ impl Shell {
         )
     }
 
+    /// The setup dialog: what runs in a new worktree and which files come
+    /// along, for one repository at a time.
+    fn setup_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use ginka_ui::setup::Submit;
+        let dialog = self.setup_dialog.as_ref()?;
+        let form = &dialog.forms[dialog.at];
+        let tokens = Tokens::global(cx).clone();
+        let colors = tokens.colors();
+        let submit = form.submit(cx);
+        let note = |text: String, color: gpui::Hsla| {
+            div().px(px(2.)).text_xs().text_color(color).child(text)
+        };
+        let field = |label: &str, state: &Entity<TextareaState>| {
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    div()
+                        .px(px(2.))
+                        .text_xs()
+                        .text_color(colors.text_secondary)
+                        .child(rust_i18n::t!(label).to_string()),
+                )
+                .child(
+                    chrome::card(cx).px(px(10.)).py(px(4.)).child(
+                        Textarea::new(state)
+                            .appearance(false)
+                            .disabled(dialog.busy || form.shown.problem.is_some())
+                            .font_family(cx.theme_mono_font())
+                            .text_size(px(12.5)),
+                    ),
+                )
+        };
+        let repositories = (dialog.forms.len() > 1).then(|| {
+            h_flex().w_full().child(chrome::segmented(cx).children(
+                dialog.forms.iter().enumerate().map(|(at, form)| {
+                    chrome::segment(
+                        ("setup-repository", at),
+                        folder_name(&form.shown.folder),
+                        at == dialog.at,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(dialog) =
+                            this.setup_dialog.as_mut().filter(|dialog| !dialog.busy)
+                        {
+                            dialog.at = at;
+                            dialog.error = None;
+                            dialog.focus(window, cx);
+                            cx.notify();
+                        }
+                    }))
+                }),
+            ))
+        });
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_start()
+                .occlude()
+                .bg(colors.bg_window.opacity(0.5))
+                .child(
+                    v_flex()
+                        .id("setup-dialog")
+                        .occlude()
+                        .mt(px(120.))
+                        .w(px(520.))
+                        .p_4()
+                        .gap_3()
+                        .rounded(px(tokens.radius.card + 4.))
+                        .bg(colors.popover())
+                        .border_1()
+                        .border_color(colors.border_strong)
+                        .shadow(colors.float_shadow())
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.setup_dialog = None;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(colors.text_primary)
+                                .child(rust_i18n::t!("setup.title").to_string()),
+                        )
+                        .children(repositories)
+                        .when(
+                            !form.shown.allowed && form.shown.problem.is_none(),
+                            |this| {
+                                this.child(note(
+                                    rust_i18n::t!("setup.ask").to_string(),
+                                    colors.text_primary,
+                                ))
+                            },
+                        )
+                        .child(field("setup.commands", &form.commands))
+                        .child(field("setup.copy", &form.copy))
+                        .child(note(
+                            rust_i18n::t!("setup.hint").to_string(),
+                            colors.text_muted,
+                        ))
+                        .children(
+                            form.shown
+                                .problem
+                                .clone()
+                                .or_else(|| dialog.error.clone())
+                                .map(|error| note(error, colors.status_error)),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .pt_1()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("setup-cancel")
+                                        .ghost()
+                                        .compact()
+                                        .label(rust_i18n::t!("project.add.cancel").to_string())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.setup_dialog = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("setup-submit")
+                                        .primary()
+                                        .compact()
+                                        .disabled(dialog.busy || submit == Submit::Nothing)
+                                        .label(
+                                            rust_i18n::t!(match (
+                                                submit,
+                                                form.shown.waiting.is_empty()
+                                            ) {
+                                                (Submit::Allow, true) => "setup.allow",
+                                                (Submit::Allow, false) => "setup.allow.run",
+                                                (_, false) => "setup.save.run",
+                                                _ => "project.add.submit.edit",
+                                            })
+                                            .to_string(),
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_setup(window, cx)
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Ask for the API key a login is to run on.
     fn open_login_key(
         &mut self,
@@ -18720,6 +19099,7 @@ async fn pull_rows(
         }
         // The saved commands follow the project on screen, on the same tick.
         this.refresh_quick_commands(cx);
+        this.refresh_setups(cx);
         this.refresh_cron_jobs(cx);
         match this.sidebar.read(cx).selected_row().cloned() {
             Some(mut row) => {
@@ -19130,6 +19510,7 @@ impl Render for Shell {
             )
             .children(
                 self.add_project_view(cx)
+                    .or_else(|| self.setup_view(cx))
                     .map(|view| overlay_fade("add-project", view)),
             )
             .children(
@@ -19292,6 +19673,94 @@ struct LoginKey {
     error: Option<String>,
     /// Set while the daemon is being asked.
     busy: bool,
+}
+
+/// The setup dialog's state while it is open.
+struct SetupDialog {
+    /// Whose setup it is.
+    project: ProjectName,
+    /// One for each of its repositories; never empty.
+    forms: Vec<SetupForm>,
+    /// The one on show.
+    at: usize,
+    /// What the daemon refused.
+    error: Option<String>,
+    /// Set while the daemon is being asked.
+    busy: bool,
+}
+
+/// One repository's setup, with an entry on each line of a field.
+struct SetupForm {
+    /// The file as the fields were filled from it.
+    shown: ginka_protocol::model::FolderSetup,
+    commands: Entity<TextareaState>,
+    copy: Entity<TextareaState>,
+    /// Redraw as the fields change what submitting does.
+    _changed: [Subscription; 2],
+}
+
+impl SetupForm {
+    fn submit(&self, cx: &App) -> ginka_ui::setup::Submit {
+        ginka_ui::setup::submit(
+            &self.shown,
+            &self.copy.read(cx).value(),
+            &self.commands.read(cx).value(),
+        )
+    }
+}
+
+impl SetupDialog {
+    fn new(
+        project: ProjectName,
+        setups: Vec<ginka_protocol::model::FolderSetup>,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Shell>,
+    ) -> Self {
+        let at = folder
+            .and_then(|folder| setups.iter().position(|setup| setup.folder == folder))
+            .unwrap_or_default();
+        let forms = setups
+            .into_iter()
+            .map(|shown| {
+                let mut field = |text: String, hint: &str, rows| {
+                    cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .placeholder(rust_i18n::t!("setup.example", text = hint).to_string())
+                            .auto_grow(rows, 10)
+                            .default_value(text)
+                    })
+                };
+                let commands = field(shown.commands.join("\n"), "pnpm install", 3);
+                let copy = field(shown.copy.join("\n"), ".env", 2);
+                let changed = [&commands, &copy].map(|field| {
+                    cx.subscribe(field, |_, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    })
+                });
+                SetupForm {
+                    shown,
+                    commands,
+                    copy,
+                    _changed: changed,
+                }
+            })
+            .collect();
+        Self {
+            project,
+            forms,
+            at,
+            error: None,
+            busy: false,
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut Context<Shell>) {
+        let commands = self.forms[self.at].commands.clone();
+        commands.update(cx, |field, cx| field.focus(window, cx));
+    }
 }
 
 /// The project dialog's state while it is open.

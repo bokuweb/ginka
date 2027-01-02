@@ -88,6 +88,39 @@ pub enum Request {
         #[serde(default)]
         remove: Vec<PathBuf>,
     },
+    /// What each of a project's repositories wants done in a new worktree.
+    ProjectSetup {
+        /// The project.
+        project: ProjectName,
+    },
+    /// Let a repository's setup commands run, now in the workspaces that wait
+    /// for them and from here on in every new worktree. Refused when the file
+    /// no longer says `commands`, which are what the user was shown.
+    AllowSetup {
+        /// The project.
+        project: ProjectName,
+        /// Which of its repositories, as [`Request::ProjectSetup`] names it.
+        folder: PathBuf,
+        /// The commands the user was shown.
+        commands: Vec<String>,
+    },
+    /// Write a repository's `.ginka/config.json`, and let its commands run as
+    /// [`Request::AllowSetup`] does.
+    SaveSetup {
+        /// The project.
+        project: ProjectName,
+        /// Which of its repositories, as [`Request::ProjectSetup`] names it.
+        folder: PathBuf,
+        /// Untracked files to copy into a new worktree.
+        copy: Vec<String>,
+        /// Shell commands to run in it, in order.
+        commands: Vec<String>,
+    },
+    /// Leave a workspace as it is, without the setup it waits for.
+    SkipSetup {
+        /// The workspace.
+        workspace: WorkspaceId,
+    },
     /// Put a project at `index` in the rail's order; an index past the end
     /// is the end.
     MoveProject {
@@ -1663,6 +1696,12 @@ pub enum Response {
     Project {
         /// The project as registered.
         project: Project,
+    },
+    /// Answers [`Request::ProjectSetup`], [`Request::AllowSetup`] and
+    /// [`Request::SaveSetup`], the project's own repository first.
+    ProjectSetup {
+        /// One for each repository.
+        setups: Vec<crate::model::FolderSetup>,
     },
     /// Answers [`Request::ListWorkspaces`].
     Workspaces {

@@ -170,6 +170,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0040_workspace_repositories",
         include_str!("../../../db/migrations/0040_workspace_repositories.sql"),
     ),
+    (
+        "0041_trusted_setups",
+        include_str!("../../../db/migrations/0041_trusted_setups.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

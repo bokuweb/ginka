@@ -54,6 +54,27 @@ pub struct Project {
     pub folders: Vec<PathBuf>,
 }
 
+/// What one repository of a project wants done in a new worktree, as its
+/// `.ginka/config.json` says.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSetup {
+    /// The repository; the project's own folder or one of its others.
+    pub folder: PathBuf,
+    /// Untracked files to copy into the worktree, relative to the folder.
+    pub copy: Vec<String>,
+    /// Shell commands to run in the worktree, in order.
+    pub commands: Vec<String>,
+    /// Whether the user allowed exactly these commands, or there are none.
+    pub allowed: bool,
+    /// Why the file could not be read, when it could not.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// The project's workspaces that were made without running the commands.
+    #[serde(default)]
+    pub waiting: Vec<crate::WorkspaceId>,
+}
+
 /// Whether a project has git features at all.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

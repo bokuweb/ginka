@@ -21,6 +21,15 @@ Notable changes, newest first.
   files of all of them, and undoing or
   rewinding a turn covers them all. The project's own checkout, and worktrees
   made before a folder was added, go on using the folder itself.
+- A repository's setup commands, in `.ginka/config.json`, no longer run before
+  you have seen them. A new worktree whose repository asks for some says so
+  over the composer; allow them once and every later worktree is set up by
+  itself, until the file changes. Commands that ran without asking before are
+  asked about once.
+- *Worktree setup…* in a project's menu edits that file: the commands to run
+  and the untracked files to copy. `ginka project setup` shows it, and
+  `--allow` allows it. A file that cannot be read is now reported there
+  instead of only in the log.
 - The add-project dialog is smaller and calmer, and needs no name: the folder's
   is used.
 - A project can be cloned: paste a Git address, or `owner/name`, under *Clone*

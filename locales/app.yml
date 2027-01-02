@@ -91,6 +91,45 @@ palette.navigation.forward:
   en: Go forward in navigation history
   ja: ナビゲーション履歴を進む
 
+setup.title:
+  en: "Set up new worktrees"
+  ja: "新しいワークツリーの準備"
+setup.ask:
+  en: "This repository asks to run these commands on your machine. Allow them only if you trust it."
+  ja: "このリポジトリーが次のコマンドの実行を求めています。信頼できる場合だけ許可してください。"
+setup.example:
+  en: "For example: %{text}"
+  ja: "例: %{text}"
+setup.commands:
+  en: "Commands to run, one per line"
+  ja: "実行するコマンド（1 行に 1 つ）"
+setup.copy:
+  en: "Untracked files to copy, one per line"
+  ja: "コピーする Git 管理外のファイル（1 行に 1 つ）"
+setup.hint:
+  en: "Kept in .ginka/config.json. Commit it to share it with your team."
+  ja: ".ginka/config.json に保存します。コミットするとチームで共有できます。"
+setup.allow:
+  en: "Allow"
+  ja: "許可"
+setup.allow.run:
+  en: "Allow and run"
+  ja: "許可して実行"
+setup.save.run:
+  en: "Save and run"
+  ja: "保存して実行"
+setup.waiting:
+  en: "This worktree is not set up yet"
+  ja: "このワークツリーはまだ準備されていません"
+setup.waiting.problem:
+  en: "The setup file could not be read"
+  ja: "準備の設定ファイルを読み込めません"
+setup.review:
+  en: "Review…"
+  ja: "確認…"
+setup.skip:
+  en: "Work without it"
+  ja: "準備せずに使う"
 project.add.title:
   en: "New project"
   ja: "新しいプロジェクト"
@@ -1968,6 +2007,9 @@ sidebar.action.move_down:
 sidebar.action.rename:
   en: Rename
   ja: 名前を変更
+sidebar.action.setup:
+  en: Worktree setup…
+  ja: ワークツリーの準備…
 sidebar.action.edit_folders:
   en: Folders…
   ja: フォルダー…
@@ -3025,6 +3067,18 @@ cli.cleanup.goes_in:
 sidebar.folder_removed:
   en: No folder
   ja: フォルダなし
+cli.setup.none:
+  en: Nothing to set up
+  ja: セットアップはありません
+cli.setup.copy:
+  en: "copy %{path}"
+  ja: "コピー: %{path}"
+cli.setup.asks:
+  en: Not allowed yet; --allow lets these commands run
+  ja: まだ許可されていません。--allow でこれらのコマンドの実行を許可します
+cli.setup.waiting:
+  en: "%{workspace} waits for it"
+  ja: "%{workspace} が待っています"
 cli.folders.empty:
   en: No workspace folders in this project
   ja: このプロジェクトにフォルダーはありません

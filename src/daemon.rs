@@ -868,6 +868,35 @@ impl DaemonLink {
         .map(|_| ())
     }
 
+    /// What each of a project's repositories wants done in a new worktree.
+    pub async fn project_setup(
+        &self,
+        project: &ProjectName,
+    ) -> Result<Vec<ginka_protocol::model::FolderSetup>, String> {
+        self.setups(Request::ProjectSetup {
+            project: project.clone(),
+        })
+        .await
+    }
+
+    /// Ask something whose answer is a project's setups.
+    pub async fn setups(
+        &self,
+        request: Request,
+    ) -> Result<Vec<ginka_protocol::model::FolderSetup>, String> {
+        match self.ask_result(request).await? {
+            Response::ProjectSetup { setups } => Ok(setups),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Leave a workspace without the setup it waits for.
+    pub async fn skip_setup(&self, workspace: WorkspaceId) -> Result<(), String> {
+        self.ask_result(Request::SkipSetup { workspace })
+            .await
+            .map(|_| ())
+    }
+
     /// Clone a repository into `into`, or into Ginka's own directory, and
     /// register it. The refusal is git's own.
     pub async fn clone_project(

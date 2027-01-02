@@ -83,6 +83,11 @@ pub enum SidebarEvent {
         /// The project to edit.
         project: ProjectName,
     },
+    /// Open what a project wants done in a new worktree.
+    ProjectSetupRequested {
+        /// The project to set up.
+        project: ProjectName,
+    },
     /// The reader named a branch for a new worktree in a project.
     CreateWorktree {
         /// The repository it is cut from.
@@ -940,6 +945,24 @@ impl SessionSidebar {
                         this.project_menu_for = None;
                         cx.emit(SidebarEvent::EditProjectRequested {
                             project: edit.clone(),
+                        });
+                    })),
+                );
+            }
+            if self.has_worktrees(&project) {
+                let setup = project.clone();
+                items.push(
+                    menu_item(
+                        &tokens,
+                        format!("project-setup:{}", project.0),
+                        Icon::empty().path(ginka_ui::assets::icon::HAMMER),
+                        rust_i18n::t!("sidebar.action.setup").to_string(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.project_menu_for = None;
+                        cx.emit(SidebarEvent::ProjectSetupRequested {
+                            project: setup.clone(),
                         });
                     })),
                 );
