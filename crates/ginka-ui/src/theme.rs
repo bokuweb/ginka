@@ -480,8 +480,9 @@ impl Colors {
     /// conversation and the right panel. Thin enough that the desktop still
     /// colours the surface, thick enough that text holds on a white one.
     pub fn reading(&self) -> Hsla {
-        self.bg_window
-            .opacity(if self.light() { 0.5 } else { 0.75 })
+        let mut coat = self.bg_window;
+        coat.a = if self.light() { 0.92 } else { 0.75 };
+        coat
     }
 
     /// A project's own colour, for the square beside its name.
@@ -606,6 +607,15 @@ mod tests {
     fn appearance_matches_the_file_it_came_from() {
         assert_eq!(Tokens::load(Mode::Dark).appearance, ThemeAppearance::Dark);
         assert_eq!(Tokens::load(Mode::Light).appearance, ThemeAppearance::Light);
+    }
+
+    #[test]
+    fn sidebar_keeps_at_least_one_third_of_the_blurred_backdrop() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let through = (1. - colors.bg_window.a) * (1. - colors.bg_sidebar.a);
+            assert!(through >= 1. / 3., "{mode:?}: {through}");
+        }
     }
 
     #[test]
