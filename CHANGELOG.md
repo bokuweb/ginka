@@ -89,6 +89,9 @@ Notable changes, newest first.
 - The Archived section no longer ends in a *Show 25 more* that did nothing.
 
 ### Window
+- Making the window shorter no longer pushes the foot of the composer out of
+  it, and at the smallest window with both side panels open nothing runs off
+  the right edge.
 - Groups are drawn one way everywhere: a soft tray with a raised card in it,
   in the composer, transcript, home screen, agents board, settings and sidebar.
   Corners are rounder and follow one another.

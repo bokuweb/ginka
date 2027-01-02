@@ -142,7 +142,10 @@ off the track; on and off are written out rather than left to a tick. Markdown t
 no outline, no column lines, no fill (`chrome::answer_style`). The sidebar is
 288 px (resizable 240–400); a width saved by the earlier two-column navigator
 falls back to the default. Right panel
-default 420 px (resizable, collapsible). Terminal dock default 30 % of the centre
+default 420 px (resizable 280–720, collapsible). The centre column gives way
+last, down to 360 px: with both panels at their narrowest that is exactly the
+880 px minimum window, and a test in `ginka_ui::layout` holds the sum. Rows of
+buttons and chips wrap at that width. Terminal dock default 30 % of the centre
 column height.
 
 ## 3. Regions
