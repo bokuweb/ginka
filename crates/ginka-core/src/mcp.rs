@@ -67,7 +67,104 @@ const READ_ONLY: &[&str] = &[
     "ginka_branches",
     "ginka_skills",
     "ginka_checkpoints",
+    "ginka_machine",
+    HOSTS,
+    SESSION_WAIT,
 ];
+
+/// The tool that says which other machines there are. The bridge answers it
+/// itself: the registry is on its side of the wire.
+pub const HOSTS: &str = "ginka_hosts";
+
+/// The tool that waits for a session. The bridge's too: it is many requests.
+pub const SESSION_WAIT: &str = "ginka_session_wait";
+
+/// The tools that can be called on another machine with `host`: what it takes
+/// to hand a job over, follow it and look at what came of it. The rest are
+/// about this machine, its window or its settings.
+const ON_HOSTS: &[&str] = &[
+    "ginka_machine",
+    "ginka_projects",
+    "ginka_workspaces",
+    "ginka_workspace_create",
+    "ginka_agents",
+    "ginka_sessions",
+    "ginka_session_start",
+    "ginka_session_send",
+    "ginka_session_respond",
+    "ginka_session_cancel",
+    SESSION_WAIT,
+    "ginka_transcript",
+    "ginka_changes",
+    "ginka_branches",
+    "ginka_history",
+    "ginka_commit",
+    "ginka_push",
+    "ginka_sync",
+    "ginka_files",
+    "ginka_search",
+    "ginka_read_file",
+    "ginka_quick_commands",
+    "ginka_quick_run",
+];
+
+/// The longest one wait may take, and how long it takes when not told: under
+/// the minute after which some agents give up on a tool call.
+const WAIT_LIMITS: (u64, u64) = (600, 50);
+
+/// Which machine a call is for; `None` is this one.
+///
+/// A tool that does not take a machine refuses one. Left to ignore it, a call
+/// meant for elsewhere would be carried out here.
+pub fn host_of(tool: &str, arguments: &Value) -> Result<Option<String>> {
+    match arguments.get("host") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) if ON_HOSTS.contains(&tool) => Ok(Some(name.clone())),
+        Some(Value::String(_)) => Err(anyhow!("{tool} only works on this machine")),
+        Some(_) => Err(anyhow!("{tool}: `host` is a name from {HOSTS}")),
+    }
+}
+
+/// What [`SESSION_WAIT`] was asked: which session, and for how long at most.
+pub fn wait_arguments(arguments: &Value) -> Result<(SessionId, std::time::Duration)> {
+    let session = arguments
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("{SESSION_WAIT} needs a `session`"))?;
+    let (most, usual) = WAIT_LIMITS;
+    let seconds = arguments
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(usual)
+        .min(most);
+    Ok((
+        SessionId(session.to_string()),
+        std::time::Duration::from_secs(seconds),
+    ))
+}
+
+/// The two tools that are the bridge's own and no one request.
+fn bridge_tools() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: HOSTS,
+            description: "The other machines linked to this one, and what each and this one has: platform, processors, memory, GPUs. Ask it before giving up on work this machine cannot do.",
+            schema: json!({"type": "object", "properties": {}}),
+        },
+        Tool {
+            name: SESSION_WAIT,
+            description: "Wait until a session's agent stops working, then return its state and the last thing it said. `done: false` means the time ran out: call it again. A session that is awaiting_input has asked something.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": WAIT_LIMITS.0, "description": "50 otherwise; your client may give up on a longer call"},
+                },
+                "required": ["session"],
+            }),
+        },
+    ]
+}
 
 /// Every tool the daemon offers.
 ///
@@ -101,7 +198,7 @@ pub fn tools() -> Vec<Tool> {
                 "properties": {
                     "project": {"type": "string"},
                     "branch": {"type": "string"},
-                    "base": {"type": "string", "description": "What to branch from; the project's default branch otherwise"},
+                    "base": {"type": "string", "description": "What to branch from; the project's default branch otherwise. A remote's branch, origin/topic, is fetched first"},
                 },
                 "required": ["project", "branch"],
             }),
@@ -209,6 +306,11 @@ pub fn tools() -> Vec<Tool> {
                     "note": {"type": "string", "description": "One line, at most 160 characters"},
                 },
             }),
+        },
+        Tool {
+            name: "ginka_machine",
+            description: "What a machine has to work with: platform, processors, memory, GPUs.",
+            schema: json!({"type": "object", "properties": {}}),
         },
         Tool {
             name: "ginka_agents",
@@ -1306,6 +1408,7 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
                 note: maybe("note"),
             }
         }
+        "ginka_machine" => Request::Machine,
         "ginka_agents" => Request::ListAgents,
         "ginka_provider_settings" => Request::ListProviderSettings,
         "ginka_provider_configure" => Request::UpdateProviderSettings {
@@ -1831,22 +1934,24 @@ fn browser_action(arguments: &Value) -> Result<ginka_protocol::model::BrowserAct
 
 /// What `initialize` answers with.
 pub fn server_info() -> Value {
-    server_info_as(None)
+    server_info_as(None, &[])
 }
 
 /// What `initialize` answers with, for a bridge serving session `caller`.
 ///
 /// The instructions are how the agent learns who it is: the session id it
 /// signs with, and what the ticket and message tools are for. Without them
-/// an agent has the tools and no reason to reach for them.
-pub fn server_info_as(caller: Option<&SessionId>) -> Value {
+/// an agent has the tools and no reason to reach for them. `hosts` are the
+/// machines it may hand work to, and the same goes for those.
+pub fn server_info_as(caller: Option<&SessionId>, hosts: &[String]) -> Value {
     let mut info = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {"tools": {"listChanged": false}},
         "serverInfo": {"name": "ginka", "version": env!("CARGO_PKG_VERSION")},
     });
+    let mut instructions = Vec::new();
     if let Some(caller) = caller {
-        info["instructions"] = Value::String(format!(
+        instructions.push(format!(
             "You are running inside Ginka as session {caller}. \
              When you notice work outside your current task that is worth doing \
              (dead code, stale docs, missing coverage, a bug spotted in passing), \
@@ -1860,14 +1965,49 @@ pub fn server_info_as(caller: Option<&SessionId>) -> Value {
              telling it your id, {caller}."
         ));
     }
+    if !hosts.is_empty() {
+        instructions.push(format!(
+            "Other machines are linked to this one: {}. ginka_hosts says what \
+             each has. When a task needs what this machine lacks (a CUDA GPU, \
+             another operating system, more memory), hand that part over \
+             instead of skipping it or making its result up. Most tools take \
+             a `host`. Ids and paths belong to the machine they came from and \
+             files are not shared, so code travels by git: commit and push \
+             your branch here; with `host`, find the same repository in \
+             ginka_projects, cut a workspace from `origin/<your branch>` with \
+             ginka_workspace_create, and ginka_session_start there. That agent \
+             does not see this conversation: tell it everything it needs, and \
+             to commit and push what it makes. Follow it with \
+             ginka_session_wait, then fetch its branch.",
+            hosts.join(", ")
+        ));
+    }
+    if !instructions.is_empty() {
+        info["instructions"] = Value::String(instructions.join("\n\n"));
+    }
     info
 }
 
 /// What `tools/list` answers with.
-pub fn tool_list() -> Value {
+///
+/// `host` is offered only where there is a machine to name: with none linked
+/// it would be words in every conversation about something nobody has.
+pub fn tool_list(hosts: &[String]) -> Value {
     json!({
-        "tools": tools()
+        "tools": bridge_tools()
             .into_iter()
+            .filter(|tool| tool.name != HOSTS || !hosts.is_empty())
+            .chain(tools())
+            .map(|mut tool| {
+                if !hosts.is_empty() && ON_HOSTS.contains(&tool.name) {
+                    tool.schema["properties"]["host"] = json!({
+                        "type": "string",
+                        "enum": hosts,
+                        "description": "The machine to do it on; this one otherwise",
+                    });
+                }
+                tool
+            })
             .map(|tool| {
                 let mut listed = json!({
                     "name": tool.name,
@@ -2542,7 +2682,7 @@ mod tests {
 
     #[test]
     fn the_tool_list_is_the_shape_a_client_reads() {
-        let listed = tool_list();
+        let listed = tool_list(&["gaming-pc".to_string()]);
         let tools = listed["tools"].as_array().unwrap();
         assert!(!tools.is_empty());
         for tool in tools {
@@ -2554,7 +2694,7 @@ mod tests {
 
     #[test]
     fn only_tools_that_read_say_so() {
-        let listed = tool_list();
+        let listed = tool_list(&["gaming-pc".to_string()]);
         let tools = listed["tools"].as_array().unwrap();
         let reads = |tool: &Value| tool["annotations"]["readOnlyHint"] == true;
         assert_eq!(
@@ -2618,6 +2758,57 @@ mod tests {
         let plain = tool_result(json!({"text": "data_base64"}));
         assert_eq!(plain["content"].as_array().unwrap().len(), 1);
         assert_eq!(plain["content"][0]["text"], r#"{"text":"data_base64"}"#);
+    }
+
+    #[test]
+    fn a_machine_can_be_named_only_where_there_is_one_and_it_means_something() {
+        let named = |listed: &Value| -> Vec<String> {
+            listed["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|tool| tool["inputSchema"]["properties"]["host"].is_object())
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let alone = tool_list(&[]);
+        assert!(named(&alone).is_empty());
+        assert!(!alone.to_string().contains(HOSTS));
+
+        let linked = tool_list(&["gaming-pc".to_string()]);
+        let mut offered = named(&linked);
+        let mut expected: Vec<_> = ON_HOSTS.iter().map(|name| name.to_string()).collect();
+        offered.sort();
+        expected.sort();
+        assert_eq!(offered, expected, "each is a tool there is");
+    }
+
+    #[test]
+    fn a_call_meant_for_another_machine_is_never_carried_out_here() {
+        let on = |tool: &str, host: Value| host_of(tool, &json!({"host": host}));
+        assert_eq!(host_of("ginka_push", &json!({})).unwrap(), None);
+        assert_eq!(
+            on("ginka_push", "pc".into()).unwrap().as_deref(),
+            Some("pc")
+        );
+        assert!(on("ginka_restore", "pc".into()).is_err());
+        assert!(on("ginka_push", 7.into()).is_err());
+    }
+
+    #[test]
+    fn a_wait_is_bounded_whatever_was_asked() {
+        let wait = |arguments: Value| wait_arguments(&arguments).unwrap().1.as_secs();
+        assert_eq!(wait(json!({"session": "s"})), 50);
+        assert_eq!(wait(json!({"session": "s", "timeout_seconds": 99999})), 600);
+        assert!(wait_arguments(&json!({})).is_err());
+    }
+
+    #[test]
+    fn an_agent_is_told_about_linked_machines_only_when_there_are_any() {
+        let told = |hosts: &[String]| server_info_as(None, hosts)["instructions"].clone();
+        assert!(told(&[]).is_null());
+        let text = told(&["gaming-pc".to_string()]).to_string();
+        assert!(text.contains("gaming-pc") && text.contains(HOSTS), "{text}");
     }
 
     #[test]
@@ -2756,7 +2947,7 @@ mod tests {
             }
         );
         assert!(
-            server_info_as(Some(&me))["instructions"]
+            server_info_as(Some(&me), &[])["instructions"]
                 .as_str()
                 .unwrap()
                 .contains("s-me")

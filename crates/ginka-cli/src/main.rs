@@ -14,6 +14,9 @@
 // protocol's shapes, printed by `--json`, are not: those are for programs.
 rust_i18n::i18n!("../../locales", fallback = "en");
 
+mod hosts;
+mod mcp;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ginka_client::{Client, Discovery};
@@ -39,6 +42,11 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Ask the daemon on another machine, registered with `ginka host add`.
+    /// Ids and paths are then that machine's.
+    #[arg(long, global = true, value_name = "NAME")]
+    host: Option<String>,
+
     /// What to do.
     #[command(subcommand)]
     command: Command,
@@ -52,6 +60,11 @@ enum Command {
     /// Inspect and control the background daemon.
     #[command(subcommand)]
     Daemon(DaemonCommand),
+    /// Register the other machines to work on, each reached over ssh.
+    #[command(subcommand)]
+    Host(hosts::HostCommand),
+    /// Report what this machine has to work with: processors, memory, GPUs.
+    Machine,
     /// Manage registered projects.
     #[command(subcommand)]
     Project(ProjectCommand),
@@ -461,6 +474,11 @@ enum DaemonCommand {
     Start,
     /// Ask the running daemon to exit. Agents it is running are stopped.
     Stop,
+    /// Carry a connection to this machine's daemon over stdin and stdout.
+    ///
+    /// What `--host` and the window run here over ssh. It starts the daemon
+    /// if there is none, and is not meant to be typed.
+    Stdio,
 }
 
 /// `ginka project …`.
@@ -1479,6 +1497,17 @@ enum SkillsCommand {
 /// `ginka session …`.
 #[derive(Subcommand)]
 enum SessionCommand {
+    /// Wait until an agent stops working, and print what it ended on.
+    ///
+    /// An agent that is asking something has stopped too. Exits with an error
+    /// when the time runs out first.
+    Wait {
+        /// The session's id, as shown by `session list`.
+        session: String,
+        /// The most seconds to wait.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
     /// List sessions, most recently active first.
     List {
         /// Limit to one workspace, by id.
@@ -1868,27 +1897,84 @@ fn main() -> Result<()> {
     let app: settings::AppSettings = settings::load(&paths.app_settings());
     ginka_core::i18n::init(app.locale.as_deref());
 
+    let host = cli
+        .host
+        .as_deref()
+        .map(|name| hosts::find(&paths, name))
+        .transpose()?;
+    if let Some(host) = &host {
+        if matches!(
+            cli.command,
+            Command::Host(_) | Command::Mcp | Command::Daemon(DaemonCommand::Stdio)
+        ) {
+            anyhow::bail!("--host does not go with this command");
+        }
+        // What runs here in this terminal has to run there in that one.
+        if matches!(
+            cli.command,
+            Command::Doctor
+                | Command::Account(AccountCommand::Login { .. })
+                | Command::Workspace(WorkspaceCommand::Index { .. })
+                | Command::Session(SessionCommand::Resume { run: true, .. })
+        ) {
+            return hosts::run_there(host);
+        }
+        if let Command::Project(ProjectCommand::Add { path, .. }) = &cli.command {
+            hosts::check_path(path.as_deref())?;
+        }
+        if let Command::Project(ProjectCommand::Clone {
+            path: Some(path), ..
+        }) = &cli.command
+        {
+            hosts::check_path(Some(path))?;
+        }
+        if let Command::Project(ProjectCommand::Folders { add, remove, .. }) = &cli.command {
+            for path in add.iter().chain(remove) {
+                hosts::check_path(Some(path))?;
+            }
+        }
+    }
+    // Left out, the folder is that machine's to choose, and the address is
+    // not read as a path of this one.
+    let clone_there = match &cli.command {
+        Command::Project(ProjectCommand::Clone { url, path, label }) if host.is_some() => {
+            Some(Request::CloneProject {
+                url: url.clone(),
+                into: path.clone(),
+                label: label.clone(),
+            })
+        }
+        _ => None,
+    };
+    let at = Discovery::new(paths.daemon_handshake())
+        .with_home(paths.root())
+        .on_host(host);
+
     match cli.command {
         Command::Doctor => doctor(&paths),
-        Command::Mcp => mcp(&paths),
-        Command::Daemon(command) => daemon(&paths, command, cli.json),
-        Command::Account(AccountCommand::Login { id }) => account_login(&paths, &id),
+        Command::Mcp => mcp::serve(&paths, &at),
+        Command::Daemon(command) => daemon(&paths, &at, command, cli.json),
+        Command::Host(command) => hosts::run(&paths, command, cli.json),
+        Command::Session(SessionCommand::Wait { session, timeout }) => {
+            session_wait(&at, &session, timeout, cli.json)
+        }
+        Command::Account(AccountCommand::Login { id }) => account_login(&at, &id),
         Command::Account(AccountCommand::ApiKey { id, replace }) => {
-            account_api_key(&paths, id, replace)
+            account_api_key(&at, id, replace)
         }
         Command::Session(SessionCommand::Resume { session, run: true }) => {
-            resume_here(&paths, &session)
+            resume_here(&at, &session)
         }
         Command::Import {
             path: None,
             all: true,
             days,
-        } => import_all(&paths, days, cli.json),
+        } => import_all(&at, days, cli.json),
         Command::Import {
             path: Some(path),
             days,
             ..
-        } => import(&paths, &path, days, cli.json),
+        } => import(&at, &path, days, cli.json),
         Command::Commit {
             workspace,
             generate: true,
@@ -1896,7 +1982,7 @@ fn main() -> Result<()> {
             agent,
             paths: selected_paths,
             ..
-        } => commit_generated(&paths, &workspace, staged, agent, selected_paths, cli.json),
+        } => commit_generated(&at, &workspace, staged, agent, selected_paths, cli.json),
         Command::Commit {
             workspace,
             message: Some(message),
@@ -1904,20 +1990,20 @@ fn main() -> Result<()> {
             amend,
             fix_with_agent: true,
             ..
-        } => commit_or_hand_over(&paths, &workspace, message, staged, amend, cli.json),
+        } => commit_or_hand_over(&at, &workspace, message, staged, amend, cli.json),
         Command::Agents {
             check_updates: true,
             ..
-        } => agent_updates(&paths, cli.json),
-        Command::Agents { models: true, .. } if !cli.json => agent_models(&paths),
+        } => agent_updates(&at, cli.json),
+        Command::Agents { models: true, .. } if !cli.json => agent_models(&at),
         Command::Pr {
             workspace,
             draft,
             generate: true,
             agent,
-        } => pull_request_generated(&paths, &workspace, draft, agent, cli.json),
+        } => pull_request_generated(&at, &workspace, draft, agent, cli.json),
         Command::Workspace(WorkspaceCommand::Index { workspace }) => {
-            workspace_index(&paths, &workspace)
+            workspace_index(&at, &workspace)
         }
         command => {
             // Read before the command is consumed: how a diff is printed is
@@ -1940,9 +2026,12 @@ fn main() -> Result<()> {
                 command,
                 Command::Project(ProjectCommand::Setup { allow: true, .. })
             );
-            let mut request = request_for(command)?;
+            let mut request = match clone_there {
+                Some(request) => request,
+                None => request_for(command)?,
+            };
             let response = smol::block_on(async {
-                let client = connect(&paths).await?;
+                let client = connect(&at).await?;
                 if let (true, Request::ProjectSetup { project }) = (allowing, &request) {
                     request = allow_setups(&client, project.clone()).await?;
                 }
@@ -2017,136 +2106,9 @@ fn write_image_sides(
     Ok(())
 }
 
-/// Speak MCP on stdin and stdout until the agent closes them.
-///
-/// Line-delimited JSON, one message per line, which is the stdio transport the
-/// spec describes. Every tool call becomes a daemon request, so an agent has
-/// exactly the capabilities a person does (`AGENTS.md` rule 3).
-///
-/// The daemon is connected to lazily, on the first call rather than at start:
-/// an agent that lists the tools and never uses one should not have started a
-/// daemon by asking.
-fn mcp(paths: &Paths) -> Result<()> {
-    use ginka_core::mcp;
-    use std::io::{BufRead as _, Write as _};
-
-    let input = std::io::stdin();
-    let mut output = std::io::stdout();
-    let mut client: Option<Client> = None;
-    // Set by the daemon when it started this bridge for a session: what signs
-    // this agent's tickets and messages.
-    let caller = std::env::var(ginka_core::tools::SESSION_ENV)
-        .ok()
-        .filter(|id| !id.trim().is_empty())
-        .map(ginka_protocol::SessionId);
-
-    for line in input.lock().lines() {
-        let line = line.context("reading the agent's message")?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let message: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(message) => message,
-            Err(error) => {
-                // Nothing to answer to: a message that did not parse has no id
-                // to reply against, so the error carries a null one.
-                let reply =
-                    mcp::error(serde_json::Value::Null, mcp::PARSE_ERROR, error.to_string());
-                writeln!(output, "{reply}")?;
-                output.flush()?;
-                continue;
-            }
-        };
-        let method = message
-            .get("method")
-            .and_then(|method| method.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let id = message.get("id").cloned();
-        // A notification has no id and takes no answer -- writing one back is
-        // how a client ends up waiting for a reply to nothing.
-        let Some(id) = id else {
-            continue;
-        };
-
-        let reply = match method.as_str() {
-            "initialize" => mcp::reply(id, mcp::server_info_as(caller.as_ref())),
-            "tools/list" => mcp::reply(id, mcp::tool_list()),
-            "ping" => mcp::reply(id, serde_json::json!({})),
-            "tools/call" => {
-                let empty = serde_json::json!({});
-                let params = message.get("params").unwrap_or(&empty);
-                let name = params
-                    .get("name")
-                    .and_then(|name| name.as_str())
-                    .unwrap_or_default();
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
-                match mcp::request_as(name, &arguments, caller.as_ref()) {
-                    Err(error) => mcp::reply(id, mcp::tool_failure(error.to_string())),
-                    Ok(request) => {
-                        let answered = smol::block_on(async {
-                            if let Request::GenerateCommitMessage {
-                                workspace,
-                                agent,
-                                staged,
-                                paths: selected_paths,
-                                ..
-                            } = request
-                            {
-                                // A fresh stream cannot contain a result left
-                                // over from an earlier tool call.
-                                let daemon = connect(paths).await?;
-                                let message = daemon
-                                    .generate_commit_message(
-                                        workspace,
-                                        agent,
-                                        staged,
-                                        selected_paths,
-                                    )
-                                    .await?;
-                                return Ok(serde_json::json!({ "message": message }));
-                            }
-                            if client.is_none() {
-                                client = Some(connect(paths).await?);
-                            }
-                            let daemon = client.as_ref().expect("just connected");
-                            let response = daemon
-                                .request(request)
-                                .await
-                                .map_err(|error| anyhow::anyhow!("{error}"))?;
-                            serde_json::to_value(response).map_err(anyhow::Error::from)
-                        });
-                        match answered {
-                            Ok(response) => mcp::reply(id, mcp::tool_result(response)),
-                            Err(error) => {
-                                // The daemon may have gone; the next call
-                                // reconnects rather than failing forever.
-                                client = None;
-                                mcp::reply(id, mcp::tool_failure(error.to_string()))
-                            }
-                        }
-                    }
-                }
-            }
-            other => mcp::error(
-                id,
-                mcp::METHOD_NOT_FOUND,
-                format!("no method called {other}"),
-            ),
-        };
-        writeln!(output, "{reply}")?;
-        output.flush()?;
-    }
-    Ok(())
-}
-
 /// Find the daemon, starting one if there is none.
-async fn connect(paths: &Paths) -> Result<Client> {
-    Discovery::new(paths.daemon_handshake())
-        .with_home(paths.root())
+async fn connect(daemon: &Discovery) -> Result<Client> {
+    daemon
         .connect(None)
         .await
         .context("could not reach the daemon")
@@ -2336,6 +2298,7 @@ fn request_for(command: Command) -> Result<Request> {
             }
         }
 
+        Command::Machine => Request::Machine,
         Command::Agents { .. } => Request::ListAgents,
         Command::Slack(SlackCommand::Status) | Command::Slack(SlackCommand::Bindings) => {
             Request::ListConnectors
@@ -3243,6 +3206,8 @@ fn request_for(command: Command) -> Result<Request> {
         Command::Doctor
         | Command::Daemon(_)
         | Command::Mcp
+        | Command::Host(_)
+        | Command::Session(SessionCommand::Wait { .. })
         | Command::Workspace(WorkspaceCommand::Index { .. }) => unreachable!("handled in main"),
     })
 }
@@ -3265,7 +3230,7 @@ fn mcp_scope(word: &str) -> Result<ginka_protocol::model::McpScope> {
 /// `ginka commit --fix-with-agent`: commit, and if git or a hook refuses,
 /// hand the refusal to the workspace's agent instead of only printing it.
 fn commit_or_hand_over(
-    paths: &Paths,
+    daemon: &Discovery,
     workspace: &str,
     message: String,
     staged: bool,
@@ -3274,7 +3239,7 @@ fn commit_or_hand_over(
 ) -> Result<()> {
     let workspace = WorkspaceId(workspace.to_string());
     let response = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client
             .request(Request::Commit {
                 workspace: workspace.clone(),
@@ -3317,9 +3282,9 @@ fn commit_or_hand_over(
 /// `ginka agents --check-updates`: ask, wait for the pushed answer, and
 /// print each agent's installed and latest version and how to update.
 /// Print the models each installed agent offers, one per line.
-fn agent_models(paths: &Paths) -> Result<()> {
+fn agent_models(daemon: &Discovery) -> Result<()> {
     let response = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         client
             .request(Request::ListAgents)
             .await
@@ -3360,9 +3325,9 @@ fn agent_models(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn agent_updates(paths: &Paths, json: bool) -> Result<()> {
+fn agent_updates(daemon: &Discovery, json: bool) -> Result<()> {
     let updates = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         let events = client.events();
         client
             .request(Request::CheckAgentUpdates)
@@ -3405,7 +3370,7 @@ fn agent_updates(paths: &Paths, json: bool) -> Result<()> {
 /// `ginka pr --generate`: ask, then wait for the pushed outcome and print
 /// the pull request's address.
 fn pull_request_generated(
-    paths: &Paths,
+    daemon: &Discovery,
     workspace: &str,
     draft: bool,
     agent: Option<String>,
@@ -3413,7 +3378,7 @@ fn pull_request_generated(
 ) -> Result<()> {
     let workspace = WorkspaceId(workspace.to_string());
     let url = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         let events = client.events();
         client
             .request(Request::CreateGeneratedPullRequest {
@@ -3450,7 +3415,7 @@ fn pull_request_generated(
 }
 
 fn commit_generated(
-    paths: &Paths,
+    daemon: &Discovery,
     workspace: &str,
     staged: bool,
     agent: Option<String>,
@@ -3459,7 +3424,7 @@ fn commit_generated(
 ) -> Result<()> {
     let workspace = WorkspaceId(workspace.to_string());
     let response = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         let message = client
             .generate_commit_message(workspace.clone(), agent, staged, selected_paths.clone())
             .await?;
@@ -3485,9 +3450,9 @@ fn commit_generated(
 
 /// Run `zg index` in a workspace, here, so the next agent started in it is
 /// handed zvec-grep's server (`ginka-core::tools`).
-fn workspace_index(paths: &Paths, workspace: &str) -> Result<()> {
+fn workspace_index(daemon: &Discovery, workspace: &str) -> Result<()> {
     let worktree = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client
             .request(Request::ListWorkspaces { project: None })
             .await
@@ -3571,9 +3536,26 @@ fn doctor(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn daemon(paths: &Paths, command: DaemonCommand, json: bool) -> Result<()> {
-    let discovery = Discovery::new(paths.daemon_handshake()).with_home(paths.root());
+fn daemon(paths: &Paths, discovery: &Discovery, command: DaemonCommand, json: bool) -> Result<()> {
     match command {
+        DaemonCommand::Stdio => stdio(discovery),
+        // Another machine's handshake file cannot be read from here, and
+        // connecting to ask starts a daemon, so this says how that went.
+        DaemonCommand::Status if !discovery.location().allows_local_paths() => {
+            let client = smol::block_on(discovery.connect_existing(None))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"version": client.daemon_version()})
+                );
+            } else {
+                println!(
+                    "{}",
+                    rust_i18n::t!("cli.daemon.listening", version = client.daemon_version())
+                );
+            }
+            Ok(())
+        }
         DaemonCommand::Status => {
             if json {
                 println!("{}", serde_json::to_string_pretty(&discovery.published())?);
@@ -3614,6 +3596,75 @@ fn daemon(paths: &Paths, command: DaemonCommand, json: bool) -> Result<()> {
             }
         }),
     }
+}
+
+/// Join stdin and stdout to this machine's daemon.
+///
+/// The far end of `ginka-client::ssh`: one line with the handshake, then the
+/// socket's bytes as they are. Two plain threads, because that is all it is.
+fn stdio(discovery: &Discovery) -> Result<()> {
+    use std::io::{Read as _, Write as _};
+    // Connecting is what starts a daemon, or replaces one from an older build.
+    drop(smol::block_on(discovery.connect(None))?);
+    let handshake = discovery
+        .published()
+        .context("the daemon withdrew before it could be reached")?;
+    let mut socket = std::net::TcpStream::connect(("127.0.0.1", handshake.port))?;
+    let mut output = std::io::stdout().lock();
+    writeln!(
+        output,
+        "{}{}",
+        ginka_client::ssh::STDIO_PREFIX,
+        serde_json::to_string(&handshake)?
+    )?;
+    output.flush()?;
+
+    let mut upstream = socket.try_clone()?;
+    std::thread::spawn(move || {
+        std::io::copy(&mut std::io::stdin().lock(), &mut upstream).ok();
+        // The client has gone; closing the socket ends the other half too.
+        upstream.shutdown(std::net::Shutdown::Both).ok();
+    });
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = match socket.read(&mut buffer) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(read) => read,
+        };
+        // Flushed every time: stdout holds back what has no newline in it.
+        if output
+            .write_all(&buffer[..read])
+            .and_then(|()| output.flush())
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+}
+
+/// Wait for an agent to stop working, and print its last words.
+fn session_wait(daemon: &Discovery, session: &str, timeout: u64, json: bool) -> Result<()> {
+    let outcome = smol::block_on(async {
+        connect(daemon)
+            .await?
+            .wait_for_session(
+                &SessionId(session.to_string()),
+                std::time::Duration::from_secs(timeout),
+            )
+            .await
+    })?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        println!("{}", outcome.session.state.as_str());
+        if let Some(reply) = &outcome.reply {
+            println!("\n{reply}");
+        }
+    }
+    if !outcome.done {
+        anyhow::bail!("{}", rust_i18n::t!("cli.session.still_working"));
+    }
+    Ok(())
 }
 
 /// Note a connection that ended while the daemon was stopping.
@@ -3686,6 +3737,7 @@ fn print(response: Response, patch: bool) {
         Response::Cleanup { days, workspaces } => print_cleanup(days, &workspaces),
         Response::Workspace { workspace } => print_workspaces(std::slice::from_ref(&workspace)),
         Response::Agents { agents } => print_agents(&agents),
+        Response::Machine { machine } => println!("{}", machine.summary()),
         Response::Accounts { accounts } => print_accounts(&accounts, &[]),
         Response::Connectors { connectors } => print_connectors(&connectors),
         Response::PullRequest { url } | Response::Published { url } => println!("{url}"),
@@ -4410,11 +4462,11 @@ fn print_imported(count: usize, failed: u32) {
 
 /// Import what the CLIs keep for one directory, registering it first when it
 /// is not part of a project.
-fn import(paths: &Paths, path: &Path, days: u32, json: bool) -> Result<()> {
+fn import(daemon: &Discovery, path: &Path, days: u32, json: bool) -> Result<()> {
     let path = std::fs::canonicalize(path)
         .with_context(|| format!("no directory at {}", path.display()))?;
     smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         let (count, failed) = import_directory(&client, &path, days).await?;
         report_import(count, failed, json);
         Ok(())
@@ -4422,9 +4474,9 @@ fn import(paths: &Paths, path: &Path, days: u32, json: bool) -> Result<()> {
 }
 
 /// Import every directory the CLIs have been run in.
-fn import_all(paths: &Paths, days: u32, json: bool) -> Result<()> {
+fn import_all(daemon: &Discovery, days: u32, json: bool) -> Result<()> {
     smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         let directories = match client.request(Request::CliDirectories).await {
             Ok(Response::CliDirectories { directories }) => directories,
             Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
@@ -4507,10 +4559,10 @@ async fn import_directory(client: &Client, path: &Path, days: u32) -> Result<(us
 
 /// Run the vendor's own CLI on a session's thread, in this terminal, and read
 /// back what was said once it exits.
-fn resume_here(paths: &Paths, session: &str) -> Result<()> {
+fn resume_here(daemon: &Discovery, session: &str) -> Result<()> {
     let id = SessionId(session.to_string());
     let command = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client
             .request(Request::ResumeCommand {
                 session: id.clone(),
@@ -4529,7 +4581,7 @@ fn resume_here(paths: &Paths, session: &str) -> Result<()> {
         .status()
         .with_context(|| format!("running {}", command.program))?;
     let added = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client
             .request(Request::SyncCliSession { session: id })
             .await
@@ -4766,9 +4818,9 @@ fn now() -> i64 {
 /// browser round-trip and the token are the vendor's, and this terminal is
 /// where the user already is. Afterwards the daemon is asked again whether
 /// the login worked, which is how the answer reaches every window too.
-fn account_login(paths: &Paths, id: &str) -> Result<()> {
+fn account_login(daemon: &Discovery, id: &str) -> Result<()> {
     let accounts = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client.request(Request::Accounts).await {
             Ok(Response::Accounts { accounts }) => Ok(accounts),
             Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
@@ -4797,7 +4849,7 @@ fn account_login(paths: &Paths, id: &str) -> Result<()> {
         anyhow::bail!("{} exited with {status}", login.program);
     }
     let signed_in = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client.request(Request::Accounts).await {
             Ok(Response::Accounts { accounts }) => Ok(accounts
                 .into_iter()
@@ -4830,7 +4882,7 @@ fn ask_key(prompt: &str) -> Result<String> {
 }
 
 /// Ask for an API key and have the daemon pass it to the login's CLI.
-fn account_api_key(paths: &Paths, id: String, replace: bool) -> Result<()> {
+fn account_api_key(daemon: &Discovery, id: String, replace: bool) -> Result<()> {
     let key = ask_key(&rust_i18n::t!("cli.account.key.ask", login = id))?;
     let request = Request::SetAccountKey {
         id: AccountId(id.clone()),
@@ -4838,7 +4890,7 @@ fn account_api_key(paths: &Paths, id: String, replace: bool) -> Result<()> {
         replace,
     };
     smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         client
             .request(request)
             .await

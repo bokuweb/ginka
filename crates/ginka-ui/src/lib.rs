@@ -35,6 +35,7 @@ pub mod folders;
 pub mod graph;
 pub mod handoff;
 pub mod home;
+pub mod hosts;
 pub mod image_preview;
 pub mod image_viewport;
 pub mod keymap;

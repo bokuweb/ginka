@@ -577,7 +577,7 @@ impl AgentDriver for AcpDriver {
     fn standing_request(&self, request_id: &str) -> Option<crate::approval::Subject> {
         let asked: Value = serde_json::from_str(request_id).ok()?;
         if let Some(tool) = asked["tool"].as_str() {
-            return crate::approval::Subject::own_tool(tool);
+            return crate::approval::Subject::own_tool(tool, asked.get("host"));
         }
         crate::approval::Subject::command(asked["standing"].as_str()?)
     }
@@ -1102,7 +1102,7 @@ fn permission_request(id: &Value, params: &Value, state: &mut ParseState) -> Vec
         });
     let standing = command_of(call).filter(|_| state.acp.built_in);
     let tool = own_tool_of(call).filter(|_| state.acp.built_in);
-    let request = json!({
+    let mut request = json!({
         "standing": standing,
         "tool": tool,
         "rpc": id,
@@ -1111,6 +1111,11 @@ fn permission_request(id: &Value, params: &Value, state: &mut ParseState) -> Vec
             .map(|(name, option, _)| json!([name, option]))
             .collect::<Vec<_>>(),
     });
+    if let Some(host) = call.pointer("/_meta/ginka/host")
+        && tool.is_some()
+    {
+        request["host"] = host.clone();
+    }
     vec![AgentEvent::AskUser {
         id: request.to_string(),
         question,

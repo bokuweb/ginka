@@ -782,6 +782,8 @@ pub struct Shell {
     provider_settings: Vec<ginka_protocol::rpc::ProviderSetting>,
     /// The MCP servers the agent CLIs are configured with, for Settings.
     mcp_servers: Vec<ginka_protocol::model::McpServerEntry>,
+    /// The other machines there are, and the settings that list them.
+    hosts: Entity<crate::hosts::HostsView>,
     /// The daemon's on/off settings the page offers, as last read.
     daemon_toggles: Vec<(&'static str, bool)>,
     /// After how many idle days the daemon archives a workspace, and the
@@ -1040,16 +1042,38 @@ pub struct Shell {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Where a window reads and keeps things.
+pub struct Places {
+    /// This machine's Ginka directory.
+    pub home: Paths,
+    /// Where this window's own view state is kept: `home`, unless the window
+    /// is for another machine.
+    pub view: Paths,
+    /// The other machine the window is for.
+    pub host: Option<ginka_client::SshHost>,
+}
+
 impl Shell {
     pub fn new(
-        paths: Paths,
+        places: Places,
         settings: AppSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let rows: Vec<SessionRow> = Vec::new();
-        let link = crate::daemon::DaemonLink::new(&paths);
+        let Places {
+            home,
+            view: paths,
+            host,
+        } = places;
+        let host_name = host.as_ref().map(|host| host.name.clone());
+        if let Some(name) = &host_name {
+            // For a task switcher; the window itself says it in the sidebar.
+            window.set_window_title(&format!("{name} — Ginka"));
+        }
+        let link = crate::daemon::DaemonLink::new(&home, host);
         let local_paths = link.allows_local_paths();
+        let hosts = cx.new(|cx| crate::hosts::HostsView::new(home, host_name.clone(), window, cx));
         sync_native_appearance(settings.appearance, cx);
         // The window knows the real system appearance; the App-level default
         // applied at startup was a guess made before any window existed.
@@ -1160,7 +1184,7 @@ impl Shell {
         let collapsed_folders = settings.collapsed_workspace_folders.clone();
         let collapsed_projects = settings.collapsed_projects.clone();
         let sidebar = cx.new(|cx| {
-            let mut sidebar = SessionSidebar::new(rows, sidebar_search.clone(), local_paths);
+            let mut sidebar = SessionSidebar::new(rows, sidebar_search.clone(), host_name);
             sidebar.set_muted(muted, cx);
             sidebar.set_collapsed_folders(collapsed_folders, cx);
             sidebar.set_collapsed_projects(collapsed_projects, cx);
@@ -2009,6 +2033,11 @@ impl Shell {
                         // No daemon, or it stopped. Wait rather than spinning
                         // on a socket that is not there; the tick reconnects.
                         cx.background_executor().timer(RECONNECT_DELAY).await;
+                        // Another machine comes and goes; this one's daemon
+                        // is started by whoever asks first.
+                        if link.host().is_some() && pull_rows(&this, &link, cx).await.is_err() {
+                            return;
+                        }
                         continue;
                     };
 
@@ -2400,6 +2429,7 @@ impl Shell {
             cron_history: None,
             cron_form,
             mcp_form,
+            hosts,
             #[cfg(feature = "github")]
             inbox: None,
             _subscriptions: vec![
@@ -2418,15 +2448,11 @@ impl Shell {
     ///
     /// The window's own way in. The CLI remains available separately, but a
     /// reader who has just opened the app should not have to leave it to put
-    /// something in it. The path is one
-    /// this window picked, so it is a path on *this* machine — only the same
-    /// thing as a daemon-host path while the daemon was discovered or spawned locally
-    /// (`docs/roadmap.md` §4.1), which is why the picker is offered only then.
+    /// something in it. The platform's picker names a folder on *this*
+    /// machine, which is a daemon-host path only while the daemon is here
+    /// (`docs/roadmap.md` §4.1); for one elsewhere the path is typed.
     fn open_add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.local_paths {
-            return;
-        }
-        let dialog = AddProject::new(window, cx);
+        let dialog = AddProject::new(self.local_paths, window, cx);
         self.add_project = Some(dialog);
         self.project_sources_changed(window, cx);
     }
@@ -2442,7 +2468,7 @@ impl Shell {
         let Some(row) = self.sidebar.read(cx).project(&project.0).cloned() else {
             return;
         };
-        let mut dialog = AddProject::new(window, cx);
+        let mut dialog = AddProject::new(self.local_paths, window, cx);
         dialog.edit(&row);
         dialog.name.update(cx, |name, cx| {
             name.set_value(row.label.clone(), window, cx);
@@ -2934,6 +2960,8 @@ impl Shell {
             }
             return self.submit_clone(url, window, cx);
         }
+        // Typed and submitted at once, as one folder usually is.
+        dialog.add_typed(window, cx);
         let Some(main) = dialog.folders.main().cloned() else {
             dialog.error = Some(rust_i18n::t!("project.add.source.required").to_string());
             cx.notify();
@@ -6833,6 +6861,7 @@ impl Shell {
                 }
             }
             Place::Settings => {
+                self.hosts.update(cx, |hosts, cx| hosts.reload(cx));
                 self.login_armed = None;
                 self.refresh_mcp_servers(cx);
             }
@@ -7548,6 +7577,10 @@ impl Shell {
             ("settings.prices", Some(prices_section.into_any_element())),
             ("settings.daemon", Some(daemon_section.into_any_element())),
             ("settings.mcp_servers", Some(mcp_section.into_any_element())),
+            (
+                "settings.hosts",
+                Some(self.hosts.clone().into_any_element()),
+            ),
             ("settings.cron", Some(cron_section.into_any_element())),
         ]
         .into_iter()
@@ -8996,6 +9029,7 @@ impl Shell {
             }
         })
         .detach();
+        self.hosts.update(cx, |hosts, cx| hosts.reload(cx));
         self.palette = Some(Palette {
             query,
             typed: String::new(),
@@ -9033,6 +9067,10 @@ impl Shell {
         entries.extend(ginka_ui::palette::quick_command_entries(
             &self.quick_commands,
             self.session.is_some(),
+        ));
+        entries.extend(ginka_ui::palette::host_entries(
+            &self.hosts.read(cx).names(),
+            self.link.host(),
         ));
         let active = self.terminals.active();
         entries.extend(ginka_ui::palette::terminal_entries(
@@ -9107,6 +9145,11 @@ impl Shell {
             Command::ShowSurface(surface) => self.show_surface(surface, cx),
             Command::RunQuick(command) => self.run_quick(command, window, cx),
             Command::ToggleAppearance => self.toggle_appearance(window, cx),
+            Command::OpenHost(name) => {
+                if let Err(error) = crate::hosts::open_window(&name) {
+                    self.show_notice(format!("{error:#}"), cx);
+                }
+            }
             Command::SearchEverywhere => self.on_search_everywhere(&SearchEverywhere, window, cx),
             Command::ResumeFromCli => self.open_resume(window, cx),
             Command::ImportFromCli => self.open_import(window, cx),
@@ -13881,19 +13924,17 @@ impl Shell {
                         )
                     })
                     .collect();
-                if self.local_paths {
-                    rows.push(self.picker_row(
-                        SharedString::from("project-option:new"),
-                        rust_i18n::t!("composer.project.new").to_string(),
-                        None,
-                        false,
-                        cx.listener(|this, _, window, cx| {
-                            this.picker = None;
-                            this.open_add_project(window, cx);
-                        }),
-                        cx,
-                    ));
-                }
+                rows.push(self.picker_row(
+                    SharedString::from("project-option:new"),
+                    rust_i18n::t!("composer.project.new").to_string(),
+                    None,
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.picker = None;
+                        this.open_add_project(window, cx);
+                    }),
+                    cx,
+                ));
                 rows.push(self.picker_row(
                     SharedString::from("project-option:none"),
                     rust_i18n::t!("composer.project.none").to_string(),
@@ -16942,9 +16983,10 @@ impl Shell {
             && if cloning {
                 !dialog.url.read(cx).value().trim().is_empty()
             } else {
-                dialog.folders.main().is_some()
+                dialog.folders.main().is_some() || dialog.typed_folder(cx).is_some()
             };
-        let home = std::env::home_dir();
+        // Shortens paths of this machine only.
+        let home = std::env::home_dir().filter(|_| self.local_paths);
         let line = || {
             h_flex()
                 .w_full()
@@ -16994,15 +17036,18 @@ impl Shell {
                                 .text_color(colors.text_secondary)
                                 .child(into),
                         )
-                        .child(
-                            Button::new("choose-clone-folder")
-                                .ghost()
-                                .xsmall()
-                                .label(rust_i18n::t!("project.add.url.choose").to_string())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_project_folders(window, cx)
-                                })),
-                        ),
+                        // Nobody can point at a folder of another machine.
+                        .when(self.local_paths, |this| {
+                            this.child(
+                                Button::new("choose-clone-folder")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(rust_i18n::t!("project.add.url.choose").to_string())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_project_folders(window, cx)
+                                    })),
+                            )
+                        }),
                 )
         } else {
             let mut rows: Vec<AnyElement> = Vec::new();
@@ -17092,38 +17137,59 @@ impl Shell {
             let hover = colors.row_hover();
             let ring = colors.accent.opacity(0.55);
             let add = if empty { line() } else { ruled(line()) };
-            rows.push(
-                // The card rounds its corners but does not clip to them.
-                add.id("choose-project-folders")
-                    .rounded_b(px(tokens.radius.card))
-                    .when(empty, |this| this.rounded(px(tokens.radius.card)))
-                    .tab_index(0)
-                    .focus_visible(move |this| this.bg(ring.opacity(0.2)))
-                    .cursor_pointer()
-                    .hover(move |this| this.bg(hover))
-                    .text_color(colors.text_secondary)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        // Return in a field submits; here it opens the picker.
-                        cx.stop_propagation();
-                        this.choose_project_folders(window, cx)
-                    }))
-                    .child(
-                        div()
-                            .w(px(24.))
-                            .flex()
-                            .justify_center()
-                            .child(Icon::new(IconName::Plus).with_size(px(14.))),
-                    )
-                    .child(
-                        rust_i18n::t!(if empty {
-                            "project.add.folders.choose"
-                        } else {
-                            "project.add.folders.add"
-                        })
-                        .to_string(),
-                    )
-                    .into_any_element(),
-            );
+            if let Some(field) = &dialog.typed {
+                rows.push(
+                    add.child(typed(field))
+                        .child(
+                            Button::new("add-typed-folder")
+                                .ghost()
+                                .xsmall()
+                                .label(rust_i18n::t!("project.add.folders.add").to_string())
+                                .disabled(dialog.typed_folder(cx).is_none())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(dialog) = this.add_project.as_mut() {
+                                        dialog.add_typed(window, cx);
+                                        this.project_sources_changed(window, cx);
+                                    }
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            } else {
+                rows.push(
+                    // The card rounds its corners but does not clip to them.
+                    add.id("choose-project-folders")
+                        .rounded_b(px(tokens.radius.card))
+                        .when(empty, |this| this.rounded(px(tokens.radius.card)))
+                        .tab_index(0)
+                        .focus_visible(move |this| this.bg(ring.opacity(0.2)))
+                        .cursor_pointer()
+                        .hover(move |this| this.bg(hover))
+                        .text_color(colors.text_secondary)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            // Return in a field submits; here it opens the picker.
+                            cx.stop_propagation();
+                            this.choose_project_folders(window, cx)
+                        }))
+                        .child(
+                            div()
+                                .w(px(24.))
+                                .flex()
+                                .justify_center()
+                                .child(Icon::new(IconName::Plus).with_size(px(14.))),
+                        )
+                        .child(
+                            rust_i18n::t!(if empty {
+                                "project.add.folders.choose"
+                            } else {
+                                "project.add.folders.add"
+                            })
+                            .to_string(),
+                        )
+                        .into_any_element(),
+                );
+            }
             chrome::card(cx).overflow_hidden().child(
                 v_flex()
                     .id("project-folders")
@@ -19168,6 +19234,18 @@ async fn pull_rows(
             )
         })
         .await;
+    // A machine that went to sleep answers with nothing, which is not the same
+    // as having nothing: keep what was there, and say why it is not moving.
+    if link.host().is_some() && !link.is_connected() {
+        let trouble = link.trouble();
+        return this
+            .update(cx, |this, cx| {
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.set_trouble(trouble, cx));
+                this.session.as_ref().and_then(|row| row.session.clone())
+            })
+            .map_err(|_| ());
+    }
     tracing::debug!(
         rows = rows.len(),
         agents = agents.len(),
@@ -19197,10 +19275,13 @@ async fn pull_rows(
             this.surfaces
                 .update(cx, |surfaces, cx| surfaces.set_usage(usage, cx));
         }
+        let trouble = this.link.trouble();
         this.projects = projects.iter().map(ProjectRow::from_project).collect();
         let listed = this.projects.clone();
-        this.sidebar
-            .update(cx, |sidebar, cx| sidebar.set_projects(listed, cx));
+        this.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_projects(listed, cx);
+            sidebar.set_trouble(trouble, cx);
+        });
         if wants_changes && still_shown {
             this.surfaces.update(cx, |surfaces, cx| {
                 if surfaces.diff_context() != context_lines {
@@ -19935,29 +20016,43 @@ struct AddProject {
     into: Option<PathBuf>,
     /// The project's folders, its own one first.
     folders: ProjectFolders,
+    /// Where a folder is typed, for a daemon on another machine: this one's
+    /// picker cannot see the folders there.
+    typed: Option<Entity<InputState>>,
     /// What validation or the daemon refused.
     error: Option<String>,
     /// Set while the daemon is being asked, so Return twice is one request.
     busy: bool,
     /// Redraw as the fields change what can be submitted.
-    _changed: [Subscription; 2],
+    _changed: Vec<Subscription>,
 }
 
 impl AddProject {
-    fn new(window: &mut Window, cx: &mut Context<Shell>) -> Self {
+    fn new(local_paths: bool, window: &mut Window, cx: &mut Context<Shell>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx));
+        let typed = (!local_paths).then(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(rust_i18n::t!("project.add.source.typed").to_string())
+            })
+        });
         let url = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(rust_i18n::t!("project.add.url.placeholder").to_string())
         });
-        let changed = [&name, &url].map(|field| {
-            cx.subscribe_in(field, window, |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.project_sources_changed(window, cx);
-                }
+        let changed = [Some(&name), Some(&url), typed.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|field| {
+                cx.subscribe_in(field, window, |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.project_sources_changed(window, cx);
+                    }
+                })
             })
-        });
-        name.read(cx).focus_handle(cx).focus(window, cx);
+            .collect();
+        let first = typed.as_ref().unwrap_or(&name);
+        first.read(cx).focus_handle(cx).focus(window, cx);
         Self {
             editing: None,
             cloning: false,
@@ -19965,6 +20060,7 @@ impl AddProject {
             url,
             into: None,
             folders: ProjectFolders::default(),
+            typed,
             error: None,
             busy: false,
             _changed: changed,
@@ -19977,6 +20073,22 @@ impl AddProject {
         self.editing = Some(row.clone());
     }
 
+    /// The folder typed and not added yet.
+    fn typed_folder(&self, cx: &App) -> Option<PathBuf> {
+        let typed = self.typed.as_ref()?.read(cx).value().trim().to_string();
+        (!typed.is_empty()).then(|| PathBuf::from(typed))
+    }
+
+    /// Add the typed folder to the others, and empty its field.
+    fn add_typed(&mut self, window: &mut Window, cx: &mut Context<Shell>) {
+        if let Some(folder) = self.typed_folder(cx) {
+            self.folders.add([folder]);
+        }
+        if let Some(typed) = &self.typed {
+            typed.update(cx, |typed, cx| typed.set_value("", window, cx));
+        }
+    }
+
     /// What the project is called when no name is typed.
     fn default_name(&self, cx: &App) -> String {
         if let Some(row) = &self.editing {
@@ -19985,7 +20097,11 @@ impl AddProject {
         let from = if self.cloning {
             ginka_core::clone::folder_for(&self.url.read(cx).value()).ok()
         } else {
-            self.folders.main().map(|path| folder_name(path))
+            let typed = self.typed_folder(cx);
+            self.folders
+                .main()
+                .or(typed.as_ref())
+                .map(|path| folder_name(path))
         };
         from.unwrap_or_else(|| rust_i18n::t!("project.add.name.optional").to_string())
     }
@@ -21374,12 +21490,7 @@ impl Shell {
                 .background_spawn(async move {
                     let project = match directory.project {
                         Some(project) => project,
-                        None => {
-                            link.add_project(directory.path.clone(), None)
-                                .await
-                                .map_err(|_| rust_i18n::t!("import.refused").to_string())?
-                                .name
-                        }
+                        None => link.add_project(directory.path.clone(), None).await?.name,
                     };
                     link.import_cli_sessions(&project).await
                 })

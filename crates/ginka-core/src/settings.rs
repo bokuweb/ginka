@@ -66,6 +66,24 @@ pub struct AppSettings {
     pub muted_projects: BTreeMap<String, i64>,
 }
 
+impl AppSettings {
+    /// What the window of another machine starts from the first time: how the
+    /// reader likes a window, and nothing about this machine's workspaces.
+    pub fn for_another_machine(&self) -> Self {
+        Self {
+            appearance: self.appearance,
+            locale: self.locale.clone(),
+            sidebar_open: self.sidebar_open,
+            sidebar_width: self.sidebar_width,
+            right_panel_width: self.right_panel_width,
+            terminal_dock_height: self.terminal_dock_height,
+            notifications: self.notifications,
+            notification_sounds: self.notification_sounds,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -574,6 +592,22 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_machines_window_looks_the_same_and_knows_none_of_our_workspaces() {
+        let here = AppSettings {
+            appearance: Appearance::Light,
+            locale: Some("ja".into()),
+            last_workspace: Some("comet/harbor".into()),
+            open_tabs: vec!["comet/harbor".into()],
+            ..Default::default()
+        };
+        let there = here.for_another_machine();
+        assert_eq!(there.appearance, Appearance::Light);
+        assert_eq!(there.locale.as_deref(), Some("ja"));
+        assert_eq!(there.last_workspace, None);
+        assert!(there.open_tabs.is_empty());
+    }
 
     #[cfg(unix)]
     #[test]

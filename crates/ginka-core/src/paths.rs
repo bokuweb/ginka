@@ -38,6 +38,21 @@ impl Paths {
         &self.root
     }
 
+    /// The other machines this one reaches a daemon on
+    /// ([`crate::hosts::Hosts`]).
+    pub fn hosts(&self) -> PathBuf {
+        self.root.join("hosts.json")
+    }
+
+    /// Where the window of another machine keeps its own view state.
+    ///
+    /// Workspaces are named by their machine, and two machines may well use
+    /// the same names, so its tabs and layouts are kept apart from this one's.
+    /// `name` has been held to a file name by [`crate::hosts::Hosts::add`].
+    pub fn host_view(&self, name: &str) -> Self {
+        Self::with_root(self.root.join("hosts").join(name))
+    }
+
     /// UI-owned settings: window state, theme choice, last workspace.
     pub fn app_settings(&self) -> PathBuf {
         self.root.join("app.json")

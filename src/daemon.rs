@@ -10,7 +10,7 @@
 //! starts a new one, because a UI that has to be relaunched to reconnect is a
 //! UI that gets relaunched.
 
-use ginka_client::{Client, Discovery, Event};
+use ginka_client::{Client, Discovery, Event, SshHost};
 use ginka_core::Paths;
 use std::path::PathBuf;
 
@@ -23,6 +23,7 @@ use ginka_protocol::rpc::{ProviderSetting, Request, Response};
 use ginka_protocol::{AccountId, CheckpointId, ProjectName, SessionId, TerminalId, WorkspaceId};
 use ginka_ui::workspace::SessionRow;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A daemon connection shared by everything in the window.
 pub struct DaemonLink {
@@ -31,7 +32,18 @@ pub struct DaemonLink {
     local_paths: bool,
     /// `None` until the first request, and again after one fails.
     client: Mutex<Option<Arc<Client>>>,
+    /// The other machine this window is for.
+    host: Option<String>,
+    /// Held while connecting: a window asks a dozen things at once when it
+    /// opens, and over ssh each would otherwise start a process of its own.
+    connecting: smol::lock::Mutex<()>,
+    /// Why the last attempt to connect failed, and when.
+    trouble: Mutex<Option<(String, Instant)>>,
 }
+
+/// How long a machine that could not be reached is left alone. This window
+/// asks for things every couple of seconds, and each would be an ssh.
+const HOST_RETRY: Duration = Duration::from_secs(10);
 
 /// Everything the composer chooses when it starts a new conversation.
 pub(crate) struct SessionLaunch {
@@ -54,10 +66,16 @@ pub(crate) struct SessionLaunch {
 }
 
 impl DaemonLink {
-    /// Build a link to the daemon that owns `paths`.
-    pub fn new(paths: &Paths) -> Arc<Self> {
-        let discovery = Discovery::new(paths.daemon_handshake()).with_home(paths.root());
+    /// Build a link to the daemon that owns `paths`, or to the one on `host`.
+    pub fn new(paths: &Paths, host: Option<SshHost>) -> Arc<Self> {
+        let name = host.as_ref().map(|host| host.name.clone());
+        let discovery = Discovery::new(paths.daemon_handshake())
+            .with_home(paths.root())
+            .on_host(host);
         Arc::new(Self {
+            host: name,
+            connecting: Default::default(),
+            trouble: Mutex::new(None),
             local_paths: discovery.location().allows_local_paths(),
             discovery,
             client: Mutex::new(None),
@@ -67,6 +85,21 @@ impl DaemonLink {
     /// Whether a daemon-host path may be passed to a local picker or process.
     pub fn allows_local_paths(&self) -> bool {
         self.local_paths
+    }
+
+    /// The machine this window is for, when it is not this one.
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    /// Whether there is a connection now.
+    pub fn is_connected(&self) -> bool {
+        self.cached().is_some()
+    }
+
+    /// Why there is no connection, in the words of whatever refused it.
+    pub fn trouble(&self) -> Option<String> {
+        held(&self.trouble).as_ref().map(|(why, _)| why.clone())
     }
 
     /// The rows the sidebar draws.
@@ -2440,9 +2473,12 @@ impl DaemonLink {
             Ok(response) => Some(response),
             Err(error) => {
                 tracing::warn!(%error, "the daemon refused a request");
-                // Whatever went wrong, the next request reconnects rather than
-                // retrying down a socket that may already be closed.
-                self.forget();
+                // The next request reconnects rather than retrying down a
+                // closed socket. Another machine's is kept if it only said
+                // no: an ssh for every refusal is seconds each.
+                if self.host.is_none() || client.is_closed() {
+                    self.forget();
+                }
                 None
             }
         }
@@ -2453,8 +2489,20 @@ impl DaemonLink {
         if let Some(client) = self.cached() {
             return Some(client);
         }
+        let _turn = self.connecting.lock().await;
+        // Whoever had the turn before may have connected, or just failed to.
+        if let Some(client) = self.cached() {
+            return Some(client);
+        }
+        if self.host.is_some()
+            && let Some((_, at)) = &*held(&self.trouble)
+            && at.elapsed() < HOST_RETRY
+        {
+            return None;
+        }
         match self.discovery.connect(None).await {
             Ok(client) => {
+                *held(&self.trouble) = None;
                 let client = Arc::new(client);
                 *self.lock() = Some(client.clone());
                 tracing::info!(version = client.daemon_version(), "connected to the daemon");
@@ -2462,13 +2510,14 @@ impl DaemonLink {
             }
             Err(error) => {
                 tracing::error!(%error, "could not reach a daemon");
+                *held(&self.trouble) = Some((format!("{error:#}"), Instant::now()));
                 None
             }
         }
     }
 
     fn cached(&self) -> Option<Arc<Client>> {
-        self.lock().clone()
+        self.lock().clone().filter(|client| !client.is_closed())
     }
 
     fn forget(&self) {
@@ -2476,10 +2525,14 @@ impl DaemonLink {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<Client>>> {
-        self.client
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        held(&self.client)
     }
+}
+
+fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Unix seconds, for the relative ages the sidebar shows.

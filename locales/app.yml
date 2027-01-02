@@ -921,9 +921,6 @@ import.loading:
 import.empty:
   en: No conversation left to import
   ja: 取り込める会話はありません
-import.refused:
-  en: This folder could not be added as a project
-  ja: このフォルダをプロジェクトとして追加できませんでした
 import.detail:
   en: "%{agents} · %{sessions} conversations · %{age}"
   ja: "%{agents} · 会話 %{sessions} 件 · %{age}"
@@ -1767,6 +1764,21 @@ cli.daemon.listening:
 cli.daemon.stopping:
   en: asked the daemon to stop
   ja: デーモンに停止を要求しました
+cli.host.empty:
+  en: "no other machines; `ginka host add <name> <user@machine>` registers one"
+  ja: "他のマシンは登録されていません。`ginka host add <名前> <user@machine>` で登録できます"
+cli.host.no_agents:
+  en: not offered to agents
+  ja: エージェントには非公開
+cli.host.unreachable:
+  en: not every machine could be reached
+  ja: 接続できなかったマシンがあります
+cli.host.path:
+  en: "name the folder by its full path on that machine"
+  ja: "そのマシン上のフォルダを絶対パスで指定してください"
+cli.session.still_working:
+  en: the agent is still working
+  ja: エージェントはまだ作業中です
 cli.daemon.none:
   en: no daemon is running
   ja: デーモンは実行されていません
@@ -2757,6 +2769,45 @@ cli.mcp_servers.key.ask:
 cli.mcp_servers.key.none:
   en: "no key was given"
   ja: "キーが入力されていません"
+settings.hosts:
+  en: Machines
+  ja: 他のマシン
+settings.hosts.about:
+  en: "Another computer with Ginka on it, reached over ssh. Open it in a window of its own, and let agents here hand work to it, such as anything that needs its GPU. ssh has to log in without asking for a password."
+  ja: "Ginka が入っている別のコンピューターに ssh で接続します。専用のウィンドウで開けるほか、GPU が必要な処理などをこのマシンのエージェントから任せられます。パスワードの入力なしで ssh ログインできる必要があります。"
+settings.hosts.name:
+  en: Name
+  ja: 名前
+settings.hosts.ssh:
+  en: "user@machine, or a Host from your ssh config"
+  ja: "user@machine、または ssh config の Host"
+settings.hosts.ginka:
+  en: "Path of ginka (optional)"
+  ja: "ginka のパス（任意）"
+settings.hosts.agents:
+  en: Agents may use it
+  ja: エージェントに許可
+settings.hosts.check:
+  en: Check
+  ja: 接続を確認
+settings.hosts.checking:
+  en: "Connecting…"
+  ja: "接続しています…"
+settings.hosts.open:
+  en: Open window
+  ja: ウィンドウで開く
+settings.hosts.here:
+  en: This window
+  ja: このウィンドウ
+sidebar.host:
+  en: "On %{name}"
+  ja: "%{name} に接続中"
+palette.host.open:
+  en: "Open a window on %{name}"
+  ja: "%{name} のウィンドウを開く"
+project.add.source.typed:
+  en: "Full path of a folder on that machine"
+  ja: "そのマシン上のフォルダーの絶対パス"
 settings.mcp_servers:
   en: MCP servers
   ja: MCP サーバー
