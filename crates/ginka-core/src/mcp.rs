@@ -65,6 +65,7 @@ const READ_ONLY: &[&str] = &[
     "ginka_files",
     "ginka_search",
     "ginka_project_search",
+    "ginka_similar",
     "ginka_read_file",
     "ginka_branches",
     "ginka_skills",
@@ -1162,6 +1163,19 @@ pub fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "ginka_similar",
+            description: "Find past conversations and source files that mean something like the query, in every project or one, whatever words they use. Describe what you are looking for in a sentence; Japanese and English both work. Refused when the user has not turned similarity search on.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "project": {"type": "string", "description": "Only this project. Every project otherwise."},
+                    "limit": {"type": "integer", "description": "Maximum hits of each kind; 5 otherwise."},
+                },
+                "required": ["query"],
+            }),
+        },
+        Tool {
             name: "ginka_read_file",
             description: "Read one of a workspace's files.",
             schema: json!({
@@ -1936,6 +1950,11 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
         "ginka_project_search" => Request::SearchProject {
             project: ProjectName(text("project")?),
             query: text("query")?,
+            limit: number("limit").map(|limit| limit as u32),
+        },
+        "ginka_similar" => Request::SearchSimilar {
+            query: text("query")?,
+            project: text("project").ok().map(ProjectName),
             limit: number("limit").map(|limit| limit as u32),
         },
         "ginka_read_file" => Request::ReadFile {

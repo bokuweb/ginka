@@ -1087,6 +1087,45 @@ pub struct SessionMatch {
     pub excerpt: String,
 }
 
+/// How far similarity search has come.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimilarPhase {
+    /// Turned off in the settings.
+    #[default]
+    Off,
+    /// Turned on a moment ago; nothing has been done yet.
+    Starting,
+    /// The model is being downloaded; `done` and `total` are bytes.
+    Downloading,
+    /// Conversations, then files, are being read; `done` and `total` count
+    /// them. What has been read is searched already.
+    Indexing,
+    /// Everything has been read.
+    Ready,
+    /// Something went wrong, which `error` says. It is tried again by itself.
+    Failed,
+}
+
+/// What similarity search is doing, and what it knows.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimilarState {
+    /// What it is doing.
+    pub phase: SimilarPhase,
+    /// How much of the current phase is done.
+    pub done: u64,
+    /// How much there is to do in it.
+    pub total: u64,
+    /// How many conversations have been read, once ready.
+    pub conversations: u64,
+    /// How many files have been read, once ready.
+    pub files: u64,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
 /// A conversation an agent's own CLI keeps, run outside Ginka in the same
 /// directory — what the Resume-from-CLI list offers to bring in.
 ///

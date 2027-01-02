@@ -1102,6 +1102,41 @@ impl DaemonLink {
         }
     }
 
+    /// How far similarity search has come, and what it finds for `query` in
+    /// every project, in so far as it can already.
+    pub async fn search_similar(
+        &self,
+        query: String,
+    ) -> Option<(
+        ginka_protocol::model::SimilarState,
+        Vec<SessionMatch>,
+        Vec<ginka_protocol::model::WorkspaceContentMatch>,
+    )> {
+        use ginka_protocol::model::SimilarPhase;
+        let Response::SimilarState { state } = self.ask_result(Request::SimilarState).await.ok()?
+        else {
+            return None;
+        };
+        if matches!(state.phase, SimilarPhase::Off | SimilarPhase::Downloading) {
+            return Some((state, Vec::new(), Vec::new()));
+        }
+        let found = self
+            .ask_result(Request::SearchSimilar {
+                query,
+                project: None,
+                limit: None,
+            })
+            .await;
+        Some(match found {
+            Ok(Response::Similar {
+                conversations,
+                files,
+            }) => (state, conversations, files),
+            // Why is in the state already.
+            _ => (state, Vec::new(), Vec::new()),
+        })
+    }
+
     /// Literal source hits across every active workspace in a project.
     pub async fn search_project(
         &self,

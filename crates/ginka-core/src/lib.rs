@@ -70,6 +70,7 @@ pub mod session;
 pub mod settings;
 pub mod setup;
 pub mod setup_trust;
+pub mod similar;
 pub mod skill_calls;
 pub mod skills;
 pub mod stack;
