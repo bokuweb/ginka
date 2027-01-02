@@ -550,8 +550,7 @@ impl Colors {
     // AppKit already supplies a tinted material behind the renderer.
     fn window_tint(&self, native: bool) -> Hsla {
         if native {
-            self.bg_window
-                .opacity(if self.light() { 0.24 } else { 0.36 })
+            self.bg_window.opacity(0.15)
         } else {
             self.bg_window
         }
@@ -564,7 +563,7 @@ impl Colors {
                 self.bg_surface.opacity(0.015),
             ]
         } else {
-            [self.accent.opacity(0.085), self.bg_sidebar.opacity(0.35)]
+            [self.accent.opacity(0.035), self.bg_sidebar.opacity(0.2)]
         }
     }
 
@@ -639,16 +638,9 @@ impl Colors {
         self.text_primary
     }
 
-    /// The coat laid over the glass where long text is read — the
-    /// conversation and the right panel. Thin enough that the desktop still
-    /// colours the surface, thick enough that text holds on a white one.
+    /// A solid base for every non-sidebar panel, including Settings.
     pub fn reading(&self) -> Hsla {
-        let mut coat = self.bg_window;
-        // Hold the same effective opacity as the original two coats.
-        let base = self.window_tint(cfg!(target_os = "macos"));
-        let through = if self.light() { 0.029 } else { 0.12 };
-        coat.a = 1. - through / (1. - base.a).max(through);
-        coat
+        self.bg_window_opaque()
     }
 
     /// A project's own colour, for the square beside its name.
@@ -786,10 +778,7 @@ mod tests {
             }
             for tint in colors.sidebar_stops() {
                 let through = (1. - colors.window_tint(true).a) * (1. - tint.a);
-                assert!(
-                    through >= if colors.light() { 0.79 } else { 0.60 },
-                    "{mode:?}: {through}"
-                );
+                assert!(through >= 0.86, "{mode:?}: {through}");
             }
         }
     }
@@ -867,11 +856,9 @@ mod tests {
     }
 
     #[test]
-    fn every_surface_lets_the_blur_through() {
-        // A fully opaque panel over a blurred window looks like a mistake
-        // rather than a choice, so the surfaces carry alpha as well as the
-        // window does. What keeps them from stacking into an opaque sheet is
-        // that exactly one of them paints each pixel — see `docs/ui.md` §1.
+    fn overlay_tokens_blend_with_their_own_backing() {
+        // The sidebar blends with the desktop. Cards inside the workspace
+        // blend with the opaque reading surface.
         let dark = Tokens::load(Mode::Dark);
         for (name, colour) in [
             ("bg.window", dark.colors.bg_window),
@@ -879,7 +866,7 @@ mod tests {
             ("bg.surface", dark.colors.bg_surface),
             ("bg.raised", dark.colors.bg_raised),
         ] {
-            assert!(colour.a < 1.0, "{name} must let the blur through");
+            assert!(colour.a < 1.0, "{name} must blend with its backing");
         }
     }
 
@@ -959,14 +946,11 @@ mod tests {
 
     #[test]
     fn an_answer_holds_against_any_desktop_behind_the_glass() {
-        // The blur lets the desktop colour the conversation; a white wallpaper
-        // behind the dark window, or a black one behind the light, is the
-        // worst it can do to the text.
-        for (mode, desktop) in [(Mode::Dark, 1.), (Mode::Light, 0.)] {
+        for mode in [Mode::Dark, Mode::Light] {
             let colors = Tokens::load(mode).colors;
-            let fill = gpui::hsla(0., 0., desktop, 1.)
-                .blend(colors.window_tint(cfg!(target_os = "macos")))
-                .blend(colors.reading());
+            let fill = colors.reading();
+            assert_eq!(fill.a, 1., "{mode:?} must fully mask the desktop");
+            assert!(colors.window_tint(true).a < 1.);
             for (name, text) in [
                 ("text.primary", colors.text_primary),
                 ("text.secondary", colors.text_secondary),
