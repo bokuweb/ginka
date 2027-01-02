@@ -1040,6 +1040,7 @@ impl Shell {
         let rows: Vec<SessionRow> = Vec::new();
         let link = crate::daemon::DaemonLink::new(&paths);
         let local_paths = link.allows_local_paths();
+        sync_native_appearance(settings.appearance, cx);
         // The window knows the real system appearance; the App-level default
         // applied at startup was a guess made before any window existed.
         apply_theme(
@@ -15278,22 +15279,73 @@ impl Shell {
         cx.notify();
     }
 
-    /// The access chip: what the next session's agent may touch, and the way
-    /// to change it. Only while a new session is what the composer would
-    /// start — a mode is fixed once a conversation has begun (§3.3 N2), and a
+    /// Whether the composer speaks to a conversation that exists, so picking an
+    /// access mode changes that one rather than the next.
+    fn changes_access(&self) -> bool {
+        !self.start_fresh
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|row| row.session.is_some())
+    }
+
+    /// The access mode the next turn runs under, or `None` when it is not the
+    /// reader's to change: a chat channel sets its conversations'.
+    fn shown_access(&self) -> Option<ginka_protocol::AccessMode> {
+        if self.changes_access() {
+            self.session.as_ref().and_then(|row| row.access_mode)
+        } else {
+            Some(self.settings.recent_access())
+        }
+    }
+
+    /// Take a picked access mode: for the conversation shown, if there is one,
+    /// and for the ones started after it.
+    fn choose_access(&mut self, mode: ginka_protocol::AccessMode, cx: &mut Context<Self>) {
+        let changes = self.changes_access();
+        let shown = self.session.as_mut().filter(|_| changes);
+        let Some((row, session)) =
+            shown.and_then(|row| row.session.clone().map(|session| (row, session)))
+        else {
+            self.settings.remember_access(mode);
+            self.persist();
+            cx.notify();
+            return;
+        };
+        let previous = row.access_mode.replace(mode);
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = session.clone();
+            let changed = cx
+                .background_spawn(async move { link.set_session_access(asked, mode).await })
+                .await;
+            this.update(cx, |this, cx| {
+                // A newer pick, or another conversation, settles itself.
+                let row = this.session.as_mut().filter(|row| {
+                    row.session.as_ref() == Some(&session) && row.access_mode == Some(mode)
+                });
+                if changed.is_some() {
+                    this.settings.remember_access(mode);
+                    this.persist();
+                } else if let Some(row) = row {
+                    row.access_mode = previous;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The access chip: what the agent may touch from its next turn on, and the
+    /// way to change it. Absent where it is not the reader's to change, since a
     /// chip that could not be changed would read as one that could.
     fn access_chip_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let starting_fresh = match self.session.as_ref() {
-            Some(row) => row.session.is_none() || self.start_fresh,
-            None => true,
-        };
-        if !starting_fresh {
-            return None;
-        }
+        let mode = self.shown_access()?;
         let open = self.picker == Some(Picker::Access);
         let flyout = open.then(|| chip_flyout(self.access_card(cx)));
         let tokens = Tokens::global(cx).clone();
-        let mode = self.settings.recent_access();
         let colour = access_colour(mode, tokens.colors().text_secondary, &tokens);
         Some(
             div().relative().children(flyout).child(
@@ -15341,9 +15393,11 @@ impl Shell {
     /// the choice is about consequences, so the consequence is on the row.
     fn access_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
-        let current = self.settings.recent_access();
+        let current = self.shown_access();
+        // The turn that is running was launched with its mode.
+        let is_later = self.changes_access() && self.is_working();
         let rows = ginka_protocol::AccessMode::ALL.into_iter().map(|mode| {
-            let chosen = current == mode;
+            let chosen = current == Some(mode);
             h_flex()
                 .id(SharedString::from(format!(
                     "access-option:{}",
@@ -15358,9 +15412,8 @@ impl Shell {
                 .cursor_pointer()
                 .hover(|this| this.bg(tokens.colors().row_active()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.remember_access(mode);
-                    this.persist();
                     this.picker = None;
+                    this.choose_access(mode, cx);
                     cx.notify();
                 }))
                 .child(
@@ -15422,6 +15475,14 @@ impl Shell {
                     .child(rust_i18n::t!("composer.access.title").to_string()),
             )
             .children(rows)
+            .children(is_later.then(|| {
+                div()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("composer.access.next_turn").to_string())
+            }))
             .into_any_element()
     }
 
@@ -18998,6 +19059,7 @@ impl Shell {
     ) {
         self.settings.appearance = appearance;
         self.save_settings();
+        sync_native_appearance(appearance, cx);
         apply_theme(ginka_ui::Mode::resolve(appearance, window.appearance()), cx);
         window.refresh();
     }
@@ -19007,6 +19069,16 @@ impl Shell {
         let next = ginka_ui::theme::toggled(self.settings.appearance, window.appearance());
         self.set_appearance(next, window, cx);
     }
+}
+
+// The native glass and controls must use the same palette as the GPUI
+// content. Clear the override when returning to system appearance.
+fn sync_native_appearance(choice: settings::Appearance, cx: &App) {
+    cx.set_window_appearance(match choice {
+        settings::Appearance::System => None,
+        settings::Appearance::Light => Some(gpui::WindowAppearance::Light),
+        settings::Appearance::Dark => Some(gpui::WindowAppearance::Dark),
+    });
 }
 
 fn apply_theme(mode: ginka_ui::Mode, cx: &mut App) {

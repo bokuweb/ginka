@@ -617,6 +617,32 @@ fn a_goal_starts_its_own_turns_until_it_is_met_or_stopped() {
 }
 
 #[test]
+fn a_goal_goes_on_when_its_conversation_is_given_more_access_mid_turn() {
+    // Only `/plan` holds a goal: a turn that was launched before the user
+    // widened the conversation ran narrower too, and is not one.
+    let mut fixture = Fixture::new();
+    let script = [
+        r#"{"type":"thread.started","thread_id":"goal-access"}"#,
+        "#sleep 400",
+        r#"{"type":"item.completed","item":{"id":"i1","item_type":"agent_message","text":{args_json}}}"#,
+        r#"{"id":"1","msg":{"type":"task_complete","last_agent_message":"done"}}"#,
+    ]
+    .join("\n");
+    let session = fixture.start_with("codex", &script, "/goal Ship it");
+    fixture.ask(Request::SetSessionAccess {
+        session: session.clone(),
+        access_mode: ginka_protocol::AccessMode::Full,
+    });
+    let told = spoken(&fixture.wait_for_said(&session, "resume goal-access"));
+    let second = &told[told.find("resume goal-access").unwrap()..];
+    assert!(
+        second.contains("sandbox_mode=\"danger-full-access\""),
+        "{second}"
+    );
+    fixture.ask(Request::CancelSession { session });
+}
+
+#[test]
 fn a_goal_survives_turns_and_a_daemon_restart_until_cleared() {
     let mut fixture = Fixture::new();
     let script = [
@@ -2142,6 +2168,71 @@ fn a_clean_worktree_has_no_commit_message_to_write() {
 }
 
 #[test]
+fn a_conversations_access_mode_can_be_changed_for_its_later_turns() {
+    let mut fixture = Fixture::new();
+    std::fs::write(
+        &fixture.script,
+        [
+            r#"{"type":"thread.started","thread_id":"t-access"}"#,
+            r#"{"type":"item.completed","item":{"id":"i0","item_type":"agent_message","text":{args_json}}}"#,
+            r#"{"id":"1","msg":{"type":"task_complete","last_agent_message":"done"}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let session = match fixture.ask(Request::StartSession {
+        workspace: fixture.workspace.clone(),
+        agent: "codex".into(),
+        prompt: "look only".into(),
+        model: None,
+        reasoning_effort: None,
+        service_tier: None,
+        account: None,
+        access_mode: Some(ginka_protocol::AccessMode::ReadOnly),
+        origin: None,
+    }) {
+        Response::Session { session } => session,
+        other => panic!("expected a session, got {other:?}"),
+    };
+    fixture.wait_for_said(&session.id, "look only");
+
+    // Wider, then narrower again: the same conversation and the same thread.
+    for (mode, sandbox, text) in [
+        (
+            ginka_protocol::AccessMode::Full,
+            "danger-full-access",
+            "now do it",
+        ),
+        (
+            ginka_protocol::AccessMode::ReadOnly,
+            "read-only",
+            "only look again",
+        ),
+    ] {
+        let changed = match fixture.ask(Request::SetSessionAccess {
+            session: session.id.clone(),
+            access_mode: mode,
+        }) {
+            Response::Session { session } => session,
+            other => panic!("expected a session, got {other:?}"),
+        };
+        assert_eq!(changed.id, session.id);
+        assert_eq!(changed.access_mode, mode);
+        assert_eq!(fixture.stored(&session.id).access_mode, mode);
+        fixture.ask(Request::SendMessage {
+            session: session.id.clone(),
+            text: text.into(),
+        });
+        let told = spoken(&fixture.wait_for_said(&session.id, text));
+        let turn = &told[told.rfind("resume t-access").expect("resumed")..];
+        assert!(
+            turn.contains(&format!("sandbox_mode=\"{sandbox}\"")),
+            "{turn}"
+        );
+    }
+}
+
+#[test]
 fn a_sessions_access_mode_is_kept_and_a_follow_up_runs_under_it() {
     // N2: the mode is a launch argument on every transport, so a follow-up
     // has to be started with the one the conversation was, not the default.
@@ -2181,7 +2272,7 @@ fn a_sessions_access_mode_is_kept_and_a_follow_up_runs_under_it() {
     let told = spoken(&fixture.wait_for_said(&session.id, "and again"));
     let second = &told[told.find("resume t-1").expect("resumed")..];
     assert!(
-        second.contains("--sandbox read-only"),
+        second.contains("sandbox_mode=\"read-only\""),
         "the same mode: {second}"
     );
     assert_eq!(
@@ -5231,8 +5322,8 @@ fn plan_runs_one_turn_read_only_and_the_next_goes_back_to_the_conversations_mode
     });
     let told = spoken(&fixture.wait_for_said(&session.id, "sketch the migration"));
     let planned = &told[told.rfind("resume t-plan").expect("resumed")..];
-    assert!(planned.contains("--sandbox read-only"), "{planned}");
-    assert!(!planned.contains("--sandbox workspace-write"), "{planned}");
+    assert!(planned.contains("sandbox_mode=\"read-only\""), "{planned}");
+    assert!(!planned.contains("workspace-write"), "{planned}");
     assert!(
         planned.contains("Do not change any files"),
         "the turn is told why it cannot write: {planned}"
@@ -5250,7 +5341,10 @@ fn plan_runs_one_turn_read_only_and_the_next_goes_back_to_the_conversations_mode
     });
     let told = spoken(&fixture.wait_for_said(&session.id, "now build it"));
     let built = &told[told.rfind("resume t-plan").expect("resumed")..];
-    assert!(built.contains("--sandbox workspace-write"), "{built}");
+    assert!(
+        built.contains("sandbox_mode=\"workspace-write\""),
+        "{built}"
+    );
     assert_eq!(
         fixture.stored(&session.id).access_mode,
         ginka_protocol::AccessMode::Auto

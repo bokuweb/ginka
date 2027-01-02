@@ -46,6 +46,11 @@ Notable changes, newest first.
   holds for the whole conversation rather than one turn.
 - A *Full access* mode (`--access full`) never asks and has no sandbox. What
   was called *Full* is now *Auto*, and keeps Codex in its sandbox.
+- The access mode of a conversation can be changed while it goes on, from the
+  composer or with `ginka session access`. It applies from the next turn, and
+  not to conversations from Slack, whose channel sets it.
+- With `agents.codex.transport = "exec"`, a follow-up in any mode but *Ask for
+  approval* was refused by Codex.
 - The access mode picked is kept for the next conversation and the next
   launch; full access is coloured while it is on.
 - A permission that was given leaves the transcript, and the card asking for

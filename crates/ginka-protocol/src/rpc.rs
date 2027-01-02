@@ -396,6 +396,19 @@ pub enum Request {
         /// Provider service tier; `None` selects the model's default.
         service_tier: Option<String>,
     },
+    /// Change what a conversation's agent may do without asking, from its next
+    /// turn on. Answered with [`Response::Session`].
+    ///
+    /// A turn that is running keeps the mode it was started with. Only a
+    /// person asks for this: it is not offered over MCP, so an agent cannot
+    /// widen its own conversation. Refused for a conversation that came from a
+    /// chat platform, whose channel sets the mode.
+    SetSessionAccess {
+        /// The conversation to change.
+        session: SessionId,
+        /// The mode its later turns run under.
+        access_mode: AccessMode,
+    },
     /// Ask the same question in several worktrees at once.
     ///
     /// Orca's fan-out: a task with more than one reasonable approach is worth

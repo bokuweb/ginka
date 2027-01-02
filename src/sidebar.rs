@@ -603,11 +603,13 @@ impl SessionSidebar {
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
             .when(on, |this| {
-                this.bg(tokens.colors().lit())
-                    .shadow(tokens.colors().lift_shadow())
+                this.bg(tokens.colors().sidebar_selection())
+                    .when(!tokens.colors().light(), |row| {
+                        row.shadow(tokens.colors().lift_shadow())
+                    })
             })
             .when(!on, |this| {
-                this.hover(|this| this.bg(tokens.colors().row_hover()))
+                this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
             })
             .on_click(cx.listener(move |this, _, _, cx| this.open(place, cx)))
             .child(icon.size_4().text_color(if on {
@@ -724,7 +726,7 @@ impl SessionSidebar {
     }
 
     /// Finding a conversation, narrowing the list, picking several rows and
-    /// starting a new chat: one line, with no box around it.
+    /// starting a new chat share one line.
     ///
     /// It is the first thing in the column because a new conversation is the
     /// first thing a reader does here, and a control they have to find inside
@@ -746,17 +748,30 @@ impl SessionSidebar {
             .items_center()
             .rounded(px(tokens.radius.row))
             .border_1()
-            // Nothing around it at rest; focus is what draws the field.
+            .when(tokens.colors().light(), |field| {
+                field.bg(tokens.colors().lifted())
+            })
             .border_color(if focused {
                 tokens.colors().accent.opacity(0.55)
+            } else if tokens.colors().light() {
+                tokens.colors().border_subtle
             } else {
                 gpui::transparent_black()
             })
             .child(
-                Icon::new(IconName::Search)
-                    .size_4()
+                h_flex()
+                    .id("focus-sidebar-search")
+                    .h_full()
                     .flex_shrink_0()
-                    .text_color(tokens.colors().text_muted),
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.search.read(cx).focus_handle(cx).focus(window, cx);
+                    }))
+                    .child(Icon::new(IconName::Search).size_4().text_color(if focused {
+                        tokens.colors().accent
+                    } else {
+                        tokens.colors().text_muted
+                    })),
             )
             .child(
                 div()
@@ -774,7 +789,17 @@ impl SessionSidebar {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.search
                                 .update(cx, |search, cx| search.set_value("", window, cx));
+                            this.search.read(cx).focus_handle(cx).focus(window, cx);
                         })),
+                )
+            })
+            .when(tokens.colors().light(), |row| {
+                row.child(
+                    div()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .flex_shrink_0()
+                        .bg(tokens.colors().border_subtle),
                 )
             })
             .child(
@@ -1087,11 +1112,13 @@ impl SessionSidebar {
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
             .when(selected, |this| {
-                this.bg(tokens.colors().lit())
-                    .shadow(tokens.colors().lift_shadow())
+                this.bg(tokens.colors().sidebar_selection())
+                    .when(!tokens.colors().light(), |row| {
+                        row.shadow(tokens.colors().lift_shadow())
+                    })
             })
             .when(!selected, |this| {
-                this.hover(|this| this.bg(tokens.colors().row_hover()))
+                this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
             })
             .child(chrome::project_mark(&project.0, &label, cx))
             .child(
@@ -1398,17 +1425,17 @@ impl SessionSidebar {
                 .py(px(7.))
                 .gap_0p5()
                 .rounded(px(tokens.radius.row))
-                // The one on screen is a card like any other object there is;
-                // the ones ticked for an action are only tinted.
                 .when(selected, |this| {
-                    this.bg(tokens.colors().lit())
-                        .shadow(tokens.colors().lift_shadow())
+                    this.bg(tokens.colors().sidebar_selection())
+                        .when(!tokens.colors().light(), |row| {
+                            row.shadow(tokens.colors().lift_shadow())
+                        })
                 })
                 .when(checked && !selected, |this| {
                     this.bg(tokens.colors().row_active())
                 })
                 .when(!selected && !checked, |this| {
-                    this.hover(|this| this.bg(tokens.colors().row_hover()))
+                    this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
                 })
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     if event.modifiers().shift && this.in_batch_project(&workspace) {
@@ -2458,7 +2485,7 @@ impl SessionSidebar {
                 div()
                     .w_full()
                     .px(px(chrome::TRAY_INSET))
-                    .bg(tray)
+                    .when(!tokens.colors().light(), |group| group.bg(tray))
                     .when(index == span.start, |this| {
                         this.pt(px(chrome::TRAY_INSET)).rounded_t(radius)
                     })
