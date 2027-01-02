@@ -17,6 +17,10 @@ impl BrowserPane {
             if source != this.webview {
                 return;
             }
+            #[cfg(target_os = "macos")]
+            if this.recorder.changed_site(&source.read(cx).url()) {
+                this.stop_recording(cx);
+            }
             this.refresh_tools(cx);
             let loading = source.read(cx).is_loading();
             if this.loading && !loading {
@@ -58,6 +62,8 @@ impl BrowserPane {
             return Ok(());
         }
         let view = self.tabs.remove(&id).ok_or("no such tab")?;
+        #[cfg(target_os = "macos")]
+        self.stop_recording(cx);
         #[cfg(target_os = "windows")]
         {
             self.webview.read(cx).set_visible(false);
@@ -184,6 +190,21 @@ impl BrowserPane {
             use gpui_component::Disableable as _;
             let page = self.webview.read(cx);
             row.child(
+                Button::new("browser-record")
+                    .compact()
+                    .ghost()
+                    .label(rust_i18n::t!("surface.browser.record").to_string())
+                    .disabled(
+                        !self.recorder.idle()
+                            || self.acting
+                            || self.loading
+                            || origin(&page.url()).is_none(),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let _ = this.request_recording(cx);
+                    })),
+            )
+            .child(
                 Button::new("browser-annotate")
                     .compact()
                     .ghost()

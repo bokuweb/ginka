@@ -406,6 +406,13 @@ pub enum SurfaceEvent {
     /// Show a local viewport capture to the user before attaching anything.
     #[cfg(target_os = "macos")]
     AnnotateBrowser(std::sync::Arc<gpui::Image>, (u32, u32)),
+    /// User-approved browser evidence.
+    #[cfg(target_os = "macos")]
+    BrowserRepro(
+        WeakEntity<crate::browser::BrowserPane>,
+        std::rc::Rc<ginka_core::repro::Recording>,
+        u32,
+    ),
     /// Read the selected project's skills plus the user's own.
     RefreshSkills,
     /// Create a shared skill in the user or selected project scope.
@@ -1744,7 +1751,7 @@ impl SurfacePanel {
                 .map_err(SharedString::from);
             if let Ok(browser) = &created {
                 let expected = workspace.clone();
-                cx.subscribe(browser, move |this, _, event, cx| {
+                cx.subscribe(browser, move |this, _pane, event, cx| {
                     if this.browser_workspace.as_ref() != Some(&expected) {
                         return;
                     }
@@ -1752,6 +1759,14 @@ impl SurfacePanel {
                         #[cfg(target_os = "macos")]
                         crate::browser::BrowserEvent::Annotate(image, size) => {
                             cx.emit(SurfaceEvent::AnnotateBrowser(image.clone(), *size));
+                        }
+                        #[cfg(target_os = "macos")]
+                        crate::browser::BrowserEvent::Repro(clip, ms) => {
+                            cx.emit(SurfaceEvent::BrowserRepro(
+                                _pane.downgrade(),
+                                clip.clone(),
+                                *ms,
+                            ));
                         }
                         crate::browser::BrowserEvent::Inspected(capture) => {
                             this.browser_capture = Some((**capture).clone());
