@@ -113,6 +113,11 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         days: u32,
     },
+    /// Follow and answer conversations in this terminal.
+    Tui {
+        /// The session to open, by id. The most recent one otherwise.
+        session: Option<String>,
+    },
     /// Store a file the daemon keeps, and print the reference a message
     /// refers to it by.
     ///
@@ -2103,6 +2108,7 @@ fn main() -> Result<()> {
             days,
             ..
         } => import(&at, &path, days, cli.json),
+        Command::Tui { session } => ginka_tui::run(at, cli.host.as_deref(), session),
         Command::Commit {
             workspace,
             generate: true,
@@ -3415,6 +3421,7 @@ fn request_for(command: Command) -> Result<Request> {
         | Command::Host(_)
         | Command::Session(SessionCommand::Wait { .. })
         | Command::Session(SessionCommand::Suggest { .. })
+        | Command::Tui { .. }
         | Command::Workspace(WorkspaceCommand::Index { .. }) => unreachable!("handled in main"),
     })
 }

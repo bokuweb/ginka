@@ -17,6 +17,7 @@ path = "src/main.rs"
 ginka-client.workspace = true
 ginka-core.workspace = true
 ginka-protocol.workspace = true
+ginka-tui.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true

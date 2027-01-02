@@ -148,6 +148,18 @@ Start and steer agent sessions
 - A prompt names a model as `@"model:<agent>/<model>"`, for work to hand over; the agent is told what `ginka_session_start` takes for it, and the conversation stays on its own model
 - `ginka session log` — Print a session's transcript (`ginka session log <SESSION>`)
 
+## `ginka tui`
+
+Follow and answer conversations in this terminal
+
+`ginka tui [SESSION]`
+
+The session list, one conversation and a composer, for a terminal wide enough
+or not; the most recent conversation opens unless one is named. What the agent
+asks is answered by typing a choice's number or name, or in words; several
+questions at once take one line each. The keys are on the last row. Leaving it
+stops nothing. With `--host` it shows another machine's conversations.
+
 ## `ginka import`
 
 Bring in the conversations the agents' own CLIs keep on this machine

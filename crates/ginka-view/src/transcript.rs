@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::terminal::{TerminalFileLink, file_links};
+use crate::file_links::{TerminalFileLink, file_links};
 
 /// Resolve a completed turn inside its owning conversation. Workspace-wide
 /// checkpoint lists can contain the same turn number from several sessions.
@@ -35,8 +35,9 @@ pub fn checkpoint_for_turn<'a>(
 /// Markdown prepared for display with safe workspace file targets beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkedMarkdown {
-    /// Markdown source containing internal `ginka-file:` links.
-    pub markdown: gpui::SharedString,
+    /// Markdown source containing internal `ginka-file:` links, shared because
+    /// the window takes it again on every frame.
+    pub markdown: Arc<str>,
     /// Targets addressed by the numeric suffix of each internal link.
     pub targets: Vec<TerminalFileLink>,
 }
@@ -277,7 +278,7 @@ pub enum Block {
         options: Vec<String>,
         /// The questions as the agent structured them, drawn as a form with
         /// descriptions, several picks and an *Other* field
-        /// ([`crate::question_form`]); empty for an approval or a plain
+        /// (`ginka_ui::question_form`); empty for an approval or a plain
         /// question.
         questions: Vec<ginka_protocol::question::Question>,
         /// Whether the reader has already replied to it.
@@ -1608,7 +1609,7 @@ mod tests {
         );
 
         assert_eq!(
-            linked.markdown,
+            &*linked.markdown,
             "See [src/main.rs:12:3](ginka-file:0) and [`crates/ginka-ui/src/lib.rs:8`](ginka-file:1)."
         );
         assert_eq!(linked.targets.len(), 2);
@@ -1624,7 +1625,7 @@ mod tests {
         let source = "[docs](https://example.test/src/main.rs:1) [guide](docs/readme.md)\n\n```text\nsrc/main.rs:2\n```\n";
         let linked = link_file_locations(source, Path::new("/work/ginka"), &[]);
 
-        assert_eq!(linked.markdown, source);
+        assert_eq!(&*linked.markdown, source);
         assert!(linked.targets.is_empty());
     }
 
@@ -1638,7 +1639,7 @@ mod tests {
 
         assert!(linked.targets.is_empty());
         assert_eq!(
-            linked.markdown,
+            &*linked.markdown,
             "../secret.txt:1 /elsewhere/secret.txt:2 https://example.test/a.rs:3"
         );
     }
@@ -1649,7 +1650,7 @@ mod tests {
         let linked = link_file_locations(source, Path::new("/work/ginka"), &[]);
 
         assert_eq!(
-            linked.markdown,
+            &*linked.markdown,
             "Version 1.2 fixes example.com while [README.md](ginka-file:0) has details."
         );
         assert_eq!(linked.targets.len(), 1);

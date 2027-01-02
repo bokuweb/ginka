@@ -18,7 +18,9 @@ members = [
     "crates/ginka-core",
     "crates/ginka-daemon",
     "crates/ginka-protocol",
+    "crates/ginka-tui",
     "crates/ginka-ui",
+    "crates/ginka-view",
     "e1",
     "e1/crates/e1-github",
     "e1/crates/e1-updater-macos",
@@ -40,12 +42,18 @@ ginka-agent = { path = "crates/ginka-agent" }
 ginka-client = { path = "crates/ginka-client" }
 ginka-core = { path = "crates/ginka-core" }
 ginka-protocol = { path = "crates/ginka-protocol" }
+ginka-tui = { path = "crates/ginka-tui" }
 ginka-ui = { path = "crates/ginka-ui" }
 e1-github = { path = "e1/crates/e1-github" }
 e1-updater-macos = { path = "e1/crates/e1-updater-macos" }
 e1-ui = { path = "e1/crates/e1-ui" }
 e1-views = { path = "e1/crates/e1-views" }
 bgpui-kit = { git = "https://github.com/bokuweb/bgpui-kit", rev = "4b1d692e3eccb092937b7176ce5dc56a53b6bb92" }
+ginka-view = { path = "crates/ginka-view" }
+
+# The terminal client's event loop (docs/roadmap.md §4.3). Pinned by rev like
+# the other first-party git dependencies; the lock records what was built.
+matcha = { package = "matcha-rs", git = "https://github.com/bokuweb/matcha-rs", rev = "79b54f06e7cb4ee03c723d5b4d0715cbfde5c079" }
 
 # GPUI arrives transitively through gpui-component: the component library owns
 # the rev, and pinning it independently guarantees a conflict on the next
