@@ -70,6 +70,11 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Set a goal** with `/goal <what you want>`: the agent goes on, turn after
   turn, until it says the goal is met or asks for you, for at most twenty turns.
   Stop or `/goal pause` holds it, `/goal resume` goes on, `/goal done` forgets it.
+- **Ask aside** with `/btw <question>`: it is answered in a card over the
+  conversation, read-only, while the agent goes on with its work. `/side` does
+  the same with the conversation's own access mode, and may wait for the
+  question. *Add to chat* cites the answer in your prompt, *Open* makes it the
+  conversation on screen, and a closed one is under *Conversations*.
 - **Allow a command for good** with *Always allow in this project* on its card.
   Only the very same command goes ahead unasked, in that project, for that
   agent, and never in a read-only turn. Take it back in Settings → Always
