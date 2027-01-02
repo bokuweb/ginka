@@ -5534,6 +5534,94 @@ fn plan_runs_one_turn_read_only_and_the_next_goes_back_to_the_conversations_mode
     );
 }
 
+/// What a Codex turn says back: every argument it was started with.
+const CODEX_ECHO: &str = r#"{"type":"thread.started","thread_id":"t-echo"}
+{"type":"item.completed","item":{"id":"i0","item_type":"agent_message","text":{args_json}}}
+{"id":"1","msg":{"type":"task_complete","last_agent_message":"done"}}"#;
+
+#[test]
+fn slash_review_reads_only_and_a_command_file_of_that_name_replaces_it() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start_with("codex", CODEX_ECHO, "/review the parser");
+    let told = spoken(&fixture.wait_for_said(&session, "/review the parser"));
+    assert!(told.contains("read the uncommitted changes"), "{told}");
+    assert!(told.contains("read-only"), "{told}");
+    assert!(!told.contains("workspace-write"), "{told}");
+
+    let root = fixture.workspace_path();
+    let commands = root.join(".claude/commands");
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(commands.join("review.md"), "Look for typos in $ARGUMENTS\n").unwrap();
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "/review README.md".into(),
+    });
+    // Codex does not read these files, so it is told what this one says.
+    let told = spoken(&fixture.wait_for_said(&session, "Look for typos in README.md"));
+    let second = &told[told.rfind("resume t-echo").expect("resumed")..];
+    assert!(!second.contains("read the uncommitted changes"), "{second}");
+}
+
+#[test]
+fn an_agents_own_commands_are_listed_and_reach_it_untouched() {
+    let mut fixture = Fixture::new();
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"v-1","slash_commands":["compact","context","clear"]}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{args_json}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"v-1"}"#,
+        ]
+        .join("\n"),
+        "hello",
+    );
+    fixture.settle(&session);
+    let scopes = |fixture: &mut Fixture, session: Option<SessionId>| match fixture.ask(
+        Request::SlashCommands {
+            workspace: fixture.workspace.clone(),
+            session,
+            query: None,
+        },
+    ) {
+        Response::Commands { commands } => commands
+            .into_iter()
+            .map(|command| (command.name, command.scope))
+            .collect::<std::collections::HashMap<_, _>>(),
+        other => panic!("expected commands, got {other:?}"),
+    };
+    use ginka_protocol::CommandScope;
+    for named in [None, Some(session.clone())] {
+        let found = scopes(&mut fixture, named);
+        assert_eq!(found["context"], CommandScope::Provider);
+        assert_eq!(found["compact"], CommandScope::BuiltIn);
+        assert_eq!(found["clear"], CommandScope::BuiltIn);
+    }
+
+    // `/compact` is this agent's to run, with what it was asked to keep.
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "/compact keep the plan".into(),
+    });
+    fixture.settle(&session);
+    assert!(fixture.transcript(&session).iter().any(
+        |entry| matches!(entry, TranscriptPayload::User { text } if text == "/compact keep the plan")
+    ));
+
+    // An agent that can neither be told to compact nor does it itself is not
+    // offered it.
+    let silent = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"v-2"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"v-2"}"#,
+        ]
+        .join("\n"),
+        "hello",
+    );
+    fixture.settle(&silent);
+    let found = scopes(&mut fixture, Some(silent));
+    assert!(!found.contains_key("compact"), "{found:?}");
+    assert!(found.contains_key("review"), "{found:?}");
+}
+
 #[test]
 fn a_conversation_opened_with_plan_keeps_the_mode_it_was_asked_for() {
     let mut fixture = Fixture::new();

@@ -2627,6 +2627,7 @@ fn request_for(command: Command) -> Result<Request> {
         },
         Command::Commands { workspace } => Request::SlashCommands {
             workspace: WorkspaceId(workspace),
+            session: None,
             query: None,
         },
         Command::FanOut {
@@ -4429,6 +4430,7 @@ fn print(response: Response, patch: bool) {
                         ginka_protocol::CommandScope::BuiltIn => "built-in",
                         ginka_protocol::CommandScope::Project => "project",
                         ginka_protocol::CommandScope::User => "user",
+                        ginka_protocol::CommandScope::Provider => "agent",
                     },
                     command.description
                 );

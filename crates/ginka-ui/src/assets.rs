@@ -15,6 +15,10 @@ pub struct Assets;
 /// Icons this app ships. Paths match what `Icon::path` is given.
 const ICONS: &[(&str, &str)] = &[
     (
+        "icons/target.svg",
+        include_str!("../../../assets/icons/target.svg"),
+    ),
+    (
         "icons/git-branch.svg",
         include_str!("../../../assets/icons/git-branch.svg"),
     ),
@@ -231,6 +235,8 @@ pub mod icon {
     pub const GIT_MERGE: &str = "icons/git-merge.svg";
     /// A pull request closed without merging.
     pub const GIT_PULL_REQUEST_CLOSED: &str = "icons/git-pull-request-closed.svg";
+    /// A goal the agent works toward.
+    pub const TARGET: &str = "icons/target.svg";
     /// The agents board, in the sidebar: three columns of cards.
     pub const BOARD: &str = "icons/board.svg";
     /// A linked worktree, on its row and on the way to make one: a checkout

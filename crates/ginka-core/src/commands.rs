@@ -1,8 +1,11 @@
 //! The commands a workspace offers after `/`.
 //!
-//! Ginka's built-in commands take priority. Additional commands are read from
-//! `.claude/commands/**.md` in the project and under the user's home. A file's
-//! name is the command and its frontmatter says what it does.
+//! Ginka's conversation commands take priority. Additional commands are read
+//! from `.claude/commands/**.md` in the project and under the user's home. A
+//! file's name is the command and its frontmatter says what it does. `/review`
+//! and `/init` are only prompts of Ginka's, so a file of that name replaces
+//! them. An agent that does not read those files is handed what they say
+//! ([`expand`]), and the ones an agent reports for itself are listed last.
 
 use ginka_protocol::model::{CommandScope, SlashCommand};
 use std::path::{Path, PathBuf};
@@ -13,12 +16,12 @@ use std::path::{Path, PathBuf};
 /// directory tree, not a menu.
 const MAX_DEPTH: usize = 3;
 
-/// Every command a workspace offers, built-ins first.
-///
-/// Built-ins shadow command files, and a project file shadows a user file of
-/// the same name.
-pub fn discover(worktree: &Path, home: Option<&Path>) -> Vec<SlashCommand> {
-    let mut found: Vec<SlashCommand> = [
+/// The commands of Ginka's that a command file of the same name replaces.
+pub const REPLACEABLE: [&str; 2] = ["review", "init"];
+
+/// Ginka's own commands, which need no workspace to be listed.
+pub fn built_in() -> Vec<SlashCommand> {
+    [
         (
             "goal",
             "Work until an objective is met; /goal pause, resume or done",
@@ -45,15 +48,38 @@ pub fn discover(worktree: &Path, home: Option<&Path>) -> Vec<SlashCommand> {
             "Start the agent afresh here; what was said stays readable",
             "[first message]",
         ),
+        (
+            "review",
+            "Review the uncommitted changes, or what you name, without changing anything",
+            "[what to review]",
+        ),
+        (
+            "init",
+            "Write or improve AGENTS.md, the instructions agents read here",
+            "[what to cover]",
+        ),
+        (
+            "compact",
+            "Summarize the agent's context to make room in it",
+            "",
+        ),
     ]
     .into_iter()
     .map(|(name, description, hint)| SlashCommand {
         name: name.to_owned(),
         description: description.to_owned(),
         scope: CommandScope::BuiltIn,
-        argument_hint: Some(hint.to_owned()),
+        argument_hint: (!hint.is_empty()).then(|| hint.to_owned()),
     })
-    .collect();
+    .collect()
+}
+
+/// Every command a workspace offers, by name.
+///
+/// Built-ins shadow command files, except the [`REPLACEABLE`] ones, and a
+/// project file shadows a user file of the same name.
+pub fn discover(worktree: &Path, home: Option<&Path>) -> Vec<SlashCommand> {
+    let mut found = built_in();
     collect(
         &worktree.join(".claude").join("commands"),
         CommandScope::Project,
@@ -69,13 +95,115 @@ pub fn discover(worktree: &Path, home: Option<&Path>) -> Vec<SlashCommand> {
 
     // Built-in before project before user; the first of each name wins.
     found.sort_by(|left, right| {
-        left.scope
-            .cmp(&right.scope)
-            .then_with(|| left.name.cmp(&right.name))
+        let rank = |command: &SlashCommand| {
+            let replaceable = command.scope == CommandScope::BuiltIn
+                && REPLACEABLE.contains(&command.name.as_str());
+            (replaceable, command.scope)
+        };
+        left.name
+            .cmp(&right.name)
+            .then_with(|| rank(left).cmp(&rank(right)))
     });
     found.dedup_by(|later, kept| later.name == kept.name);
+    found
+}
+
+/// Add the commands an agent reported for itself to those already `found`,
+/// which win over one of the same name.
+pub fn with_reported(mut found: Vec<SlashCommand>, reported: &[String]) -> Vec<SlashCommand> {
+    for name in reported {
+        let name = name.trim_start_matches('/');
+        if name.is_empty() || found.iter().any(|command| command.name == name) {
+            continue;
+        }
+        found.push(SlashCommand {
+            name: name.to_owned(),
+            description: String::new(),
+            scope: CommandScope::Provider,
+            argument_hint: None,
+        });
+    }
     found.sort_by(|left, right| left.name.cmp(&right.name));
     found
+}
+
+/// The name of the command `text` runs, when it opens with one.
+pub fn name_of(text: &str) -> Option<&str> {
+    let name = text.trim_start().strip_prefix('/')?;
+    let name = name.split(char::is_whitespace).next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// The command file `text` runs: the project's before the user's.
+pub fn file_of(worktree: &Path, home: Option<&Path>, text: &str) -> Option<PathBuf> {
+    let name = name_of(text)?;
+    let named = Path::new(name);
+    // A name is a path below a command directory, never one that leaves it.
+    if !named
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    roots(worktree, home)
+        .into_iter()
+        .map(|root| root.join(format!("{name}.md")))
+        .find(|path| path.is_file())
+}
+
+/// What the command file `text` runs says, with the arguments in their place:
+/// for an agent that does not read command files itself.
+pub fn expand(worktree: &Path, home: Option<&Path>, text: &str) -> Option<String> {
+    let path = file_of(worktree, home, text)?;
+    let file = std::fs::read_to_string(path).ok()?;
+    let arguments = text
+        .trim()
+        .split_once(char::is_whitespace)
+        .map(|(_, rest)| rest.trim())
+        .unwrap_or_default();
+    Some(filled(body_of(&file).trim(), arguments))
+}
+
+/// A command file without its frontmatter.
+fn body_of(file: &str) -> &str {
+    file.strip_prefix("---")
+        .and_then(|rest| rest.split_once("\n---"))
+        .and_then(|(_, rest)| rest.split_once('\n'))
+        .map_or(file, |(_, body)| body)
+}
+
+/// `body` with `$ARGUMENTS` and `$1` to `$9` replaced in one pass, so what an
+/// argument says is never itself replaced. A body that names none of them is
+/// told its arguments at the end.
+fn filled(body: &str, arguments: &str) -> String {
+    let words: Vec<&str> = arguments.split_whitespace().collect();
+    let mut out = String::with_capacity(body.len() + arguments.len());
+    let mut rest = body;
+    let mut placed = false;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if let Some(tail) = after.strip_prefix("ARGUMENTS") {
+            out.push_str(arguments);
+            rest = tail;
+            placed = true;
+        } else if digits == 1 && !after.starts_with('0') {
+            let nth = usize::from(after.as_bytes()[0] - b'1');
+            out.push_str(words.get(nth).copied().unwrap_or_default());
+            rest = &after[1..];
+            placed = true;
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    if !placed && !arguments.is_empty() {
+        out.push_str("\n\nArguments: ");
+        out.push_str(arguments);
+    }
+    out
 }
 
 /// The commands matching `query`, best first.
@@ -217,6 +345,58 @@ mod tests {
     }
 
     #[test]
+    fn a_file_replaces_ginkas_review_but_not_its_conversation_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        write(&home.join(".claude/commands/review.md"), "My review\n");
+        write(&home.join(".claude/commands/fork.md"), "My fork\n");
+        let found = discover(dir.path(), Some(&home));
+        let scope = |name: &str| {
+            let named: Vec<_> = found.iter().filter(|c| c.name == name).collect();
+            assert_eq!(named.len(), 1, "{name}");
+            named[0].scope
+        };
+        assert_eq!(scope("review"), CommandScope::User);
+        assert_eq!(scope("init"), CommandScope::BuiltIn);
+        assert_eq!(scope("fork"), CommandScope::BuiltIn);
+    }
+
+    #[test]
+    fn an_agents_own_commands_are_added_once() {
+        let found = with_reported(
+            built_in(),
+            &["compact".into(), "context".into(), "/usage".into()],
+        );
+        assert_eq!(found.iter().filter(|c| c.name == "compact").count(), 1);
+        let context = found.iter().find(|c| c.name == "context").unwrap();
+        assert_eq!(context.scope, CommandScope::Provider);
+        assert!(found.iter().any(|c| c.name == "usage"));
+    }
+
+    #[test]
+    fn a_command_file_is_filled_in_with_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join(".claude/commands/frontend/fix.md"),
+            "---\ndescription: Fix\n---\n\nFix $1 for $2. All: $ARGUMENTS. $10 stays.\n",
+        );
+        assert_eq!(
+            expand(dir.path(), None, "/frontend/fix $2 now").as_deref(),
+            Some("Fix $2 for now. All: $2 now. $10 stays.")
+        );
+        write(&dir.path().join(".claude/commands/test.md"), "Run it\n");
+        assert_eq!(
+            expand(dir.path(), None, "/test fast").as_deref(),
+            Some("Run it\n\nArguments: fast")
+        );
+        assert_eq!(expand(dir.path(), None, "/test").as_deref(), Some("Run it"));
+        assert_eq!(expand(dir.path(), None, "/tests"), None);
+        assert_eq!(expand(dir.path(), None, "/../commands/test"), None);
+        assert_eq!(expand(dir.path(), None, "//etc/hosts"), None);
+        assert_eq!(expand(dir.path(), None, "see /test"), None);
+    }
+
+    #[test]
     fn a_command_with_no_frontmatter_is_still_offered() {
         let dir = tempfile::tempdir().unwrap();
         let worktree = dir.path().join("repo");
@@ -261,7 +441,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "btw", "clear", "fork", "goal", "mine", "plan", "project", "side"
+                "btw", "clear", "compact", "fork", "goal", "init", "mine", "plan", "project",
+                "review", "side"
             ]
         );
         assert_eq!(
@@ -298,7 +479,12 @@ mod tests {
             .into_iter()
             .map(|command| command.name)
             .collect();
-        assert_eq!(names, ["btw", "clear", "fork", "goal", "plan", "side"]);
+        assert_eq!(
+            names,
+            [
+                "btw", "clear", "compact", "fork", "goal", "init", "plan", "review", "side"
+            ]
+        );
     }
 
     #[test]

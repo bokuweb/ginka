@@ -58,6 +58,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Queue or steer, edit, remove, send now, resume after a restart | **Done.** |
 | `/compact`, `/fork`, `/goal`, side chats (`/side`, `/btw`) | **Done**; compaction is Codex only. `/goal` keeps working until it is met, with pause and resume, *new*. A side chat opens in a card over its conversation and can be added to the prompt, *new*; there is no *Ask in side chat* on selected text, and archiving is per workspace. |
 | `/clear` | **Done**, *new*. |
+| `/model`, provider commands and skills in the `/` menu | **Done**, *new*; with `/review`, `/init` and the window's own actions, grouped as Codex groups them. |
 | Edit an earlier prompt | **Done.** |
 | Attach files; paste images; `@` paths | **Done.** |
 | `@` a thread or a model; `#` a pull request; cite a reply | **Done**: conversations and single messages, in any project, *new*; a model, *new*, which the agent asked can start a conversation on; quoting a selection; `#` for a pull request, *new*, which puts its number in the prompt where T3 Code sends its title and description along. |

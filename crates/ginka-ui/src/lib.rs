@@ -66,6 +66,7 @@ pub mod session_list;
 pub mod setup;
 pub mod side_chat;
 pub mod skills;
+pub mod slash;
 pub mod snooze;
 pub mod split_diff;
 pub mod stack;
@@ -84,6 +85,6 @@ pub use assets::Assets;
 pub use layout::{Layout, Panel};
 pub use theme::{Mode, Tokens};
 pub use transcript::{
-    Activity, Block, Reveal, Transcript, command_being_typed, complete_command, complete_mention,
-    following, mention_being_typed, settled,
+    Activity, Block, Reveal, Transcript, command_being_typed, complete_mention, following,
+    mention_being_typed, settled,
 };

@@ -1019,6 +1019,8 @@ pub enum CommandScope {
     Project,
     /// Defined in the user's own home, so it travels with them.
     User,
+    /// Reported by the conversation's own agent, which also runs it.
+    Provider,
 }
 
 /// One local branch, as a picker lists it.

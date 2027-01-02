@@ -32,10 +32,23 @@ pub enum Command<'a> {
     /// Start the agent afresh in the same conversation, whose transcript stays
     /// readable; what follows is the first thing it is told.
     Clear(&'a str),
+    /// Read the uncommitted changes, or what is named, and report what is
+    /// wrong with them; the turn runs read-only.
+    Review(&'a str),
+    /// Have the agent write the repository's `AGENTS.md`.
+    Init(&'a str),
+    /// Summarize the agent's context to make room in it.
+    Compact,
 }
 
 /// What a `/plan` turn is told in front of its prompt.
 pub const PLAN_INSTRUCTION: &str = "Plan only, for this turn: read what you need and write an implementation plan — the steps, the files they touch, and how to test them. Do not change any files; this turn runs read-only.";
+
+/// What a `/review` turn is told in front of its prompt.
+pub const REVIEW_INSTRUCTION: &str = "Review code, for this turn: read the uncommitted changes of this repository, staged, unstaged and untracked, or what the message below names after /review instead. With nothing uncommitted and nothing named, review what this branch adds to the one it was cut from. Report the bugs and risks you are sure enough to defend, worst first, each with its file and line and how it goes wrong; say so plainly if there are none. Do not change any files; this turn runs read-only.";
+
+/// What an `/init` turn is told in front of its prompt.
+pub const INIT_INSTRUCTION: &str = "Write AGENTS.md at the root of this repository for the coding agents that will work in it, or improve the one there is without dropping what people wrote. Read the code first. Cover how to build, run, lint and test, how the code is laid out, and the conventions that reading one file would not show; leave out what is obvious or unverified. Keep it short. Follow anything the message below adds after /init.";
 
 /// Parse only complete command names at the beginning of a message.
 pub fn parse(text: &str) -> Option<Command<'_>> {
@@ -47,6 +60,9 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
         ("/plan", 3),
         ("/fork", 4),
         ("/clear", 5),
+        ("/review", 6),
+        ("/init", 7),
+        ("/compact", 8),
     ] {
         let Some(rest) = text.strip_prefix(prefix) else {
             continue;
@@ -64,7 +80,10 @@ pub fn parse(text: &str) -> Option<Command<'_>> {
             2 => Command::Btw(argument),
             3 => Command::Plan(argument),
             4 => Command::Fork(argument),
-            _ => Command::Clear(argument),
+            5 => Command::Clear(argument),
+            6 => Command::Review(argument),
+            7 => Command::Init(argument),
+            _ => Command::Compact,
         });
     }
     None
@@ -232,6 +251,11 @@ mod tests {
         assert_eq!(parse("/clear"), Some(Command::Clear("")));
         assert_eq!(parse("/clear next"), Some(Command::Clear("next")));
         assert_eq!(parse("/clearly"), None);
+        assert_eq!(parse("/review"), Some(Command::Review("")));
+        assert_eq!(parse("/review src"), Some(Command::Review("src")));
+        assert_eq!(parse("/init"), Some(Command::Init("")));
+        assert_eq!(parse("/compact"), Some(Command::Compact));
+        assert_eq!(parse("/compaction"), None);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use ginka_protocol::model::{
     TranscriptPayload,
 };
 use ginka_protocol::provider::AccessMode;
-use ginka_protocol::{SessionId, WorkspaceId};
+use ginka_protocol::{AgentEvent, SessionId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension as _};
 use std::path::{Path, PathBuf};
 
@@ -254,6 +254,53 @@ pub fn find_by_title(conn: &Connection, query: &str, limit: u32) -> Result<Vec<S
     ))?;
     let rows = statement.query_map(rusqlite::params![pattern, limit], read)?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The slash commands the agent of `id` last said it has; none when it never
+/// said, or when another agent did before the conversation was handed over.
+/// Reads SQLite.
+pub fn reported_commands(conn: &Connection, id: &SessionId) -> Result<Vec<String>> {
+    // The newest event of `kind` before `before`, as the payload starts.
+    let newest = |kind: &str, before: i64| {
+        conn.query_row(
+            "SELECT seq, payload FROM session_events
+              WHERE session_id = ?1 AND seq < ?2 AND payload LIKE ?3
+              ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![
+                id.0,
+                before,
+                format!(r#"{{"source":"agent","event":{{"kind":"{kind}"%"#),
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+    };
+    let event = |payload: &str| match serde_json::from_str(payload) {
+        Ok(TranscriptPayload::Agent { event }) => Some(event),
+        _ => None,
+    };
+    let Some((seq, payload)) = newest("commands", i64::MAX)? else {
+        return Ok(Vec::new());
+    };
+    let Some(AgentEvent::Commands { commands }) = event(&payload) else {
+        return Ok(Vec::new());
+    };
+    if let Some((_, turn)) = newest("turn_started", seq)?
+        && let Some(AgentEvent::TurnStarted {
+            provider: Some(provider),
+            ..
+        }) = event(&turn)
+    {
+        let agent: String = conn.query_row(
+            "SELECT provider FROM sessions WHERE id = ?1",
+            [&id.0],
+            |row| row.get(0),
+        )?;
+        if provider != agent {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(commands)
 }
 
 /// The session a workspace's sidebar row should show, if it has one.

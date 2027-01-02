@@ -2719,14 +2719,6 @@ pub fn command_being_typed(text: &str) -> Option<&str> {
     (!rest.contains(char::is_whitespace)).then_some(rest)
 }
 
-/// Replace the command being typed with `name`.
-pub fn complete_command(text: &str, name: &str) -> String {
-    if command_being_typed(text).is_none() {
-        return text.to_string();
-    }
-    format!("/{name} ")
-}
-
 /// Replace the skill being typed with `name`.
 pub fn complete_skill(text: &str, name: &str) -> String {
     let Some(query) = skill_being_typed(text) else {
@@ -2824,12 +2816,6 @@ mod mentions {
         assert_eq!(command_being_typed("see /usr/bin"), None);
         // And a command with an argument is no longer being chosen.
         assert_eq!(command_being_typed("/review src/main.rs"), None);
-    }
-
-    #[test]
-    fn choosing_a_command_replaces_what_was_typed() {
-        assert_eq!(complete_command("/rev", "review"), "/review ");
-        assert_eq!(complete_command("not a command", "review"), "not a command");
     }
 
     #[test]
