@@ -422,19 +422,31 @@ pub fn append(
     payload: &TranscriptPayload,
     at: i64,
 ) -> Result<u64> {
-    let next: u64 = conn.query_row(
-        "SELECT coalesce(max(seq), 0) + 1 FROM session_events WHERE session_id = ?1",
-        [&id.0],
-        |row| row.get(0),
-    )?;
-    conn.execute(
+    // One transaction, so a streamed event is one commit rather than two —
+    // unless the caller already holds one this belongs to.
+    let transaction = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let next: u64 = conn
+        .prepare_cached(
+            "SELECT coalesce(max(seq), 0) + 1 FROM session_events WHERE session_id = ?1",
+        )?
+        .query_row([&id.0], |row| row.get(0))?;
+    conn.prepare_cached(
         "INSERT INTO session_events (session_id, seq, at, payload) VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![id.0, next, at, serde_json::to_string(payload)?],
-    )?;
-    conn.execute(
-        "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-        rusqlite::params![at, id.0],
-    )?;
+    )?
+    .execute(rusqlite::params![
+        id.0,
+        next,
+        at,
+        serde_json::to_string(payload)?
+    ])?;
+    conn.prepare_cached("UPDATE sessions SET updated_at = ?1 WHERE id = ?2")?
+        .execute(rusqlite::params![at, id.0])?;
+    if let Some(transaction) = transaction {
+        transaction.commit()?;
+    }
     Ok(next)
 }
 
@@ -549,6 +561,12 @@ pub fn copy_transcript(
     after: Option<u64>,
 ) -> Result<u64> {
     let entries = transcript(conn, from, None, None)?;
+    // One commit for the whole copy: a fork is made with the service held,
+    // and half a transcript is not a fork.
+    let transaction = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
     let mut copied = 0;
     for entry in entries {
         if after.is_some_and(|limit| entry.seq > limit) {
@@ -556,6 +574,9 @@ pub fn copy_transcript(
         }
         append(conn, into, &entry.payload, entry.at)?;
         copied += 1;
+    }
+    if let Some(transaction) = transaction {
+        transaction.commit()?;
     }
     Ok(copied)
 }
@@ -725,9 +746,12 @@ pub fn take_stashed(conn: &Connection) -> Result<Option<String>> {
 /// numbered by. Counted from the stored events rather than held in memory,
 /// because a resume may be the first thing a restarted daemon does.
 pub fn turns_completed(conn: &Connection, id: &SessionId) -> Result<u32> {
+    // The text is looked for first because parsing is what costs: nearly every
+    // event is a piece of an answer, and none of those say `turn_end`.
     let count: i64 = conn.query_row(
         "SELECT count(*) FROM session_events
-          WHERE session_id = ?1 AND json_extract(payload, '$.event.kind') = 'turn_end'",
+          WHERE session_id = ?1 AND instr(payload, 'turn_end') > 0
+            AND json_extract(payload, '$.event.kind') = 'turn_end'",
         [&id.0],
         |row| row.get(0),
     )?;
@@ -878,6 +902,40 @@ mod tests {
             !close_origin(&conn, &SessionId("s-2".into())).unwrap(),
             "a session with no origin has nothing to close"
         );
+    }
+
+    #[test]
+    fn an_event_belongs_to_the_transaction_its_caller_holds() {
+        let conn = db::open_in_memory().unwrap();
+        let stored = session("s-1", "comet/harbor", 100);
+        insert(&conn, &stored).unwrap();
+        let said = |text: &str| TranscriptPayload::User { text: text.into() };
+
+        let transaction = conn.unchecked_transaction().unwrap();
+        append(&conn, &stored.id, &said("undone"), 101).unwrap();
+        transaction.rollback().unwrap();
+        assert_eq!(append(&conn, &stored.id, &said("kept"), 102).unwrap(), 1);
+        assert!(conn.is_autocommit(), "on its own, it is committed");
+        assert_eq!(
+            transcript(&conn, &stored.id, None, None).unwrap()[0].payload,
+            said("kept")
+        );
+    }
+
+    #[test]
+    fn a_turn_is_counted_by_its_end_and_not_by_the_words() {
+        let conn = db::open_in_memory().unwrap();
+        let stored = session("s-1", "comet/harbor", 100);
+        insert(&conn, &stored).unwrap();
+        for event in [
+            AgentEvent::TextDelta {
+                text: "a turn_end is where a turn ends".into(),
+            },
+            AgentEvent::TurnEnd { turn: 1 },
+        ] {
+            append(&conn, &stored.id, &TranscriptPayload::Agent { event }, 101).unwrap();
+        }
+        assert_eq!(turns_completed(&conn, &stored.id).unwrap(), 1);
     }
 
     #[test]
