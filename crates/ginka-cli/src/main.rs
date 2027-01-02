@@ -176,8 +176,8 @@ enum Command {
         #[arg(long)]
         text: Option<String>,
     },
-    /// Use a workspace's browser in the Ginka window. Every command prints
-    /// the page as it is afterwards.
+    /// Use a workspace's browser in the Ginka window. Page reads and DOM actions
+    /// print the resulting page. Other commands return images, logs or status.
     #[command(subcommand)]
     Browser(BrowserCommand),
     /// The skills the agents can load, and whether each is on.
