@@ -148,8 +148,15 @@ Notable changes, newest first.
   failed. An opened step has a button that copies its output.
 - The Tasks card has a progress bar, and the palette shows its shortcuts as
   keys.
-- The Git surface's actions wrap in a narrow panel; the last ones used to be
-  cut off at its edge.
+- The Git surface leads with Sync, Push and Create PR, and keeps Pull, the pull
+  request an agent writes and the list of turns in a menu. Writing a commit
+  message starts from a field rather than a small button, and without a
+  conversation the surface says so instead of reading forever.
+- Settings has an index of its sections, which follows the page.
+- The Skills surface opens on the skills: the form for a new one is behind *New
+  skill*. Its filters, and those of Files, are segmented controls.
+- The model picker no longer shows *Opus 5.6* twice: the one that stays on that
+  version when Claude Code's own *Opus* moves on is marked *pinned*.
 - An agent's steps are single lines instead of a card each, and a finished
   turn folds them into one (*Worked for 4m 48s · 9 steps*) above its answer.
 - The end of a turn lists the files it changed, with *Review changes*, and its

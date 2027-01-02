@@ -598,12 +598,27 @@ surface.skills.create.description:
 surface.skills.create.body:
   en: Markdown instructions for the agent
   ja: エージェント向けのMarkdown形式の指示
+surface.skills.create.new:
+  en: New skill
+  ja: 新しい Skill
 surface.skills.create.action:
   en: Create skill
   ja: Skillを作成
 surface.skills.filter.all:
   en: All scopes
   ja: すべての範囲
+surface.skills.filter.project:
+  en: Project
+  ja: プロジェクト
+surface.skills.filter.user:
+  en: User
+  ja: ユーザー
+surface.skills.filter.enabled:
+  en: Enabled
+  ja: 有効
+surface.skills.filter.disabled:
+  en: Disabled
+  ja: 無効
 surface.skills.filter.any_state:
   en: Any state
   ja: すべての状態
@@ -1199,6 +1214,12 @@ terminal.split.focus_other:
 surface.git.reading:
   en: Reading the worktree…
   ja: ワークツリーを読んでいます…
+surface.git.no_worktree:
+  en: Open a conversation to see what changed in its worktree
+  ja: 会話を開くと、そのワークツリーの変更が表示されます
+surface.git.more:
+  en: More Git actions
+  ja: その他の Git 操作
 surface.git.clean:
   en: Nothing has changed
   ja: 変更はありません
@@ -1211,9 +1232,6 @@ surface.git.sync_tooltip:
 surface.git.pull:
   en: Pull
   ja: Pull
-surface.git.pull_tooltip:
-  en: Fetch and fast-forward this clean branch
-  ja: cleanなbranchをfetchしてfast-forwardする
 surface.git.push:
   en: Push
   ja: Push
@@ -1232,9 +1250,6 @@ surface.git.history_empty:
 surface.git.turns:
   en: Turns
   ja: ターン
-surface.git.turns_tooltip:
-  en: Show completed turns
-  ja: 完了したターンを表示
 surface.git.turns_empty:
   en: No completed turns yet
   ja: 完了したターンはまだありません
@@ -1248,8 +1263,8 @@ surface.git.summary:
   en: "%{files} changed"
   ja: "%{files} ファイルが変更"
 surface.git.context:
-  en: Context lines
-  ja: 前後の行数
+  en: "%{lines} lines around"
+  ja: 前後 %{lines} 行
 surface.git.context_tooltip:
   en: Show unchanged lines around each edit. Hunk actions are available at 3 lines.
   ja: 変更の前後に表示する未変更行の数。hunk操作は3行で利用できます。
@@ -2532,9 +2547,6 @@ composer.account.suggest:
 surface.git.create_pr_written:
   en: Create PR, written by the agent
   ja: エージェントが書いたPRを作成
-surface.git.create_pr_written_tooltip:
-  en: Push, then open a pull request whose title and description an agent wrote from this branch's commits and diff against the default branch
-  ja: プッシュしてから、このブランチのコミットとデフォルトブランチとの差分をもとにエージェントが書いたタイトルと説明でPRを作成します
 sidebar.unseen:
   en: new
   ja: 新着

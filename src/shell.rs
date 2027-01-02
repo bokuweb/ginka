@@ -37,6 +37,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack, TextSelection};
 use gpui_component::Selectable as _;
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::slider::{SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
@@ -824,6 +825,11 @@ pub struct Shell {
     picker_at: usize,
     /// Keeps that row in view.
     picker_scroll: ScrollHandle,
+    /// Where the settings page is, which its index follows and moves.
+    settings_scroll: ScrollHandle,
+    /// The section last picked from the index, until the page is scrolled by
+    /// hand: the last few are too short to reach the top of it.
+    settings_picked: Option<usize>,
     /// The files offered for the mention being typed, if one is.
     mentions: Vec<ginka_protocol::model::FileEntry>,
     /// The commands offered for the `/` being typed, if one is.
@@ -2223,6 +2229,8 @@ impl Shell {
             skills: Vec::new(),
             picker_at: 0,
             picker_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            settings_picked: None,
             mentions: Vec::new(),
             commands: Vec::new(),
             queued_messages: Vec::new(),
@@ -3998,6 +4006,10 @@ impl Shell {
     /// Re-read the diff, the staged set and the comments for the workspace on
     /// screen, without waiting for the next tick.
     fn refresh_changes(&mut self, cx: &mut Context<Self>) {
+        let has_worktree = self.session.is_some();
+        self.surfaces.update(cx, |surfaces, cx| {
+            surfaces.set_has_worktree(has_worktree, cx)
+        });
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
             return;
         };
@@ -6480,7 +6492,7 @@ impl Shell {
     }
 
     /// The settings page: appearance and language. `docs/ui.md` §3.7.
-    fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn settings_page(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
         let appearance = self.settings.appearance;
         let locale = self.settings.locale.clone();
@@ -6507,6 +6519,7 @@ impl Shell {
                 .child(
                     v_flex()
                         .flex_1()
+                        .min_w_0()
                         .gap_0p5()
                         .child(
                             div()
@@ -6647,22 +6660,23 @@ impl Shell {
         let daemon_row = |key: &str, control: gpui::Div| {
             h_flex()
                 .w_full()
-                .py_1()
-                .gap_3()
+                .py_2p5()
+                .gap_4()
                 .items_center()
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
+                        .gap_0p5()
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(13.))
                                 .text_color(tokens.colors().text_primary)
                                 .child(rust_i18n::t!(format!("settings.daemon.{key}")).to_string()),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(11.5))
                                 .text_color(tokens.colors().text_muted)
                                 .child(
                                     rust_i18n::t!(format!("settings.daemon.{key}.help"))
@@ -6932,6 +6946,134 @@ impl Shell {
             }))
             .into_any_element();
 
+        // One list for the cards and for the index beside them, so that neither
+        // can name a section the other lacks.
+        let sections: Vec<(&str, AnyElement)> = [
+            (
+                "settings.general",
+                Some(
+                    v_flex()
+                        .w_full()
+                        .child(row(
+                            true,
+                            rust_i18n::t!("settings.appearance").to_string(),
+                            rust_i18n::t!("settings.appearance.note").to_string(),
+                            appearance_control,
+                        ))
+                        .child(row(
+                            false,
+                            rust_i18n::t!("settings.language").to_string(),
+                            rust_i18n::t!("settings.language.note").to_string(),
+                            language_control,
+                        ))
+                        .child(row(
+                            false,
+                            rust_i18n::t!("settings.notifications").to_string(),
+                            rust_i18n::t!("settings.notifications.note").to_string(),
+                            notifications_control,
+                        ))
+                        .child(row(
+                            false,
+                            rust_i18n::t!("settings.sounds").to_string(),
+                            rust_i18n::t!("settings.sounds.note").to_string(),
+                            sounds_control,
+                        ))
+                        .child(row(
+                            false,
+                            rust_i18n::t!("settings.version").to_string(),
+                            self.paths.root().display().to_string(),
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(tokens.colors().text_secondary)
+                                .child(env!("CARGO_PKG_VERSION"))
+                                .into_any_element(),
+                        ))
+                        .into_any_element(),
+                ),
+            ),
+            ("settings.quick", Some(quick_section.into_any_element())),
+            (
+                "settings.providers",
+                Some(provider_section.into_any_element()),
+            ),
+            ("settings.logins", Some(logins_section.into_any_element())),
+            (
+                "settings.approvals",
+                Some(approvals_section.into_any_element()),
+            ),
+            (
+                "settings.added_models",
+                added_models_section.map(IntoElement::into_any_element),
+            ),
+            ("settings.prices", Some(prices_section.into_any_element())),
+            ("settings.daemon", Some(daemon_section.into_any_element())),
+            ("settings.mcp_servers", Some(mcp_section.into_any_element())),
+            ("settings.cron", Some(cron_section.into_any_element())),
+        ]
+        .into_iter()
+        .filter_map(|(key, body)| Some((key, body?)))
+        .collect();
+        // The section the reader is in: the last one whose top has passed the
+        // top of the column, or the last of all at the end of the scroll — or
+        // the one just picked from the index.
+        let scroll = &self.settings_scroll;
+        let reading = if let Some(picked) = self.settings_picked {
+            picked
+        } else if scroll.max_offset().y > px(0.)
+            && scroll.offset().y <= -scroll.max_offset().y + px(1.)
+        {
+            sections.len().saturating_sub(1)
+        } else {
+            scroll.top_item()
+        };
+        // Under this the cards need the width more than a way to jump.
+        let centre = window.viewport_size().width
+            - if self.layout.is_open(Panel::Sidebar) {
+                self.layout.size(Panel::Sidebar)
+            } else {
+                px(0.)
+            };
+        let indexed = centre >= px(760.);
+        // What a wide column leaves over goes half to each side, so the index
+        // stays beside the cards it lists.
+        let aside = ((centre - px(168. + 720. + 48.)) / 2.).max(px(16.));
+        let index = v_flex()
+            .id("settings-index")
+            .w(px(168.) + aside)
+            .flex_shrink_0()
+            .py_5()
+            .pl(aside)
+            .gap_0p5()
+            .children(sections.iter().enumerate().map(|(at, (key, _))| {
+                let on = at == reading;
+                div()
+                    .id(SharedString::from(format!("settings-index:{key}")))
+                    .tab_index(0)
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(tokens.radius.row))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .text_size(px(12.5))
+                    .text_color(if on {
+                        tokens.colors().text_primary
+                    } else {
+                        tokens.colors().text_secondary
+                    })
+                    .when(on, |this| this.bg(tokens.colors().row_active()))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(tokens.colors().row_hover()))
+                    .focus_visible(|this| this.border_color(tokens.colors().accent.opacity(0.55)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_scroll.scroll_to_top_of_item(at);
+                        this.settings_picked = Some(at);
+                        cx.notify();
+                    }))
+                    .truncate()
+                    .child(rust_i18n::t!(*key).to_string())
+            }));
+
         v_flex()
             .size_full()
             .child(
@@ -6955,105 +7097,34 @@ impl Shell {
                 ),
             )
             .child(
-                v_flex()
-                    .id("settings-body")
+                h_flex()
                     .flex_1()
-                    .overflow_y_scroll()
+                    .min_h_0()
+                    .w_full()
+                    .items_start()
+                    .when(indexed, |this| this.child(index))
                     .child(
                         v_flex()
-                            .w_full()
-                            .max_w(px(720.))
-                            .mx_auto()
+                            .id("settings-body")
+                            .track_scroll(&self.settings_scroll)
+                            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                                this.settings_picked = None;
+                                cx.notify();
+                            }))
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
                             .px_6()
                             .py_5()
                             .gap_4()
-                            .child(chrome::section(
-                                rust_i18n::t!("settings.general").to_string(),
-                                v_flex()
+                            .when(!indexed, |this| this.items_center())
+                            .children(sections.into_iter().map(|(key, body)| {
+                                chrome::section(rust_i18n::t!(key).to_string(), body, cx)
+                                    .flex_shrink_0()
                                     .w_full()
-                                    .child(row(
-                                        true,
-                                        rust_i18n::t!("settings.appearance").to_string(),
-                                        rust_i18n::t!("settings.appearance.note").to_string(),
-                                        appearance_control,
-                                    ))
-                                    .child(row(
-                                        false,
-                                        rust_i18n::t!("settings.language").to_string(),
-                                        rust_i18n::t!("settings.language.note").to_string(),
-                                        language_control,
-                                    ))
-                                    .child(row(
-                                        false,
-                                        rust_i18n::t!("settings.notifications").to_string(),
-                                        rust_i18n::t!("settings.notifications.note").to_string(),
-                                        notifications_control,
-                                    ))
-                                    .child(row(
-                                        false,
-                                        rust_i18n::t!("settings.sounds").to_string(),
-                                        rust_i18n::t!("settings.sounds.note").to_string(),
-                                        sounds_control,
-                                    ))
-                                    .child(row(
-                                        false,
-                                        rust_i18n::t!("settings.version").to_string(),
-                                        self.paths.root().display().to_string(),
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(tokens.colors().text_secondary)
-                                            .child(env!("CARGO_PKG_VERSION"))
-                                            .into_any_element(),
-                                    )),
-                                cx,
-                            ))
-                            .child(chrome::section(
-                                rust_i18n::t!("settings.quick").to_string(),
-                                quick_section,
-                                cx,
-                            ))
-                            .child(chrome::section(
-                                rust_i18n::t!("settings.providers").to_string(),
-                                provider_section,
-                                cx,
-                            ))
-                            .child(chrome::section(
-                                rust_i18n::t!("settings.logins").to_string(),
-                                logins_section,
-                                cx,
-                            ))
-                            .child(chrome::section(
-                                rust_i18n::t!("settings.approvals").to_string(),
-                                approvals_section,
-                                cx,
-                            ))
-                            .children(added_models_section.map(|section| {
-                                chrome::section(
-                                    rust_i18n::t!("settings.added_models").to_string(),
-                                    section,
-                                    cx,
-                                )
-                            }))
-                            .child(chrome::section(
-                                rust_i18n::t!("settings.prices").to_string(),
-                                prices_section,
-                                cx,
-                            ))
-                            .child(chrome::section(
-                                rust_i18n::t!("settings.daemon").to_string(),
-                                daemon_section,
-                                cx,
-                            ))
-                            .child(chrome::section(
-                                rust_i18n::t!("settings.mcp_servers").to_string(),
-                                mcp_section,
-                                cx,
-                            ))
-                            .child(chrome::section(
-                                rust_i18n::t!("settings.cron").to_string(),
-                                cron_section,
-                                cx,
-                            )),
+                                    .max_w(px(720.))
+                            })),
                     ),
             )
     }
@@ -7081,51 +7152,56 @@ impl Shell {
             .child(
                 h_flex()
                     .gap_1()
-                    .children(
-                        [EVERY_AGENT, "claude", "codex"]
-                            .into_iter()
-                            .map(|provider| {
-                                chip(
-                                    format!("mcp-provider:{provider}"),
-                                    match provider {
-                                        EVERY_AGENT => {
-                                            rust_i18n::t!("settings.mcp_servers.every_agent")
-                                                .to_string()
-                                        }
-                                        cli => cli.to_string(),
-                                    },
-                                    self.mcp_form.provider == provider,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.mcp_form.provider = provider;
-                                        if provider != "claude" {
-                                            this.mcp_form.scope = McpScope::User;
-                                        }
-                                        cx.notify();
-                                    },
-                                ))
-                            }),
+                    .child(
+                        chrome::segmented(cx).children(
+                            [EVERY_AGENT, "claude", "codex"]
+                                .into_iter()
+                                .map(|provider| {
+                                    chip(
+                                        format!("mcp-provider:{provider}"),
+                                        match provider {
+                                            EVERY_AGENT => {
+                                                rust_i18n::t!("settings.mcp_servers.every_agent")
+                                                    .to_string()
+                                            }
+                                            cli => cli.to_string(),
+                                        },
+                                        self.mcp_form.provider == provider,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.mcp_form.provider = provider;
+                                            if provider != "claude" {
+                                                this.mcp_form.scope = McpScope::User;
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                }),
+                        ),
                     )
-                    .child(div().w(px(12.)))
-                    .children(scopes.iter().map(|scope| {
-                        let scope = *scope;
-                        let label = match scope {
-                            McpScope::User => rust_i18n::t!("settings.mcp_servers.user"),
-                            McpScope::Project => rust_i18n::t!("settings.mcp_servers.project"),
-                            McpScope::Local => rust_i18n::t!("settings.mcp_servers.local"),
-                        }
-                        .to_string();
-                        chip(
-                            format!("mcp-scope:{scope:?}"),
-                            label,
-                            self.mcp_form.scope == scope,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mcp_form.scope = scope;
-                            cx.notify();
-                        }))
-                    })),
+                    .when(!scopes.is_empty(), |this| {
+                        this.child(chrome::segmented(cx).children(scopes.iter().map(|scope| {
+                            let scope = *scope;
+                            let label = match scope {
+                                McpScope::User => rust_i18n::t!("settings.mcp_servers.user"),
+                                McpScope::Project => rust_i18n::t!("settings.mcp_servers.project"),
+                                McpScope::Local => rust_i18n::t!("settings.mcp_servers.local"),
+                            }
+                            .to_string();
+                            chip(
+                                format!("mcp-scope:{scope:?}"),
+                                label,
+                                self.mcp_form.scope == scope,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.mcp_form.scope = scope;
+                                    cx.notify();
+                                },
+                            ))
+                        })))
+                    }),
             )
             .child(
                 h_flex()
@@ -7280,47 +7356,61 @@ impl Shell {
                     .gap_2()
                     .items_center()
                     .child(
-                        chip(
-                            "quick-kind-shell",
-                            rust_i18n::t!("settings.quick.shell").to_string(),
-                            shell,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.quick_form.kind = ginka_protocol::model::QuickCommandKind::Shell;
-                            cx.notify();
-                        })),
+                        chrome::segmented(cx)
+                            .child(
+                                chip(
+                                    "quick-kind-shell",
+                                    rust_i18n::t!("settings.quick.shell").to_string(),
+                                    shell,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.quick_form.kind =
+                                            ginka_protocol::model::QuickCommandKind::Shell;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                chip(
+                                    "quick-kind-prompt",
+                                    rust_i18n::t!("settings.quick.prompt").to_string(),
+                                    !shell,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.quick_form.kind =
+                                            ginka_protocol::model::QuickCommandKind::Prompt;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     )
                     .child(
-                        chip(
-                            "quick-kind-prompt",
-                            rust_i18n::t!("settings.quick.prompt").to_string(),
-                            !shell,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.quick_form.kind = ginka_protocol::model::QuickCommandKind::Prompt;
-                            cx.notify();
-                        })),
-                    )
-                    .child(div().w(px(12.)))
-                    .children(project.map(|project| {
-                        let label = self.sidebar.read(cx).project_title(&project.0).to_string();
-                        chip("quick-scope-project", label, project_only).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.quick_form.project_only = true;
-                                cx.notify();
-                            },
-                        ))
-                    }))
-                    .child(
-                        chip(
-                            "quick-scope-global",
-                            rust_i18n::t!("settings.quick.everywhere").to_string(),
-                            !project_only || self.target_project.is_none(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.quick_form.project_only = false;
-                            cx.notify();
-                        })),
+                        chrome::segmented(cx)
+                            .children(project.map(|project| {
+                                let label =
+                                    self.sidebar.read(cx).project_title(&project.0).to_string();
+                                chip("quick-scope-project", label, project_only).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.quick_form.project_only = true;
+                                        cx.notify();
+                                    }),
+                                )
+                            }))
+                            .child(
+                                chip(
+                                    "quick-scope-global",
+                                    rust_i18n::t!("settings.quick.everywhere").to_string(),
+                                    !project_only || self.target_project.is_none(),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.quick_form.project_only = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     ),
             )
             .child(
@@ -7568,67 +7658,69 @@ impl Shell {
                             .text_color(tokens.colors().text_muted)
                             .child(rust_i18n::t!("settings.cron.scope").to_string()),
                     )
-                    .child(
-                        Button::new("cron-scope-project")
+                    .child({
+                        // A project can have any number of worktrees, so they
+                        // are a menu rather than a button each.
+                        let shell = cx.entity();
+                        let checkout = rust_i18n::t!("settings.cron.project_checkout").to_string();
+                        Button::new("cron-scope")
                             .ghost()
                             .compact()
-                            .label(format!(
-                                "{}{}",
-                                if selected_workspace.is_none() {
-                                    "✓ "
-                                } else {
-                                    ""
-                                },
-                                rust_i18n::t!("settings.cron.project_checkout")
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cron_form.workspace = None;
-                                cx.notify();
-                            })),
-                    )
-                    .children(workspace_choices.into_iter().map(|workspace| {
-                        let selected = selected_workspace.as_ref() == Some(&workspace);
-                        Button::new(SharedString::from(format!("cron-scope-{}", workspace.0)))
-                            .ghost()
-                            .compact()
-                            .label(format!(
-                                "{}{}",
-                                if selected { "✓ " } else { "" },
-                                workspace.0
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cron_form.workspace = Some(workspace.clone());
-                                cx.notify();
-                            }))
-                    })),
+                            .label(
+                                selected_workspace
+                                    .as_ref()
+                                    .map_or_else(|| checkout.clone(), |row| row.0.clone()),
+                            )
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |menu, _, _| {
+                                std::iter::once(None)
+                                    .chain(workspace_choices.iter().cloned().map(Some))
+                                    .fold(menu.scrollable(true).max_h(px(320.)), |menu, choice| {
+                                        let shell = shell.clone();
+                                        let label = choice
+                                            .as_ref()
+                                            .map_or_else(|| checkout.clone(), |row| row.0.clone());
+                                        menu.item(
+                                            PopupMenuItem::new(label)
+                                                .checked(choice == selected_workspace)
+                                                .on_click(move |_, _, cx| {
+                                                    let choice = choice.clone();
+                                                    shell.update(cx, |this, cx| {
+                                                        this.cron_form.workspace = choice;
+                                                        cx.notify();
+                                                    })
+                                                }),
+                                        )
+                                    })
+                            })
+                    }),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        chip(
-                            "cron-via-terminal",
-                            rust_i18n::t!("settings.quick.shell").to_string(),
-                            !chat,
+                h_flex().w_full().gap_2().items_center().child(
+                    chrome::segmented(cx)
+                        .child(
+                            chip(
+                                "cron-via-terminal",
+                                rust_i18n::t!("settings.quick.shell").to_string(),
+                                !chat,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cron_form.chat = false;
+                                cx.notify();
+                            })),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cron_form.chat = false;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        chip(
-                            "cron-via-chat",
-                            rust_i18n::t!("settings.quick.prompt").to_string(),
-                            chat,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cron_form.chat = true;
-                            cx.notify();
-                        })),
-                    ),
+                        .child(
+                            chip(
+                                "cron-via-chat",
+                                rust_i18n::t!("settings.quick.prompt").to_string(),
+                                chat,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cron_form.chat = true;
+                                cx.notify();
+                            })),
+                        ),
+                ),
             )
             .child(
                 h_flex()
@@ -18133,8 +18225,10 @@ async fn pull_rows(
         if this.session.as_ref().map(|row| &row.workspace) == requested_workspace.as_ref() {
             this.workspace_sessions = workspace_sessions;
         }
+        let has_worktree = this.session.is_some();
         this.surfaces.update(cx, |surfaces, cx| {
-            surfaces.set_checkpoints(this.checkpoints.clone(), cx)
+            surfaces.set_checkpoints(this.checkpoints.clone(), cx);
+            surfaces.set_has_worktree(has_worktree, cx);
         });
         if let Some(usage) = usage {
             this.surfaces
@@ -18409,7 +18503,7 @@ impl Render for Shell {
                     .into_any_element()
             }
             crate::sidebar::Place::Notes => self.notes.clone().into_any_element(),
-            crate::sidebar::Place::Settings => self.settings_page(cx).into_any_element(),
+            crate::sidebar::Place::Settings => self.settings_page(window, cx).into_any_element(),
             crate::sidebar::Place::Inbox => self.inbox_view(cx),
             crate::sidebar::Place::Board => self.agents_board(cx),
         };
