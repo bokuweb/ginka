@@ -145,6 +145,7 @@ Start and steer agent sessions
 - `ginka session adopt` — Bring a conversation started in an agent's CLI into Ginka and carry on from it: the next turn resumes the same thread (`ginka session adopt <WORKSPACE> <AGENT> <ID>`)
 - `ginka session search` — Find what was said, across conversations (`ginka session search <QUERY>`)
 - A prompt cites another conversation as `@chat:#<id>`, of which the first eight characters do, and one message of it as `@chat:#<id>/<number>`; the agent is given a digest of it, or the message
+- A prompt names a model as `@"model:<agent>/<model>"`, for work to hand over; the agent is told what `ginka_session_start` takes for it, and the conversation stays on its own model
 - `ginka session log` — Print a session's transcript (`ginka session log <SESSION>`)
 
 ## `ginka tui`

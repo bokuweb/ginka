@@ -265,7 +265,7 @@ impl Shell {
                     .text_sm()
                     .text_color(colors.text_secondary)
                     .child(
-                        TextView::markdown(("side-chat", index), text.to_string())
+                        ginka_ui::math::view(("side-chat", index), text)
                             .style(chrome::answer_style(cx))
                             .selectable(true),
                     )

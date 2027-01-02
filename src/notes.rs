@@ -16,7 +16,6 @@ use gpui::*;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable, Icon, h_flex, v_flex};
 use std::collections::{HashMap, HashSet};
@@ -740,9 +739,9 @@ impl NotesView {
                                     .line_height(px(22.4))
                                     .text_color(tokens.colors().text_primary)
                                     .child(
-                                        TextView::markdown(
+                                        ginka_ui::math::view(
                                             "note-markdown",
-                                            ginka_ui::notes::markdown_with_images(
+                                            &ginka_ui::notes::markdown_with_images(
                                                 &body_text,
                                                 &self.images,
                                             ),

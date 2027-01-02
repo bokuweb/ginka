@@ -248,6 +248,24 @@ impl Layout {
         true
     }
 
+    /// What leaves the conversation alone in the window, or undoes that: the
+    /// panels to remember as put away, and those to open or close now.
+    ///
+    /// With nothing put away and nothing open there is one thing to do, which
+    /// is to bring the sidebar back.
+    pub fn alone(&self, put_away: &[Panel]) -> (Vec<Panel>, Vec<Panel>) {
+        let open: Vec<Panel> = Panel::ALL
+            .iter()
+            .copied()
+            .filter(|panel| self.is_open(*panel))
+            .collect();
+        match (open.is_empty(), put_away.is_empty()) {
+            (false, _) => (open.clone(), open),
+            (true, false) => (Vec::new(), put_away.to_vec()),
+            (true, true) => (Vec::new(), vec![Panel::Sidebar]),
+        }
+    }
+
     /// Show or hide `panel`, keeping its size for when it reopens.
     pub fn set_open(&mut self, panel: Panel, open: bool) {
         match panel {
@@ -349,6 +367,20 @@ impl Layout {
 mod tests {
     use super::*;
     use ginka_core::settings::SurfaceArrangement;
+
+    #[test]
+    fn the_conversation_is_left_alone_and_gets_its_panels_back() {
+        let mut layout = Layout::from_settings(&AppSettings::default());
+        layout.set_open(Panel::TerminalDock, true);
+        let (away, turned) = layout.alone(&[]);
+        assert_eq!(turned, [Panel::Sidebar, Panel::TerminalDock]);
+        for panel in turned {
+            layout.toggle(panel);
+        }
+        let (rest, back) = layout.alone(&away);
+        assert_eq!((rest, back), (Vec::new(), away));
+        assert_eq!(layout.alone(&[]).1, [Panel::Sidebar]);
+    }
 
     #[test]
     fn drag_can_start_anywhere_across_the_header_and_only_once() {

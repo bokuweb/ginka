@@ -33,6 +33,13 @@ pub enum Command {
     CloseAllTabs,
     /// Open or close one of the window's panels.
     TogglePanel(Panel),
+    /// Put every panel away, or bring them back.
+    ConversationAlone,
+    /// Give the workspace on screen a window of its own, or take it back to the
+    /// main one.
+    PopOut,
+    /// Show this much of a turn still going.
+    ShowSteps(ginka_core::settings::Steps),
     /// Show a surface in the right panel, opening it if it is closed.
     ShowSurface(Surface),
     /// Start another shell in the dock.
@@ -531,6 +538,9 @@ impl Command {
             | Self::SearchEverywhere
             | Self::ImportFromCli
             | Self::ToggleAppearance
+            | Self::ConversationAlone
+            | Self::PopOut
+            | Self::ShowSteps(_)
             | Self::OpenHost(_) => Group::Window,
             Self::Row(_)
             | Self::QuoteTranscriptSelection
@@ -599,6 +609,24 @@ pub fn entries(
             },
             hint: Some(shortcut(*panel).to_string()),
             command: Command::TogglePanel(*panel),
+        });
+    }
+    all.push(Entry {
+        id: "panel:conversation-alone".into(),
+        label: rust_i18n::t!("palette.conversation_alone").to_string(),
+        hint: None,
+        command: Command::ConversationAlone,
+    });
+    for (steps, key) in [
+        (ginka_core::settings::Steps::All, "palette.steps.all"),
+        (ginka_core::settings::Steps::Failed, "palette.steps.failed"),
+        (ginka_core::settings::Steps::Hidden, "palette.steps.hidden"),
+    ] {
+        all.push(Entry {
+            id: key.into(),
+            label: rust_i18n::t!(key).to_string(),
+            hint: None,
+            command: Command::ShowSteps(steps),
         });
     }
     for surface in Surface::ALL {

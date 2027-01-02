@@ -1198,6 +1198,9 @@ transcript.note_failed:
 mention.conversation:
   en: Conversation · %{workspace}
   ja: 会話 · %{workspace}
+mention.model:
+  en: Model · %{agent}
+  ja: モデル · %{agent}
 mention.pull_request.open:
   en: Open · %{branch}
   ja: オープン · %{branch}
@@ -2064,6 +2067,45 @@ settings.providers.clear:
 settings.providers.cancel:
   en: Cancel
   ja: キャンセル
+settings.steps:
+  en: Steps while an agent works
+  ja: 作業中の手順の表示
+settings.steps.all:
+  en: All
+  ja: すべて
+settings.steps.failed:
+  en: Failed only
+  ja: 失敗だけ
+settings.steps.hidden:
+  en: Answer only
+  ja: 答えだけ
+settings.steps.note:
+  en: Questions, approvals and errors always show. A finished turn folds to one line.
+  ja: 質問・承認・エラーは常に表示します。終わったターンは1行に畳みます。
+settings.math:
+  en: Formulas
+  ja: 数式
+settings.math.note:
+  en: Draw the TeX in answers, notes and previews.
+  ja: 回答・ノート・プレビューの TeX を数式として表示します。
+palette.conversation_alone:
+  en: Show only the conversation, or bring the panels back
+  ja: 会話だけを表示・パネルを戻す
+palette.popout.open:
+  en: Open this conversation in a window of its own
+  ja: この会話を別ウィンドウで開く
+palette.popout.back:
+  en: Back to the main window
+  ja: メインウィンドウへ戻す
+palette.steps.all:
+  en: "Steps while an agent works: show all"
+  ja: "作業中の手順: すべて表示"
+palette.steps.failed:
+  en: "Steps while an agent works: failed only"
+  ja: "作業中の手順: 失敗だけ表示"
+palette.steps.hidden:
+  en: "Steps while an agent works: answer only"
+  ja: "作業中の手順: 答えだけ表示"
 settings.language:
   en: Language
   ja: 言語
@@ -3036,6 +3078,9 @@ palette.session.previous:
 palette.tabs.close_all:
   en: Close all tabs
   ja: すべてのタブを閉じる
+sidebar.action.pop_out:
+  en: Open in its own window
+  ja: 別ウィンドウで開く
 sidebar.action.copy_link:
   en: Copy link
   ja: リンクをコピー
@@ -3597,6 +3642,9 @@ transcript.work.steps:
 transcript.work.failed:
   en: "%{count} failed"
   ja: "%{count} 件失敗"
+transcript.work.so_far:
+  en: "So far"
+  ja: "ここまでの作業"
 transcript.work.earlier:
   en: "%{count} earlier steps"
   ja: "前の %{count} ステップ"

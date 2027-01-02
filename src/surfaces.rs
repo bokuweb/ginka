@@ -37,7 +37,6 @@ use gpui_component::input::{
     Editor, EditorState, InputEvent, InputState, Replace, Search, TabSize, Textarea, TextareaState,
 };
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use std::collections::HashMap;
@@ -5763,12 +5762,12 @@ impl SurfacePanel {
                     .overflow_y_scroll()
                     .p_4()
                     .child(
-                        TextView::markdown(
+                        ginka_ui::math::view(
                             SharedString::from(format!(
                                 "file-preview:{}:{}",
                                 buffer.workspace, file.path
                             )),
-                            markdown,
+                            &markdown,
                         )
                         .markdown_mdx(),
                     )

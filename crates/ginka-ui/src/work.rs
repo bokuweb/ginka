@@ -13,6 +13,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use crate::transcript::{ALLOWED, Block};
+use ginka_core::settings::Steps;
 
 /// Whether a card is a permission the reader has given. The step it let run
 /// says what was done, so there is nothing left for the card to say. One that
@@ -82,6 +83,18 @@ pub enum Heading {
         /// How many steps are not shown.
         hidden: usize,
     },
+    /// What the turn still going has done so far and the reader chose not to
+    /// have shown.
+    SoFar {
+        /// The turn's first block, which names it.
+        run: usize,
+        /// How many steps it has taken.
+        steps: usize,
+        /// How many of them failed.
+        failed: usize,
+        /// Whether they are open under this line.
+        open: bool,
+    },
 }
 
 /// One block's place in the layout.
@@ -98,7 +111,8 @@ pub struct Place {
 pub struct Opened {
     /// Finished turns whose work is showing, by number.
     pub turns: HashSet<u32>,
-    /// Long runs showing every step, by their first block.
+    /// Long runs showing every step, by their first block, and the turn still
+    /// going, by its own.
     pub runs: HashSet<usize>,
     /// Steps showing their output, by block.
     pub steps: HashSet<usize>,
@@ -107,11 +121,17 @@ pub struct Opened {
 impl Opened {
     /// Open whatever hides block `index`, for a search hit inside it.
     pub fn reveal(&mut self, blocks: &[Block], index: usize) {
-        if let Some((_, Some((turn, _)))) = turns(blocks)
+        match turns(blocks)
             .into_iter()
             .find(|(range, _)| range.contains(&index))
         {
-            self.turns.insert(turn);
+            Some((_, Some((turn, _)))) => {
+                self.turns.insert(turn);
+            }
+            Some((range, None)) => {
+                self.runs.insert(range.start);
+            }
+            None => {}
         }
         if is_step(blocks.get(index)) {
             self.runs.insert(run_start(blocks, index));
@@ -152,8 +172,9 @@ fn turns(blocks: &[Block]) -> Vec<(Range<usize>, Option<End>)> {
     found
 }
 
-/// Lay a transcript out: one place per block.
-pub fn layout(blocks: &[Block], opened: &Opened) -> Vec<Place> {
+/// Lay a transcript out: one place per block. `shown` is how much of a turn
+/// still going the reader wants to see.
+pub fn layout(blocks: &[Block], opened: &Opened, shown: Steps) -> Vec<Place> {
     let mut places = vec![Place::default(); blocks.len()];
     for (range, end) in turns(blocks) {
         let worked = blocks[range.clone()].iter().any(|block| {
@@ -219,10 +240,68 @@ pub fn layout(blocks: &[Block], opened: &Opened) -> Vec<Place> {
                     });
                 }
             }
+            None if shown != Steps::All => quieten(blocks, range, opened, shown, &mut places),
             _ => cap_runs(blocks, range, opened, &mut places),
         }
     }
     places
+}
+
+/// Fold what a turn still going has done, as far as `shown` asks for it.
+///
+/// What the agent says is not known to be its answer until the turn ends, so
+/// with [`Steps::Hidden`] a short message waits for that: shown at once, it
+/// would vanish with the next step. One as long as a report is shown, as it
+/// will be afterwards.
+fn quieten(
+    blocks: &[Block],
+    range: Range<usize>,
+    opened: &Opened,
+    shown: Steps,
+    places: &mut [Place],
+) {
+    let run = range.start;
+    let open = opened.runs.contains(&run);
+    let (mut first, mut steps, mut failed) = (None, 0, 0);
+    for index in range {
+        let folds = match &blocks[index] {
+            Block::Tool {
+                name,
+                is_error,
+                output,
+                ..
+            } => {
+                steps += usize::from(name != ALLOWED);
+                failed += usize::from(*is_error);
+                shown == Steps::Hidden || (output.is_some() && !is_error)
+            }
+            Block::Subagent { is_error, .. } => {
+                steps += 1;
+                failed += usize::from(*is_error);
+                shown == Steps::Hidden
+            }
+            Block::Reasoning { .. } => true,
+            Block::Tasks { .. } => shown == Steps::Hidden,
+            Block::Assistant { text } => {
+                shown == Steps::Hidden && text.chars().count() < REPORT_CHARS
+            }
+            _ => false,
+        };
+        if folds {
+            first.get_or_insert(index);
+            if !open {
+                places[index].role = Role::Folded;
+            }
+        }
+    }
+    if let Some(first) = first {
+        places[first].heading = Some(Heading::SoFar {
+            run,
+            steps,
+            failed,
+            open,
+        });
+    }
 }
 
 /// Hide the older steps of every long run nobody has opened.
@@ -374,7 +453,8 @@ mod tests {
 
     #[test]
     fn a_permission_given_leaves_nothing_and_one_open_or_refused_stays() {
-        let role = |chosen| layout(&[asked(), card(chosen)], &Opened::default())[1].role;
+        let role =
+            |chosen| layout(&[asked(), card(chosen)], &Opened::default(), Steps::All)[1].role;
         assert_eq!(role(Some("Allow")), Role::Folded);
         assert_eq!(role(Some("Allow for this session")), Role::Folded);
         assert_eq!(role(Some("Always allow in this project")), Role::Folded);
@@ -396,7 +476,7 @@ mod tests {
     }
 
     fn roles(blocks: &[Block], opened: &Opened) -> Vec<Role> {
-        layout(blocks, opened)
+        layout(blocks, opened, Steps::All)
             .into_iter()
             .map(|place| place.role)
             .collect()
@@ -432,7 +512,7 @@ mod tests {
             said("Done."),
             end(1),
         ];
-        let places = layout(&blocks, &Opened::default());
+        let places = layout(&blocks, &Opened::default(), Steps::All);
         use Role::*;
         assert_eq!(
             places.iter().map(|place| place.role).collect::<Vec<_>>(),
@@ -473,7 +553,7 @@ mod tests {
     fn a_turn_that_only_answered_has_nothing_to_fold() {
         let blocks = [asked(), said("Four."), end(1)];
         assert!(
-            layout(&blocks, &Opened::default())
+            layout(&blocks, &Opened::default(), Steps::All)
                 .iter()
                 .all(|place| place.heading.is_none() && place.role != Role::Folded)
         );
@@ -520,7 +600,7 @@ mod tests {
     fn a_long_run_shows_its_newest_steps_until_it_is_opened() {
         let mut blocks = vec![asked()];
         blocks.extend((0..9).map(|n| step("run", &n.to_string(), false)));
-        let places = layout(&blocks, &Opened::default());
+        let places = layout(&blocks, &Opened::default(), Steps::All);
         assert_eq!(
             places[1].heading,
             Some(Heading::Earlier { run: 1, hidden: 4 })
@@ -534,6 +614,70 @@ mod tests {
         // One or two lines are not worth a press to see.
         blocks.truncate(1 + RUN_CAP);
         assert!(!roles(&blocks, &Opened::default()).contains(&Role::Folded));
+    }
+
+    #[test]
+    fn a_turn_still_going_shows_as_much_as_was_asked_for() {
+        let mut running = step("run", "cargo test", false);
+        if let Block::Tool { output, .. } = &mut running {
+            *output = None;
+        }
+        let mut blocks = vec![
+            asked(),
+            said("Let me look."),
+            step("run", "ls", false),
+            step("run", "false", true),
+            running,
+            said("Nearly there."),
+        ];
+        let roles = |blocks: &[Block], opened: &Opened, shown| -> Vec<Role> {
+            layout(blocks, opened, shown)
+                .into_iter()
+                .map(|place| place.role)
+                .collect()
+        };
+        let (none, folded) = (Opened::default(), Role::Folded);
+        assert_eq!(
+            roles(&blocks, &none, Steps::Failed),
+            [
+                Role::Shown,
+                Role::Aside,
+                folded,
+                Role::Step,
+                Role::Step,
+                Role::Shown
+            ]
+        );
+        assert_eq!(
+            roles(&blocks, &none, Steps::Hidden),
+            [Role::Shown, folded, folded, folded, folded, folded]
+        );
+        assert_eq!(
+            layout(&blocks, &none, Steps::Hidden)[1].heading,
+            Some(Heading::SoFar {
+                run: 0,
+                steps: 3,
+                failed: 1,
+                open: false
+            })
+        );
+
+        // A hit in it, or a press on the line, opens all of it.
+        let mut opened = Opened::default();
+        opened.reveal(&blocks, 5);
+        assert_eq!(
+            roles(&blocks, &opened, Steps::Hidden),
+            roles(&blocks, &none, Steps::All)
+        );
+
+        blocks[5] = said(&"long ".repeat(200));
+        assert_eq!(roles(&blocks, &none, Steps::Hidden)[5], Role::Shown);
+        // Once it is over the setting has nothing more to say.
+        blocks.push(end(1));
+        assert_eq!(
+            layout(&blocks, &none, Steps::Hidden),
+            layout(&blocks, &none, Steps::All)
+        );
     }
 
     #[test]
@@ -553,9 +697,9 @@ mod tests {
     #[test]
     fn finishing_a_turn_changes_the_layout_from_where_its_work_began() {
         let mut blocks = vec![asked(), step("run", "a", false), said("Done.")];
-        let before = layout(&blocks, &Opened::default());
+        let before = layout(&blocks, &Opened::default(), Steps::All);
         blocks.push(end(1));
-        let after = layout(&blocks, &Opened::default());
+        let after = layout(&blocks, &Opened::default(), Steps::All);
         assert_eq!(first_change(&before, &after), Some(1));
         assert_eq!(first_change(&after, &after), None);
     }
