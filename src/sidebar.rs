@@ -282,7 +282,8 @@ pub struct SessionSidebar {
     search: Entity<InputState>,
     search_query: String,
     /// Whether a locally picked project path names the daemon's filesystem.
-    local_paths: bool,
+    /// The other machine this window is for, and why it cannot be reached.
+    host: Option<(String, Option<String>)>,
     /// Which place the window is showing.
     place: Place,
     /// Whether the inbox has something unread. Known only once the GitHub
@@ -321,7 +322,7 @@ pub struct SessionSidebar {
 }
 
 impl SessionSidebar {
-    pub fn new(rows: Vec<SessionRow>, search: Entity<InputState>, local_paths: bool) -> Self {
+    pub fn new(rows: Vec<SessionRow>, search: Entity<InputState>, host: Option<String>) -> Self {
         Self {
             projects: Vec::new(),
             rows,
@@ -343,7 +344,7 @@ impl SessionSidebar {
             moves: 0,
             search,
             search_query: String::new(),
-            local_paths,
+            host: host.map(|name| (name, None)),
             place: Place::Workspace,
             inbox_unread: false,
             seen: ginka_ui::seen::Seen::default(),
@@ -495,6 +496,16 @@ impl SessionSidebar {
     ) {
         if self.muted != muted {
             self.muted = muted;
+            cx.notify();
+        }
+    }
+
+    /// Say why the other machine cannot be reached, or that it can.
+    pub fn set_trouble(&mut self, trouble: Option<String>, cx: &mut Context<Self>) {
+        if let Some((_, said)) = &mut self.host
+            && *said != trouble
+        {
+            *said = trouble;
             cx.notify();
         }
     }
@@ -707,6 +718,49 @@ impl SessionSidebar {
     /// It is the first thing in the column because a new conversation is the
     /// first thing a reader does here, and a control they have to find inside
     /// the last conversation is a control they do not find.
+    /// Which machine this window is for. Nothing else in it says so, and two
+    /// windows onto the same project would otherwise look the same.
+    fn host_row(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (name, trouble) = self.host.as_ref()?;
+        let tokens = Tokens::global(cx);
+        Some(
+            v_flex()
+                .id("window-host")
+                .mx_2()
+                .mb_1()
+                .px_2()
+                .py_1()
+                .gap_0p5()
+                .rounded(px(tokens.radius.row))
+                .bg(tokens.colors().tray())
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::Globe)
+                                .size_3p5()
+                                .text_color(tokens.colors().accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(tokens.colors().text_primary)
+                                .child(rust_i18n::t!("sidebar.host", name = name).to_string()),
+                        ),
+                )
+                .children(trouble.clone().map(|why| {
+                    div()
+                        .text_xs()
+                        .text_color(tokens.colors().status_error)
+                        .child(why)
+                })),
+        )
+    }
+
     fn search_row(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
         let focused = self
@@ -831,24 +885,22 @@ impl SessionSidebar {
                     .flex_1()
                     .child(self.section(rust_i18n::t!("sidebar.projects").to_string(), cx)),
             )
-            .when(self.local_paths, |this| {
-                this.child(
-                    div()
-                        .id("add-project")
-                        .px_2()
-                        .pt_3()
-                        .pb_1()
-                        .cursor_pointer()
-                        .child(
-                            Icon::new(IconName::Plus)
-                                .size_3p5()
-                                .text_color(tokens.colors().text_muted),
-                        )
-                        .on_click(cx.listener(|_, _, _, cx| {
-                            cx.emit(SidebarEvent::AddProjectRequested);
-                        })),
-                )
-            })
+            .child(
+                div()
+                    .id("add-project")
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .cursor_pointer()
+                    .child(
+                        Icon::new(IconName::Plus)
+                            .size_3p5()
+                            .text_color(tokens.colors().text_muted),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(SidebarEvent::AddProjectRequested);
+                    })),
+            )
     }
 
     /// The heading a project's workspaces hang under, and the way to aim a new
@@ -2926,6 +2978,7 @@ impl Render for SessionSidebar {
             .bg(tokens.colors().sidebar_glass())
             .border_r_1()
             .border_color(tokens.colors().border_subtle)
+            .children(self.host_row(cx))
             .child(self.search_row(window, cx))
             .child(v_flex().px_2().pt_1().gap_0p5().children(places))
             .child(div().px_2().child(self.projects_section(cx)))

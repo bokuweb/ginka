@@ -29,7 +29,7 @@ pub fn register_project(conn: &Connection, path: &Path) -> Result<Project> {
 pub fn register_project_as(conn: &Connection, path: &Path, label: Option<&str>) -> Result<Project> {
     let path = path
         .canonicalize()
-        .with_context(|| format!("resolving {}", path.display()))?;
+        .with_context(|| format!("there is no folder to open at {}", path.display()))?;
 
     let (kind, root) = if git::is_repository(&path) {
         (ProjectKind::Git, git::top_level(&path)?)

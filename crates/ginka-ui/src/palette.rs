@@ -92,6 +92,23 @@ pub enum Command {
     OpenInCli,
     /// Copy the command that does so, for a terminal of the reader's own.
     CopyCliCommand,
+    /// Open a window on another machine's daemon.
+    OpenHost(String),
+}
+
+/// A window on each of the other machines there are; not on `current`, the
+/// one this window is already for.
+pub fn host_entries(names: &[String], current: Option<&str>) -> Vec<Entry> {
+    names
+        .iter()
+        .filter(|name| Some(name.as_str()) != current)
+        .map(|name| Entry {
+            id: format!("host:{name}"),
+            label: rust_i18n::t!("palette.host.open", name = name).to_string(),
+            hint: None,
+            command: Command::OpenHost(name.clone()),
+        })
+        .collect()
 }
 
 /// The sidebar row menu's actions, offered here so a keyboard reaches them
@@ -1079,5 +1096,14 @@ mod tests {
                 | Command::CopyTerminalContext
                 | Command::QuoteTerminalSelection
         )));
+    }
+
+    #[test]
+    fn every_other_machine_can_be_opened_from_the_keyboard() {
+        let names = ["gaming-pc".to_string(), "mac-studio".to_string()];
+        assert_eq!(host_entries(&names, None).len(), 2);
+        let from_one = host_entries(&names, Some("gaming-pc"));
+        assert_eq!(from_one.len(), 1);
+        assert_eq!(from_one[0].command, Command::OpenHost("mac-studio".into()));
     }
 }

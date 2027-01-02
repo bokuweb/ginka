@@ -386,9 +386,32 @@ pub fn add_worktree(repo: &Path, path: &Path, branch: &str, base: &str) -> Resul
     if branch_exists(repo, branch) {
         git(repo, &["worktree", "add", &path, branch])?;
     } else {
+        fetch_remote_base(repo, base);
         git(repo, &["worktree", "add", "-b", branch, &path, base])?;
     }
     Ok(())
+}
+
+/// Bring `base` up to date when it names a remote's branch, `origin/topic`.
+///
+/// What was fetched last is not what a caller who names a remote branch means:
+/// it is how work pushed from another machine is picked up here
+/// (`docs/hosts.md`). A remote that cannot be reached is not fatal, because
+/// the copy already here may do; if there is none, cutting the worktree is
+/// what says so.
+fn fetch_remote_base(repo: &Path, base: &str) {
+    let Some((remote, branch)) = base.split_once('/') else {
+        return;
+    };
+    let known = git(repo, &["remote"]).unwrap_or_default();
+    // Only ever a branch: `a:b` would write a ref of the caller's choosing.
+    if !known.lines().any(|name| name == remote) || branch.contains(':') {
+        return;
+    }
+    let branch = format!("refs/heads/{branch}");
+    if let Err(error) = git(repo, &["fetch", "--", remote, &branch]) {
+        tracing::warn!(%error, base, "could not fetch the base of a new worktree");
+    }
 }
 
 /// Remove a worktree. `force` is required for one that is dirty or locked.
@@ -1752,6 +1775,39 @@ prunable
     }
 
     const REF: &str = "refs/ginka/checkpoints/test";
+
+    #[test]
+    fn a_worktree_cut_from_a_remotes_branch_has_what_was_just_pushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (dir.path().join("ours"), dir.path().join("theirs"));
+        repository(&ours);
+        let at = |path: &Path| path.to_string_lossy().to_string();
+        git(dir.path(), &["clone", &at(&ours), &at(&theirs)]).unwrap();
+        // Pushed from elsewhere since, on a branch the clone never saw.
+        git(&ours, &["switch", "-c", "feature/kernel"]).unwrap();
+        std::fs::write(ours.join("new.txt"), "fresh").unwrap();
+        git(&ours, &["add", "."]).unwrap();
+        git(&ours, &["commit", "-m", "second"]).unwrap();
+
+        let cut = dir.path().join("cut");
+        add_worktree(&theirs, &cut, "gpu", "origin/feature/kernel").unwrap();
+        assert!(cut.join("new.txt").exists());
+
+        // Neither an option nor a refspec is taken from a base.
+        let main = git(&theirs, &["rev-parse", "main"]).unwrap();
+        for base in [
+            "origin/feature/kernel:refs/heads/victim",
+            "origin/--upload-pack=touch${IFS}x",
+        ] {
+            assert!(add_worktree(&theirs, &dir.path().join("no"), "no", base).is_err());
+        }
+        assert!(git(&theirs, &["rev-parse", "--verify", "victim"]).is_err());
+        assert_eq!(git(&theirs, &["rev-parse", "main"]).unwrap(), main);
+        // A remote that is gone leaves what was fetched before.
+        std::fs::remove_dir_all(&ours).unwrap();
+        let again = dir.path().join("again");
+        add_worktree(&theirs, &again, "offline", "origin/feature/kernel").unwrap();
+    }
 
     #[test]
     fn a_snapshot_captures_modified_and_untracked_work() {

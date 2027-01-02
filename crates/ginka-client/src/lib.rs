@@ -12,8 +12,10 @@
 #![deny(missing_docs)]
 
 pub mod discovery;
+pub mod ssh;
 
 pub use discovery::{DaemonLocation, Discovery};
+pub use ssh::SshHost;
 
 use anyhow::{Context, Result, anyhow};
 use async_tungstenite::tungstenite::Message;
@@ -22,6 +24,7 @@ use async_tungstenite::tungstenite::http::HeaderValue;
 use async_tungstenite::tungstenite::protocol::WebSocketConfig;
 use futures_util::StreamExt;
 use ginka_protocol::envelope::PROTOCOL_VERSION;
+use ginka_protocol::model::SessionState;
 use ginka_protocol::rpc::{Request, Response};
 use ginka_protocol::{
     ClientMessage, DaemonEvent, Handshake, RequestId, RpcError, Seq, ServerMessage,
@@ -66,6 +69,44 @@ pub struct Client {
     _pump: smol::Task<()>,
 }
 
+/// How often a waiting client looks at the session again.
+const WAIT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What [`Client::wait_for_session`] came back with.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct WaitOutcome {
+    /// Whether the agent stopped working. `false` when the time ran out.
+    pub done: bool,
+    /// The session as it now is; its state says whether the agent finished,
+    /// failed, or is waiting for an answer.
+    pub session: ginka_protocol::model::Session,
+    /// The last thing the agent said, once it has stopped.
+    pub reply: Option<String>,
+}
+
+/// The text the agent ended on: everything it said after its last tool call
+/// of the current turn, or the nearest text before that when it ended on one.
+fn closing_text(entries: &[ginka_protocol::model::TranscriptEntry]) -> Option<String> {
+    use ginka_protocol::AgentEvent;
+    use ginka_protocol::model::TranscriptPayload;
+    let mut said: Vec<&str> = Vec::new();
+    for entry in entries.iter().rev() {
+        match &entry.payload {
+            TranscriptPayload::User { .. } => break,
+            TranscriptPayload::Agent {
+                event: AgentEvent::TextDelta { text },
+            } => said.push(text),
+            TranscriptPayload::Agent {
+                event: AgentEvent::ToolCall { .. } | AgentEvent::ToolResult { .. },
+            } if !said.is_empty() => break,
+            _ => {}
+        }
+    }
+    said.reverse();
+    let text = said.concat();
+    (!text.trim().is_empty()).then(|| text.trim().to_string())
+}
+
 /// Requests waiting for an answer, by id.
 type Pending = Arc<Mutex<HashMap<RequestId, async_channel::Sender<Result<Response, RpcError>>>>>;
 
@@ -96,6 +137,33 @@ impl Client {
         token: &str,
         resume_from: Option<Seq>,
     ) -> Result<Self> {
+        let stream = async_net::TcpStream::connect(address)
+            .await
+            .with_context(|| format!("connecting to {address}"))?;
+        Self::greet(endpoint, token, stream, resume_from).await
+    }
+
+    /// Connect to the daemon on another machine, starting one there if there
+    /// is none.
+    pub(crate) async fn connect_over_ssh(host: &SshHost, resume_from: Option<Seq>) -> Result<Self> {
+        let (handshake, stream) = host.open().await?;
+        // The one thing that goes wrong between two machines and never on one.
+        ssh::same_protocol(&host.name, &handshake)?;
+        Self::greet(&handshake.endpoint(), &handshake.token, stream, resume_from)
+            .await
+            .with_context(|| format!("connecting to the daemon on {}", host.name))
+    }
+
+    /// Authenticate over `stream`, which already reaches a daemon.
+    async fn greet<S>(
+        endpoint: &str,
+        token: &str,
+        stream: S,
+        resume_from: Option<Seq>,
+    ) -> Result<Self>
+    where
+        S: futures_lite::AsyncRead + futures_lite::AsyncWrite + Unpin + Send + 'static,
+    {
         let mut request = endpoint
             .into_client_request()
             .context("building the upgrade request")?;
@@ -104,9 +172,6 @@ impl Client {
             HeaderValue::from_str(&format!("Bearer {token}"))?,
         );
 
-        let stream = async_net::TcpStream::connect(address)
-            .await
-            .with_context(|| format!("connecting to {address}"))?;
         let (socket, _) =
             async_tungstenite::client_async_with_config(request, stream, Some(wire_config()))
                 .await
@@ -284,6 +349,78 @@ impl Client {
         }
     }
 
+    /// Whether the connection has ended, so that only a new one will do.
+    pub fn is_closed(&self) -> bool {
+        self.outgoing.is_closed()
+    }
+
+    /// What the daemon's machine has to work with.
+    pub async fn machine(&self) -> Result<ginka_protocol::model::MachineInfo> {
+        match self.request(Request::Machine).await {
+            Ok(Response::Machine { machine }) => Ok(machine),
+            Ok(_) => Err(anyhow!("the daemon did not describe its machine")),
+            Err(error) => Err(anyhow!("{error}")),
+        }
+    }
+
+    /// Wait until a session's agent is no longer working, for at most
+    /// `limit`, and say what became of it.
+    ///
+    /// An agent that is asking something counts as not working: whoever is
+    /// waiting is the one who has to do something about it.
+    pub async fn wait_for_session(
+        &self,
+        session: &ginka_protocol::SessionId,
+        limit: std::time::Duration,
+    ) -> Result<WaitOutcome> {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            let response = self
+                .request(Request::ListSessions {
+                    workspace: None,
+                    origin: None,
+                })
+                .await
+                .map_err(|error| anyhow!("{error}"))?;
+            let Response::Sessions { sessions } = response else {
+                return Err(anyhow!("the daemon did not list its sessions"));
+            };
+            let found = sessions
+                .into_iter()
+                .find(|listed| &listed.id == session)
+                .with_context(|| format!("no session {session}"))?;
+            let working = matches!(found.state, SessionState::Starting | SessionState::Running);
+            if !working || std::time::Instant::now() >= deadline {
+                return Ok(WaitOutcome {
+                    reply: if working {
+                        None
+                    } else {
+                        self.last_reply(session).await?
+                    },
+                    done: !working,
+                    session: found,
+                });
+            }
+            smol::Timer::after(WAIT_POLL).await;
+        }
+    }
+
+    /// What a session's agent has said since the last prompt.
+    async fn last_reply(&self, session: &ginka_protocol::SessionId) -> Result<Option<String>> {
+        let response = self
+            .request(Request::SessionTranscriptTail {
+                session: session.clone(),
+                before: None,
+                limit: 5000,
+            })
+            .await
+            .map_err(|error| anyhow!("{error}"))?;
+        let Response::Transcript { entries } = response else {
+            return Err(anyhow!("the daemon did not answer with a transcript"));
+        };
+        Ok(closing_text(&entries))
+    }
+
     /// Generate a commit message and wait for the daemon's completed result.
     ///
     /// Use a dedicated connection without another event reader: this consumes
@@ -407,6 +544,58 @@ where
 mod tests {
     use super::*;
     use ginka_protocol::MAX_WIRE_MESSAGE_BYTES;
+
+    #[test]
+    fn a_finished_session_is_summed_up_by_what_the_agent_ended_on() {
+        use ginka_protocol::AgentEvent;
+        use ginka_protocol::model::{TranscriptEntry, TranscriptPayload};
+        let entries = |payloads: Vec<TranscriptPayload>| -> Vec<TranscriptEntry> {
+            payloads
+                .into_iter()
+                .zip(1..)
+                .map(|(payload, seq)| TranscriptEntry {
+                    seq,
+                    at: 0,
+                    payload,
+                })
+                .collect()
+        };
+        let asked = |text: &str| TranscriptPayload::User { text: text.into() };
+        let said = |text: &str| TranscriptPayload::Agent {
+            event: AgentEvent::TextDelta { text: text.into() },
+        };
+        let did = || TranscriptPayload::Agent {
+            event: AgentEvent::ToolCall {
+                activity: ginka_protocol::event::ActivityItem {
+                    id: None,
+                    kind: ginka_protocol::event::ActivityKind::Command,
+                    title: "git push".into(),
+                    tasks: None,
+                    detail: None,
+                    failed: false,
+                    complete: false,
+                },
+            },
+        };
+        let closing = |payloads| closing_text(&entries(payloads));
+        assert_eq!(
+            closing(vec![
+                asked("a"),
+                said("Looking."),
+                did(),
+                said("All "),
+                said("done.")
+            ]),
+            Some("All done.".into())
+        );
+        // It ended on a tool: the last thing it said is before that.
+        assert_eq!(
+            closing(vec![asked("a"), said("Pushing."), did()]),
+            Some("Pushing.".into())
+        );
+        // What it said to an earlier prompt is not an answer to this one.
+        assert_eq!(closing(vec![said("Old."), asked("b"), did()]), None);
+    }
 
     fn commit_client(events: Vec<Event>, before_ack: bool) -> Client {
         let (outgoing, requests) = async_channel::unbounded();
