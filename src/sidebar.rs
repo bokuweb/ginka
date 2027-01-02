@@ -603,8 +603,10 @@ impl SessionSidebar {
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
             .when(on, |this| {
-                this.bg(tokens.colors().lit())
-                    .shadow(tokens.colors().lift_shadow())
+                this.bg(tokens.colors().sidebar_selection())
+                    .when(!tokens.colors().light(), |row| {
+                        row.shadow(tokens.colors().lift_shadow())
+                    })
             })
             .when(!on, |this| {
                 this.hover(|this| this.bg(tokens.colors().row_hover()))
@@ -746,9 +748,13 @@ impl SessionSidebar {
             .items_center()
             .rounded(px(tokens.radius.row))
             .border_1()
-            // Nothing around it at rest; focus is what draws the field.
+            .when(tokens.colors().light(), |field| {
+                field.bg(tokens.colors().lifted())
+            })
             .border_color(if focused {
                 tokens.colors().accent.opacity(0.55)
+            } else if tokens.colors().light() {
+                tokens.colors().border_subtle
             } else {
                 gpui::transparent_black()
             })
@@ -1087,8 +1093,10 @@ impl SessionSidebar {
             .rounded(px(tokens.radius.row))
             .cursor_pointer()
             .when(selected, |this| {
-                this.bg(tokens.colors().lit())
-                    .shadow(tokens.colors().lift_shadow())
+                this.bg(tokens.colors().sidebar_selection())
+                    .when(!tokens.colors().light(), |row| {
+                        row.shadow(tokens.colors().lift_shadow())
+                    })
             })
             .when(!selected, |this| {
                 this.hover(|this| this.bg(tokens.colors().row_hover()))
@@ -1398,11 +1406,11 @@ impl SessionSidebar {
                 .py(px(7.))
                 .gap_0p5()
                 .rounded(px(tokens.radius.row))
-                // The one on screen is a card like any other object there is;
-                // the ones ticked for an action are only tinted.
                 .when(selected, |this| {
-                    this.bg(tokens.colors().lit())
-                        .shadow(tokens.colors().lift_shadow())
+                    this.bg(tokens.colors().sidebar_selection())
+                        .when(!tokens.colors().light(), |row| {
+                            row.shadow(tokens.colors().lift_shadow())
+                        })
                 })
                 .when(checked && !selected, |this| {
                     this.bg(tokens.colors().row_active())
@@ -2458,7 +2466,7 @@ impl SessionSidebar {
                 div()
                     .w_full()
                     .px(px(chrome::TRAY_INSET))
-                    .bg(tray)
+                    .when(!tokens.colors().light(), |group| group.bg(tray))
                     .when(index == span.start, |this| {
                         this.pt(px(chrome::TRAY_INSET)).rounded_t(radius)
                     })

@@ -466,7 +466,7 @@ impl Colors {
     /// tones what is behind it without adding a coat of its own.
     pub fn tray(&self) -> Hsla {
         self.text_primary
-            .opacity(if self.light() { 0.05 } else { 0.035 })
+            .opacity(if self.light() { 0.026 } else { 0.035 })
     }
 
     /// The fill of what sits in a [`Self::tray`]: the lightest surface the
@@ -505,7 +505,7 @@ impl Colors {
     pub fn lift_shadow(&self) -> Vec<BoxShadow> {
         vec![
             BoxShadow::new(px(0.), px(0.), self.border_subtle).spread_radius(px(1.)),
-            self.cast(1., 2., 0., if self.light() { 0.07 } else { 0.3 }),
+            self.cast(1., 2., 0., if self.light() { 0.045 } else { 0.3 }),
         ]
     }
 
@@ -559,10 +559,23 @@ impl Colors {
     }
 
     fn sidebar_stops(&self) -> [Hsla; 2] {
-        [self.accent.opacity(0.085), self.bg_sidebar.opacity(0.35)]
+        if self.light() {
+            [self.bg_surface.opacity(0.09), self.bg_surface.opacity(0.04)]
+        } else {
+            [self.accent.opacity(0.085), self.bg_sidebar.opacity(0.35)]
+        }
     }
 
-    /// A cool highlight near the window controls fading into the backdrop.
+    /// Keep the light rail flat, with one neutral highlight for the current row.
+    pub fn sidebar_selection(&self) -> Hsla {
+        if self.light() {
+            self.text_primary.opacity(0.06)
+        } else {
+            self.lit()
+        }
+    }
+
+    /// A subtle highlight near the window controls fading into the backdrop.
     pub fn sidebar_glass(&self) -> Background {
         let [top, bottom] = self.sidebar_stops();
         linear_gradient(
@@ -769,6 +782,23 @@ mod tests {
             for tint in colors.sidebar_stops() {
                 let through = (1. - colors.window_tint(true).a) * (1. - tint.a);
                 assert!(through >= 0.60, "{mode:?}: {through}");
+            }
+        }
+    }
+
+    #[test]
+    fn light_sidebar_keeps_secondary_labels_readable_on_frosted_glass() {
+        let colors = Tokens::load(Mode::Light).colors;
+        let glass: Hsla = gpui::rgb(0xe0e0e0).into();
+        for tint in colors.sidebar_stops() {
+            let sidebar = colors.window_tint(true);
+            let rail = glass.blend(sidebar).blend(tint);
+            for fill in [
+                rail,
+                rail.blend(colors.row_hover()),
+                rail.blend(colors.sidebar_selection()),
+            ] {
+                assert!(contrast(colors.text_muted, fill) >= 4.5);
             }
         }
     }
