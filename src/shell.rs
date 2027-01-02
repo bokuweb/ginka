@@ -4936,6 +4936,12 @@ impl Shell {
     ) -> Stateful<Div> {
         let copied = message.to_string();
         let quoted = message.to_string();
+        let citation = self.session.as_ref().and_then(|row| {
+            let seq = self.transcript.seq_for_block(index)?;
+            let title = row.title.as_ref();
+            let cited = ginka_ui::mentions::citation(row.session.as_ref()?, title, Some(seq));
+            Some(format!("@{cited} "))
+        });
         h_flex()
             .id(SharedString::from(format!("actions-{role}-{index}")))
             .gap_0p5()
@@ -4965,6 +4971,18 @@ impl Shell {
                         this.quote_in_composer(target, window, cx)
                     })),
             )
+            .children(citation.map(|citation| {
+                Button::new(SharedString::from(format!("cite-{role}-{index}")))
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path(ginka_ui::assets::icon::AT_SIGN))
+                    .accessibility_label(rust_i18n::t!("transcript.cite").to_string())
+                    .tooltip(rust_i18n::t!("transcript.cite.tooltip").to_string())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(citation.clone()));
+                        this.show_notice(rust_i18n::t!("transcript.cite.copied").to_string(), cx);
+                    }))
+            }))
     }
 
     /// Start a shell in the workspace on screen.
@@ -13910,10 +13928,16 @@ impl Shell {
                     let path = mention.text();
                     self.picker_row(
                         SharedString::from(format!("mention:{path}")),
-                        mention.file.name.clone(),
+                        mention.name(),
                         // Quietly, because two files with the same name are
                         // told apart by where they are.
-                        mention.place(),
+                        match mention {
+                            ginka_ui::mentions::Mention::Conversation { workspace, .. } => Some(
+                                rust_i18n::t!("mention.conversation", workspace = workspace)
+                                    .to_string(),
+                            ),
+                            file => file.place(),
+                        },
                         at == self.picker_at,
                         cx.listener(move |this, _, window, cx| {
                             this.choose_mention(&path.clone(), window, cx)
@@ -15203,7 +15227,9 @@ impl Shell {
             return self.save_composer_draft(text, cx);
         }
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
-            return;
+            // Nothing to look for files in yet, but other conversations can
+            // be cited from the first message on.
+            return self.offer_mentions(&text, None, cx);
         };
         self.save_composer_draft(text.clone(), cx);
         // A command takes the whole prompt, so it is asked about first.
@@ -15234,11 +15260,23 @@ impl Shell {
             self.commands.clear();
         }
 
-        match ginka_ui::transcript::mention_being_typed(&text) {
+        self.offer_mentions(&text, Some(workspace), cx);
+    }
+
+    /// Offer what the `@` being typed could name: the files of `workspace`,
+    /// when there is one, and other conversations.
+    fn offer_mentions(
+        &mut self,
+        text: &str,
+        workspace: Option<WorkspaceId>,
+        cx: &mut Context<Self>,
+    ) {
+        match ginka_ui::transcript::mention_being_typed(text) {
             Some(query) => {
                 let query = query.to_string();
                 let asked = query.clone();
                 let link = self.link.clone();
+                let current = self.session.as_ref().and_then(|row| row.session.clone());
                 let others: Vec<(WorkspaceId, String)> = self
                     .session
                     .iter()
@@ -15248,14 +15286,22 @@ impl Shell {
                 cx.spawn(async move |this, cx| {
                     let found = cx
                         .background_spawn(async move {
-                            let own = link.files(&workspace, &query).await;
-                            let mut found = vec![(None, false, own)];
+                            let mut found = Vec::new();
+                            if let Some(workspace) = &workspace {
+                                found.push((None, false, link.files(workspace, &query).await));
+                            }
                             for (id, name) in others {
                                 let (query, named) = ginka_ui::mentions::query_in(&query, &name);
                                 let files = link.files(&id, query).await;
                                 found.push((Some(name), named, files));
                             }
-                            ginka_ui::mentions::ranked(found)
+                            let (title, wanted) = ginka_ui::mentions::conversation_query(&query);
+                            ginka_ui::mentions::with_conversations(
+                                ginka_ui::mentions::ranked(found),
+                                link.find_sessions(title).await,
+                                wanted,
+                                current.as_ref(),
+                            )
                         })
                         .await;
                     this.update(cx, |this, cx| {

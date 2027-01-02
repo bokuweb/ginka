@@ -266,6 +266,20 @@ impl DaemonLink {
         }
     }
 
+    /// The conversations with `query` in their title, in any workspace.
+    pub async fn find_sessions(&self, query: &str) -> Vec<Session> {
+        match self
+            .ask(Request::FindSessions {
+                query: query.to_string(),
+                limit: None,
+            })
+            .await
+        {
+            Some(Response::Sessions { sessions }) => sessions,
+            _ => Vec::new(),
+        }
+    }
+
     /// Find stored transcript entries in one workspace.
     pub async fn search_sessions(
         &self,

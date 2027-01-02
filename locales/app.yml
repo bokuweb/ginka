@@ -254,8 +254,8 @@ status.attention:
   ja: 要対応
 
 composer.placeholder:
-  en: Describe a task — / for commands, $ for skills, @ for files
-  ja: 作業内容を入力 — / でコマンド、$ でスキル、@ でファイル
+  en: Describe a task — / for commands, $ for skills, @ for files and chats
+  ja: 作業内容を入力 — / でコマンド、$ でスキル、@ でファイルと会話
 composer.send:
   en: Send
   ja: 送信
@@ -1108,6 +1108,18 @@ transcript.note_saved:
 transcript.note_failed:
   en: Could not save the note
   ja: ノートを保存できませんでした
+mention.conversation:
+  en: Conversation · %{workspace}
+  ja: 会話 · %{workspace}
+transcript.cite:
+  en: Cite elsewhere
+  ja: ほかの会話で引用
+transcript.cite.tooltip:
+  en: Copy a citation of this message to paste into another conversation
+  ja: このメッセージの引用をコピーして、ほかの会話に貼り付ける
+transcript.cite.copied:
+  en: Citation copied. Paste it into another conversation.
+  ja: 引用をコピーしました。ほかの会話の入力欄に貼り付けてください。
 transcript.quote_selection:
   en: Quote selected text in chat
   ja: 選択したテキストをチャットに引用

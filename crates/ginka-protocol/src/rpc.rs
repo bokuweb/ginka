@@ -401,6 +401,15 @@ pub enum Request {
         #[serde(default)]
         origin: Option<SessionOrigin>,
     },
+    /// Sessions in any workspace with `query` in their title, the last active
+    /// first: what a prompt can cite. An empty query is every title.
+    FindSessions {
+        /// Text to look for in the title.
+        query: String,
+        /// Maximum sessions; 20 when absent.
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     /// Start an agent in a workspace and send it `prompt`.
     StartSession {
         /// The workspace the agent runs in.
@@ -1754,7 +1763,7 @@ pub enum Response {
         /// The windows afterwards, when they could be read.
         snapshot: Option<PlanSnapshot>,
     },
-    /// Answers [`Request::ListSessions`].
+    /// Answers [`Request::ListSessions`] and [`Request::FindSessions`].
     Sessions {
         /// Matching sessions, newest first.
         sessions: Vec<Session>,

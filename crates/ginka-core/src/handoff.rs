@@ -120,7 +120,7 @@ fn fold(entries: &[TranscriptEntry]) -> Vec<Turn> {
 }
 
 /// Keep `head` characters from the front and `tail` from the back.
-fn trim_middle(text: &str, head: usize, tail: usize) -> String {
+pub(crate) fn trim_middle(text: &str, head: usize, tail: usize) -> String {
     let count = text.chars().count();
     if count <= head + tail {
         return text.to_string();
@@ -204,6 +204,15 @@ fn preface(agent: &str) -> String {
 /// line saying how many were left out. An empty transcript gives an empty
 /// digest — there is nothing to hand over.
 pub fn digest(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String {
+    let preface = preface(agent);
+    match summary(entries, agent, budget.saturating_sub(preface.len())) {
+        summary if summary.is_empty() => summary,
+        summary => format!("{preface}{summary}"),
+    }
+}
+
+/// [`digest`] without the words to an agent that takes the work over.
+pub fn summary(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String {
     let turns = fold(entries);
     if turns.is_empty() {
         return String::new();
@@ -214,10 +223,7 @@ pub fn digest(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String
         .map(|(index, turn)| render_turn(turn, index + 1, agent))
         .collect();
 
-    let preface = preface(agent);
-    let total = |kept: &[&str]| -> usize {
-        preface.len() + kept.iter().map(|s| s.len() + 1).sum::<usize>()
-    };
+    let total = |kept: &[&str]| -> usize { kept.iter().map(|s| s.len() + 1).sum::<usize>() };
 
     // Drop from just after the first turn until the tail fits.
     let mut omitted = 0;
@@ -227,7 +233,7 @@ pub fn digest(entries: &[TranscriptEntry], agent: &str, budget: usize) -> String
         omitted += 1;
     }
 
-    let mut out = preface;
+    let mut out = String::new();
     let mut turns_out = kept.into_iter();
     if let Some(first) = turns_out.next() {
         out.push_str(first);

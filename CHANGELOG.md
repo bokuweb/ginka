@@ -149,6 +149,10 @@ Notable changes, newest first.
   appears in Ginka.
 
 ### Conversations
+- `@` in the composer offers other conversations beside files, from any
+  project; `@chat:` offers only them. The agent is given a digest of the one
+  chosen. *Cite elsewhere* under a message copies a citation of that message
+  alone, to paste into another conversation.
 - `/clear` starts the agent afresh without leaving the conversation.
 - `ginka session switch --agent` moves a conversation to another agent in
   place, with a digest of what was said.

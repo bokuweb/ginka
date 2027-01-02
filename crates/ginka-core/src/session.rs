@@ -199,6 +199,34 @@ pub fn list(conn: &Connection, workspace: Option<&WorkspaceId>) -> Result<Vec<Se
     }
 }
 
+/// The session whose id starts with `prefix`, when it is the only one.
+pub fn find_by_prefix(conn: &Connection, prefix: &str) -> Result<Option<Session>> {
+    let mut statement = conn.prepare(&format!(
+        "{SELECT_ALL} WHERE substr(id, 1, length(?1)) = ?1 LIMIT 2"
+    ))?;
+    let mut rows = statement.query_map([prefix], read)?;
+    let found = rows.next().transpose()?;
+    Ok(found.filter(|_| rows.next().is_none()))
+}
+
+/// Sessions with `query` in their title, the last active first.
+pub fn find_by_title(conn: &Connection, query: &str, limit: u32) -> Result<Vec<Session>> {
+    let pattern = format!(
+        "%{}%",
+        query
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    );
+    let mut statement = conn.prepare(&format!(
+        "{SELECT_ALL} WHERE COALESCE(user_title, agent_title) LIKE ?1 ESCAPE '\\'
+          ORDER BY updated_at DESC LIMIT ?2"
+    ))?;
+    let rows = statement.query_map(rusqlite::params![pattern, limit], read)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// The session a workspace's sidebar row should show, if it has one.
 pub fn latest_for_workspace(conn: &Connection, workspace: &WorkspaceId) -> Result<Option<Session>> {
     let mut statement = conn.prepare(&format!(

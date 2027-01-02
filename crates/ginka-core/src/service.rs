@@ -1954,6 +1954,10 @@ impl Service {
                 agent,
                 vendor_session_id,
             } => self.adopt_cli_session(&workspace, &agent, &vendor_session_id),
+            Request::FindSessions { query, limit } => Ok(Response::Sessions {
+                sessions: session::find_by_title(&self.conn(), &query, limit.unwrap_or(20))
+                    .map_err(failed)?,
+            }),
             Request::SearchSessions {
                 workspace,
                 query,
@@ -3458,7 +3462,7 @@ impl Service {
         let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&prompt))
             .with_attachments(self.paths.attachments())
             .with_preamble(preamble)
-            .with_skills(self.skill_calls(&worktree, &account))
+            .with_skills(self.skill_calls(&worktree, &session))
             .with_model_added(self.is_added_model(agent, model.as_deref()))
             .with_model(model)
             .with_reasoning_effort(reasoning_effort)
@@ -4563,7 +4567,7 @@ impl Service {
             .with_access_mode(narrower.unwrap_or(stored.access_mode))
             .with_narrowed(narrower.is_some())
             .with_preamble(preamble)
-            .with_skills(self.skill_calls(&worktree, &stored.account))
+            .with_skills(self.skill_calls(&worktree, &stored))
             .with_folders(self.folders_of(&worktree)?)
             .with_mcp_servers(self.mcp_servers(&worktree.path, id))
             // A fork's first turn branches the thread it shares with the
@@ -5064,17 +5068,27 @@ impl Service {
         )
     }
 
-    /// The skills a prompt in `worktree` can call, and the repositories it can
-    /// name files of.
+    /// The skills a prompt to `session` in `worktree` can call, and the
+    /// repositories and conversations it can name.
     fn skill_calls(
         &self,
         worktree: &Worktree,
-        account: &ginka_protocol::AccountId,
+        session: &Session,
     ) -> crate::skill_calls::SkillCalls {
+        let account = &session.account;
+        // On its own, so the connection is let go of before it is next asked.
+        let database = self.conn().path().map(std::path::PathBuf::from);
+        let citations = database
+            .filter(|path| !path.as_os_str().is_empty() && session.origin.is_none())
+            .map(|database| crate::citations::Citations {
+                database,
+                session: session.id.clone(),
+            });
         crate::skill_calls::SkillCalls {
             roots: self.skill_roots(worktree),
             login_home: (!account.is_default())
                 .then(|| crate::account::home(&self.settings, &self.paths, account)),
+            citations,
             repositories: self
                 .repositories_of(worktree)
                 .unwrap_or_else(|error| {

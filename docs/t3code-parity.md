@@ -60,7 +60,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | `/clear` | **Done**, *new*. |
 | Edit an earlier prompt | **Done.** |
 | Attach files; paste images; `@` paths | **Done.** |
-| `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: quoting a selection. |
+| `@` a thread or a model; `#` a pull request; cite a reply | **Partial**: conversations and single messages, in any project, *new*, and quoting a selection. No `@` for a model or `#` for a pull request. |
 | Prompt stash; recall sent prompts with Up | **Done**, *new*. |
 | Suggested next prompt | **Missing.** |
 | Permission modes | **Partial**: read only, ask (edits pass, commands are asked about) and auto. None that leaves the routine approvals to the provider. |
@@ -138,9 +138,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 ## Next, in order
 
-1. `@` a conversation, and cite a reply: what one conversation learned is
-   retyped into the next.
-2. Move a conversation to another project.
+1. Move a conversation to another project.
 
 Each of the large ones — remote clients, workflows, devices, a worktree in
 every repository of a project — is a milestone and needs its own design.

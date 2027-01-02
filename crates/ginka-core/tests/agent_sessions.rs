@@ -6335,6 +6335,82 @@ fn in_two_repositories(fixture: &mut Fixture) -> (ginka_protocol::WorkspaceId, s
 }
 
 #[test]
+fn a_cited_conversation_reaches_the_agent_and_the_transcript_keeps_the_citation() {
+    let mut fixture = Fixture::new();
+    let first = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"one"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"The cart rounds twice."}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"one"}"#,
+        ]
+        .join("\n"),
+        "why is the cart wrong?",
+    );
+    assert_eq!(fixture.settle(&first), SessionState::Finished);
+    let reply = match fixture.ask(Request::SessionTranscript {
+        session: first.clone(),
+        after: None,
+        limit: None,
+    }) {
+        Response::Transcript { entries } => {
+            entries
+                .iter()
+                .find(|entry| format!("{entry:?}").contains("rounds twice"))
+                .unwrap()
+                .seq
+        }
+        other => panic!("expected a transcript, got {other:?}"),
+    };
+    let short = &first.0[..8];
+    let prompt = format!("fix what @\"chat:Cart #{short}\" found");
+    let second = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"two"}"#,
+            "#read",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{stdin_json}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"two"}"#,
+        ]
+        .join("\n"),
+        &prompt,
+    );
+    let follow_up = format!("only @chat:#{short}/{reply} then");
+    fixture.ask(Request::SendMessage {
+        session: second.clone(),
+        text: follow_up.clone(),
+    });
+    assert_eq!(fixture.settle(&second), SessionState::Finished);
+
+    let transcript = fixture.transcript(&second);
+    let spoken = format!("{transcript:?}");
+    assert!(spoken.contains("<conversation session="), "{spoken}");
+    assert!(spoken.contains("The cart rounds twice."), "{spoken}");
+    assert_eq!(
+        spoken.matches("why is the cart wrong?").count(),
+        1,
+        "its title, and one reply is that reply alone: {spoken}"
+    );
+    let typed: Vec<&str> = transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptPayload::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed, [prompt.as_str(), follow_up.as_str()]);
+
+    let titles = |fixture: &mut Fixture, query: &str| match fixture.ask(Request::FindSessions {
+        query: query.into(),
+        limit: None,
+    }) {
+        Response::Sessions { sessions } => sessions.len(),
+        other => panic!("expected sessions, got {other:?}"),
+    };
+    assert_eq!(titles(&mut fixture, "the cart"), 1);
+    assert_eq!(titles(&mut fixture, "%"), 0);
+    assert_eq!(titles(&mut fixture, ""), 2);
+}
+
+#[test]
 fn a_file_of_another_repository_is_sent_as_its_path_in_this_workspace() {
     let mut fixture = Fixture::new();
     let (_, api) = in_two_repositories(&mut fixture);

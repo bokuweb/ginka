@@ -20,6 +20,7 @@ pub mod browser_history;
 pub mod checkpoint;
 pub mod checks;
 pub mod chrome_cookies;
+pub mod citations;
 pub mod cleanup;
 pub mod cli_sessions;
 pub mod clone;
