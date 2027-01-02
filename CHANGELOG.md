@@ -14,6 +14,9 @@ Notable changes, newest first.
 - `#` in the composer finds a pull request by number, title, branch or author
   and puts its number in the prompt. `ginka prs` and the MCP tool
   `ginka_pull_requests` search the same way. Needs the GitHub CLI.
+- `ginka://` links open a conversation, or a new one with a prompt, repository,
+  agent and model filled in. Nothing is sent until you send it. Copy one from a
+  row's menu, the palette or `ginka link`; agents have `ginka_link`.
 - Fixed: a commit message or pull request text written by Codex, Ginka's own
   agent or any agent over ACP always failed.
 - Asking an agent for a commit message no longer leaves a conversation behind

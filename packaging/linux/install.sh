@@ -15,6 +15,13 @@ desktop="$PREFIX/share/applications/ginka.desktop"
 icons="share/icons/hicolor"
 icon_files="scalable/apps/ginka.svg 256x256/apps/ginka.png"
 
+# So that the desktop knows, or no longer thinks, who opens ginka:// links.
+register() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$PREFIX/share/applications" >/dev/null 2>&1 || true
+    fi
+}
+
 case "${1:-install}" in
 install)
     mkdir -p "$PREFIX/bin" "$PREFIX/share/applications"
@@ -30,6 +37,7 @@ install)
         cp "$here/$icons/$icon" "$PREFIX/$icons/$icon"
         chmod 0644 "$PREFIX/$icons/$icon"
     done
+    register
     echo "Installed Ginka into $PREFIX/bin"
     case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;
@@ -44,6 +52,7 @@ uninstall)
     for icon in $icon_files; do
         rm -f "$PREFIX/$icons/$icon"
     done
+    register
     echo "Removed Ginka from $PREFIX; ~/.ginka is left as it was."
     ;;
 *)

@@ -40,6 +40,7 @@ pub mod image_preview;
 pub mod image_viewport;
 pub mod keymap;
 pub mod layout;
+pub mod links;
 pub mod markup;
 pub mod mcp_servers;
 pub mod mentions;

@@ -2521,6 +2521,21 @@ impl SessionSidebar {
                 cx.notify();
             }))
         });
+        let copy_link = row.session.clone().map(|session| {
+            menu_item(
+                &tokens,
+                format!("copy-link:{key}"),
+                Icon::new(IconName::ExternalLink),
+                rust_i18n::t!("sidebar.action.copy_link").to_string(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.menu_for = None;
+                let link = format!("{}session/{}", ginka_core::links::SCHEME, session.0);
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                cx.notify();
+            }))
+        });
         let pin = menu_item(
             &tokens,
             format!("pin:{key}"),
@@ -2616,6 +2631,7 @@ impl SessionSidebar {
                 .chain([note, folder])
                 .chain(relocate)
                 .chain(copy_id)
+                .chain(copy_link)
                 .chain([pin, snooze, archive])
                 .chain(forget),
             cx.listener(|this, _, _, cx| {

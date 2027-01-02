@@ -349,6 +349,28 @@ enum Command {
         #[arg(long, requires = "fix")]
         agent: Option<String>,
     },
+    /// Print a `ginka://` link: to a conversation, or to a prompt that whoever
+    /// opens it reads in the composer and sends themselves.
+    Link {
+        /// Link to this conversation, which only this machine has.
+        #[arg(long, required_unless_present = "prompt")]
+        session: Option<String>,
+        /// What to put in the composer, at most 8000 characters.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Name this workspace's repository in it.
+        #[arg(long, conflicts_with_all = ["project", "session"])]
+        workspace: Option<String>,
+        /// Name this project's repository in it.
+        #[arg(long, conflicts_with = "session")]
+        project: Option<String>,
+        /// Ask for this agent.
+        #[arg(long, conflicts_with = "session")]
+        agent: Option<String>,
+        /// Ask for this model.
+        #[arg(long, conflicts_with = "session")]
+        model: Option<String>,
+    },
     /// Find a repository's pull requests by number, title, branch or author,
     /// read with `gh`. The newest without a query, open ones first.
     Prs {
@@ -2771,6 +2793,21 @@ fn request_for(command: Command) -> Result<Request> {
             name,
             scope: scope.as_deref().map(mcp_scope).transpose()?,
         },
+        Command::Link {
+            session,
+            prompt,
+            workspace,
+            project,
+            agent,
+            model,
+        } => Request::MakeLink {
+            session: session.map(SessionId),
+            prompt,
+            workspace: workspace.map(WorkspaceId),
+            project: project.map(ProjectName),
+            agent,
+            model,
+        },
         Command::Prs {
             workspace,
             project,
@@ -4053,6 +4090,9 @@ fn print(response: Response, patch: bool) {
                 );
             }
         }
+        Response::Link { link } => println!("{link}"),
+        // Only a window asks for this.
+        Response::LinkTarget { target } => println!("{}", target.prompt.unwrap_or_default()),
         Response::PullRequests { found } => {
             if found.is_empty() {
                 println!("{}", rust_i18n::t!("cli.prs.none"));

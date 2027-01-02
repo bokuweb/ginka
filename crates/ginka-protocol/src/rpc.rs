@@ -1299,6 +1299,33 @@ pub enum Request {
         /// The workspace whose branch's pull request to read.
         workspace: WorkspaceId,
     },
+    /// What a `ginka://` link opens here. Opens and sends nothing itself.
+    OpenLink {
+        /// The whole link.
+        link: String,
+    },
+    /// Write a `ginka://` link: to a conversation, or to a prompt for a new
+    /// one. Answers `Link`.
+    MakeLink {
+        /// Link to this conversation.
+        #[serde(default)]
+        session: Option<SessionId>,
+        /// What to put in the composer, for the reader to send.
+        #[serde(default)]
+        prompt: Option<String>,
+        /// Name this workspace's repository in it. Wins over `project`.
+        #[serde(default)]
+        workspace: Option<WorkspaceId>,
+        /// Name this project's repository in it.
+        #[serde(default)]
+        project: Option<ProjectName>,
+        /// Ask for this agent.
+        #[serde(default)]
+        agent: Option<String>,
+        /// Ask for this model.
+        #[serde(default)]
+        model: Option<String>,
+    },
     /// Find a repository's pull requests by number, title, branch or author,
     /// read with `gh`: what `#` offers in the composer. Names a workspace, or
     /// a project when there is none yet.
@@ -1911,6 +1938,16 @@ pub enum Response {
     Published {
         /// Where the new repository is read.
         url: String,
+    },
+    /// Answers [`Request::OpenLink`].
+    LinkTarget {
+        /// What it opens.
+        target: crate::model::LinkTarget,
+    },
+    /// Answers [`Request::MakeLink`].
+    Link {
+        /// The link.
+        link: String,
     },
     /// Answers [`Request::FindPullRequests`].
     PullRequests {

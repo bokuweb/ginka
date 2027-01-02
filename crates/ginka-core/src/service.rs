@@ -1097,6 +1097,10 @@ impl Service {
                     Ok(Response::Checks { checks })
                 })
             }
+            Request::OpenLink { link } => match self.open_link(&link) {
+                Ok(step) => step,
+                Err(error) => Step::Done(Err(error)),
+            },
             Request::FindPullRequests {
                 workspace,
                 project,
@@ -1270,6 +1274,74 @@ impl Service {
         }))
     }
 
+    /// Find what a link opens here. Which project is a checkout of the
+    /// repository it names is asked of git, without the lock.
+    fn open_link(&self, link: &str) -> Result<Step, RpcError> {
+        let link = crate::links::parse(link).map_err(failed)?;
+        let mut target = ginka_protocol::model::LinkTarget {
+            prompt: link.prompt,
+            agent: link.agent,
+            model: link.model,
+            cleaned: link.cleaned,
+            ..Default::default()
+        };
+        if let Some(id) = link.session {
+            let session = crate::session::find_by_prefix(&self.conn(), &id)
+                .map_err(failed)?
+                .ok_or_else(|| {
+                    RpcError::not_found("the linked conversation is not on this machine")
+                })?;
+            target.workspace = Some(session.workspace);
+            target.session = Some(session.id);
+            return Ok(Step::Done(Ok(Response::LinkTarget { target })));
+        }
+        let Some(repository) = link.repository else {
+            return Ok(Step::Done(Ok(Response::LinkTarget { target })));
+        };
+        if let Some(number) = link.pull_request {
+            target.workspace = self
+                .pull_requests
+                .iter()
+                .find(|(_, open)| {
+                    crate::links::pull_request(&open.url)
+                        .is_some_and(|(at, of)| of == number && at.is(&repository))
+                })
+                .map(|(workspace, _)| workspace.clone());
+            if target.workspace.is_some() {
+                return Ok(Step::Done(Ok(Response::LinkTarget { target })));
+            }
+        }
+        let projects: Vec<(ProjectName, std::path::PathBuf)> = self
+            .projects()?
+            .into_iter()
+            .map(|project| (project.name, project.path))
+            .collect();
+        Ok(Step::Away(Box::new(move || {
+            let found = projects.into_iter().find(|(_, path)| {
+                git::remote_addresses(path)
+                    .iter()
+                    .filter_map(|address| crate::links::Repository::of_address(address))
+                    .any(|known| known.is(&repository))
+            });
+            target.project = found.map(|(name, _)| name);
+            if target.project.is_none() {
+                target.missing_repository = Some(repository.to_string());
+            }
+            if let Some(number) = link.pull_request {
+                // `#12` means this one only in its own repository.
+                let named = match &target.project {
+                    Some(_) => format!("#{number}"),
+                    None => format!("{repository}#{number}"),
+                };
+                target.prompt = Some(match target.prompt.take() {
+                    Some(prompt) => format!("{named} {prompt}"),
+                    None => format!("{named} "),
+                });
+            }
+            Box::new(move |_| Ok(Response::LinkTarget { target }))
+        })))
+    }
+
     /// Register a folder and adopt the worktrees it has.
     fn add_project(
         &mut self,
@@ -1302,6 +1374,7 @@ impl Service {
             | Request::CreatePullRequest { .. }
             | Request::PullRequestChecks { .. }
             | Request::FindPullRequests { .. }
+            | Request::OpenLink { .. }
             | Request::FixFailingChecks { .. }
             | Request::WatchPullRequest { .. }
             | Request::CloneProject { .. }
@@ -1730,6 +1803,45 @@ impl Service {
                 rows,
                 cols,
             } => self.login_registry_agent(&id, &workspace, rows, cols),
+            Request::MakeLink {
+                session,
+                prompt,
+                workspace,
+                project,
+                agent,
+                model,
+            } => {
+                if let Some(session) = &session {
+                    self.session(session)?;
+                }
+                let checkout = match (&workspace, &project) {
+                    (Some(workspace), _) => Some(self.checkout_of(workspace)?.path),
+                    (None, Some(project)) => Some(self.project(project)?.path),
+                    (None, None) => None,
+                };
+                let repository = checkout
+                    .map(|path| {
+                        git::remote_addresses(&path)
+                            .iter()
+                            .find_map(|address| crate::links::Repository::of_address(address))
+                            .ok_or_else(|| {
+                                RpcError::failed(
+                                    "the repository has no remote that others could open",
+                                )
+                            })
+                    })
+                    .transpose()?;
+                let link = crate::links::write(&crate::links::Link {
+                    session: session.map(|session| session.0),
+                    prompt,
+                    repository,
+                    agent,
+                    model,
+                    ..Default::default()
+                })
+                .map_err(failed)?;
+                Ok(Response::Link { link })
+            }
             Request::ListAgents => Ok(Response::Agents {
                 agents: self.agents(),
             }),

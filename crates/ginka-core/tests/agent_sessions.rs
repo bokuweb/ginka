@@ -6574,6 +6574,74 @@ fn a_cited_conversation_reaches_the_agent_and_the_transcript_keeps_the_citation(
 }
 
 #[test]
+fn a_link_finds_the_checkout_and_the_conversation_it_names() {
+    let mut fixture = Fixture::new();
+    let root = fixture._work.path().join("orbit");
+    support::repository(&root);
+    let added = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["remote", "add", "upstream", "git@github.com:Acme/Orbit.git"])
+        .status();
+    assert!(added.unwrap().success());
+    fixture.ask(Request::AddProject {
+        path: root,
+        label: None,
+    });
+    let session = fixture.start(
+        r#"{"type":"result","subtype":"success","is_error":false,"session_id":"one"}"#,
+        "hello",
+    );
+    fixture.settle(&session);
+    let opened = |fixture: &mut Fixture, link: &str| {
+        let link = link.to_string();
+        match fixture.ask(Request::OpenLink { link }) {
+            Response::LinkTarget { target } => target,
+            other => panic!("expected a target, got {other:?}"),
+        }
+    };
+
+    let here = opened(&mut fixture, "ginka://new?prompt=go&repo=acme/orbit");
+    assert_eq!(here.project, Some(ProjectName("orbit".into())));
+    assert_eq!(here.prompt.as_deref(), Some("go"));
+    let asked = opened(&mut fixture, "ginka://new?pr=acme/orbit/7&prompt=go");
+    assert_eq!(asked.prompt.as_deref(), Some("#7 go"));
+    let away = opened(&mut fixture, "ginka://new?pr=acme/moon/7");
+    assert_eq!(away.project, None);
+    assert_eq!(away.missing_repository.as_deref(), Some("acme/moon"));
+    assert_eq!(away.prompt.as_deref(), Some("acme/moon#7 "));
+
+    let made = |fixture: &mut Fixture, session: Option<SessionId>, project: Option<&str>| {
+        fixture.service.handle(Request::MakeLink {
+            session,
+            prompt: Some("go".into()),
+            workspace: None,
+            project: project.map(|name| ProjectName(name.into())),
+            agent: None,
+            model: None,
+        })
+    };
+    match made(&mut fixture, None, Some("orbit")) {
+        Ok(Response::Link { link }) => {
+            assert_eq!(link, "ginka://new?prompt=go&repo=Acme%2FOrbit")
+        }
+        other => panic!("expected a link, got {other:?}"),
+    }
+    let Ok(Response::Link { link }) = made(&mut fixture, Some(session.clone()), None) else {
+        panic!("expected a link");
+    };
+    let target = opened(&mut fixture, &link);
+    assert_eq!(target.session, Some(session));
+    assert!(target.workspace.is_some());
+
+    let gone = "ginka://session/00000000-dead-4000-8000-000000000000";
+    for refused in [gone, "https://example.com"] {
+        let link = refused.to_string();
+        assert!(fixture.service.handle(Request::OpenLink { link }).is_err());
+    }
+}
+
+#[test]
 fn a_conversation_goes_on_in_another_project_and_its_files_stay() {
     let mut fixture = Fixture::new();
     let root = fixture._work.path().join("orbit");

@@ -4,7 +4,8 @@
 //! conversation, or with `#id/seq` one message of it, and the agent gets a
 //! digest of it, or the message whole, after the prompt. Only the agent sees
 //! that: the transcript keeps what was typed. The title is there for the
-//! reader; the id, of which the first characters do, is what counts.
+//! reader; the id, of which the first characters do, is what counts. A link to
+//! a conversation (`crate::links`) cites it too.
 
 use crate::handoff;
 use crate::session;
@@ -165,6 +166,15 @@ fn named(prompt: &str) -> Vec<Named> {
             found.push(named);
         }
     }
+    for id in crate::links::conversations(prompt) {
+        let linked = Named {
+            id: id.to_ascii_lowercase(),
+            seq: None,
+        };
+        if !found.contains(&linked) {
+            found.push(linked);
+        }
+    }
     found
 }
 
@@ -218,6 +228,10 @@ mod tests {
         assert_eq!(
             ids("@\"chat:カート #3f2a1b9c\"と@\"chat:x #3f2a1b9c\""),
             [("3f2a1b9c".into(), None)]
+        );
+        assert_eq!(
+            ids("see ginka://session/3F2A1B9C-00."),
+            [("3f2a1b9c-00".into(), None)]
         );
         for other in [
             "@chat:src/lib.rs",

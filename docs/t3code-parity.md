@@ -69,7 +69,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Activity log with diffs, zen mode, LaTeX | **Partial**: activity and diffs. |
 | HTML visuals and MCP apps inline | **Missing.** |
 | Voice input, read aloud | **Missing.** |
-| Prompt links and thread links | **Missing.** |
+| Prompt links and thread links | **Done**, *new*, as `ginka://` links: prompt, repository, agent, model, pull request, and a conversation. T3 Code's go through its own site, which makes them clickable where only `https` is; Ginka has none. A pull request without a workspace opens a prompt that names it rather than a worktree on its branch. |
 
 ## Organizing work
 

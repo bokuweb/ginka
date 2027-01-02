@@ -2934,6 +2934,30 @@ palette.session.previous:
 palette.tabs.close_all:
   en: Close all tabs
   ja: すべてのタブを閉じる
+sidebar.action.copy_link:
+  en: Copy link
+  ja: リンクをコピー
+palette.session.copy-link:
+  en: Copy a link to this conversation
+  ja: この会話へのリンクをコピー
+palette.prompt_link.plain:
+  en: Copy the prompt as a link
+  ja: 入力中の内容をリンクとしてコピー
+palette.prompt_link.placed:
+  en: Copy the prompt as a link, with repository, agent and model
+  ja: 入力中の内容を、リポジトリ・エージェント・モデル付きのリンクとしてコピー
+link.copied:
+  en: Link copied
+  ja: リンクをコピーしました
+link.draft_kept:
+  en: "You were writing something, so the link's prompt was left out."
+  ja: "書きかけの内容があるため、リンクのプロンプトは入れませんでした。"
+link.cleaned:
+  en: "Characters that do not show were removed from the link's prompt."
+  ja: "リンクのプロンプトから、目に見えない文字を取り除きました。"
+link.missing:
+  en: "Not here: %{what}."
+  ja: "この環境にないもの: %{what}"
 sidebar.action.copy_id:
   en: Copy conversation id
   ja: 会話IDをコピー

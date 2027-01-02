@@ -48,6 +48,7 @@ pub mod handoff;
 pub mod hosts;
 pub mod i18n;
 pub mod image_diff;
+pub mod links;
 pub mod logging;
 pub mod lsp;
 pub mod machine;

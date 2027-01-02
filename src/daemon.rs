@@ -1309,6 +1309,25 @@ impl DaemonLink {
         }
     }
 
+    /// What a `ginka://` link opens, or why it opens nothing.
+    pub async fn open_link(
+        &self,
+        link: String,
+    ) -> Result<ginka_protocol::model::LinkTarget, String> {
+        match self.ask_result(Request::OpenLink { link }).await? {
+            Response::LinkTarget { target } => Ok(target),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Write a link, with `Request::MakeLink`.
+    pub async fn make_link(&self, wanted: Request) -> Result<String, String> {
+        match self.ask_result(wanted).await? {
+            Response::Link { link } => Ok(link),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
     /// The pull requests `query` may mean, in `workspace`'s repository or, with
     /// no workspace yet, `project`'s. None when `gh` cannot say, as it cannot
     /// where there is no host.

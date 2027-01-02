@@ -1394,6 +1394,22 @@ pub(crate) fn closed_at(said: Option<&str>) -> Option<i64> {
         .map(|at| at.timestamp())
 }
 
+/// The addresses of a repository's remotes, `origin`'s first.
+pub fn remote_addresses(repo: &Path) -> Vec<String> {
+    let Ok(said) = git(repo, &["config", "--get-regexp", r"^remote\..*\.url$"]) else {
+        return Vec::new();
+    };
+    let mut remotes: Vec<(&str, &str)> = said
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    remotes.sort_by_key(|(name, _)| *name != "remote.origin.url");
+    remotes
+        .into_iter()
+        .map(|(_, address)| address.to_string())
+        .collect()
+}
+
 /// What `gh pr list --json` printed, as branch and pull request pairs.
 pub fn parse_pull_requests(json: &str) -> Result<Vec<(String, PullRequest)>> {
     #[derive(serde::Deserialize)]

@@ -790,6 +790,8 @@ pub struct Shell {
     /// A conversation to search once its workspace is on screen, from
     /// searching everywhere.
     pending_transcript_query: Option<(WorkspaceId, String)>,
+    /// The conversation to show once its workspace's are listed.
+    pending_conversation: Option<(WorkspaceId, SessionId)>,
     /// Searching conversations and files at once, while its dialog is open.
     everywhere: Option<Everywhere>,
     /// Choosing a CLI conversation to bring in, while its dialog is open.
@@ -1104,6 +1106,8 @@ pub struct Places {
     pub view: Paths,
     /// The other machine the window is for.
     pub host: Option<ginka_client::SshHost>,
+    /// The `ginka://` links the window is asked to open.
+    pub links: async_channel::Receiver<String>,
 }
 
 impl Shell {
@@ -1118,6 +1122,7 @@ impl Shell {
             home,
             view: paths,
             host,
+            links,
         } = places;
         let host_name = host.as_ref().map(|host| host.name.clone());
         if let Some(name) = &host_name {
@@ -2369,6 +2374,30 @@ impl Shell {
             }
         })
         .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(link) = links.recv().await {
+                // Where a window opens, and which agents there are, is known
+                // after its first refresh.
+                while this
+                    .read_with(cx, |this, _| this.agents.is_empty())
+                    .unwrap_or(false)
+                {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(100))
+                        .await;
+                }
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        window.activate_window();
+                        this.open_link(link, window, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
         // A window that opens with the dock already open has shells waiting
         // for it: the daemon kept them running, and finding them is what makes
         // the process split visible rather than theoretical.
@@ -2461,6 +2490,7 @@ impl Shell {
             board_one_project: false,
             pending_file_open: None,
             pending_transcript_query: None,
+            pending_conversation: None,
             everywhere: None,
             resume: None,
             import: None,
@@ -9252,6 +9282,10 @@ impl Shell {
             &self.quick_commands,
             self.session.is_some(),
         ));
+        entries.extend(ginka_ui::palette::prompt_link_entries(
+            !self.composer.read(cx).value().trim().is_empty(),
+            self.target_project.is_some(),
+        ));
         entries.extend(ginka_ui::palette::host_entries(
             &self.hosts.read(cx).names(),
             self.link.host(),
@@ -9341,6 +9375,8 @@ impl Shell {
             Command::ImportFromCli => self.open_import(window, cx),
             Command::OpenInCli => self.open_in_cli(window, cx),
             Command::CopyCliCommand => self.copy_cli_command(cx),
+            Command::CopyConversationLink => self.copy_conversation_link(cx),
+            Command::CopyPromptLink(placed) => self.copy_prompt_link(placed, cx),
             Command::NewTerminal => {
                 self.bring_terminals_on_screen(cx);
                 self.open_terminal(window, cx);
@@ -11371,6 +11407,13 @@ impl Shell {
                                     return;
                                 }
                                 let Some(target) = linked_click.target(href).cloned() else {
+                                    if href.starts_with(ginka_core::links::SCHEME) {
+                                        let link = href.to_string();
+                                        shell
+                                            .update(cx, |this, cx| this.open_link(link, window, cx))
+                                            .ok();
+                                        return;
+                                    }
                                     cx.open_url(href);
                                     return;
                                 };
@@ -16331,6 +16374,185 @@ impl Shell {
         self.start_new_chat(project, window, cx);
     }
 
+    /// Show the conversation that was asked for, once its workspace is the one
+    /// on screen and its conversations are known.
+    fn show_pending_conversation(&mut self, cx: &mut Context<Self>) {
+        let Some((workspace, session)) = self.pending_conversation.clone() else {
+            return;
+        };
+        if self.session.as_ref().map(|row| &row.workspace) != Some(&workspace) {
+            // The reader went elsewhere, unless it is still on its way.
+            if self.sidebar.read(cx).selection() != Some(&workspace) {
+                self.pending_conversation = None;
+            }
+            return;
+        }
+        if self.workspace_sessions.is_empty() {
+            return;
+        }
+        self.pending_conversation = None;
+        if self.shown_session() != Some(&session) {
+            self.choose_conversation(&session, cx);
+        }
+    }
+
+    /// Open a `ginka://` link: at its conversation, or at a new one. Its prompt
+    /// goes into the composer and no further, and never over a draft.
+    fn open_link(&mut self, link: String, window: &mut Window, cx: &mut Context<Self>) {
+        let daemon = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let asking = daemon.clone();
+            let found = cx
+                .background_spawn(async move { asking.open_link(link).await })
+                .await;
+            let target = match found {
+                Ok(target) => target,
+                Err(error) => {
+                    this.update(cx, |this, cx| this.show_notice(error, cx)).ok();
+                    return;
+                }
+            };
+            let Some(workspace) = target.workspace.clone() else {
+                this.update_in(cx, |this, window, cx| {
+                    this.start_from_link(target, window, cx)
+                })
+                .ok();
+                return;
+            };
+            // The draft is the workspace's and the daemon's, so the prompt is
+            // put there first and read with the workspace.
+            let shown = this
+                .read_with(cx, |this, cx| {
+                    let here = this.session.as_ref().map(|row| &row.workspace) == Some(&workspace);
+                    here.then(|| this.composer.read(cx).value().to_string())
+                })
+                .ok()
+                .flatten();
+            let on_screen = shown.is_some();
+            let draft = match shown {
+                Some(draft) => draft,
+                None => {
+                    let (asking, of) = (daemon.clone(), workspace.clone());
+                    cx.background_spawn(async move { asking.draft(&of).await })
+                        .await
+                }
+            };
+            let prompt = target.prompt.clone().unwrap_or_default();
+            let kept = !prompt.is_empty() && !draft.trim().is_empty() && draft != prompt;
+            if !prompt.is_empty() && !kept && !on_screen {
+                let (of, text) = (workspace.clone(), prompt.clone());
+                cx.background_spawn(async move { daemon.save_draft(&of, text).await })
+                    .await;
+            }
+            this.update_in(cx, |this, window, cx| {
+                this.pending_conversation = target
+                    .session
+                    .clone()
+                    .map(|session| (workspace.clone(), session));
+                this.sidebar
+                    .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
+                if on_screen {
+                    this.show_pending_conversation(cx);
+                    if !prompt.is_empty() && !kept {
+                        this.fill_composer(prompt, window, cx);
+                    }
+                }
+                // What a conversation runs on is its own; only what the
+                // reader would miss is said.
+                let cleaned = target.cleaned && !kept;
+                if let Some(text) = ginka_ui::links::notice(&[], cleaned, kept) {
+                    this.show_notice(text, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A new conversation as a link asks for it, for the reader to send.
+    fn start_from_link(
+        &mut self,
+        target: ginka_protocol::model::LinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A draft without a workspace is kept nowhere but in the composer.
+        if self.session.is_none() && !self.composer.read(cx).value().trim().is_empty() {
+            let text = rust_i18n::t!("link.draft_kept").to_string();
+            return self.show_notice(text, cx);
+        }
+        let start = ginka_ui::links::start(&target, &self.agents);
+        self.start_new_chat(target.project, window, cx);
+        if let Some(agent) = start.agent {
+            self.choose_agent(agent);
+            // Not remembered: a link does not change what the reader starts
+            // with next time.
+            self.chosen_model = start.model;
+        }
+        if let Some(prompt) = target.prompt {
+            self.fill_composer(prompt, window, cx);
+        }
+        if let Some(text) = ginka_ui::links::notice(&start.missing, target.cleaned, false) {
+            self.show_notice(text, cx);
+        }
+        cx.notify();
+    }
+
+    /// Copy a link to the conversation on screen.
+    fn copy_conversation_link(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.shown_session().cloned() else {
+            return;
+        };
+        let wanted = ginka_protocol::rpc::Request::MakeLink {
+            session: Some(session),
+            prompt: None,
+            workspace: None,
+            project: None,
+            agent: None,
+            model: None,
+        };
+        self.copy_link(wanted, cx);
+    }
+
+    /// Copy what is in the composer as a link; `placed` names the repository,
+    /// the agent and the model too.
+    fn copy_prompt_link(&mut self, placed: bool, cx: &mut Context<Self>) {
+        let prompt = self.composer.read(cx).value().to_string();
+        let agent = self.agent_to_start().filter(|_| placed);
+        let model = self.selected_model().filter(|_| placed);
+        let wanted = ginka_protocol::rpc::Request::MakeLink {
+            session: None,
+            prompt: Some(prompt),
+            workspace: None,
+            project: self.target_project.clone().filter(|_| placed),
+            agent,
+            model: model.map(|model| model.id),
+        };
+        self.copy_link(wanted, cx);
+    }
+
+    fn copy_link(&mut self, wanted: ginka_protocol::rpc::Request, cx: &mut Context<Self>) {
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            let made = cx
+                .background_spawn(async move { link.make_link(wanted).await })
+                .await;
+            this.update(cx, |this, cx| {
+                let notice = match made {
+                    Ok(link) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(link));
+                        rust_i18n::t!("link.copied").to_string()
+                    }
+                    Err(error) => error,
+                };
+                this.show_notice(notice, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Show another conversation without changing its workspace.
     fn choose_conversation(&mut self, id: &SessionId, cx: &mut Context<Self>) {
         let Some(session) = self
@@ -19827,6 +20049,7 @@ async fn pull_rows(
             // made, which the next refresh will name.
             None => {}
         }
+        this.show_pending_conversation(cx);
         cx.notify();
         this.session.as_ref().and_then(|row| row.session.clone())
     })
@@ -20377,6 +20600,9 @@ fn palette_icon(command: &ginka_ui::palette::Command) -> Icon {
         Command::ToggleAppearance => Icon::new(IconName::Sun),
         Command::OpenHost(_) => Icon::new(IconName::Globe),
         Command::AttachFiles => path(ginka_ui::assets::icon::PAPERCLIP),
+        Command::CopyConversationLink | Command::CopyPromptLink(_) => {
+            Icon::new(IconName::ExternalLink)
+        }
         Command::CopyTerminalOutput | Command::CopyTerminalContext | Command::CopyCliCommand => {
             Icon::new(IconName::Copy)
         }

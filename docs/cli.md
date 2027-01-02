@@ -348,6 +348,17 @@ The checks on the workspace branch's pull request, read with `gh`; `--fix` hands
 
 `ginka checks <WORKSPACE> [--fix] [--agent <AGENT>]`
 
+## `ginka link`
+
+Print a `ginka://` link: to a conversation, or to a prompt that whoever opens it reads in the composer and sends themselves
+
+`ginka link --session <SESSION> [--prompt <PROMPT>]`
+
+`ginka link --prompt <PROMPT> [--workspace <WORKSPACE> | --project <PROJECT>] [--agent <AGENT>] [--model <MODEL>]`
+
+- `--workspace` or `--project` names that repository in the link, by the address of its remote, so that it opens in the reader's own checkout
+- By hand: `ginka://new?prompt=<text>`, percent-encoded and at most 8,000 characters, with `repo=owner/name` (GitHub, or an address), `pr=owner/name/123` (or the pull request's page), `agent=` and `model=`; and `ginka://session/<id>`
+
 ## `ginka prs`
 
 Find a repository's pull requests by number, title, branch or author, read with `gh`. Without `--query`, the newest, open ones first

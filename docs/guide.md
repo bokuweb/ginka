@@ -80,6 +80,13 @@ by what it needs from you. ⌥⌘↓ / ⌥⌘↑ step through the list.
 - **Name a pull request** with `#` and its number, or a word of its title,
   branch or author: `compare this with #cart`. The list needs the GitHub CLI,
   signed in. The agent gets `#12`, and reads the rest with `gh` itself.
+- **Share a prompt or a conversation as a link**: *Copy link* in a row's menu,
+  or *Copy the prompt as a link* in the palette. A `ginka://` link opens Ginka
+  with the prompt in the composer; it never sends it, and never replaces what
+  you were writing. A link to a conversation works on the machine that has it,
+  and cites it when pasted into a prompt. Many sites, GitHub among them, do not
+  make `ginka://` links clickable: paste those into the browser's address bar.
+  `ginka link` writes them too (`docs/cli.md`).
 - **Keep the models you use at hand**: the star beside a model in the picker
   puts it in the favorites, which hold every agent's. Searching there looks
   through every agent's models too.
