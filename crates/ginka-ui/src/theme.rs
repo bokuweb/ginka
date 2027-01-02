@@ -264,11 +264,31 @@ impl Tokens {
 
     /// Load the theme for `mode` and make it the app global every view resolves against.
     pub fn install(mode: Mode, cx: &mut App) {
-        cx.set_global(Tokens::load(mode));
+        let tokens = Tokens::load(mode);
+        cx.set_global(SidebarTokens(tokens.for_sidebar(cfg!(target_os = "macos"))));
+        cx.set_global(tokens);
+    }
+
+    /// The sidebar needs darker labels over light glass on a dark desktop.
+    pub fn sidebar(cx: &App) -> &Tokens {
+        &cx.global::<SidebarTokens>().0
+    }
+
+    fn for_sidebar(&self, native: bool) -> Self {
+        let mut rail = self.clone();
+        if native && rail.colors.light() {
+            let ink = rail.colors.text_primary.opacity(0.25);
+            rail.colors.text_muted = rail.colors.text_muted.blend(ink);
+            rail.colors.text_secondary = rail.colors.text_secondary.blend(ink);
+        }
+        rail
     }
 }
 
 impl Global for Tokens {}
+
+struct SidebarTokens(Tokens);
+impl Global for SidebarTokens {}
 
 /// Parse `#RRGGBB` or `#RRGGBBAA`.
 ///
@@ -549,19 +569,24 @@ impl Colors {
 
     // AppKit already supplies a tinted material behind the renderer.
     fn window_tint(&self, native: bool) -> Hsla {
-        if native {
-            self.bg_window.opacity(0.15)
+        if !native {
+            return self.bg_window;
+        }
+        if self.light() {
+            // With the measured 48% HUD tint and the sidebar gradient,
+            // 61% white leaves about 20% of the blurred desktop visible.
+            Hsla {
+                a: 0.61,
+                ..self.bg_window
+            }
         } else {
-            self.bg_window
+            self.bg_window.opacity(0.15)
         }
     }
 
     fn sidebar_stops(&self) -> [Hsla; 2] {
         if self.light() {
-            [
-                self.bg_surface.opacity(0.055),
-                self.bg_surface.opacity(0.015),
-            ]
+            [self.bg_surface.opacity(0.03), self.bg_surface.opacity(0.01)]
         } else {
             [self.accent.opacity(0.035), self.bg_sidebar.opacity(0.2)]
         }
@@ -869,7 +894,12 @@ mod tests {
             }
             for tint in colors.sidebar_stops() {
                 let through = (1. - colors.window_tint(true).a) * (1. - tint.a);
-                assert!(through >= 0.86, "{mode:?}: {through}");
+                if colors.light() {
+                    let opacity = 1. - (1. - 0.48) * through;
+                    assert!((opacity - 0.80).abs() < 0.005, "{opacity}");
+                } else {
+                    assert!(through >= 0.86, "{mode:?}: {through}");
+                }
             }
         }
     }
@@ -886,8 +916,9 @@ mod tests {
 
     #[test]
     fn light_sidebar_keeps_secondary_labels_readable_on_frosted_glass() {
-        let colors = Tokens::load(Mode::Light).colors;
-        let glass: Hsla = gpui::rgb(0xe0e0e0).into();
+        let colors = Tokens::load(Mode::Light).for_sidebar(true).colors;
+        // Approximate light HUD material over a black window.
+        let glass: Hsla = gpui::rgb(0x767676).into();
         for tint in colors.sidebar_stops() {
             let sidebar = colors.window_tint(true);
             let rail = glass.blend(sidebar).blend(tint);
@@ -896,7 +927,13 @@ mod tests {
                 rail.blend(colors.sidebar_hover()),
                 rail.blend(colors.sidebar_selection()),
             ] {
-                assert!(contrast(colors.text_muted, fill) >= 4.5);
+                for ink in [
+                    colors.text_muted,
+                    colors.text_secondary,
+                    colors.text_primary,
+                ] {
+                    assert!(contrast(ink, fill) >= 4.5);
+                }
             }
         }
     }

@@ -172,15 +172,15 @@ fn main() -> Result<()> {
             }));
 
             cx.open_window(options, |window, cx| {
-                #[cfg(target_os = "macos")]
-                if backdrop::install(window).is_none() {
-                    tracing::warn!("AppKit backdrop unavailable, using an opaque window");
-                    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                }
                 // The window opens with no rows and fills in as soon as the
                 // daemon answers: starting one takes long enough that waiting
                 // for it here would show a blank screen instead of a window.
                 let shell = cx.new(|cx| shell::Shell::new(places, app_settings, window, cx));
+                #[cfg(target_os = "macos")]
+                if backdrop::install(window, cx).is_none() {
+                    tracing::warn!("AppKit backdrop unavailable, using an opaque window");
+                    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+                }
                 cx.new(|cx| Root::new(shell, window, cx))
             })
             .expect("failed to open the main window");
