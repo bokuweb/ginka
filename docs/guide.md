@@ -150,7 +150,9 @@ into the branch your project is on first.
   data. The silent video includes everything visible in the page, including
   private information. Stop within 60 seconds. Capture also ends on tab or
   origin changes, hiding the browser, a frame size change or 20 MiB of JPEGs.
-  **Preview** plays the clip locally. **Discard** drops the in-memory copy.
+  Check the action count after stopping. **Preview** plays the clip over
+  the visible page. Still frames hold their original duration without
+  storing duplicate images. **Discard** drops the in-memory copy.
   **Add to draft** attaches a MOV, the last frame, a timestamped JSON log and
   a Playwright test draft. Describe the expected result before sending.
   The agent can use the log and JPEG even without video support.

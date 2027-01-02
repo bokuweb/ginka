@@ -3360,3 +3360,6 @@ surface.browser.repro_prompt:
 surface.browser.preview_recording:
   en: Preview
   ja: 再生
+surface.browser.record_steps:
+  en: "%{count} actions"
+  ja: "%{count} 操作"

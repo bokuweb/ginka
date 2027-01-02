@@ -86,6 +86,26 @@ impl Recording {
         })
     }
 
+    /// Use the native view's CSS size at capture time, after toolbar layout.
+    pub fn set_viewport(&mut self, (w, h): (u32, u32)) {
+        if (1..=8192).contains(&w) && (1..=8192).contains(&h) {
+            self.viewport.get_or_insert([w, h]);
+        }
+    }
+
+    /// Number of replayable steps, excluding background diagnostics.
+    pub fn steps(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|e| {
+                !matches!(
+                    e["action"].as_str(),
+                    Some("navigation" | "network" | "console")
+                )
+            })
+            .count()
+    }
+
     /// Accept one CEF JPEG. Stop on resize, invalid data or size limit.
     pub fn frame(&mut self, ms: u32, encoded: &str) -> bool {
         let Ok(data) = STANDARD.decode(encoded) else {
@@ -94,6 +114,10 @@ impl Recording {
         let Some(size) = dimensions(&data) else {
             return false;
         };
+        // stts holds each frame until the next change, including the final pause.
+        if self.frames.last().is_some_and(|(_, last)| last == &data) {
+            return true;
+        }
         if self.bytes + data.len() > 20 * 1024 * 1024
             || (!self.frames.is_empty() && self.pixels != size)
         {
@@ -160,14 +184,6 @@ impl Recording {
         let Some(kind) = v["action"].as_str() else {
             return;
         };
-        if kind == "viewport" {
-            if let Some(size) =
-                point("width", "height").filter(|s| s.iter().all(|n| (1..=8192).contains(n)))
-            {
-                self.viewport.get_or_insert(size);
-            }
-            return;
-        }
         let target = v["target"].as_str().filter(|s| selector(s));
         let mut entry = json!({"action":kind,"target":target});
         match kind {
@@ -284,6 +300,7 @@ mod tests {
         assert_eq!(data["start"], "https://example.org/app");
         let events = data["events"].as_array().unwrap();
         assert_eq!(events.len(), 5);
+        assert_eq!(r.steps(), 3);
         assert_eq!(events[0]["level"], "error");
         assert_eq!(events[1]["status"], 500);
         assert_eq!(events[2]["variable"], "GINKA_INPUT_1");
@@ -298,6 +315,8 @@ mod tests {
         assert!(!r.frame(0, "bad"));
         assert!(r.frame(80, &sample(10)));
         assert!(!r.frame(125, &sample(20)));
+        assert!(r.frame(150, &sample(10)));
+        assert_eq!(r.frames.len(), 1);
         let mut next = STANDARD.decode(sample(10)).unwrap();
         next[3] = 225;
         assert!(r.frame(275, &STANDARD.encode(&next)));
@@ -313,6 +332,17 @@ mod tests {
                 .flat_map(u32::to_be_bytes)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn page_cannot_override_native_viewport() {
+        let mut r = Recording::default();
+        r.action(0, &json!({"action":"viewport","width":719,"height":629}));
+        r.set_viewport((0, 0));
+        r.set_viewport((719, 640));
+        r.set_viewport((700, 500));
+        assert_eq!(r.viewport, Some([719, 640]));
+        assert_eq!(r.steps(), 0);
     }
 
     #[test]

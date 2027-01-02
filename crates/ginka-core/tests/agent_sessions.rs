@@ -3299,6 +3299,51 @@ fn an_attachment_reaches_the_agent_as_a_path_it_can_open() {
 }
 
 #[test]
+fn recorded_browser_evidence_reaches_the_agent_intact() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut fixture = Fixture::new();
+    let mut clip = ginka_core::repro::Recording::new("http://localhost:3000/cart").unwrap();
+    // A minimal frame header is enough for the packet and transport checks.
+    let jpeg = STANDARD.encode([255, 216, 255, 192, 0, 7, 8, 0, 20, 0, 10, 255, 217]);
+    assert!(clip.frame(0, &jpeg));
+    clip.action(
+        25,
+        &serde_json::json!({"action":"click","target":"#plus","x":10,"y":5}),
+    );
+    let files = clip.export(300);
+    let mut prompt = String::from("Reproduce the cart bug.");
+    for (name, bytes) in &files {
+        let Response::Attachment { attachment } = fixture
+            .service
+            .handle(Request::UploadAttachment {
+                name: name.clone(),
+                data_base64: STANDARD.encode(bytes),
+            })
+            .unwrap()
+        else {
+            panic!("failed to upload {name}")
+        };
+        prompt.push_str(&format!(" [{}]({})", attachment.name, attachment.reference));
+    }
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"v"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"{prompt}"}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false}"#,
+        ]
+        .join("\n"),
+        &prompt,
+    );
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    let echoed = format!("{:?}", fixture.transcript(&session));
+    let paths = ginka_core::attachment::mentioned(&echoed, &fixture.paths.attachments());
+    assert_eq!(paths.len(), 4);
+    for (path, (name, bytes)) in paths.iter().zip(files) {
+        assert_eq!(std::fs::read(path).unwrap(), bytes, "{name}");
+    }
+}
+
+#[test]
 fn a_follow_up_reaches_the_turn_that_is_already_running() {
     // Steering, and the reason the composer does not simply hold everything
     // until the agent stops: on a transport that can take a message mid-turn,
