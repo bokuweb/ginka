@@ -86,11 +86,14 @@ pub fn remove(conn: &Connection, id: &str) -> Result<()> {
 /// The shell arguments a command runs with: the command, then a line with
 /// its exit status, then an interactive shell in its place — so the output
 /// stays readable and the tab is somewhere to carry on.
+///
+/// The variable is not called `status`: zsh keeps that name to itself, and
+/// assigning it ends the script there.
 pub fn shell_args(body: &str) -> Vec<String> {
     vec![
         "-lc".to_string(),
         format!(
-            "{body}\nstatus=$?\nprintf '\\n[exit %s]\\n' \"$status\"\nexec \"${{SHELL:-/bin/sh}}\" -l"
+            "{body}\nginka_exit=$?\nprintf '\\n[exit %s]\\n' \"$ginka_exit\"\nexec \"${{SHELL:-/bin/sh}}\" -l"
         ),
     ]
 }
@@ -112,6 +115,24 @@ mod tests {
 
     fn conn() -> Connection {
         crate::db::open_in_memory().unwrap()
+    }
+
+    /// Run in the shells themselves: a name one of them reserves reads fine.
+    #[test]
+    fn the_wrapper_reports_the_exit_and_goes_on_to_a_shell() {
+        for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {
+            if !std::path::Path::new(shell).is_file() {
+                continue;
+            }
+            let output = std::process::Command::new(shell)
+                .args(shell_args("(exit 3)"))
+                // Stands in for the interactive shell, and says it was reached.
+                .env("SHELL", "/bin/echo")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(said.contains("[exit 3]\n-l"), "{shell}: {output:?}");
+        }
     }
 
     #[test]
