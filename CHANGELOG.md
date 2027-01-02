@@ -325,6 +325,8 @@ Notable changes, newest first.
 - Checkpoints no longer read the whole repository at every turn, and nothing
   waits on one being taken.
 - Long conversations draw faster, and fork faster.
+- An agent's text keeps streaming while the workspace list is read again, and
+  the list is read faster with many workspaces.
 
 ## 0.2.0 — 2026-10-05
 

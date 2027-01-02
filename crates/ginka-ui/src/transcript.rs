@@ -36,7 +36,7 @@ pub fn checkpoint_for_turn<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkedMarkdown {
     /// Markdown source containing internal `ginka-file:` links.
-    pub markdown: String,
+    pub markdown: gpui::SharedString,
     /// Targets addressed by the numeric suffix of each internal link.
     pub targets: Vec<TerminalFileLink>,
 }
@@ -123,7 +123,7 @@ pub fn link_file_locations(markdown: &str, worktree: &Path, others: &[PathBuf]) 
     }
 
     LinkedMarkdown {
-        markdown: output,
+        markdown: output.into(),
         targets,
     }
 }

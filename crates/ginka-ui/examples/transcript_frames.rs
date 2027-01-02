@@ -8,10 +8,12 @@
 //! is the part of one frame that is ours rather than the toolkit's.
 
 use ginka_protocol::AgentEvent;
-use ginka_protocol::model::{TranscriptEntry, TranscriptPayload};
+use ginka_protocol::ProjectName;
+use ginka_protocol::model::{TranscriptEntry, TranscriptPayload, WorkspaceSummary, Worktree};
 use ginka_ui::transcript::{
     LinkedAnswers, Transcript, link_file_locations, prompt_outline_label, settled,
 };
+use ginka_ui::workspace::SessionRow;
 use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
@@ -101,4 +103,42 @@ fn main() {
                 .collect::<Vec<_>>(),
         );
     });
+    // What a frame pays for copying what it only reads.
+    let printed = "a line a tool printed, of the usual length\n".repeat(5_000);
+    frames("copy a tool's 200 KB output", 500, || {
+        black_box(printed.clone());
+    });
+    let rows: Vec<SessionRow> = (0..100)
+        .map(|index| SessionRow::from_summary(&workspace(index), 0))
+        .collect();
+    frames("copy the sidebar's 100 rows", 500, || {
+        black_box(rows.clone());
+    });
+}
+
+fn workspace(index: usize) -> WorkspaceSummary {
+    WorkspaceSummary {
+        worktree: Worktree {
+            project: ProjectName("comet".into()),
+            name: format!("topic-{index}"),
+            branch: format!("topic/{index}"),
+            path: format!("/work/comet-{index}").into(),
+            head: None,
+            pinned: false,
+            archived: false,
+            folder: None,
+            snoozed_until: None,
+            cleaned_at: None,
+        },
+        status: Default::default(),
+        session: None,
+        last_commit_at: None,
+        indexed: false,
+        queued: 0,
+        pull_request: None,
+        pull_request_watch: None,
+        stacked_on: None,
+        repositories: Vec::new(),
+        status_note: None,
+    }
 }

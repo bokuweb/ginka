@@ -9,21 +9,26 @@
 //! what a claim about these paths is measured with, before and after
 //! (`docs/performance.md`).
 
-use ginka_core::service::EventSink as _;
-use ginka_core::{checkpoint, db, session};
+use ginka_core::service::{EventSink as _, NullSink, Service, handle_shared};
+use ginka_core::{checkpoint, db, paths::Paths, session};
 use ginka_daemon::hub::Hub;
 use ginka_protocol::event::DaemonEvent;
 use ginka_protocol::model::{Session, SessionState, TranscriptEntry, TranscriptPayload};
 use ginka_protocol::provider::AccessMode;
+use ginka_protocol::rpc::{Request, Response};
 use ginka_protocol::{AgentEvent, SessionId, WorkspaceId};
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Files in the seeded repository.
 const FILES: usize = 20_000;
 /// Events appended to, and copied from, the seeded transcript.
 const EVENTS: u64 = 20_000;
+/// Worktrees listed beside the main one, and the files in each.
+const WORKTREES: usize = 20;
+const WORKTREE_FILES: usize = 2_000;
 
 fn main() {
     let only = std::env::args().nth(1);
@@ -36,6 +41,9 @@ fn main() {
     }
     if wanted("publish") {
         publish();
+    }
+    if wanted("workspaces") {
+        workspaces();
     }
     if wanted("checkpoint") {
         snapshots();
@@ -155,6 +163,58 @@ fn git(root: &Path, args: &[&str]) {
         "git {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// The list every window asks for when something in it may have changed.
+fn workspaces() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("comet");
+    std::fs::create_dir_all(&root).unwrap();
+    for index in 0..WORKTREE_FILES {
+        std::fs::write(root.join(format!("f{index}.rs")), format!("{index}\n")).unwrap();
+    }
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "seed"]);
+    for index in 0..WORKTREES {
+        let path = home.path().join(format!("w{index}"));
+        let branch = format!("topic-{index}");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                path.to_str().unwrap(),
+                "-b",
+                &branch,
+            ],
+        );
+    }
+    let mut service = Service::new(
+        Paths::with_root(home.path().join("state")),
+        db::open(&home.path().join("ginka.db")).unwrap(),
+        Arc::new(NullSink),
+    );
+    service
+        .handle(Request::AddProject {
+            path: root,
+            label: None,
+        })
+        .unwrap();
+    let service = Mutex::new(service);
+    for _ in 0..4 {
+        let started = Instant::now();
+        let answer = handle_shared(&service, Request::ListWorkspaces { project: None }).unwrap();
+        let Response::Workspaces { workspaces } = answer else {
+            panic!("{answer:?}");
+        };
+        report(
+            &format!("list {} workspaces", workspaces.len()),
+            started.elapsed(),
+            1,
+        );
+    }
 }
 
 /// The worktree snapshots either side of a turn, in a linked worktree.

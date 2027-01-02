@@ -130,10 +130,7 @@ fn search_worktrees(
 fn read_statuses(
     worktrees: Vec<(WorkspaceId, std::path::PathBuf)>,
 ) -> Vec<(WorkspaceId, Option<ginka_protocol::model::BranchStatus>)> {
-    worktrees
-        .into_iter()
-        .map(|(id, path)| (id, git::branch_status(&path).ok()))
-        .collect()
+    crate::parallel::each(worktrees, |(id, path)| (id, git::branch_status(&path).ok()))
 }
 
 /// [`Service::poll_statuses`] for a service shared between connections: the
@@ -868,14 +865,25 @@ impl Service {
                 Step::Away(Box::new(move || {
                     // Folders worked in where they are, which every workspace
                     // shares, are read once.
-                    let mut shared = HashMap::new();
-                    let read: Vec<(Worktree, GitState)> = worktrees
-                        .into_iter()
-                        .map(|(worktree, others, layer)| {
-                            let state = GitState::read(&worktree, others, layer, &mut shared);
-                            (worktree, state)
-                        })
+                    let mut folders: Vec<_> = worktrees
+                        .iter()
+                        .filter(|(worktree, ..)| worktree.cleaned_at.is_none())
+                        .flat_map(|(_, others, _)| others)
+                        .filter(|repository| !repository.own)
+                        .map(|repository| repository.path.clone())
                         .collect();
+                    folders.sort();
+                    folders.dedup();
+                    let shared = crate::parallel::each(folders, |path| {
+                        let found = branch_and_status(&path);
+                        (path, found)
+                    })
+                    .into_iter()
+                    .collect();
+                    let read = crate::parallel::each(worktrees, |(worktree, others, layer)| {
+                        let state = GitState::read(&worktree, others, layer, &shared);
+                        (worktree, state)
+                    });
                     Box::new(move |service: &mut Service| {
                         Ok(Response::Workspaces {
                             workspaces: read
@@ -6615,7 +6623,7 @@ impl Service {
     fn summarize(&self, worktree: Worktree) -> WorkspaceSummary {
         let others = self.repositories_of(&worktree).unwrap_or_default();
         let layer = stack::of(&self.conn(), &worktree).unwrap_or_default();
-        let state = GitState::read(&worktree, others, layer, &mut HashMap::new());
+        let state = GitState::read(&worktree, others, layer, &HashMap::new());
         self.summarize_with(worktree, state)
     }
 
@@ -6919,13 +6927,19 @@ struct GitState {
     stacked_on: Option<(String, bool)>,
 }
 
+/// The branch a repository is on and how it stands.
+fn branch_and_status(path: &std::path::Path) -> (String, ginka_protocol::model::BranchStatus) {
+    let branch = git::current_branch(path).unwrap_or_else(|| "HEAD".into());
+    (branch, git::branch_status(path).unwrap_or_default())
+}
+
 impl GitState {
-    /// `shared` keeps what was read of folders several workspaces work in.
+    /// `shared` is what was read already of folders several workspaces work in.
     fn read(
         worktree: &Worktree,
         others: Vec<Repository>,
         layer: Option<stack::Layer>,
-        shared: &mut HashMap<std::path::PathBuf, (String, ginka_protocol::model::BranchStatus)>,
+        shared: &HashMap<std::path::PathBuf, (String, ginka_protocol::model::BranchStatus)>,
     ) -> Self {
         if worktree.cleaned_at.is_some() {
             return Self {
@@ -6936,21 +6950,11 @@ impl GitState {
                 stacked_on: layer.map(|layer| (layer.parent, false)),
             };
         }
-        let look = |path: &std::path::Path| {
-            let branch = git::current_branch(path).unwrap_or_else(|| "HEAD".into());
-            (branch, git::branch_status(path).unwrap_or_default())
-        };
         let repositories = others
             .into_iter()
             .map(|repository| {
-                let (branch, status) = if repository.own {
-                    look(&repository.path)
-                } else {
-                    shared
-                        .entry(repository.path.clone())
-                        .or_insert_with_key(|path| look(path))
-                        .clone()
-                };
+                let known = shared.get(&repository.path).cloned();
+                let (branch, status) = known.unwrap_or_else(|| branch_and_status(&repository.path));
                 (repository, branch, status)
             })
             .collect();

@@ -844,7 +844,10 @@ pub struct Shell {
     reveal: Reveal,
     /// The answers on screen, their file locations linked once rather than
     /// on every frame.
-    linked_answers: ginka_ui::transcript::LinkedAnswers,
+    /// Behind a cell because drawing a block borrows the block from here too.
+    linked_answers: std::cell::RefCell<ginka_ui::transcript::LinkedAnswers>,
+    /// The one re-read of the workspace list that announcements ask for.
+    rows_refresh: ginka_ui::refresh::Refresh,
     /// What the daemon last said the shown session was doing.
     ///
     /// Followed from its pushes rather than from the sidebar's rows, which are
@@ -2225,9 +2228,11 @@ impl Shell {
                         | DaemonEvent::WorkspaceStatusChanged { .. }
                         | DaemonEvent::WorkspacePullRequestChanged { .. }
                         | DaemonEvent::SessionStarted { .. }
-                        | DaemonEvent::SessionOptionsChanged { .. } => {
-                            pull_rows(&this, &link, cx).await.map(|_| ())
-                        }
+                        | DaemonEvent::SessionOptionsChanged { .. }
+                        // An agent listed other models than before.
+                        | DaemonEvent::AgentsChanged => this
+                            .update(cx, |this, cx| this.refresh_rows(cx))
+                            .map_err(|_| ()),
                         // A gauge moved. Straight onto the chip: the turn
                         // that moved it is the one the reader is watching.
                         DaemonEvent::PlanUsageChanged { snapshot } => this
@@ -2242,21 +2247,23 @@ impl Shell {
                         // A login was added, removed or signed in: the list
                         // is re-read with the rest.
                         DaemonEvent::AccountsChanged => {
-                            match pull_rows(&this, &link, cx).await {
-                                Err(()) => Err(()),
-                                Ok(_) => this
-                                    .update(cx, |this, cx| {
-                                        // The daemon's active marker is
-                                        // authoritative, including when
-                                        // another client made the choice.
-                                        this.chosen_account = None;
-                                        cx.notify();
-                                    })
-                                    .map_err(|_| ()),
-                            }
+                            let (this, link) = (this.clone(), link.clone());
+                            cx.spawn(async move |cx| {
+                                if pull_rows(&this, &link, cx).await.is_err() {
+                                    return;
+                                }
+                                this.update(cx, |this, cx| {
+                                    // The daemon's active marker is
+                                    // authoritative, including when another
+                                    // client made the choice.
+                                    this.chosen_account = None;
+                                    cx.notify();
+                                })
+                                .ok();
+                            })
+                            .detach();
+                            Ok(())
                         }
-                        // An agent listed other models than before.
-                        DaemonEvent::AgentsChanged => pull_rows(&this, &link, cx).await.map(|_| ()),
                         // The agent's commit message, for the box that asked
                         // for it — if it is still the workspace on screen.
                         DaemonEvent::PullRequestOpened {
@@ -2443,6 +2450,7 @@ impl Shell {
             plans: Vec::new(),
             reveal: Reveal::new(),
             linked_answers: Default::default(),
+            rows_refresh: Default::default(),
             palette: None,
             terminal_focus: cx.focus_handle(),
             resting_focus,
@@ -3937,7 +3945,7 @@ impl Shell {
     /// agent's mark (in the working colour while it works) and a close.
     fn tab_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
-        let rows = self.sidebar.read(cx).rows().to_vec();
+        let rows = self.sidebar.read(cx).shared_rows();
         let active = self.tabs.active_index();
         let tabs: Vec<AnyElement> = self
             .tabs
@@ -4431,6 +4439,26 @@ impl Shell {
     }
 
     /// Synchronize the selected branch through the daemon-owned git path.
+    /// Re-read the workspace list, which something announced is stale.
+    ///
+    /// Apart from whoever heard it: the list waits on a `git status` per
+    /// worktree, and the next thing announced is often an agent's text.
+    fn refresh_rows(&mut self, cx: &mut Context<Self>) {
+        if !self.rows_refresh.ask() {
+            return;
+        }
+        let link = self.link.clone();
+        cx.spawn(async move |this, cx| {
+            while pull_rows(&this, &link, cx).await.is_ok() {
+                let again = this.update(cx, |this, _| this.rows_refresh.finished());
+                if !again.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Put the stack of the workspace on screen back in order.
     fn restack(&mut self, cx: &mut Context<Self>) {
         let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) else {
@@ -5143,8 +5171,8 @@ impl Shell {
         message: &str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let copied = message.to_string();
-        let quoted = message.to_string();
+        let copied: SharedString = message.to_string().into();
+        let quoted = copied.clone();
         let citation = self.session.as_ref().and_then(|row| {
             let seq = self.transcript.seq_for_block(index)?;
             let title = row.title.as_ref();
@@ -5164,7 +5192,7 @@ impl Shell {
                     .accessibility_label(rust_i18n::t!("transcript.copy").to_string())
                     .tooltip(rust_i18n::t!("transcript.copy.tooltip").to_string())
                     .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                        cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()))
                     }),
             )
             .child(
@@ -8626,7 +8654,7 @@ impl Shell {
                     .map(|project| project.0.clone())
             })
             .flatten();
-        let rows = self.sidebar.read(cx).rows().to_vec();
+        let rows = self.sidebar.read(cx).shared_rows();
         let grouped = columns(&rows, project.as_deref());
         let scope = |id: &'static str, label: String, on: bool, one: bool| {
             chrome::segment(id, label, on, cx).on_click(cx.listener(move |this, _, _, cx| {
@@ -9062,7 +9090,7 @@ impl Shell {
     /// Move through project/session visits, skipping removed or archived workspaces.
     fn navigate_history(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
         let projects = self.projects.clone();
-        let rows = self.sidebar.read(cx).rows().to_vec();
+        let rows = self.sidebar.read(cx).shared_rows();
         let available =
             |target: &NavigationTarget| Self::navigation_target_available(target, &projects, &rows);
         let target = if backwards {
@@ -9310,7 +9338,7 @@ impl Shell {
         let Some(palette) = self.palette.as_ref() else {
             return Vec::new();
         };
-        let rows = self.sidebar.read(cx).rows().to_vec();
+        let rows = self.sidebar.read(cx).shared_rows();
         let (can_go_back, can_go_forward) = self.navigation_capabilities(cx);
         let mut entries = ginka_ui::palette::entries(
             &self.layout,
@@ -9884,10 +9912,7 @@ impl Shell {
                 },
                 cx,
             ),
-            block => {
-                let block = block.clone();
-                self.block(index, &block, cx)
-            }
+            block => self.block(index, block, cx),
         };
         frame
             .child(
@@ -10424,7 +10449,7 @@ impl Shell {
         if self.session.is_some() {
             return None;
         }
-        let rows = self.sidebar.read(cx).rows().to_vec();
+        let rows = self.sidebar.read(cx).shared_rows();
         let returning = home::returning(&rows);
         if returning.is_empty() {
             return None;
@@ -11377,12 +11402,7 @@ impl Shell {
     /// Each kind is drawn differently on purpose: the reader has to be able to
     /// tell what the agent said from what it was thinking, and both from what
     /// it did.
-    fn block(
-        &mut self,
-        index: usize,
-        block: &TranscriptBlock,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn block(&self, index: usize, block: &TranscriptBlock, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         match block {
             TranscriptBlock::User { text } => {
@@ -11430,12 +11450,14 @@ impl Shell {
                     (text.as_str(), "")
                 };
                 let linked = match self.session.as_ref() {
-                    Some(row) => {
-                        self.linked_answers
-                            .linked(index, formatted, &row.path, &other_roots(row))
-                    }
+                    Some(row) => self.linked_answers.borrow_mut().linked(
+                        index,
+                        formatted,
+                        &row.path,
+                        &other_roots(row),
+                    ),
                     None => Arc::new(ginka_ui::transcript::LinkedMarkdown {
-                        markdown: formatted.to_string(),
+                        markdown: formatted.to_string().into(),
                         targets: Vec::new(),
                     }),
                 };
@@ -11897,7 +11919,7 @@ impl Shell {
         let Some(row) = self.session.clone() else {
             return;
         };
-        let rows = self.sidebar.read(cx).rows().to_vec();
+        let rows = self.sidebar.read(cx).shared_rows();
         let siblings: Vec<SessionRow> = ginka_ui::fan_out::siblings(&rows, &row)
             .into_iter()
             .cloned()

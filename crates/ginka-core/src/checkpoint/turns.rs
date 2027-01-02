@@ -255,29 +255,22 @@ impl Checkpoints {
     /// mid-turn cannot disturb a `git add` the user is in the middle of.
     pub(crate) fn snapshot_tree(&self) -> Result<String> {
         let scratch = super::undo::ScratchIndex::new(&self.git)?;
-        scratch.copy_current(&self.git)?;
+        scratch.copy_current()?;
         let env = [("GIT_INDEX_FILE", scratch.path.as_os_str())];
-        // Rebuilding from the staged tree clears assume-unchanged and sparse
-        // flags in the private index while retaining force-added ignored paths.
+        // The copy records each file's size and times, which is what lets
+        // `add` skip the files nobody touched, so it is used as it is unless it
+        // would hide some of them from `add`. Rebuilding it from the staged
+        // tree clears assume-unchanged and sparse flags while retaining
+        // force-added ignored paths, and has every file read and hashed.
         // A conflicted index cannot write a tree; ordinary checkpoints still
         // capture its working files against HEAD.
-        match self.git.run_with_env(&["write-tree"], &env) {
-            // With no flag to clear, `--reset` keeps what the index records of
-            // each file's size and times, which is what lets `add` skip the
-            // files nobody touched. Without it every file is read and hashed.
-            Ok(tree) if self.index_is_plain(&env) => {
-                self.git
-                    .run_with_env(&["read-tree", "--reset", &tree], &env)?;
-            }
-            Ok(tree) => {
+        if !self.index_is_plain(&env) {
+            if let Ok(tree) = self.git.run_with_env(&["write-tree"], &env) {
                 self.git.run_with_env(&["read-tree", &tree], &env)?;
-            }
-            Err(_) => {
-                if let Some(head) = self.head_commit()? {
-                    self.git.run_with_env(&["read-tree", &head], &env)?;
-                } else {
-                    self.git.run_with_env(&["read-tree", "--empty"], &env)?;
-                }
+            } else if let Some(head) = self.head_commit()? {
+                self.git.run_with_env(&["read-tree", &head], &env)?;
+            } else {
+                self.git.run_with_env(&["read-tree", "--empty"], &env)?;
             }
         }
         self.git.run_with_env(&["add", "-A", "."], &env)?;
