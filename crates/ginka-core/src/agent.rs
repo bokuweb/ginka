@@ -46,6 +46,9 @@ struct Shared {
     keep_awake: bool,
     /// Hold the queue through a usage limit and resume at its reset.
     resume_after_limit: bool,
+    /// What the user allowed for the rest of a session, by the keys of
+    /// [`AgentDriver::session_grants`]. Kept while the daemon runs.
+    granted: Arc<Mutex<HashMap<SessionId, HashSet<String>>>>,
 }
 
 /// What a queue held by a usage limit sends when it was empty: the turn that
@@ -146,6 +149,15 @@ impl Shared {
             tracing::warn!(%error, "could not read what is allowed for good");
             false
         })
+    }
+
+    /// Whether the user has allowed all of this for the session.
+    fn is_granted(&self, session: &SessionId, keys: &[String]) -> bool {
+        let granted = self.granted.lock().unwrap_or_else(|e| e.into_inner());
+        !keys.is_empty()
+            && granted
+                .get(session)
+                .is_some_and(|granted| keys.iter().all(|key| granted.contains(key)))
     }
 
     /// How many turns this session has already run.
@@ -564,6 +576,7 @@ impl Supervisor {
                 checkpoint_limit,
                 keep_awake: false,
                 resume_after_limit: false,
+                granted: Arc::default(),
             },
             running: Arc::new(Mutex::new(HashMap::new())),
             queued: Arc::new(Mutex::new(stored)),
@@ -1041,6 +1054,15 @@ impl Supervisor {
             return Err(error)
                 .context("the running transport stopped before receiving the response");
         }
+        if response.trim() == crate::driver::ALLOW_SESSION {
+            self.context
+                .granted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(session.clone())
+                .or_default()
+                .extend(driver.session_grants(request_id));
+        }
         self.context.record(
             session,
             TranscriptPayload::Response {
@@ -1263,6 +1285,7 @@ impl Supervisor {
                         steer: &steer,
                         requests: &requests,
                         approvals: approvals.as_ref(),
+                        may_act: spec.access_mode != ginka_protocol::AccessMode::ReadOnly,
                         limit_resets_at: &limit_resets_at,
                         parse,
                     },
@@ -1473,6 +1496,9 @@ struct Turn<'a> {
     requests: &'a Mutex<HashSet<String>>,
     /// Where an approval given for good holds, when this turn can use one.
     approvals: Option<&'a approval::Scope>,
+    /// Whether what was allowed for the session holds: not in a turn that may
+    /// only read.
+    may_act: bool,
     /// Set to a window's reset time (Unix seconds) when the vendor reports
     /// that window exhausted during the turn; 0 while none is.
     limit_resets_at: &'a AtomicI64,
@@ -1513,6 +1539,7 @@ async fn pump(
         steer,
         requests,
         approvals,
+        may_act,
         limit_resets_at,
         parse,
     } = turn;
@@ -1551,6 +1578,18 @@ async fn pump(
                 context.learn_models(driver.id(), seen);
             }
             for mut event in events {
+                // Allowed for the session already: answered without a card or
+                // a line, since the step it lets run says what was done.
+                if may_act
+                    && let AgentEvent::AskUser { id, .. } = &event
+                    && context.is_granted(session, &driver.session_grants(id))
+                    && driver
+                        .encode_response(id, crate::driver::ALLOW_SESSION)
+                        .zip(steer.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                        .is_some_and(|(line, sender)| sender.try_send(line).is_ok())
+                {
+                    continue;
+                }
                 if let AgentEvent::AskUser {
                     id,
                     question,

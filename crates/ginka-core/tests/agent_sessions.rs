@@ -4291,6 +4291,44 @@ fn codex_asks_before_a_command_over_its_app_server_and_carries_on_in_the_thread(
         text: "again".into(),
     });
     fixture.wait_for_said(&session, "[codex:again]");
+
+    // Codex forgot with its process; the session did not. The same command
+    // goes ahead without another card.
+    let cards = |fixture: &mut Fixture| {
+        fixture
+            .transcript(&session)
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    TranscriptPayload::Agent {
+                        event: AgentEvent::AskUser { .. }
+                    }
+                )
+            })
+            .count()
+    };
+    assert_eq!(cards(&mut fixture), 1);
+    fixture.wait_for_state(&session, SessionState::Finished);
+    fixture.ask(Request::SendMessage {
+        session: session.clone(),
+        text: "needs permission".into(),
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while spoken(&fixture.transcript(&session))
+        .matches("[decision:acceptForSession]")
+        .count()
+        < 2
+    {
+        assert!(std::time::Instant::now() < deadline, "never went ahead");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(cards(&mut fixture), 1);
+
+    // Nor does it carry to another session.
+    let other = fixture.start_with("codex", "", "needs permission");
+    fixture.wait_for_state(&other, SessionState::AwaitingInput);
+    fixture.ask(Request::CancelSession { session: other });
 }
 
 #[test]
@@ -4880,7 +4918,7 @@ fn plan_runs_one_turn_read_only_and_the_next_goes_back_to_the_conversations_mode
         other => panic!("expected a session, got {other:?}"),
     };
     let told = spoken(&fixture.wait_for_said(&session.id, "start"));
-    assert!(told.contains("--full-auto"), "{told}");
+    assert!(told.contains("--sandbox workspace-write"), "{told}");
 
     fixture.ask(Request::SendMessage {
         session: session.id.clone(),
@@ -4889,7 +4927,7 @@ fn plan_runs_one_turn_read_only_and_the_next_goes_back_to_the_conversations_mode
     let told = spoken(&fixture.wait_for_said(&session.id, "sketch the migration"));
     let planned = &told[told.rfind("resume t-plan").expect("resumed")..];
     assert!(planned.contains("--sandbox read-only"), "{planned}");
-    assert!(!planned.contains("--full-auto"), "{planned}");
+    assert!(!planned.contains("--sandbox workspace-write"), "{planned}");
     assert!(
         planned.contains("Do not change any files"),
         "the turn is told why it cannot write: {planned}"
@@ -4907,7 +4945,7 @@ fn plan_runs_one_turn_read_only_and_the_next_goes_back_to_the_conversations_mode
     });
     let told = spoken(&fixture.wait_for_said(&session.id, "now build it"));
     let built = &told[told.rfind("resume t-plan").expect("resumed")..];
-    assert!(built.contains("--full-auto"), "{built}");
+    assert!(built.contains("--sandbox workspace-write"), "{built}");
     assert_eq!(
         fixture.stored(&session.id).access_mode,
         ginka_protocol::AccessMode::Auto
@@ -4944,7 +4982,7 @@ fn a_conversation_opened_with_plan_keeps_the_mode_it_was_asked_for() {
     assert_eq!(session.access_mode, ginka_protocol::AccessMode::Auto);
     let told = spoken(&fixture.wait_for_said(&session.id, "the rewrite"));
     assert!(told.contains("--sandbox read-only"), "{told}");
-    assert!(!told.contains("--full-auto"), "{told}");
+    assert!(!told.contains("--sandbox workspace-write"), "{told}");
 }
 
 #[test]

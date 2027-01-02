@@ -148,6 +148,7 @@ fn access_mode_str(mode: AccessMode) -> &'static str {
         AccessMode::ReadOnly => "read_only",
         AccessMode::Ask => "ask",
         AccessMode::Auto => "auto",
+        AccessMode::Full => "full",
     }
 }
 
@@ -156,6 +157,7 @@ fn parse_access_mode(text: &str) -> AccessMode {
     match text {
         "read_only" => AccessMode::ReadOnly,
         "auto" => AccessMode::Auto,
+        "full" => AccessMode::Full,
         _ => AccessMode::Ask,
     }
 }
