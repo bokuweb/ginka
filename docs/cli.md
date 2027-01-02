@@ -278,11 +278,11 @@ Write a changed image as it was and as it is to `before.*` and `after.*` — unc
 
 ## `ginka mcp-servers`
 
-The MCP servers Claude Code and Codex are configured with outside Ginka; `--workspace` adds that repository's `.mcp.json` and that project's own
+The MCP servers Ginka hands to every agent (`all`), and those Claude Code and Codex are configured with outside Ginka; `--workspace` adds that repository's `.mcp.json` and that project's own
 
 `ginka mcp-servers [--workspace <WORKSPACE>]`
 
-- `ginka mcp-servers add` — Add a server through the vendor's own CLI (`ginka mcp-servers add <PROVIDER> <NAME> [--scope user|project|local] (--url <URL> | -- <COMMAND>...)`); project and local scopes need `--workspace`. Environment variables are not passed: set those with the vendor's CLI
+- `ginka mcp-servers add` — Add a server for every agent, or for one through the vendor's own CLI (`ginka mcp-servers add <all|claude|codex> <NAME> [--scope user|project|local] (--url <URL> [--key [--key-header <HEADER>]] | -- <COMMAND>...)`). `--key` asks for a key or reads it from standard input, and works with `all`; project and local scopes need `--workspace`. Environment variables are not passed: set those with the vendor's CLI, or in `settings.json` for `all`
 - `ginka mcp-servers remove` — Remove one (`ginka mcp-servers remove <PROVIDER> <NAME> [--scope <SCOPE>]`)
 
 ## `ginka checks`
@@ -363,7 +363,7 @@ Saved shell commands and prompts, run in a workspace
 
 The daemon's settings: show them, or change one
 
-- `ginka settings show` — Print the daemon's settings as JSON, environment values hidden
+- `ginka settings show` — Print the daemon's settings as JSON, environment and header values hidden
 - `ginka settings providers` — List shipped providers, their enabled state and executable overrides
 - `ginka settings provider` — Configure a provider for future turns (`ginka settings provider <PROVIDER> [--enable | --disable] [--program <PATH> | --clear-program]`)
 - `ginka approval list` — What agents may always do without asking, by project (`ginka approval list [PROJECT]`)

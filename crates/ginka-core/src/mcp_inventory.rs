@@ -1,10 +1,10 @@
-//! The MCP servers each agent CLI is already configured with — MonoCode's
-//! Settings → MCP, read-only.
+//! The MCP servers an agent is configured with — MonoCode's Settings → MCP.
 //!
-//! An agent started by Ginka gets Ginka's own servers (`crate::tools`) on top
-//! of whatever its vendor's configuration names; this module reads the
-//! latter so a reader can see the whole set without opening three files.
-//! Nothing here writes a vendor's configuration.
+//! An agent started by Ginka gets the servers in Ginka's settings
+//! (`crate::tools`) on top of whatever its vendor's configuration names; this
+//! module lists both, so a reader can see the whole set without opening four
+//! files, and says how each is changed. Nothing here writes a vendor's
+//! configuration: that is asked of the vendor's CLI.
 //!
 //! - Claude Code: `mcpServers` in `~/.claude.json` (every project), the same
 //!   key under `projects.<path>` there (one project, "local"), and a
@@ -13,7 +13,8 @@
 //!   the table names and their `command` are read, line by line, so no TOML
 //!   parser is linked for two keys.
 
-use ginka_protocol::model::{McpScope, McpServerEntry, McpServerSpec, McpTarget};
+use crate::tools::{McpServerSettings, ToolSettings};
+use ginka_protocol::model::{EVERY_AGENT, McpScope, McpServerEntry, McpServerSpec, McpTarget};
 use serde_json::Value;
 use std::path::Path;
 
@@ -42,6 +43,80 @@ pub fn discover(home: &Path, project: Option<&Path>) -> Vec<McpServerEntry> {
         found.extend(codex_servers(&text));
     }
     found
+}
+
+/// The servers in Ginka's own settings, which every agent is handed.
+pub fn for_every_agent(settings: &ToolSettings) -> Vec<McpServerEntry> {
+    settings
+        .servers
+        .iter()
+        .map(|(name, server)| McpServerEntry {
+            name: name.clone(),
+            provider: EVERY_AGENT.into(),
+            scope: McpScope::User,
+            target: Some(match server {
+                McpServerSettings::Stdio { command, .. } => command.clone(),
+                McpServerSettings::Http { url, .. } => redact(url),
+            }),
+        })
+        .collect()
+}
+
+/// Put `spec` into Ginka's settings, for every agent started from now on.
+///
+/// Refuses what [`add_args`] does, a name that is taken or Ginka's own, and a header that could not be sent.
+pub fn add_for_every_agent(
+    settings: &mut ToolSettings,
+    spec: &McpServerSpec,
+) -> Result<(), String> {
+    check_name(&spec.name)?;
+    // Codex is told of it in a dotted path.
+    if spec.name.contains('.') {
+        return Err(format!("{:?} is not a plain server name", spec.name));
+    }
+    // Theirs takes the place of zvec-grep's, which Ginka only finds for them.
+    if spec.name == "ginka" {
+        return Err("ginka is the name of Ginka's own server".into());
+    }
+    if spec.scope != McpScope::User {
+        return Err("a server for every agent is for every project too".into());
+    }
+    if settings.servers.contains_key(&spec.name) {
+        return Err(format!("there is already a server called {}", spec.name));
+    }
+    let server = match &spec.target {
+        McpTarget::Command { program, args } => {
+            check_program(program)?;
+            McpServerSettings::Stdio {
+                command: program.clone(),
+                args: args.clone(),
+                env: Default::default(),
+            }
+        }
+        McpTarget::Url { url, headers } => {
+            check_url(url)?;
+            for (name, value) in headers {
+                check_header(name, value.reveal())?;
+            }
+            McpServerSettings::Http {
+                url: url.clone(),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.reveal().to_string()))
+                    .collect(),
+            }
+        }
+    };
+    settings.servers.insert(spec.name.clone(), server);
+    Ok(())
+}
+
+/// Take `name` out of Ginka's settings.
+pub fn remove_for_every_agent(settings: &mut ToolSettings, name: &str) -> Result<(), String> {
+    match settings.servers.remove(name) {
+        Some(_) => Ok(()),
+        None => Err(format!("there is no server called {name}")),
+    }
 }
 
 /// A server address with whatever could be a credential taken out: the
@@ -151,8 +226,9 @@ pub fn add_args(spec: &McpServerSpec) -> Result<Vec<String>, String> {
         "claude" => {
             args.extend(["--scope".into(), scope_word(spec.scope).into()]);
             match &spec.target {
-                McpTarget::Url { url } => {
+                McpTarget::Url { url, headers } => {
                     check_url(url)?;
+                    check_no_headers(headers)?;
                     args.extend([
                         "--transport".into(),
                         "http".into(),
@@ -176,8 +252,9 @@ pub fn add_args(spec: &McpServerSpec) -> Result<Vec<String>, String> {
             }
             args.push(spec.name.clone());
             match &spec.target {
-                McpTarget::Url { url } => {
+                McpTarget::Url { url, headers } => {
                     check_url(url)?;
+                    check_no_headers(headers)?;
                     args.extend(["--url".into(), url.clone()]);
                 }
                 McpTarget::Command {
@@ -252,11 +329,39 @@ fn check_program(program: &str) -> Result<(), String> {
 }
 
 fn check_url(url: &str) -> Result<(), String> {
-    if url.starts_with("https://") || url.starts_with("http://") {
+    match url::Url::parse(url) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(()),
+        _ => Err(format!("{:?} is not an HTTP address", redact(url))),
+    }
+}
+
+/// A CLI takes a header as an argument, and every user of the machine can
+/// read those.
+fn check_no_headers<T>(headers: &std::collections::BTreeMap<String, T>) -> Result<(), String> {
+    if headers.is_empty() {
         Ok(())
     } else {
-        Err(format!("{url:?} is not an HTTP address"))
+        Err(
+            "a key can only be given to a server for every agent; set this one with the \
+             agent's own CLI"
+                .into(),
+        )
     }
+}
+
+/// The value is never in the answer.
+fn check_header(name: &str, value: &str) -> Result<(), String> {
+    let token = |c: u8| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c);
+    if name.is_empty() || !name.bytes().all(token) {
+        return Err(format!("{name:?} is not the name of a header"));
+    }
+    let sendable = value.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+    if value.trim().is_empty() || !sendable {
+        return Err(format!(
+            "what was given for {name} cannot be sent in a header"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -318,7 +423,8 @@ mod tests {
                 "claude",
                 McpScope::User,
                 McpTarget::Url {
-                    url: "https://docs.example/mcp".into()
+                    url: "https://docs.example/mcp".into(),
+                    headers: Default::default(),
                 }
             ))
             .unwrap(),
@@ -342,12 +448,89 @@ mod tests {
                 "codex",
                 McpScope::User,
                 McpTarget::Url {
-                    url: "https://docs.example/mcp".into()
+                    url: "https://docs.example/mcp".into(),
+                    headers: Default::default(),
                 }
             ))
             .unwrap(),
             ["mcp", "add", "docs", "--url", "https://docs.example/mcp"]
         );
+    }
+
+    #[test]
+    fn a_server_for_every_agent_is_kept_in_ginkas_settings() {
+        use ginka_protocol::model::ApiKey;
+        let url = |headers: &[(&str, &str)]| McpTarget::Url {
+            url: "https://docs.example/mcp?key=k".into(),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), ApiKey::new(*value)))
+                .collect(),
+        };
+        let mut settings = ToolSettings::default();
+        let key = [("Authorization", "Bearer s3cret")];
+        add_for_every_agent(&mut settings, &spec("all", McpScope::User, url(&key))).unwrap();
+        let mut command = spec(
+            "all",
+            McpScope::User,
+            McpTarget::Command {
+                program: "npx".into(),
+                args: vec!["near".into()],
+            },
+        );
+        command.name = "near".into();
+        add_for_every_agent(&mut settings, &command).unwrap();
+        assert_eq!(
+            serde_json::to_value(&settings.servers).unwrap(),
+            serde_json::json!({
+                "docs": {"url": "https://docs.example/mcp?key=k",
+                    "headers": {"Authorization": "Bearer s3cret"}},
+                "near": {"command": "npx", "args": ["near"], "env": {}},
+            })
+        );
+        assert_eq!(
+            names(&for_every_agent(&settings)),
+            [("docs", "https://docs.example/mcp?…"), ("near", "npx")].map(|(name, target)| (
+                "all".to_string(),
+                name.to_string(),
+                McpScope::User,
+                Some(target.to_string())
+            ))
+        );
+
+        let before = settings.clone();
+        for (name, scope, target) in [
+            ("docs", McpScope::User, url(&[])),
+            ("ginka", McpScope::User, url(&[])),
+            ("a.b", McpScope::User, url(&[])),
+            ("new", McpScope::Project, url(&[])),
+            ("new", McpScope::User, url(&[("Not a name", "v")])),
+            ("new", McpScope::User, url(&[("X-Key", "s3cret\r\nX: y")])),
+            ("new", McpScope::User, url(&[("X-Key", " ")])),
+        ] {
+            let mut refused = spec("all", scope, target);
+            refused.name = name.into();
+            let why = add_for_every_agent(&mut settings, &refused).unwrap_err();
+            assert!(!why.contains("s3cret"), "{why}");
+        }
+        assert_eq!(settings, before);
+
+        remove_for_every_agent(&mut settings, "docs").unwrap();
+        assert!(remove_for_every_agent(&mut settings, "docs").is_err());
+        assert_eq!(settings.servers.len(), 1);
+    }
+
+    #[test]
+    fn a_key_is_not_put_on_a_vendors_command_line() {
+        for provider in ["claude", "codex"] {
+            let key = ginka_protocol::model::ApiKey::new("s3cret");
+            let target = McpTarget::Url {
+                url: "https://docs.example/mcp".into(),
+                headers: [("X-Key".to_string(), key)].into(),
+            };
+            let why = add_args(&spec(provider, McpScope::User, target)).unwrap_err();
+            assert!(why.contains("every agent"), "{why}");
+        }
     }
 
     #[test]
@@ -366,7 +549,8 @@ mod tests {
                 "claude",
                 McpScope::User,
                 McpTarget::Url {
-                    url: "file:///etc/passwd".into()
+                    url: "file:///etc/passwd".into(),
+                    headers: Default::default(),
                 }
             ))
             .is_err()

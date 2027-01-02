@@ -692,6 +692,38 @@ fn batch_folders_carry_a_project_and_every_target_on_the_wire() {
 }
 
 #[test]
+fn an_mcp_server_can_carry_a_key_that_is_not_logged() {
+    use ginka_protocol::model::{ApiKey, EVERY_AGENT, McpScope, McpServerSpec, McpTarget};
+    let add = |headers: &[(&str, &str)]| Request::AddMcpServer {
+        workspace: None,
+        spec: McpServerSpec {
+            name: "far".into(),
+            provider: EVERY_AGENT.into(),
+            scope: McpScope::User,
+            target: McpTarget::Url {
+                url: "https://far.example/mcp".into(),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), ApiKey::new(*value)))
+                    .collect(),
+            },
+        },
+    };
+    let request = add(&[("Authorization", "Bearer sk-secret")]);
+    assert!(!format!("{request:?}").contains("sk-secret"));
+    let sent = wire(&request);
+    assert_eq!(
+        sent["spec"]["target"]["headers"],
+        json!({"Authorization": "Bearer sk-secret"})
+    );
+    assert_eq!(serde_json::from_value::<Request>(sent).unwrap(), request);
+    assert_eq!(
+        wire(&add(&[]))["spec"]["target"],
+        json!({"kind": "url", "url": "https://far.example/mcp"})
+    );
+}
+
+#[test]
 fn a_request_with_an_api_key_can_be_logged_without_it() {
     let request = Request::SetAccountKey {
         id: "codex".into(),

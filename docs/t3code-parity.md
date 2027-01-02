@@ -112,7 +112,7 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Browser with element picking | **Done** on macOS and Windows, with page sizes and Chrome's cookies (macOS). No recording or profiles. |
 | Agents use the browser | **Done**, *new*: open, read, click, type, wait, evaluate, once the user allows it. No screenshots. |
 | Files, editing, previews | **Done.** |
-| MCP servers, per environment and project | **Partial**: lists and edits the vendors' own. |
+| MCP servers, per environment and project | **Partial**: lists and edits the vendors' own, and those for every agent. Not per project for the latter. |
 | Skills, enabled and disabled | **Done.** Those inside Claude Code's plugins are not listed. |
 | iOS and Android devices | **Missing.** |
 | Window captures (SnapShots) | **Missing.** |

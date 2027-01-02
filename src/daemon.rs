@@ -2052,7 +2052,7 @@ impl DaemonLink {
         }
     }
 
-    /// Add an MCP server through its vendor's CLI; the vendor's refusal is
+    /// Add an MCP server for every agent or through a vendor's CLI; a refusal is
     /// the error.
     pub async fn add_mcp_server(
         &self,
@@ -2064,7 +2064,7 @@ impl DaemonLink {
             .map(|_| ())
     }
 
-    /// Remove an MCP server through its vendor's CLI.
+    /// Remove an MCP server from Ginka's settings or through its vendor's CLI.
     pub async fn remove_mcp_server(
         &self,
         workspace: Option<WorkspaceId>,
@@ -2089,7 +2089,7 @@ impl DaemonLink {
             .map(|_| ())
     }
 
-    /// The MCP servers the agent CLIs are configured with outside Ginka.
+    /// The MCP servers every agent is handed, and those the agent CLIs have.
     pub async fn mcp_servers(
         &self,
         workspace: Option<WorkspaceId>,

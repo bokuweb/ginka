@@ -1267,7 +1267,8 @@ mod tests {
                     {"id":"gpt-next","displayName":"GPT Next","hidden":false,"isDefault":true,
                      "supportedReasoningEfforts":[
                        {"reasoningEffort":"low","description":"Fast"},
-                       {"reasoningEffort":"high","description":"Deep"}],
+                       {"reasoningEffort":"high","description":"Deep"},
+                       {"reasoningEffort":"persistent","description":"Persistent"}],
                      "serviceTiers":[{"id":"priority","name":"Fast","description":"Faster"}]},
                     {"id":"retired","displayName":"Retired","hidden":true,"isDefault":false,
                      "supportedReasoningEfforts":[],"serviceTiers":[]}
@@ -1280,6 +1281,7 @@ mod tests {
         assert_eq!(models[0].label, "GPT Next");
         assert!(models[0].is_default);
         assert!(models[0].supports_reasoning_effort("high"));
+        assert!(models[0].supports_reasoning_effort("persistent"));
         assert!(models[0].supports_service_tier("priority"));
     }
 

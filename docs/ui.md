@@ -46,8 +46,8 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode |
-| `bg.sidebar` | `#FFFFFF` @ 4 % | sidebar |
+| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 52 % of those opacities |
+| `bg.sidebar` | `#FFFFFF` @ 4 % | sidebar tint base |
 | `bg.surface` | `#17171A` @ 69 % | cards, composer, fields |
 | `bg.raised` | `#222225` @ 78 % | raised surfaces |
 | `bg.terminal` | `#08080A` | terminal pane |
@@ -70,6 +70,14 @@ keeps its own tint under the pointer. Rows are otherwise transparent — they ar
 the space between them, and a grey fill over a translucent window is what turns
 glass into cardboard.
 
+On macOS an active `NSVisualEffectView` with the menu material blends
+behind the window, underneath GPUI's transparent renderer. The renderer
+and backdrop share a layer-backed parent and resize together. Because the native material
+already has a tint, the window paint is reduced to 27 % dark and 33 % light.
+The sidebar fades from a subtle cool highlight at the top to a neutral tint.
+Other platforms use
+GPUI's blurred background, also the fallback if the native view is unavailable.
+
 **Every surface carries alpha**, not only the window: a fully opaque panel over
 a blurred window looks like a mistake rather than a choice. What keeps them from
 stacking into an opaque sheet is that **exactly one surface paints each pixel** —
@@ -79,9 +87,9 @@ sidebar, the centre column and each card paint themselves once. Three coats of
 solved the same problem.)
 
 The one deliberate exception is where text is read at length: the conversation
-column and the right panel lay a second coat of the window colour at 75 %
-opacity in dark mode and 92 % in light mode (`Colors::reading`). Tests keep
-at least a third of the blurred backdrop visible through the sidebar and
+column and the right panel lay a second coat of the window colour for a combined
+88 % opacity in dark mode and 97 % in light mode (`Colors::reading`). Tests keep
+at least 60 % of the native material visible through the sidebar and
 hold paragraph text to AA over a white and over a black desktop.
 
 Depth is derived too, never stored (`Colors::{tray, lifted, tile, lit, wash,
@@ -419,7 +427,7 @@ the same glance.
   are the indicator.
 - **Composer** — one card: a multi-line auto-growing input with the
   placeholder *Describe a task — / for commands, @ for files*, and beneath it the attachment button on the left,
-  then the model, effort and tier controls, the mode and agent chips, the
+  then the combined model and effort chip, the tier control, the mode and agent chips, the
   account chip when that agent has more than one login, and a separate usage
   chip for the chosen login's tightest rate-limit window. The model chip also
   prints the selected effort when that model supports it, so a collapsed
@@ -775,6 +783,15 @@ SQS requests directly without AWS CLI.
 | Charts (Reports) | `gpui-component` charts |
 | Embedded browser (M5) | `gpui-cef` (Chromium off-screen on macOS, WebView2 on Windows), pinned by revision |
 
+Composer choices float above their triggers, outside the layout that sizes
+the conversation. The project, conversation, branch, tier, agent, account and
+fan-out panels share this placement. File, skill and command completions float
+above the composer. Pending prompts and tickets retain their place in the column.
+A short gradient lifts the upper edge of each opaque menu. The active option has
+a checkmark. Outside clicks dismiss the card and Escape returns to the composer.
+Interaction references are affectUI's [Popover](https://www.affectui.com/components/popover)
+and [Model Picker](https://www.affectui.com/components/model-picker).
+
 The model picker is a searchable popover with a provider rail. The rail shows
 each provider's own mark (Claude's starburst, Codex's prompt cloud, Gemini's
 sparkle, OpenCode's frame; Copilot, Grok, Kimi and Qwen each have one glyph) in
@@ -795,7 +812,15 @@ with them, every agent's in one list, which is where the picker opens once
 there are any; in an agent's own list they come first. A search covers every
 agent at hand, each row then naming whose it is, and choosing one chooses its
 agent. ↑, ↓ and Return work from the search field.
-Effort and tier chips appear only when the selected model advertises choices.
+Model rows omit the list of reasoning levels. For models with levels the
+model chip includes the current level and opens a compact slider. The selected
+range fades from the theme accent toward violet, with a dot at each stop. The first
+stop (Auto) and the reset button restore the provider default. Subsequent
+stops follow the CLI order, including Persistent when advertised. Dragging
+previews the level and release commits it. Arrow keys change levels, Home
+resets, End selects the last level, and clicking the model name or pressing
+Return opens the catalogue. Models without levels open the catalogue directly.
+The tier chip remains separate for models that advertise tiers.
 On an existing conversation they update the options used by its next turn;
 the daemon asks the driver whether the provider thread can absorb that change.
 When it cannot, the same row adopts a replacement session whose first turn is

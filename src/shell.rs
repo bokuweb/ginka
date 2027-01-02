@@ -13,7 +13,9 @@ use crate::surfaces::SurfacePanel;
 use ginka_core::Paths;
 use ginka_core::settings::{self, AppSettings};
 use ginka_protocol::event::DaemonEvent;
-use ginka_protocol::model::{AgentStatus, Attachment, Checkpoint, SessionState, TranscriptEntry};
+use ginka_protocol::model::{
+    AgentStatus, Attachment, Checkpoint, EVERY_AGENT, SessionState, TranscriptEntry,
+};
 use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::{ProjectName, SessionId, SubagentStepStatus, TaskStatus, WorkspaceId};
 use ginka_ui::Tokens;
@@ -33,8 +35,9 @@ use ginka_ui::workspace::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_base::TextSelection;
+use gpui_base::{Slider, SliderIndicator, SliderThumb, SliderTrack, TextSelection};
 use gpui_component::Selectable as _;
+use gpui_component::slider::{SliderEvent, SliderState};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
@@ -111,6 +114,8 @@ enum Picker {
     Conversation,
     /// Which agent runs the next prompt.
     Agent,
+    /// Configure attempts for a prompt across worktrees.
+    FanOut,
     /// Which of that agent's models it runs on.
     Model,
     /// How much reasoning the selected model uses.
@@ -174,6 +179,8 @@ struct McpForm {
     name: Entity<InputState>,
     /// A URL, or a command line split the way a shell would.
     target: Entity<InputState>,
+    /// What the server wants to be sent, for one with an address.
+    key: Entity<InputState>,
     provider: &'static str,
     scope: ginka_protocol::model::McpScope,
     /// The `(provider, name, scope)` armed for removal.
@@ -950,6 +957,8 @@ pub struct Shell {
     composer: Entity<TextareaState>,
     /// Search text for the model catalogue popover.
     model_query: Entity<InputState>,
+    model_focus: FocusHandle,
+    effort_slider: Option<(Entity<SliderState>, Subscription)>,
     /// A copied query keeps filtering in the testable `ginka-ui` layer.
     model_filter: String,
     /// The model picker shows the favorites rather than one agent's list.
@@ -1112,7 +1121,12 @@ impl Shell {
                 InputState::new(window, cx)
                     .placeholder(rust_i18n::t!("settings.mcp_servers.target").to_string())
             }),
-            provider: "claude",
+            key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder(rust_i18n::t!("settings.mcp_servers.key").to_string())
+            }),
+            provider: EVERY_AGENT,
             scope: ginka_protocol::model::McpScope::User,
             removing: None,
             error: None,
@@ -2268,6 +2282,8 @@ impl Shell {
             navigation: NavigationHistory::new(NavigationTarget::Home(None)),
             composer,
             model_query,
+            model_focus: cx.focus_handle().tab_stop(true),
+            effort_slider: None,
             model_filter: String::new(),
             model_favorites: false,
             picker_chip_hovered: false,
@@ -6285,7 +6301,12 @@ impl Shell {
     fn add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.mcp_form.name.read(cx).value().trim().to_string();
         let target = self.mcp_form.target.read(cx).value().trim().to_string();
-        let target = ginka_ui::mcp_servers::target(&target);
+        // A key typed before the form was turned to a CLI is not for it.
+        let key = match self.mcp_form.provider == EVERY_AGENT {
+            true => self.mcp_form.key.read(cx).value().to_string(),
+            false => String::new(),
+        };
+        let target = ginka_ui::mcp_servers::target(&target, &key);
         let spec = ginka_protocol::model::McpServerSpec {
             name,
             provider: self.mcp_form.provider.to_string(),
@@ -6294,7 +6315,8 @@ impl Shell {
         };
         let workspace = self.session.as_ref().map(|row| row.workspace.clone());
         let link = self.link.clone();
-        let (name_field, target_field) = (self.mcp_form.name.clone(), self.mcp_form.target.clone());
+        let form = &self.mcp_form;
+        let fields = [&form.name, &form.target, &form.key].map(Entity::clone);
         cx.spawn_in(window, async move |this, cx| {
             let added = cx
                 .background_spawn(async move { link.add_mcp_server(workspace, spec).await })
@@ -6303,7 +6325,7 @@ impl Shell {
                 match added {
                     Ok(()) => {
                         this.mcp_form.error = None;
-                        for field in [&name_field, &target_field] {
+                        for field in &fields {
                             field.update(cx, |state, cx| state.set_value("", window, cx));
                         }
                     }
@@ -6370,7 +6392,8 @@ impl Shell {
         .detach();
     }
 
-    /// Read the MCP servers the agent CLIs are configured with, for the
+    /// Read the MCP servers every agent is handed and those the agent CLIs
+    /// are configured with, for the
     /// settings page: the user's, and the workspace on screen's project's.
     fn refresh_mcp_servers(&mut self, cx: &mut Context<Self>) {
         let link = self.link.clone();
@@ -6530,12 +6553,18 @@ impl Shell {
                 }))
             }))
             .into_any_element();
-        // MonoCode's Settings → MCP, read-only: what each agent CLI is
-        // configured with beside what Ginka hands it.
+        // MonoCode's Settings → MCP: what Ginka hands to every agent, beside
+        // what each agent CLI is configured with.
         let mcp_section = v_flex()
             .w_full()
             .py_2()
             .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(tokens.colors().text_muted)
+                    .child(rust_i18n::t!("settings.mcp_servers.about").to_string()),
+            )
             .when(self.mcp_servers.is_empty(), |this| {
                 this.child(
                     div()
@@ -6576,7 +6605,11 @@ impl Shell {
                             .w(px(150.))
                             .text_xs()
                             .text_color(tokens.colors().text_secondary)
-                            .child(format!("{} · {scope}", server.provider)),
+                            .child(if server.provider == EVERY_AGENT {
+                                rust_i18n::t!("settings.mcp_servers.every_agent").to_string()
+                            } else {
+                                format!("{} · {scope}", server.provider)
+                            }),
                     )
                     .child(
                         div()
@@ -7024,20 +7057,22 @@ impl Shell {
             )
     }
 
-    /// The form under the MCP server list: which agent, which scope, a name
-    /// and a URL or command line. Environment variables are left to the
-    /// vendor's own CLI, because that is where tokens go.
+    /// The form under the MCP server list: every agent or one CLI, which
+    /// scope, a name and a URL or command line. A key can only be given to a
+    /// server for every agent: a CLI would be told it on its command line.
     fn mcp_add_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
         let chip = |id: String, label: String, on: bool| {
             chrome::segment(SharedString::from(id), label, on, cx)
         };
         use ginka_protocol::model::McpScope;
-        let scopes: &[McpScope] = if self.mcp_form.provider == "codex" {
-            &[McpScope::User]
-        } else {
-            &[McpScope::User, McpScope::Project, McpScope::Local]
+        let scopes: &[McpScope] = match self.mcp_form.provider {
+            EVERY_AGENT => &[],
+            "codex" => &[McpScope::User],
+            _ => &[McpScope::User, McpScope::Project, McpScope::Local],
         };
+        let takes_key = self.mcp_form.provider == EVERY_AGENT
+            && ginka_ui::mcp_servers::is_url(&self.mcp_form.target.read(cx).value());
         v_flex()
             .w_full()
             .pt_2()
@@ -7045,20 +7080,32 @@ impl Shell {
             .child(
                 h_flex()
                     .gap_1()
-                    .children(["claude", "codex"].into_iter().map(|provider| {
-                        chip(
-                            format!("mcp-provider:{provider}"),
-                            provider.to_string(),
-                            self.mcp_form.provider == provider,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mcp_form.provider = provider;
-                            if provider == "codex" {
-                                this.mcp_form.scope = McpScope::User;
-                            }
-                            cx.notify();
-                        }))
-                    }))
+                    .children(
+                        [EVERY_AGENT, "claude", "codex"]
+                            .into_iter()
+                            .map(|provider| {
+                                chip(
+                                    format!("mcp-provider:{provider}"),
+                                    match provider {
+                                        EVERY_AGENT => {
+                                            rust_i18n::t!("settings.mcp_servers.every_agent")
+                                                .to_string()
+                                        }
+                                        cli => cli.to_string(),
+                                    },
+                                    self.mcp_form.provider == provider,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.mcp_form.provider = provider;
+                                        if provider != "claude" {
+                                            this.mcp_form.scope = McpScope::User;
+                                        }
+                                        cx.notify();
+                                    },
+                                ))
+                            }),
+                    )
                     .child(div().w(px(12.)))
                     .children(scopes.iter().map(|scope| {
                         let scope = *scope;
@@ -7103,6 +7150,27 @@ impl Shell {
                             ),
                     ),
             )
+            .when(takes_key, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(260.))
+                                .child(ginka_ui::field::input(&self.mcp_form.key)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(tokens.colors().text_muted)
+                                .child(rust_i18n::t!("settings.mcp_servers.key.about").to_string()),
+                        ),
+                )
+            })
             .children(self.mcp_form.error.clone().map(|error| {
                 div()
                     .text_xs()
@@ -10659,9 +10727,9 @@ impl Shell {
     }
 
     fn toggle_fan_out(&mut self, cx: &mut Context<Self>) {
-        self.fan_out = match self.fan_out.take() {
-            Some(_) => None,
-            None => Some(FanOutPanel {
+        self.toggle_picker(Picker::FanOut, cx);
+        if self.picker == Some(Picker::FanOut) && self.fan_out.is_none() {
+            self.fan_out = Some(FanOutPanel {
                 // Every agent that can run, once each, is the ordinary race.
                 counts: self
                     .agents
@@ -10671,9 +10739,10 @@ impl Shell {
                     .collect(),
                 busy: false,
                 error: None,
-            }),
-        };
-        cx.notify();
+            });
+        } else if self.picker.is_none() && self.fan_out.as_ref().is_some_and(|p| !p.busy) {
+            self.fan_out = None;
+        }
     }
 
     /// The fan-out panel: an agent a row, how many attempts each, and the way
@@ -10749,12 +10818,16 @@ impl Shell {
             .collect();
         Some(
             v_flex()
-                .w_full()
+                .id("fan-out-panel")
+                .w(px(330.))
+                .max_h(px(320.))
+                .overflow_y_scroll()
                 .px_3()
                 .py_2()
                 .gap_1()
                 .rounded(px(tokens.radius.card))
-                .bg(tokens.colors().bg_surface)
+                .bg(tokens.colors().menu_gradient())
+                .shadow(tokens.colors().float_shadow())
                 .border_1()
                 .border_color(tokens.colors().border_subtle)
                 .child(
@@ -10836,6 +10909,9 @@ impl Shell {
                 match result {
                     Ok((started, failed)) => {
                         this.fan_out = None;
+                        if this.picker == Some(Picker::FanOut) {
+                            this.picker = None;
+                        }
                         this.composer
                             .update(cx, |state, cx| state.set_value("", window, cx));
                         for session in &started {
@@ -12630,22 +12706,30 @@ impl Shell {
             self.composer.read(cx).value().as_ref(),
             !awaiting_input && !self.attachments.is_empty(),
         );
-        let picker = self.picker_panel(cx);
+        let completions = match self.picker {
+            Some(kind @ (Picker::Command | Picker::Mention | Picker::Skill)) => {
+                self.picker_flyout(kind, cx)
+            }
+            _ => None,
+        };
         let model_chip = self.model_chip_button(cx);
-        let model_flyout = (self.picker == Some(Picker::Model))
-            .then(|| self.model_picker_panel(cx))
-            .flatten()
-            .map(row_flyout);
-        let effort_chip = self.reasoning_effort_chip_button(cx);
-        let tier_chip = self.service_tier_chip_button(cx);
+        let model_flyout = match self.picker {
+            Some(Picker::Model) => self.model_picker_panel(cx),
+            _ => None,
+        }
+        .map(row_flyout);
+        let tier_chip = self
+            .service_tier_chip_button(cx)
+            .map(|chip| self.picker_host(Picker::ServiceTier, chip, cx));
         let access_chip = self.access_chip_button(cx);
-        let agent_chip = self.agent_chip_button(cx);
-        let account_chip = self.account_chip_button(cx);
+        let agent_chip = self.picker_host(Picker::Agent, self.agent_chip_button(cx), cx);
+        let account_chip = self
+            .account_chip_button(cx)
+            .map(|chip| self.picker_host(Picker::Account, chip, cx));
         let usage_chip = self.usage_chip_button(cx);
         let compact_chip = self.compact_context_button(cx);
         let queue_panel = self.queue_panel(cx);
         let ticket_panel = self.ticket_panel(cx);
-        let fan_out_panel = self.fan_out_panel(cx);
         let prompt_editing = self.editing_prompt.map(|_| {
             h_flex()
                 .w_full()
@@ -12756,8 +12840,8 @@ impl Shell {
             .px_4()
             .pb_3()
             .gap_2()
-            .children(picker)
-            .children(fan_out_panel)
+            .relative()
+            .children(completions)
             .children(ticket_panel)
             .children(queue_panel)
             .child(
@@ -12862,24 +12946,33 @@ impl Shell {
                                     )
                                     .when(self.can_fan_out(), |this| {
                                         this.child(
-                                            Button::new("fan-out")
-                                                .ghost()
-                                                .compact()
-                                                .tooltip(
-                                                    rust_i18n::t!("composer.fan_out").to_string(),
-                                                )
-                                                .child(
-                                                    Icon::new(IconName::LayoutDashboard)
-                                                        .size_4()
-                                                        .text_color(if self.fan_out.is_some() {
-                                                            tokens.colors().accent
-                                                        } else {
-                                                            tokens.colors().text_muted
-                                                        }),
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_fan_out(cx)
-                                                })),
+                                            self.picker_host(
+                                                Picker::FanOut,
+                                                Button::new("fan-out")
+                                                    .ghost()
+                                                    .compact()
+                                                    .tooltip(
+                                                        rust_i18n::t!("composer.fan_out")
+                                                            .to_string(),
+                                                    )
+                                                    .child(
+                                                        Icon::new(IconName::LayoutDashboard)
+                                                            .size_4()
+                                                            .text_color(
+                                                                if self.picker
+                                                                    == Some(Picker::FanOut)
+                                                                {
+                                                                    tokens.colors().accent
+                                                                } else {
+                                                                    tokens.colors().text_muted
+                                                                },
+                                                            ),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_fan_out(cx)
+                                                    })),
+                                                cx,
+                                            ),
                                         )
                                     })
                                     // The chips wrap onto a second line, right
@@ -12896,7 +12989,6 @@ impl Shell {
                                             .gap_0p5()
                                             .children(model_flyout)
                                             .children(model_chip)
-                                            .children(effort_chip)
                                             .children(tier_chip)
                                             .children(access_chip)
                                             .child(agent_chip)
@@ -13010,6 +13102,46 @@ impl Shell {
             )
     }
 
+    /// Keep the popup a sibling of its button so selecting a row cannot
+    /// bubble back to the trigger and reopen the menu.
+    fn picker_host(
+        &self,
+        kind: Picker,
+        trigger: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(("picker-host", kind as usize))
+            .relative()
+            .min_w_0()
+            .on_hover(cx.listener(|this, over: &bool, _, _| this.picker_chip_hovered = *over))
+            .child(trigger)
+            .children(self.picker_flyout(kind, cx))
+    }
+
+    fn picker_flyout(&self, kind: Picker, cx: &mut Context<Self>) -> Option<Div> {
+        if self.picker != Some(kind) {
+            return None;
+        }
+        let panel = self.picker_panel(cx)?;
+        let card = div()
+            .occlude()
+            .child(panel)
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                if this.picker == Some(kind) && !this.picker_chip_hovered {
+                    this.picker = None;
+                    cx.notify();
+                }
+            }))
+            .into_any_element();
+        Some(match kind {
+            Picker::Account | Picker::Agent | Picker::ServiceTier | Picker::Branch => {
+                row_flyout(card)
+            }
+            _ => chip_flyout(card),
+        })
+    }
+
     /// The list the composer is offering, above the card.
     ///
     /// A panel rather than a menu: an agent's row has to say *why* it cannot be
@@ -13020,7 +13152,10 @@ impl Shell {
         let picker = self.picker?;
         // These float from their own chips instead; see `model_chip_button`
         // and `access_chip_button`.
-        if matches!(picker, Picker::Model | Picker::Access) {
+        if matches!(
+            picker,
+            Picker::Model | Picker::ReasoningEffort | Picker::Access
+        ) {
             return None;
         }
         if picker == Picker::Branch {
@@ -13091,6 +13226,7 @@ impl Shell {
                 })
                 .collect(),
             Picker::Agent => self.agent_rows(cx),
+            Picker::FanOut => return self.fan_out_panel(cx),
             Picker::Branch => unreachable!("the searchable branch panel returns above"),
             // The provider's logins, each with its headroom or its state:
             // the numbers beside the choice are what make a router
@@ -13182,68 +13318,7 @@ impl Shell {
                 })
                 .collect(),
             Picker::Model => unreachable!("the searchable model panel returns above"),
-            Picker::ReasoningEffort => {
-                let mut rows = vec![self.picker_row(
-                    "effort-option:default",
-                    rust_i18n::t!("composer.option.provider_default").to_string(),
-                    None,
-                    self.model_options_to_start().0.is_none(),
-                    cx.listener(|this, _, _, cx| {
-                        let tier = this.model_options_to_start().1;
-                        if !this.starting_new_session() {
-                            this.update_existing_session_options(
-                                this.model_to_start(),
-                                None,
-                                tier,
-                                cx,
-                            );
-                            this.picker = None;
-                            cx.notify();
-                            return;
-                        }
-                        this.chosen_reasoning_effort = None;
-                        this.chosen_service_tier = tier;
-                        this.remember_current_model_options();
-                        this.picker = None;
-                        cx.notify();
-                    }),
-                    cx,
-                )];
-                if let Some(model) = self.selected_model() {
-                    rows.extend(model.reasoning_efforts.into_iter().map(|option| {
-                        let picked = option.id.clone();
-                        let chosen =
-                            self.model_options_to_start().0.as_deref() == Some(option.id.as_str());
-                        self.picker_row(
-                            SharedString::from(format!("effort-option:{}", option.id)),
-                            option.label,
-                            None,
-                            chosen,
-                            cx.listener(move |this, _, _, cx| {
-                                let tier = this.model_options_to_start().1;
-                                if !this.starting_new_session() {
-                                    this.update_existing_session_options(
-                                        this.model_to_start(),
-                                        Some(picked.clone()),
-                                        tier,
-                                        cx,
-                                    );
-                                    this.picker = None;
-                                    cx.notify();
-                                    return;
-                                }
-                                this.chosen_reasoning_effort = Some(picked.clone());
-                                this.chosen_service_tier = tier;
-                                this.remember_current_model_options();
-                                this.picker = None;
-                                cx.notify();
-                            }),
-                            cx,
-                        )
-                    }));
-                }
-                rows
-            }
+            Picker::ReasoningEffort => unreachable!("floats from the model chip"),
             Picker::ServiceTier => {
                 let mut rows = vec![self.picker_row(
                     "tier-option:default",
@@ -13314,17 +13389,26 @@ impl Shell {
 
         Some(
             v_flex()
-                .w_full()
+                .w(px(match picker {
+                    Picker::ServiceTier => 224.,
+                    Picker::Agent | Picker::Conversation => 310.,
+                    Picker::Project | Picker::Account => 400.,
+                    _ => 440.,
+                }))
                 .p_1()
                 .gap_0p5()
                 .rounded(px(tokens.radius.card))
-                .bg(tokens.colors().bg_surface)
+                .bg(tokens.colors().menu_gradient())
+                .shadow(tokens.colors().float_shadow())
                 .border_1()
-                .border_color(tokens.colors().border_subtle)
-                .id("composer-picker")
+                .border_color(tokens.colors().border_strong)
+                .id(("composer-picker", picker as usize))
                 .max_h(px(320.))
                 .overflow_y_scroll()
-                .track_scroll(&self.picker_scroll)
+                .when(
+                    matches!(picker, Picker::Command | Picker::Mention | Picker::Skill),
+                    |list| list.track_scroll(&self.picker_scroll),
+                )
                 .children(rows)
                 .into_any_element(),
         )
@@ -13508,21 +13592,12 @@ impl Shell {
                         cx,
                     ),
                     Pick::Model(model) => {
-                        // Among several agents' models whose it is comes
-                        // first; in one agent's list, what it can be set to.
                         let note = if searching || on_favorites {
                             Some(agent_name)
                         } else if model.added {
                             Some(rust_i18n::t!("composer.model.added").to_string())
                         } else {
-                            (!model.reasoning_efforts.is_empty()).then(|| {
-                                model
-                                    .reasoning_efforts
-                                    .iter()
-                                    .map(|option| option.label.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(" · ")
-                            })
+                            None
                         };
                         let star = self.favorite_button(&choice.agent, &model, cx);
                         self.model_row(
@@ -13556,14 +13631,14 @@ impl Shell {
 
         Some(
             h_flex()
-                .w(px(440.))
+                .w(px(356.))
                 // One height for every provider and every search: the card
                 // grows upward, so a shorter list would move the rail from
                 // under the pointer that is choosing on it.
                 .h(px(320.))
                 .items_stretch()
                 .rounded(px(tokens.radius.card))
-                .bg(tokens.colors().popover())
+                .bg(tokens.colors().menu_gradient())
                 .border_1()
                 .border_color(tokens.colors().border_strong)
                 .shadow(tokens.colors().float_shadow())
@@ -14078,10 +14153,10 @@ impl Shell {
 
         Some(
             v_flex()
-                .w_full()
-                .max_h(px(360.))
+                .w(px(380.))
+                .max_h(px(320.))
                 .rounded(px(tokens.radius.card))
-                .bg(tokens.colors().popover())
+                .bg(tokens.colors().menu_gradient())
                 .border_1()
                 .border_color(tokens.colors().border_strong)
                 .shadow(tokens.colors().float_shadow())
@@ -14212,7 +14287,13 @@ impl Shell {
         h_flex()
             .id(id)
             .w_full()
-            .h(px(30.))
+            .flex_shrink_0()
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.bg(tokens.colors().row_active()))
+            .h(px(32.))
             .px(px(9.))
             .gap(px(8.))
             .items_center()
@@ -14224,6 +14305,7 @@ impl Shell {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .text_size(px(13.))
                     .text_color(tokens.colors().text_primary)
                     .truncate()
@@ -14231,9 +14313,18 @@ impl Shell {
             )
             .children(note.map(|note| {
                 div()
+                    .min_w_0()
+                    .max_w(relative(0.55))
+                    .truncate()
                     .text_size(px(11.))
                     .text_color(tokens.colors().text_muted)
                     .child(note)
+            }))
+            .children(chosen.then(|| {
+                Icon::new(IconName::Check)
+                    .size_3p5()
+                    .flex_shrink_0()
+                    .text_color(tokens.colors().accent)
             }))
             .into_any_element()
     }
@@ -15266,7 +15357,7 @@ impl Shell {
             .p_1()
             .gap_0p5()
             .rounded(px(tokens.radius.card))
-            .bg(tokens.colors().popover())
+            .bg(tokens.colors().menu_gradient())
             .border_1()
             .border_color(tokens.colors().border_strong)
             .shadow(tokens.colors().float_shadow())
@@ -15299,8 +15390,18 @@ impl Shell {
 
     /// The agent chip, which is also how the agent is changed.
     fn agent_chip_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tokens = Tokens::global(cx);
         div()
+            .rounded(px(tokens.radius.row))
             .id("agent-chip")
+            .role(gpui::Role::Button)
+            .aria_label(rust_i18n::t!("composer.agent.pick").to_string())
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.bg(tokens.colors().row_active()))
+            .when(self.picker == Some(Picker::Agent), |el| {
+                el.bg(tokens.colors().row_active())
+            })
             .cursor_pointer()
             .tooltip(|window, cx| {
                 Tooltip::new(rust_i18n::t!("composer.agent.pick").to_string()).build(window, cx)
@@ -15438,6 +15539,13 @@ impl Shell {
         Some(
             h_flex()
                 .id("account-chip")
+                .role(gpui::Role::Button)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.bg(tokens.colors().row_active()))
+                .when(self.picker == Some(Picker::Account), |el| {
+                    el.bg(tokens.colors().row_active())
+                })
                 .h(px(28.))
                 .px(px(9.))
                 .gap(px(6.))
@@ -16634,18 +16742,31 @@ impl Shell {
             .unwrap_or_else(|| rust_i18n::t!("composer.model.default").to_string());
         let effort = self.model_options_to_start().0;
         let effort_label = selected
-            .and_then(|model| ginka_ui::models::effort_label(model, effort.as_deref()))
-            .map(str::to_string);
+            .filter(|m| !m.reasoning_efforts.is_empty())
+            .map(|model| effort_name(model, effort.as_deref()));
+        let open = matches!(self.picker, Some(Picker::Model | Picker::ReasoningEffort));
         let logo = self.agent_to_start().map(|id| {
             let agent = ginka_ui::workspace::Agent::from_id(&id);
             (agent.logo(), agent.brand_color())
         });
+        let effort_panel = (self.picker == Some(Picker::ReasoningEffort))
+            .then(|| self.effort_panel(cx))
+            .flatten()
+            .map(row_flyout);
         let tokens = Tokens::global(cx);
-
         Some(
-            div().child(
+            div().relative().children(effort_panel).child(
                 h_flex()
                     .id("model-chip")
+                    .role(gpui::Role::Button)
+                    .aria_label(
+                        effort_label
+                            .as_ref()
+                            .map_or_else(|| label.clone(), |level| format!("{label} {level}")),
+                    )
+                    .track_focus(&self.model_focus)
+                    .focus_visible(|style| style.bg(tokens.colors().row_active()))
+                    .on_key_down(cx.listener(Self::model_key))
                     .h(px(28.))
                     .px(px(9.))
                     .gap(px(6.))
@@ -16653,19 +16774,12 @@ impl Shell {
                     .rounded(px(tokens.radius.row))
                     .cursor_pointer()
                     .hover(|this| this.bg(tokens.colors().row_hover()))
-                    .when(self.picker == Some(Picker::Model), |this| {
-                        this.bg(tokens.colors().row_active())
-                    })
+                    .when(open, |this| this.bg(tokens.colors().row_active()))
                     .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                         this.picker_chip_hovered = *hovered;
                     }))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.picker == Some(Picker::Model) {
-                            this.picker = None;
-                        } else {
-                            this.open_model_picker(window, cx);
-                        }
-                        cx.notify();
+                        this.toggle_model_controls(window, cx);
                     }))
                     .children(logo.map(|(logo, color)| {
                         logo.size(px(13.))
@@ -16684,7 +16798,7 @@ impl Shell {
                             .child(effort)
                     }))
                     .child(
-                        Icon::new(if self.picker == Some(Picker::Model) {
+                        Icon::new(if open {
                             IconName::ChevronUp
                         } else {
                             IconName::ChevronDown
@@ -16706,51 +16820,172 @@ impl Shell {
                 .is_none()
     }
 
-    /// Reasoning chip when the selected model advertises a choice.
-    fn reasoning_effort_chip_button(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let model = self.selected_model()?;
-        if model.reasoning_efforts.is_empty() {
-            return None;
+    /// Open the compact panel only for a model that exposes effort levels.
+    fn toggle_model_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.picker, Some(Picker::Model | Picker::ReasoningEffort)) {
+            self.picker = None;
+            self.composer.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
         }
-        let tokens = Tokens::global(cx);
-        let label = self
-            .model_options_to_start()
-            .0
-            .and_then(|chosen| {
-                model
-                    .reasoning_efforts
-                    .iter()
-                    .find(|option| option.id == chosen)
-                    .map(|option| option.label.clone())
-            })
-            .unwrap_or_else(|| rust_i18n::t!("composer.effort.default").to_string());
+        let Some(model) = self
+            .selected_model()
+            .filter(|m| !m.reasoning_efforts.is_empty())
+        else {
+            return self.open_model_picker(window, cx);
+        };
+        let at =
+            ginka_ui::models::effort_position(&model, self.model_options_to_start().0.as_deref());
+        let slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(model.reasoning_efforts.len() as f32)
+                .step(1.)
+                .default_value(at as f32)
+        });
+        let changed = cx.subscribe_in(
+            &slider,
+            window,
+            |this, _, event: &SliderEvent, window, cx| {
+                if this.picker != Some(Picker::ReasoningEffort) {
+                    return;
+                }
+                match event {
+                    SliderEvent::Change(_) => cx.notify(),
+                    SliderEvent::Release(value) => {
+                        this.model_focus.focus(window, cx);
+                        this.apply_effort(value.start() as usize, cx);
+                    }
+                }
+            },
+        );
+        self.effort_slider = Some((slider, changed));
+        self.picker = Some(Picker::ReasoningEffort);
+        self.model_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Preview during a drag, dispatch the complete options just once on release.
+    fn apply_effort(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(model) = self.selected_model() else {
+            return;
+        };
+        let effort = ginka_ui::models::effort_at(&model, at).map(str::to_owned);
+        let (current, tier) = self.model_options_to_start();
+        if current == effort {
+            return;
+        }
+        if self.starting_new_session() {
+            self.chosen_reasoning_effort = effort;
+            self.chosen_service_tier = tier;
+            self.remember_current_model_options();
+        } else {
+            self.update_existing_session_options(Some(model.id), effort, tier, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_effort_stop(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((slider, _)) = &self.effort_slider {
+            slider.update(cx, |state, cx| state.set_value(at as f32, window, cx));
+            self.model_focus.focus(window, cx);
+            self.apply_effort(at, cx);
+        }
+    }
+
+    fn model_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if self.picker == Some(Picker::ReasoningEffort) {
+            let Some((slider, _)) = &self.effort_slider else {
+                return;
+            };
+            let at = slider.read(cx).value().start() as usize;
+            let end = slider.read(cx).max_value() as usize;
+            match key {
+                "left" | "down" => self.set_effort_stop(at.saturating_sub(1), window, cx),
+                "right" | "up" => self.set_effort_stop((at + 1).min(end), window, cx),
+                "home" => self.set_effort_stop(0, window, cx),
+                "end" => self.set_effort_stop(end, window, cx),
+                "enter" => self.open_model_picker(window, cx),
+                "escape" | "space" => self.toggle_model_controls(window, cx),
+                _ => return,
+            }
+        } else if matches!(key, "enter" | "space") {
+            self.toggle_model_controls(window, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+    }
+
+    fn effort_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let model = self.selected_model()?;
+        let (slider, _) = self.effort_slider.as_ref()?;
+        let at = slider.read(cx).value().start() as usize;
+        let label = effort_name(&model, ginka_ui::models::effort_at(&model, at));
+        let tokens = Tokens::global(cx).clone();
+        let colors = tokens.colors();
         Some(
-            h_flex()
-                .id("reasoning-effort-chip")
-                .h(px(28.))
-                .px(px(9.))
-                .gap(px(6.))
-                .items_center()
-                .rounded(px(tokens.radius.row))
-                .cursor_pointer()
-                .hover(|this| this.bg(tokens.colors().row_hover()))
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.toggle_picker(Picker::ReasoningEffort, cx)),
+            v_flex()
+                .w(px(264.))
+                .p_3()
+                .gap_1()
+                .rounded(px(tokens.radius.card))
+                .bg(colors.menu_gradient())
+                .border_1()
+                .border_color(colors.border_strong)
+                .shadow(colors.float_shadow())
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if !this.picker_chip_hovered {
+                        this.picker = None;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .child(div().w(px(26.)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_center()
+                                .text_size(px(14.))
+                                .text_color(colors.text_primary)
+                                .child(label),
+                        )
+                        .child(
+                            Button::new("effort-reset")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Undo2)
+                                .tooltip(
+                                    rust_i18n::t!("composer.option.provider_default").to_string(),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_effort_stop(0, window, cx)
+                                })),
+                        ),
                 )
                 .child(
-                    div()
+                    h_flex()
+                        .id("effort-model")
+                        .justify_center()
+                        .items_center()
+                        .gap_1()
+                        .rounded(px(tokens.radius.row))
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(tokens.colors().row_hover()))
                         .text_size(px(12.))
-                        .text_color(tokens.colors().text_secondary)
-                        .child(label),
+                        .text_color(colors.text_secondary)
+                        .child(div().min_w_0().truncate().child(model.label))
+                        .child(Icon::new(IconName::ChevronRight).size(px(12.)))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_model_picker(window, cx)),
+                        ),
                 )
-                .child(
-                    Icon::new(IconName::ChevronDown)
-                        .size(px(12.))
-                        .text_color(tokens.colors().text_muted),
-                ),
+                .child(effort_track(slider, cx))
+                .into_any_element(),
         )
     }
 
@@ -16775,6 +17010,14 @@ impl Shell {
         Some(
             h_flex()
                 .id("service-tier-chip")
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.bg(tokens.colors().row_active()))
+                .when(self.picker == Some(Picker::ServiceTier), |el| {
+                    el.bg(tokens.colors().row_active())
+                })
                 .h(px(28.))
                 .px(px(9.))
                 .gap(px(6.))
@@ -16790,9 +17033,13 @@ impl Shell {
                         .child(label),
                 )
                 .child(
-                    Icon::new(IconName::ChevronDown)
-                        .size(px(12.))
-                        .text_color(tokens.colors().text_muted),
+                    Icon::new(if self.picker == Some(Picker::ServiceTier) {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(px(12.))
+                    .text_color(tokens.colors().text_muted),
                 ),
         )
     }
@@ -16950,55 +17197,70 @@ impl Shell {
             .justify_between()
             .items_center()
             .child(
-                h_flex()
-                    .id("project-chip")
-                    .min_w_0()
-                    .h(px(22.))
-                    .px(px(6.))
-                    .gap(px(5.))
-                    .items_center()
-                    .rounded(px(tokens.radius.row))
-                    .cursor_pointer()
-                    .when(self.picker == Some(Picker::Project), |this| {
-                        this.bg(tokens.colors().row_active())
-                    })
-                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                    .tooltip(|window, cx| {
-                        Tooltip::new(rust_i18n::t!("composer.project.pick").to_string())
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_picker(Picker::Project, cx)))
-                    .child(
-                        Icon::new(IconName::Folder)
-                            .size_3()
-                            .text_color(tokens.colors().text_muted),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(if chosen {
-                                tokens.colors().text_secondary
-                            } else {
-                                tokens.colors().text_muted
-                            })
-                            .truncate()
-                            .child(label),
-                    )
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .size(px(11.))
-                            .text_color(tokens.colors().text_muted),
-                    ),
+                self.picker_host(
+                    Picker::Project,
+                    h_flex()
+                        .id("project-chip")
+                        .role(gpui::Role::Button)
+                        .aria_label(label.clone())
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|style| style.bg(tokens.colors().row_active()))
+                        .min_w_0()
+                        .h(px(22.))
+                        .px(px(6.))
+                        .gap(px(5.))
+                        .items_center()
+                        .rounded(px(tokens.radius.row))
+                        .cursor_pointer()
+                        .when(self.picker == Some(Picker::Project), |this| {
+                            this.bg(tokens.colors().row_active())
+                        })
+                        .hover(|this| this.bg(tokens.colors().row_hover()))
+                        .tooltip(|window, cx| {
+                            Tooltip::new(rust_i18n::t!("composer.project.pick").to_string())
+                                .build(window, cx)
+                        })
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.toggle_picker(Picker::Project, cx)),
+                        )
+                        .child(
+                            Icon::new(IconName::Folder)
+                                .size_3()
+                                .text_color(tokens.colors().text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(if chosen {
+                                    tokens.colors().text_secondary
+                                } else {
+                                    tokens.colors().text_muted
+                                })
+                                .truncate()
+                                .child(label),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(px(11.))
+                                .text_color(tokens.colors().text_muted),
+                        ),
+                    cx,
+                ),
             )
             .children((self.workspace_sessions.len() > 1).then(|| {
-                Button::new("conversation-chip")
-                    .ghost()
-                    .h(px(22.))
-                    .px(px(6.))
-                    .label(rust_i18n::t!("composer.conversation.pick").to_string())
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.toggle_picker(Picker::Conversation, cx)),
-                    )
+                self.picker_host(
+                    Picker::Conversation,
+                    Button::new("conversation-chip")
+                        .ghost()
+                        .h(px(22.))
+                        .px(px(6.))
+                        .label(rust_i18n::t!("composer.conversation.pick").to_string())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_picker(Picker::Conversation, cx)
+                        })),
+                    cx,
+                )
             }))
             // One unit, so it moves to a second line whole; there the branch
             // name is what gives way, rather than running under its neighbour.
@@ -17036,45 +17298,49 @@ impl Shell {
                             .child(div().text_size(px(11.)).child(index_label))
                     }))
                     .child(
-                        h_flex()
-                            .id("branch-chip")
-                            .min_w_0()
-                            .h(px(22.))
-                            .px(px(6.))
-                            .gap(px(5.))
-                            .items_center()
-                            .rounded(px(tokens.radius.row))
-                            .when(self.picker == Some(Picker::Branch), |this| {
-                                this.bg(tokens.colors().row_active())
-                            })
-                            .when(branch_picker, |this| {
-                                this.cursor_pointer()
-                                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_branch_picker(window, cx)
-                                    }))
-                            })
-                            .child(
-                                Icon::empty()
-                                    .path(ginka_ui::assets::icon::GIT_BRANCH)
-                                    .size_3()
-                                    .text_color(tokens.colors().text_muted),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_size(px(11.))
-                                    .text_color(tokens.colors().text_muted)
-                                    .truncate()
-                                    .child(branch.unwrap_or_else(|| "—".into())),
-                            )
-                            .when(branch_picker, |this| {
-                                this.child(
-                                    Icon::new(IconName::ChevronDown)
-                                        .size(px(11.))
+                        self.picker_host(
+                            Picker::Branch,
+                            h_flex()
+                                .id("branch-chip")
+                                .min_w_0()
+                                .h(px(22.))
+                                .px(px(6.))
+                                .gap(px(5.))
+                                .items_center()
+                                .rounded(px(tokens.radius.row))
+                                .when(self.picker == Some(Picker::Branch), |this| {
+                                    this.bg(tokens.colors().row_active())
+                                })
+                                .when(branch_picker, |this| {
+                                    this.cursor_pointer()
+                                        .hover(|this| this.bg(tokens.colors().row_hover()))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_branch_picker(window, cx)
+                                        }))
+                                })
+                                .child(
+                                    Icon::empty()
+                                        .path(ginka_ui::assets::icon::GIT_BRANCH)
+                                        .size_3()
                                         .text_color(tokens.colors().text_muted),
                                 )
-                            }),
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(11.))
+                                        .text_color(tokens.colors().text_muted)
+                                        .truncate()
+                                        .child(branch.unwrap_or_else(|| "—".into())),
+                                )
+                                .when(branch_picker, |this| {
+                                    this.child(
+                                        Icon::new(IconName::ChevronDown)
+                                            .size(px(11.))
+                                            .text_color(tokens.colors().text_muted),
+                                    )
+                                }),
+                            cx,
+                        ),
                     )
                     .children(new_session),
             )
@@ -18159,6 +18425,14 @@ impl Render for Shell {
 
         v_flex()
             .key_context(CONTEXT)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.picker.is_some() {
+                    this.picker = None;
+                    this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             // An element of no size rather than the root itself: a root that
             // held the focus would take it from the composer at every press.
             .child(div().absolute().track_focus(&self.resting_focus))
@@ -20198,4 +20472,84 @@ impl Render for TerminalHost {
             )
             .into_any_element()
     }
+}
+
+/// Localize known levels and keep custom provider labels intact.
+fn effort_name(model: &ProviderModel, effort: Option<&str>) -> String {
+    match effort {
+        None => rust_i18n::t!("composer.effort.default").to_string(),
+        Some(id @ ("low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent")) => {
+            let key = format!("composer.effort.{id}");
+            rust_i18n::t!(&key).to_string()
+        }
+        Some(id) => ginka_ui::models::effort_label(model, effort)
+            .unwrap_or(id)
+            .to_string(),
+    }
+}
+
+/// Leave half a thumb at each end so the first and last stops are fully visible.
+fn effort_track(slider: &Entity<SliderState>, cx: &App) -> impl IntoElement {
+    let colors = *Tokens::global(cx).colors();
+    let state = slider.read(cx);
+    let stops = state.max_value() as usize;
+    let selected = state.value().end() as usize;
+    let position = |index: usize| relative(index as f32 / stops as f32);
+    let ticks = (0..=stops).map(|i| {
+        div()
+            .absolute()
+            .left(position(i))
+            .top(px(10.))
+            .ml(-px(2.))
+            .size(px(4.))
+            .rounded_full()
+            .bg(if i < selected {
+                colors.bg_window_opaque().opacity(0.55)
+            } else {
+                colors.text_muted
+            })
+    });
+    Slider::new(slider).w_full().child(
+        SliderTrack::new(slider)
+            .w_full()
+            .rounded_full()
+            .bg(colors.row_active())
+            .px(px(12.))
+            .cursor_pointer()
+            .child(
+                SliderIndicator::new(slider)
+                    .relative()
+                    .w_full()
+                    .h(px(24.))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(-px(12.))
+                            .h_full()
+                            .w(px(24.))
+                            .rounded_full()
+                            .bg(colors.accent),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .h_full()
+                            .w(position(selected))
+                            .bg(colors.effort_gradient()),
+                    )
+                    .children(ticks)
+                    .child(
+                        SliderThumb::new(slider)
+                            .absolute()
+                            .top_0()
+                            .left(position(selected))
+                            .ml(-px(12.))
+                            .size(px(24.))
+                            .rounded_full()
+                            .bg(colors.text_primary)
+                            .border_1()
+                            .border_color(colors.border_strong),
+                    ),
+            ),
+    )
 }

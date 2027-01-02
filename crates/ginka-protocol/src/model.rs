@@ -596,7 +596,7 @@ pub struct Account {
     pub takes_api_key: bool,
 }
 
-/// An API key on its way to the vendor's CLI.
+/// A key on its way to the vendor's CLI, or to the settings of an MCP server.
 ///
 /// It has no `Display`, and its `Debug` does not show it, so that a request
 /// carrying one can be logged without it.
@@ -611,7 +611,7 @@ impl ApiKey {
         Self(key.into())
     }
 
-    /// The key itself, for handing it to the vendor's CLI and nothing else.
+    /// The key itself, for handing it to what it is for and nothing else.
     pub fn reveal(&self) -> &str {
         &self.0
     }
@@ -1422,13 +1422,18 @@ pub struct WorkspaceSummary {
     pub status_note: Option<StatusNote>,
 }
 
-/// An MCP server an agent CLI is configured with, outside Ginka.
+/// The provider word for the MCP servers Ginka hands to every agent it
+/// starts, which are in its own settings rather than in a CLI's.
+pub const EVERY_AGENT: &str = "all";
+
+/// An MCP server an agent is configured with: in its CLI's own configuration,
+/// or in Ginka's settings for every agent.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerEntry {
-    /// The name the CLI's configuration gives it.
+    /// The name the configuration gives it.
     pub name: String,
-    /// Whose configuration names it: `claude`, `codex`.
+    /// Whose configuration names it: `claude`, `codex`, or [`EVERY_AGENT`].
     pub provider: String,
     /// Where it is configured.
     pub scope: McpScope,
@@ -1454,15 +1459,16 @@ pub struct AgentUpdate {
     pub command: String,
 }
 
-/// An MCP server to add to an agent CLI's configuration.
+/// An MCP server to add, to an agent CLI's configuration or for every agent.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerSpec {
     /// The name the CLI registers it under.
     pub name: String,
-    /// Whose configuration it goes into: `claude`, `codex`.
+    /// Whose configuration it goes into: `claude`, `codex`, or
+    /// [`EVERY_AGENT`].
     pub provider: String,
-    /// Where it is written; Codex has user scope only.
+    /// Where it is written; Codex and [`EVERY_AGENT`] have user scope only.
     pub scope: McpScope,
     /// How it is reached.
     pub target: McpTarget,
@@ -1484,6 +1490,10 @@ pub enum McpTarget {
     Url {
         /// An `http://` or `https://` address.
         url: String,
+        /// Headers sent with every request, where a key goes. Only for
+        /// [`EVERY_AGENT`]: a CLI would be given them on its command line.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        headers: std::collections::BTreeMap<String, ApiKey>,
     },
 }
 

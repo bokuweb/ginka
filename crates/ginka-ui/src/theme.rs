@@ -324,7 +324,7 @@ pub fn apply(mode: Mode, cx: &mut App) {
         Mode::Light => gpui_component::ThemeMode::Light,
     };
 
-    theme.colors.background = tokens.bg_window;
+    theme.colors.background = tokens.window_tint(cfg!(target_os = "macos"));
     theme.colors.foreground = tokens.text_primary;
     theme.colors.muted = tokens.bg_surface;
     theme.colors.muted_foreground = tokens.text_secondary;
@@ -549,6 +549,60 @@ impl Colors {
         )
     }
 
+    // AppKit already supplies a tinted material behind the renderer.
+    fn window_tint(&self, native: bool) -> Hsla {
+        if native {
+            self.bg_window.opacity(0.52)
+        } else {
+            self.bg_window
+        }
+    }
+
+    fn sidebar_stops(&self) -> [Hsla; 2] {
+        [self.accent.opacity(0.085), self.bg_sidebar.opacity(0.35)]
+    }
+
+    /// A cool highlight near the window controls fading into the backdrop.
+    pub fn sidebar_glass(&self) -> Background {
+        let [top, bottom] = self.sidebar_stops();
+        linear_gradient(
+            162.,
+            linear_color_stop(top, 0.),
+            linear_color_stop(bottom, 0.82),
+        )
+    }
+
+    fn menu_stops(&self) -> [Hsla; 2] {
+        let base = self.popover();
+        let highlight = if self.light() {
+            gpui::white().opacity(0.72)
+        } else {
+            self.text_primary.opacity(0.065)
+        };
+        [base.blend(highlight), base]
+    }
+
+    /// Lift the upper edge of a menu while fully covering the text below it.
+    pub fn menu_gradient(&self) -> Background {
+        let [top, bottom] = self.menu_stops();
+        linear_gradient(
+            168.,
+            linear_color_stop(top, 0.),
+            linear_color_stop(bottom, 1.),
+        )
+    }
+
+    /// The effort scale runs from the active accent towards violet.
+    pub fn effort_gradient(&self) -> Background {
+        let mut end = self.accent;
+        end.h = (end.h + 0.105) % 1.;
+        linear_gradient(
+            90.,
+            linear_color_stop(self.accent, 0.),
+            linear_color_stop(end, 1.),
+        )
+    }
+
     /// Opaque raised fill for content that floats above text.
     pub fn popover(&self) -> Hsla {
         let mut color = self.bg_raised;
@@ -572,7 +626,10 @@ impl Colors {
     /// colours the surface, thick enough that text holds on a white one.
     pub fn reading(&self) -> Hsla {
         let mut coat = self.bg_window;
-        coat.a = if self.light() { 0.92 } else { 0.75 };
+        // Hold the same effective opacity as the original two coats.
+        let base = self.window_tint(cfg!(target_os = "macos"));
+        let through = if self.light() { 0.029 } else { 0.12 };
+        coat.a = 1. - through / (1. - base.a).max(through);
         coat
     }
 
@@ -702,6 +759,21 @@ mod tests {
     }
 
     #[test]
+    fn menus_mask_the_transcript_but_the_sidebar_shows_the_native_material() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            for fill in colors.menu_stops() {
+                assert_eq!(fill.a, 1.);
+                assert!(contrast(colors.text_secondary, fill) >= 4.5);
+            }
+            for tint in colors.sidebar_stops() {
+                let through = (1. - colors.window_tint(true).a) * (1. - tint.a);
+                assert!(through >= 0.60, "{mode:?}: {through}");
+            }
+        }
+    }
+
+    #[test]
     fn sidebar_keeps_at_least_one_third_of_the_blurred_backdrop() {
         for mode in [Mode::Dark, Mode::Light] {
             let colors = Tokens::load(mode).colors;
@@ -823,7 +895,7 @@ mod tests {
         for (mode, desktop) in [(Mode::Dark, 1.), (Mode::Light, 0.)] {
             let colors = Tokens::load(mode).colors;
             let fill = gpui::hsla(0., 0., desktop, 1.)
-                .blend(colors.bg_window)
+                .blend(colors.window_tint(cfg!(target_os = "macos")))
                 .blend(colors.reading());
             for (name, text) in [
                 ("text.primary", colors.text_primary),
