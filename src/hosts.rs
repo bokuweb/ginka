@@ -361,11 +361,24 @@ impl Render for HostsView {
                     .w_full()
                     .pt_2()
                     .gap_2()
-                    .child(div().w(px(150.)).child(ginka_ui::field::input(&self.name)))
-                    .child(div().flex_1().child(ginka_ui::field::input(&self.target)))
-                    .child(div().w(px(190.)).child(ginka_ui::field::input(&self.ginka)))
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .child(ginka_ui::field::input(&self.name).in_card()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(ginka_ui::field::input(&self.target).in_card()),
+                    )
+                    .child(
+                        div()
+                            .w(px(190.))
+                            .child(ginka_ui::field::input(&self.ginka).in_card()),
+                    )
                     .child(
                         Button::new("host-add")
+                            .outline()
                             .compact()
                             .small()
                             .label(rust_i18n::t!("settings.mcp_servers.add").to_string())

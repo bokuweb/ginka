@@ -6,7 +6,6 @@
 //! summary arrives, that work is done.
 
 use crate::assets::icon;
-use ginka_protocol::ids::slugify;
 use ginka_protocol::model::{
     AgentStatus, BranchStatus, Project, ProjectKind, PullRequest, PullRequestState, Session,
     SessionState, WorkspaceSummary,
@@ -686,16 +685,6 @@ impl SessionRow {
         self.pull_request
             .as_ref()
             .map(|pull_request| pull_request_icon(pull_request.state))
-    }
-
-    /// Whether the branch is worth a line of its own.
-    ///
-    /// A workspace's name comes from the branch it was cut on, so most rows
-    /// would spend a line repeating their own title. The exception is the one
-    /// that matters: an agent that checked out something else inside the
-    /// worktree, which is exactly when the reader needs to see it.
-    pub fn branch_worth_showing(&self) -> bool {
-        !self.branch.is_empty() && slugify(&self.branch) != slugify(&self.title)
     }
 
     /// Which agent the composer would start here.
@@ -1584,21 +1573,6 @@ mod tests {
             Some("feat/login")
         );
         assert_eq!(branch_from_input("   "), None);
-    }
-
-    #[test]
-    fn a_branch_that_only_repeats_the_title_is_not_shown() {
-        // Most workspaces are named after the branch they were cut on, and a
-        // line of every row spent repeating its own title is a line wasted.
-        let mut row = SessionRow::from_summary(&summary(None), 0);
-        assert_eq!(row.title, "Remove R2 File Uploads");
-        row.branch = "remove-r2-file-uploads".into();
-        assert!(!row.branch_worth_showing());
-
-        // Until an agent checks out something else inside the worktree, which
-        // is exactly when the reader needs to see it.
-        row.branch = "fix/something-else".into();
-        assert!(row.branch_worth_showing());
     }
 
     #[test]

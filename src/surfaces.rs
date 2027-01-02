@@ -324,11 +324,16 @@ pub enum CommitThen {
     PullRequest,
 }
 
+/// A changed file's row, which shows what can be done to it under the pointer.
+const FILE_ROW: &str = "changed-file";
+
 pub enum SurfaceEvent {
     /// Read the usage report again, for other models.
     UsageModelsChanged,
     /// A surface came on screen whose content the refresh had been skipping.
     Refresh,
+    /// The reader asked for the terminal: give it a shell if it has none.
+    TerminalChosen,
     /// Re-read the current diff with a different number of surrounding lines.
     DiffContextChanged {
         commit: Option<GitCommit>,
@@ -1663,6 +1668,9 @@ impl SurfacePanel {
         }
         if changed {
             cx.emit(SurfaceEvent::Arranged);
+        }
+        if surface == Surface::Terminal && !before.contains(&surface) {
+            cx.emit(SurfaceEvent::TerminalChosen);
         }
         cx.notify();
     }
@@ -4094,6 +4102,7 @@ impl SurfacePanel {
         let expand_key = row_key.clone();
         let mono = gpui_component::Theme::global(cx).mono_font_family.clone();
 
+        let asking = self.reverting.as_deref() == Some(file.path.as_str());
         let selected_path = file.path.clone();
         let selection = Checkbox::new(SharedString::from(format!("commit-select:{row_key}")))
             .small()
@@ -4118,6 +4127,7 @@ impl SurfacePanel {
             .child(
                 h_flex()
                     .id(SharedString::from(format!("file:{row_key}")))
+                    .group(FILE_ROW)
                     .w_full()
                     .px_3()
                     .py_1p5()
@@ -4168,7 +4178,19 @@ impl SurfacePanel {
                             .text_color(tokens.colors().status_error)
                             .child(format!("-{}", file.removed)),
                     )
-                    .children(self.file_actions(file, staged, cx)),
+                    .child(
+                        // Under the pointer only, unless it says something
+                        // about the file: two words on every row are most of
+                        // what there is to read.
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .when(!staged && !asking, |this| {
+                                this.opacity(0.)
+                                    .group_hover(FILE_ROW, |this| this.opacity(1.))
+                            })
+                            .children(self.file_actions(file, staged, cx)),
+                    ),
             )
             .when(expanded && file.binary, |this| {
                 let source = if staged {

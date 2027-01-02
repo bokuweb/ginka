@@ -298,11 +298,6 @@ fn header(cx: &App) -> impl IntoElement + use<> {
         .gap_2()
         .items_center()
         .child(
-            Icon::new(IconName::Inbox)
-                .size_4()
-                .text_color(tokens.colors().text_secondary),
-        )
-        .child(
             div()
                 .text_size(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)

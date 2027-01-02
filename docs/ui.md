@@ -91,7 +91,7 @@ lift_shadow, float_shadow}`). A tray is a 3.5 % (dark) or 2.6 % (light) tint of
 the light one, the lightest each has, at 94 % because its own shadow lies under
 it. Anything that floats, such as a menu, a picker or the palette, casts one
 wide soft shadow. The pieces are in `ginka_ui::chrome`: `tray`, `tray_head`,
-`card`, `section`, `segmented`/`segment`, `pill`, `count`, `key_cap`,
+`card`, `section`, `segmented`/`segment`, `switch`, `pill`, `dotted`, `count`, `key_cap`,
 `icon_tile`. Use those before drawing another.
 
 A status word is a **pill**: the word in its status colour on a wash of the
@@ -153,12 +153,14 @@ because it is the one thing on the surface that starts an agent; a primary
 action (Send, Commit, Approve) is `text.primary` with the opaque window
 colour on it, lit slightly from above (`Colors::primary_gradient`). A choice
 between a few values is a segmented control, its current value a card lifted
-off the track; on and off are written out rather than left to a tick. Markdown tables are ruled, not boxed: a hairline under each row,
+off the track; what is only on or off is a switch (`chrome::switch`), in ink
+rather than the accent, since most are on and none asks for anything. Markdown tables are ruled, not boxed: a hairline under each row,
 no outline, no column lines, no fill (`chrome::answer_style`). The sidebar is
 288 px (resizable 240–400); a width saved by the earlier two-column navigator
-falls back to the default. Right panel
+falls back to the default. Neither side panel changes width with the window
+(`Layout::side_widths`). Right panel
 default 420 px (resizable 280–720, collapsible). The centre column gives way
-last, down to 360 px: with both panels at their narrowest that is exactly the
+last, down to 360 px, the right panel first and then the sidebar: with both panels at their narrowest that is exactly the
 880 px minimum window, and a test in `ginka_ui::layout` holds the sum. Rows of
 buttons and chips wrap at that width. Terminal dock default 30 % of the centre
 column height.
@@ -286,9 +288,10 @@ the same glance.
      state's shape and colour — open in `status.done`, draft in `text.muted`,
      merged in `accent`, closed in `status.error` — names `#12 merged` on
      hover and opens the pull request on click.
-  2. *On the selected row only:* git-branch icon + branch name (truncated from
-     the left) and the divergence. A workspace is named after the branch it was
-     cut on, so for every other row this line would say the title twice.
+     One line, selected or not, so choosing a row never moves the ones under
+     it. The glyph's tooltip has the rest: the kind of checkout, whether there
+     is a conversation yet, the branch, the divergence and the path. What needs
+     the reader is a dot and a word (`chrome::dotted`), not a filled pill.
 - **Moving a conversation** — *Move conversation to…* in the row menu opens a searchable picker under the row: other projects first, each with *new worktree* before its workspaces. The window goes along and says where the changed files stayed. Not offered while the agent works, nor for a conversation a chat channel is talking to.
 - **Snoozed rows** — *Snooze…* in the row menu turns the menu into the times to
   choose from (`ginka_ui::snooze`); each is a palette entry too. The rows leave
@@ -546,7 +549,7 @@ the same glance.
   Beside it, an explicit *Indexed* or *Index workspace* word reports whether
   semantic search is ready. Activating it starts `zg index` in the workspace's
   daemon-owned terminal, opening the dock so progress and failures stay visible.
-- **Terminal dock** — a horizontally scrolling tab strip over a terminal surface, followed by fixed `+`, pane, split and find controls that never scroll out with a long tab list. The `+` remains available in an empty workspace dock so the first terminal can be opened there. Each tab title, its close action and `+` are separate keyboard-focusable buttons with action labels. The command palette exposes New Terminal only while a workspace can own it, then the terminal actions that can do something in the current state: split/single, other pane, find, previous/next tab, return to live output and two-step close; choosing one opens a hidden dock before acting. Tabs remain in daemon creation order across reattachment, independent of how their titles sort, and generated shell numbers are not reused while that daemon is alive. Collapsible; its visibility and height are remembered per workspace. The shells belong to the workspace and to the daemon, not to the window: a dock that opens adopts whatever is still running there and replays what it printed while nobody was looking. *Split* opens a second daemon-owned PTY on the right; the active pane has the active tab and focus edge, clicking either pane or activating the keyboard-focusable *Other pane* control changes the keyboard target, choosing a hidden terminal tab replaces only that focused pane, and *Single* returns to the focused pane without stopping the other shell. `⌘⇧[` / `⌘⇧]` (`Ctrl+PageUp` / `Ctrl+PageDown` elsewhere) move through terminal tabs with wrap-around and obey the same focused-pane replacement rule. Terminal input follows the emulated mode for application-cursor keys and encodes reverse Tab, Insert, F1–F12, Ctrl symbols and Alt text; Ctrl/Shift/Alt combinations on navigation and function keys use xterm modifier codes, Shift+Enter and Ctrl+Backspace retain their CLI control bytes, and window-level Cmd/Super shortcuts never leak their printable key into the PTY. `⌘V` (`Ctrl+Shift+V` elsewhere) pastes clipboard text into the active daemon terminal, leaving non-macOS `Ctrl+V` available to the shell as quoted insert; ordinary mode converts line breaks to the carriage returns a PTY expects, while negotiated bracketed-paste mode preserves the block between terminal markers and strips embedded escape bytes so pasted text cannot close that block early. The left/right pair and active pane are remembered per workspace and restored after navigation or a window restart only while the daemon still lists both PTYs. The grid is sized from the room the terminal was laid out in and the measured width of a character, so no column or row falls outside it. Both PTYs are resized to half width while split and back to full width when the split ends. What is typed and pasted reaches the daemon through one queue, in order. The wheel and `Shift+PageUp` / `Shift+PageDown` browse that bounded history without sending input to the PTY; an accessible *N lines back* control reports the offset and returns directly to live output. `⌘F` while the terminal has focus, or the find control, searches the live grid and bounded history as literal text: lowercase queries ignore ASCII case, uppercase makes the query exact, Enter / Shift+Enter wrap through the results, and the selected occurrence is highlighted and revealed. Results update as the searched PTY prints, retaining the result number being read and clamping it only when the result set shrinks. Closing is a two-step keyboard-accessible action because it stops a running daemon process: the first activation changes that tab's control to *Close?*, the second closes it, and selecting another tab cancels the pending close. Workspace-relative file locations and absolute locations beneath the daemon-host worktree are links, underlined under the pointer so that a listing is not a page of underlines; activating one opens the Files editor at its optional line and column. Links are buttons so keyboard focus and the visible focus ring work without a mouse. Parent traversal, URLs and absolute paths outside the worktree stay plain terminal text.
+- **Terminal dock** — a horizontally scrolling tab strip over a terminal surface, followed by fixed `+`, pane, split and find controls that never scroll out with a long tab list. Opening the dock or the Terminal tab starts the first shell when the workspace has none running; restoring a window does not. The `+` remains available in an empty dock, as after its last shell was closed. Each tab title, its close action and `+` are separate keyboard-focusable buttons with action labels. The command palette exposes New Terminal only while a workspace can own it, then the terminal actions that can do something in the current state: split/single, other pane, find, previous/next tab, return to live output and two-step close; choosing one opens a hidden dock before acting. Tabs remain in daemon creation order across reattachment, independent of how their titles sort, and generated shell numbers are not reused while that daemon is alive. Collapsible; its visibility and height are remembered per workspace. The shells belong to the workspace and to the daemon, not to the window: a dock that opens adopts whatever is still running there and replays what it printed while nobody was looking. *Split* opens a second daemon-owned PTY on the right; the active pane has the active tab and focus edge, clicking either pane or activating the keyboard-focusable *Other pane* control changes the keyboard target, choosing a hidden terminal tab replaces only that focused pane, and *Single* returns to the focused pane without stopping the other shell. `⌘⇧[` / `⌘⇧]` (`Ctrl+PageUp` / `Ctrl+PageDown` elsewhere) move through terminal tabs with wrap-around and obey the same focused-pane replacement rule. Terminal input follows the emulated mode for application-cursor keys and encodes reverse Tab, Insert, F1–F12, Ctrl symbols and Alt text; Ctrl/Shift/Alt combinations on navigation and function keys use xterm modifier codes, Shift+Enter and Ctrl+Backspace retain their CLI control bytes, and window-level Cmd/Super shortcuts never leak their printable key into the PTY. `⌘V` (`Ctrl+Shift+V` elsewhere) pastes clipboard text into the active daemon terminal, leaving non-macOS `Ctrl+V` available to the shell as quoted insert; ordinary mode converts line breaks to the carriage returns a PTY expects, while negotiated bracketed-paste mode preserves the block between terminal markers and strips embedded escape bytes so pasted text cannot close that block early. The left/right pair and active pane are remembered per workspace and restored after navigation or a window restart only while the daemon still lists both PTYs. The grid is sized from the room the terminal was laid out in and the measured width of a character, so no column or row falls outside it. Both PTYs are resized to half width while split and back to full width when the split ends. What is typed and pasted reaches the daemon through one queue, in order. The wheel and `Shift+PageUp` / `Shift+PageDown` browse that bounded history without sending input to the PTY; an accessible *N lines back* control reports the offset and returns directly to live output. `⌘F` while the terminal has focus, or the find control, searches the live grid and bounded history as literal text: lowercase queries ignore ASCII case, uppercase makes the query exact, Enter / Shift+Enter wrap through the results, and the selected occurrence is highlighted and revealed. Results update as the searched PTY prints, retaining the result number being read and clamping it only when the result set shrinks. Closing is a two-step keyboard-accessible action because it stops a running daemon process: the first activation changes that tab's control to *Close?*, the second closes it, and selecting another tab cancels the pending close. Workspace-relative file locations and absolute locations beneath the daemon-host worktree are links, underlined under the pointer so that a listing is not a page of underlines; activating one opens the Files editor at its optional line and column. Links are buttons so keyboard focus and the visible focus ring work without a mouse. Parent traversal, URLs and absolute paths outside the worktree stay plain terminal text.
 
 Dragging across the terminal grid selects exact character cells in either direction and highlights the range; copying prefers that selection, including its line breaks, then falls back to the visible viewport. A non-blank selection can also be quoted into the existing chat draft from the fixed toolbar or command palette without replacing what was already typed. The copy action is exposed whenever the active viewport contains text; `⌘C` (`Ctrl+Shift+C` elsewhere) invokes it, while non-macOS `Ctrl+C` continues to interrupt the foreground process. A click without a drag remains ordinary terminal focus, and blank terminals do not offer no-op copy or quote actions.
 
@@ -663,7 +666,7 @@ The diff list separates worktree-only changes from staged changes. The same path
 
 The Git surface filters diff rows by old or new file path as the reader types, across both index sections and the read-only commit view. Whitespace-separated terms must all match, without case sensitivity. The visible count and line totals follow the filter; staging, comments and commit selection resolve against the complete daemon-owned changes.
 
-Each current file row has a keyboard-focusable toolkit `Checkbox` for committing its complete contents. The same path in staged and unstaged sections shares one selection. The commit box shows a distinct selected-file count, a bilingual explanation that unstaged contents are included while other staging is retained, and **Clear selection** to restore the usual staged/all scope. Filtering never drops selected files. Deselecting the last file or losing every selected change disables commit and message generation instead of widening the scope. Selection resets on workspace change and successful commit. **Write it for me** describes only selected files; selection controls are disabled while generation runs. The draft tracks its own generation request id; results from another client or a workspace left behind are ignored, and switching workspaces clears pending generation. Amend and agent-assisted commit repair are unavailable for an explicit selection. Commit, commit-and-push and commit-and-PR all send the selected paths through the ordinary daemon request.
+A changed file's *Stage* and *Undo* show while the pointer is on its row; *Staged* and an undo waiting for its second press stay in view. Each current file row has a keyboard-focusable toolkit `Checkbox` for committing its complete contents. The same path in staged and unstaged sections shares one selection. The commit box shows a distinct selected-file count, a bilingual explanation that unstaged contents are included while other staging is retained, and **Clear selection** to restore the usual staged/all scope. Filtering never drops selected files. Deselecting the last file or losing every selected change disables commit and message generation instead of widening the scope. Selection resets on workspace change and successful commit. **Write it for me** describes only selected files; selection controls are disabled while generation runs. The draft tracks its own generation request id; results from another client or a workspace left behind are ignored, and switching workspaces clears pending generation. Amend and agent-assisted commit repair are unavailable for an explicit selection. Commit, commit-and-push and commit-and-PR all send the selected paths through the ordinary daemon request.
 
 The context control above the diff selects 3, 10 or 25 unchanged lines around edits, including saved turn and commit views. At the default three lines, hunk stage, unstage and discard controls use the canonical Git hunk header. Wider views hide those hunk controls because their headers no longer identify the canonical hunk; file controls and line comments remain available.
 
@@ -716,16 +719,18 @@ reopening the note, including from a client on another machine.
 
 ### 3.7 Settings
 
-Appearance (System, Dark, Light), language (System, English, 日本語) and
-notifications (on, off), each
-a segmented control that applies at once and persists to `app.json`, and the
-version with the state directory. Opened from the sidebar or `⌘,`.
+Appearance (System, Dark, Light) and language (System, English, 日本語), each a
+segmented control, and notifications and their sounds, each a switch. They apply
+at once and persist to `app.json`. Then the version with the state directory.
+Fields in a card are outlined (`field::input(..).in_card()`). What acts on a
+whole section, such as checking the agents for updates, is at the right of its
+heading. Opened from the sidebar or `⌘,`.
 An index of the sections stands beside the cards where the column has room for
 both (760 px). It marks the section being read, or the one last picked until
 the page is scrolled by hand, and both are drawn from one list, so a new section
 is in the index too. A schedule's worktree is chosen from a menu.
 The Providers section lists each shipped driver with its executable override and
-an immediate enable/disable control. Edit path opens a focused executable field;
+a switch that takes effect at once. Edit path opens a focused executable field;
 Save applies the trimmed path, Use automatic clears the override, and errors stay
 beside the field. The daemon owns these settings; the window, CLI and MCP use the
 same request to set or clear an executable override.
@@ -769,7 +774,7 @@ typed path, since the folder picker sees only this machine. The palette offers
 *Open a window on …* for each.
 The Daemon section offers the daemon's own switches — keep the Mac awake while
 an agent works, resume after a usage limit resets, fetch the public rate table,
-count agents run outside Ginka — each an on/off control with a line saying what
+count agents run outside Ginka — each a switch with a line saying what
 it does (`ginka_ui::daemon_settings`). A change goes through the same
 `UpdateDaemonSettings` as `ginka settings set`; the page then reads the settings
 back, so it shows what the daemon took, and a refusal shows as a notice.

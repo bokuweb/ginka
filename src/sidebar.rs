@@ -1429,7 +1429,7 @@ impl SessionSidebar {
                             .color(tokens.colors().status_working),
                     )
                 } else {
-                    this.child(chrome::pill(label, Tone::Attention, cx))
+                    this.child(chrome::dotted(label, Tone::Attention, cx))
                 }
             })
             .when(row.state.label().is_none(), |this| {
@@ -1506,10 +1506,6 @@ impl SessionSidebar {
         // is not what the reader is looking at.
         let selected =
             self.place == Place::Workspace && self.selected.as_ref() == Some(&row.workspace);
-        // The branch is a second line on the row being read, and nowhere else:
-        // on every row it is a list of slugs between the titles.
-        let branch = selected && row.branch_worth_showing();
-        let divergence = row.divergence().filter(|_| selected);
         let workspace = row.workspace.clone();
         let rename_field = self
             .renaming
@@ -1533,7 +1529,24 @@ impl SessionSidebar {
         let check_workspace = row.workspace.clone();
         let checked = self.batch.contains(&row.workspace);
         let checkout = ginka_ui::workspace::Checkout::of(row, self.project(&row.origin));
-        let checkout_hint = format!("{} · {}", checkout.label(), row.path.display());
+        // What would otherwise be a second line: selecting a row must not push
+        // the ones under it down.
+        let checkout_hint = match row.session {
+            Some(_) => checkout.label(),
+            None => {
+                rust_i18n::t!("sidebar.checkout.empty", checkout = checkout.label()).to_string()
+            }
+        };
+        let checkout_hint = [
+            Some(checkout_hint),
+            (!row.branch.is_empty()).then(|| row.branch.to_string()),
+            row.divergence(),
+            Some(row.path.display().to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
 
         v_flex().w_full().child(
             v_flex()
@@ -1750,56 +1763,6 @@ impl SessionSidebar {
                                 .children(actions),
                         ),
                 )
-                .when(row.session.is_none(), |this| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(tokens.colors().text_muted)
-                            .truncate()
-                            .child(
-                                rust_i18n::t!(
-                                    "sidebar.checkout.empty",
-                                    checkout = checkout.label()
-                                )
-                                .to_string(),
-                            ),
-                    )
-                })
-                .when(branch || divergence.is_some(), |this| {
-                    this.child(
-                        h_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .items_center()
-                            .when(branch, |this| {
-                                this.child(
-                                    Icon::empty()
-                                        .path(ginka_ui::assets::icon::GIT_BRANCH)
-                                        .size_3()
-                                        .text_color(tokens.colors().text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_xs()
-                                        .text_color(tokens.colors().text_muted)
-                                        // Paths and branches carry their meaning in
-                                        // the tail, so the head is what gets
-                                        // dropped.
-                                        .truncate()
-                                        .child(row.branch.clone()),
-                                )
-                            })
-                            .when(!branch, |this| this.child(div().flex_1()))
-                            .children(divergence.map(|summary| {
-                                div()
-                                    .text_xs()
-                                    .text_color(tokens.colors().text_muted)
-                                    .child(summary)
-                            })),
-                    )
-                })
                 .children(folder_controls)
                 .children(row.snoozed_until.map(|until| {
                     div()

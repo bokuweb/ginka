@@ -4386,7 +4386,7 @@ fn the_next_prompt_is_suggested_once_for_where_a_conversation_stands() {
         session: session.clone(),
         text: "And the docs".into(),
     });
-    fixture.settle(&session);
+    fixture.wait_for_said(&session, "Something else");
     fixture.ask(ask());
     assert_eq!(
         wait_for(&fixture, 3),

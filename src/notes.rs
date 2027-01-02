@@ -409,12 +409,6 @@ impl NotesView {
                     .gap_2()
                     .items_center()
                     .child(
-                        Icon::empty()
-                            .path(ginka_ui::assets::icon::NOTEBOOK)
-                            .size_4()
-                            .text_color(tokens.colors().text_secondary),
-                    )
-                    .child(
                         div()
                             .flex_1()
                             .text_size(px(14.))
