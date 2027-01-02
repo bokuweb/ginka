@@ -5021,7 +5021,8 @@ impl Service {
         )
     }
 
-    /// The skills a prompt to `driver` in `worktree` can call.
+    /// The skills a prompt in `worktree` can call, and the repositories it can
+    /// name files of.
     fn skill_calls(
         &self,
         worktree: &Worktree,
@@ -5031,6 +5032,15 @@ impl Service {
             roots: self.skill_roots(worktree),
             login_home: (!account.is_default())
                 .then(|| crate::account::home(&self.settings, &self.paths, account)),
+            repositories: self
+                .repositories_of(worktree)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not read the repositories a prompt may name");
+                    Vec::new()
+                })
+                .into_iter()
+                .map(|known| (known.name, known.path))
+                .collect(),
         }
     }
 

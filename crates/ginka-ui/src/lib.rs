@@ -41,6 +41,7 @@ pub mod keymap;
 pub mod layout;
 pub mod markup;
 pub mod mcp_servers;
+pub mod mentions;
 pub mod models;
 pub mod motion;
 pub mod navigation;

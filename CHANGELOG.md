@@ -17,7 +17,8 @@ Notable changes, newest first.
 - A new worktree in such a project comes with a worktree of every Git
   repository in it, on a branch of the same name. The Git surface switches
   between them for changes, commits, pushes and pull requests, the Files
-  surface for browsing, searching and editing, and undoing or
+  surface for browsing, searching and editing, `@` in the composer offers the
+  files of all of them, and undoing or
   rewinding a turn covers them all. The project's own checkout, and worktrees
   made before a folder was added, go on using the folder itself.
 - The add-project dialog is smaller and calmer, and needs no name: the folder's
@@ -45,6 +46,8 @@ Notable changes, newest first.
   Update the window, CLI and daemon together for protocol 56.
 
 ### Agents
+- Choosing a file, command or skill in the composer leaves the caret after it
+  instead of at the start.
 - Ginka comes with an agent of its own, for an OpenAI API key and no other CLI.
   Enter the key on the home screen or with `ginka account api-key ginka`. It
   reads, edits and searches the worktree and runs commands, with the same

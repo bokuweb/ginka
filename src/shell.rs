@@ -830,7 +830,7 @@ pub struct Shell {
     /// hand: the last few are too short to reach the top of it.
     settings_picked: Option<usize>,
     /// The files offered for the mention being typed, if one is.
-    mentions: Vec<ginka_protocol::model::FileEntry>,
+    mentions: Vec<ginka_ui::mentions::Mention>,
     /// The commands offered for the `/` being typed, if one is.
     commands: Vec<ginka_protocol::model::SlashCommand>,
     /// Follow-ups waiting behind the selected session's active turn.
@@ -4696,8 +4696,7 @@ impl Shell {
     fn add_file_reference(&mut self, reference: &str, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.composer.read(cx).value();
         let draft = ginka_ui::editor::append_reference(&draft, reference);
-        self.composer
-            .update(cx, |state, cx| state.set_value(draft, window, cx));
+        self.fill_composer(draft, window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
@@ -4706,8 +4705,7 @@ impl Shell {
     fn add_browser_context(&mut self, context: &str, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.composer.read(cx).value();
         let draft = ginka_ui::browser::append_context(&draft, context);
-        self.composer
-            .update(cx, |state, cx| state.set_value(draft, window, cx));
+        self.fill_composer(draft, window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
@@ -4715,8 +4713,7 @@ impl Shell {
     fn quote_in_composer(&mut self, message: &str, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.composer.read(cx).value();
         let draft = ginka_ui::composer::append_quote(&draft, message);
-        self.composer
-            .update(cx, |state, cx| state.set_value(draft, window, cx));
+        self.fill_composer(draft, window, cx);
         self.composer.focus_handle(cx).focus(window, cx);
     }
 
@@ -13655,16 +13652,14 @@ impl Shell {
                 .mentions
                 .iter()
                 .enumerate()
-                .map(|(at, file)| {
-                    let path = file.path.clone();
+                .map(|(at, mention)| {
+                    let path = mention.text();
                     self.picker_row(
-                        SharedString::from(format!("mention:{}", file.path)),
-                        file.name.clone(),
-                        // The directory, quietly, because two files with the
-                        // same name are told apart by where they are.
-                        file.path
-                            .rsplit_once('/')
-                            .map(|(directory, _)| directory.to_string()),
+                        SharedString::from(format!("mention:{path}")),
+                        mention.file.name.clone(),
+                        // Quietly, because two files with the same name are
+                        // told apart by where they are.
+                        mention.place(),
                         at == self.picker_at,
                         cx.listener(move |this, _, window, cx| {
                             this.choose_mention(&path.clone(), window, cx)
@@ -14988,18 +14983,36 @@ impl Shell {
         match ginka_ui::transcript::mention_being_typed(&text) {
             Some(query) => {
                 let query = query.to_string();
+                let asked = query.clone();
                 let link = self.link.clone();
+                let others: Vec<(WorkspaceId, String)> = self
+                    .session
+                    .iter()
+                    .flat_map(|row| &row.repositories)
+                    .map(|known| (known.id.clone(), known.name.clone()))
+                    .collect();
                 cx.spawn(async move |this, cx| {
                     let found = cx
-                        .background_spawn(async move { link.files(&workspace, &query).await })
+                        .background_spawn(async move {
+                            let own = link.files(&workspace, &query).await;
+                            let mut found = vec![(None, false, own)];
+                            for (id, name) in others {
+                                let (query, named) = ginka_ui::mentions::query_in(&query, &name);
+                                let files = link.files(&id, query).await;
+                                found.push((Some(name), named, files));
+                            }
+                            ginka_ui::mentions::ranked(found)
+                        })
                         .await;
                     this.update(cx, |this, cx| {
-                        // Only if a mention is still being typed: the answer
-                        // may arrive after the user finished the word.
-                        let still = ginka_ui::transcript::mention_being_typed(
-                            &this.composer.read(cx).value(),
-                        )
-                        .is_some();
+                        // Only what was asked last: an answer may arrive after
+                        // more was typed, or after the word was finished.
+                        let text = this.composer.read(cx).value();
+                        let typed = ginka_ui::transcript::mention_being_typed(&text);
+                        if typed.is_some_and(|typed| typed != asked) {
+                            return;
+                        }
+                        let still = typed.is_some();
                         this.mentions = found;
                         this.highlight(0);
                         this.picker = (still && !this.mentions.is_empty())
@@ -15058,8 +15071,7 @@ impl Shell {
             .as_ref()
             .map(|(_, prompt)| prompt.clone())
             .unwrap_or_default();
-        self.composer
-            .update(cx, |state, cx| state.set_value(shown, window, cx));
+        self.fill_composer(shown, window, cx);
         cx.notify();
     }
 
@@ -15410,8 +15422,7 @@ impl Shell {
     fn choose_command(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         let completed = ginka_ui::transcript::complete_command(&text, name);
-        self.composer
-            .update(cx, |state, cx| state.set_value(completed, window, cx));
+        self.fill_composer(completed, window, cx);
         self.picker = None;
         self.commands.clear();
         cx.notify();
@@ -15421,8 +15432,7 @@ impl Shell {
     fn choose_skill(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         let completed = ginka_ui::transcript::complete_skill(&text, name);
-        self.composer
-            .update(cx, |state, cx| state.set_value(completed, window, cx));
+        self.fill_composer(completed, window, cx);
         self.picker = None;
         self.skills.clear();
         cx.notify();
@@ -15459,7 +15469,7 @@ impl Shell {
                 }
             }
             Some(Picker::Mention) => {
-                if let Some(path) = self.mentions.get(at).map(|entry| entry.path.clone()) {
+                if let Some(path) = self.mentions.get(at).map(ginka_ui::mentions::Mention::text) {
                     self.choose_mention(&path, window, cx);
                 }
             }
@@ -15477,12 +15487,21 @@ impl Shell {
         }
     }
 
+    /// Put `text` in the composer with the caret after it, where the reader
+    /// goes on typing.
+    fn fill_composer(&self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |state, cx| {
+            let end = text.len();
+            state.set_value(text, window, cx);
+            state.set_selected_range(end..end, cx);
+        });
+    }
+
     /// Put a chosen file into the prompt in place of what was typed.
     fn choose_mention(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         let completed = ginka_ui::transcript::complete_mention(&text, path);
-        self.composer
-            .update(cx, |state, cx| state.set_value(completed, window, cx));
+        self.fill_composer(completed, window, cx);
         self.picker = None;
         self.mentions.clear();
         cx.notify();

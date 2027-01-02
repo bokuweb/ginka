@@ -6334,6 +6334,50 @@ fn in_two_repositories(fixture: &mut Fixture) -> (ginka_protocol::WorkspaceId, s
     (there.id.clone(), there.path.clone())
 }
 
+#[test]
+fn a_file_of_another_repository_is_sent_as_its_path_in_this_workspace() {
+    let mut fixture = Fixture::new();
+    let (_, api) = in_two_repositories(&mut fixture);
+    let session = fixture.start(
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"both"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"[first:{prompt}]"}]}}"#,
+            "#read",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":{stdin_json}}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"both"}"#,
+        ]
+        .join("\n"),
+        "read @api:README.md first",
+    );
+    fixture
+        .service
+        .handle(Request::SendMessage {
+            session: session.clone(),
+            text: "then @api:README.md again".into(),
+        })
+        .unwrap();
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+
+    let transcript = fixture.transcript(&session);
+    let spoken = format!("{transcript:?}");
+    let path = api.join("README.md");
+    for sent in ["[first:read", "then"] {
+        let sent = format!("{sent} @{} ", path.display());
+        assert!(spoken.contains(&sent), "{sent} in {spoken}");
+    }
+    let typed: Vec<&str> = transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptPayload::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        typed,
+        ["read @api:README.md first", "then @api:README.md again"]
+    );
+}
+
 /// One turn, during which `work` is done as if by the agent.
 fn turn_doing(
     fixture: &mut Fixture,
