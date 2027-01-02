@@ -393,6 +393,9 @@ const COLUMN_MEASURE: f32 = TRANSCRIPT_MEASURE + 32.;
 /// because it is the record of the work and not what came of it.
 const STEP_SIZE: f32 = 12.5;
 
+/// The line an approval card is set on.
+const ASK_LINE: f32 = 18.;
+
 /// The line a step is set on. Said outright because a button sets its own,
 /// tight enough to cut the tail off a `g`.
 const STEP_LINE: f32 = 20.;
@@ -9579,20 +9582,36 @@ impl Shell {
     /// a card that paraphrased what the reader chose would be answering a
     /// different question. Once answered it is history, and history is read
     /// rather than clicked.
-    fn asked(
-        &self,
-        index: usize,
-        id: &str,
-        question: &str,
-        options: &[String],
-        answered: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn asked(&self, index: usize, card: &TranscriptBlock, cx: &mut Context<Self>) -> AnyElement {
+        let TranscriptBlock::Question {
+            id,
+            question,
+            options,
+            answered,
+            chosen,
+            ..
+        } = card
+        else {
+            return div().into_any_element();
+        };
+        let (answered, chosen) = (*answered, chosen.as_deref());
         let tokens = Tokens::global(cx).clone();
+        // What is asked, then what it is asked about: the command or files,
+        // named as the reader knows them rather than from the disk's root.
+        let (asks, about) = question.split_once('\n').unwrap_or((question.as_str(), ""));
+        let worktree = self.session.as_ref().map(|row| row.path.clone());
+        let about = about
+            .lines()
+            .map(|line| match &worktree {
+                Some(worktree) => ginka_ui::work::relative(line, worktree),
+                None => line,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         v_flex()
             .w_full()
-            .p_4()
-            .gap_3()
+            .p_3()
+            .gap_2()
             .rounded(px(tokens.radius.card))
             .bg(tokens.colors().bg_surface)
             .border_1()
@@ -9601,17 +9620,22 @@ impl Shell {
             } else {
                 tokens.colors().status_attention.opacity(0.4)
             })
+            .text_size(px(STEP_SIZE))
+            .line_height(px(ASK_LINE))
             .child(
                 div()
-                    .text_size(px(PROSE_SIZE))
-                    .line_height(px(PROSE_LINE))
                     .text_color(if answered {
                         tokens.colors().text_secondary
                     } else {
                         tokens.colors().text_primary
                     })
-                    .child(question.to_string()),
+                    .child(asks.to_string()),
             )
+            .children((!about.trim().is_empty()).then(|| {
+                div()
+                    .text_color(tokens.colors().text_secondary)
+                    .child(about)
+            }))
             .child(
                 h_flex()
                     .flex_wrap()
@@ -9619,14 +9643,15 @@ impl Shell {
                     .children(options.iter().enumerate().map(|(at, option)| {
                         let answer = option.clone();
                         let asked = id.to_string();
+                        let picked = chosen == Some(option.as_str());
                         div()
                             .id(SharedString::from(format!("ask-{index}-{at}")))
-                            .px_3()
-                            .py_1p5()
+                            .px(px(10.))
+                            .py_1()
                             .rounded(px(tokens.radius.row))
-                            .text_sm()
                             .when(answered, |this| {
-                                this.text_color(tokens.colors().text_muted)
+                                this.when(picked, |this| this.bg(tokens.colors().row_active()))
+                                    .text_color(tokens.colors().text_muted)
                                     .border_1()
                                     .border_color(tokens.colors().border_subtle)
                             })
@@ -9740,6 +9765,7 @@ impl Shell {
         };
         let link = self.link.clone();
         let answered_request = request_id.clone();
+        let said = response.clone();
         cx.spawn(async move |this, cx| {
             let answered = cx
                 .background_spawn(
@@ -9748,7 +9774,7 @@ impl Shell {
                 .await;
             if answered.is_ok() {
                 this.update(cx, |this, cx| {
-                    this.transcript.answer(&answered_request);
+                    this.transcript.answer(&answered_request, &said);
                     cx.notify();
                 })
                 .ok();
@@ -10449,13 +10475,7 @@ impl Shell {
                         }),
                 )
                 .into_any_element(),
-            TranscriptBlock::Question {
-                id,
-                question,
-                options,
-                answered,
-                ..
-            } => self.asked(index, id, question, options, *answered, cx),
+            card @ TranscriptBlock::Question { .. } => self.asked(index, card, cx),
             TranscriptBlock::Plan { id, plan, answered } => {
                 self.proposed(index, id, plan, *answered, cx)
             }
@@ -17688,12 +17708,14 @@ fn chip_flyout(card: AnyElement) -> Div {
 }
 
 /// The mark each access mode is drawn with: an eye for looking only, a
-/// closed lock for asking first, an open one for asking nothing.
+/// closed lock for asking first, an open one for asking nothing, and a
+/// warning where nothing holds the agent back.
 fn access_icon(mode: ginka_protocol::AccessMode) -> Icon {
     match mode {
         ginka_protocol::AccessMode::ReadOnly => Icon::new(IconName::Eye),
         ginka_protocol::AccessMode::Ask => Icon::empty().path(ginka_ui::assets::icon::LOCK),
         ginka_protocol::AccessMode::Auto => Icon::empty().path(ginka_ui::assets::icon::LOCK_OPEN),
+        ginka_protocol::AccessMode::Full => Icon::new(IconName::TriangleAlert),
     }
 }
 
@@ -17702,6 +17724,7 @@ fn access_label(mode: ginka_protocol::AccessMode) -> String {
         ginka_protocol::AccessMode::ReadOnly => rust_i18n::t!("composer.access.read_only"),
         ginka_protocol::AccessMode::Ask => rust_i18n::t!("composer.access.ask"),
         ginka_protocol::AccessMode::Auto => rust_i18n::t!("composer.access.auto"),
+        ginka_protocol::AccessMode::Full => rust_i18n::t!("composer.access.full"),
     }
     .to_string()
 }
@@ -17712,6 +17735,7 @@ fn access_note(mode: ginka_protocol::AccessMode) -> String {
         ginka_protocol::AccessMode::ReadOnly => rust_i18n::t!("composer.access.read_only.note"),
         ginka_protocol::AccessMode::Ask => rust_i18n::t!("composer.access.ask.note"),
         ginka_protocol::AccessMode::Auto => rust_i18n::t!("composer.access.auto.note"),
+        ginka_protocol::AccessMode::Full => rust_i18n::t!("composer.access.full.note"),
     }
     .to_string()
 }
