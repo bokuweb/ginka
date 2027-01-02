@@ -159,6 +159,12 @@ into the branch your project is on first.
   servers where they are installed. A single click previews a file in a
   reusable tab; a double click or an edit keeps it. Buffers save themselves a
   second after you stop typing, but never over a file an agent changed.
+- **Search everywhere** with ⌘⇧F (Ctrl+Shift+F on Linux): what was said in any
+  conversation, and the project's files. Turn on *Search by meaning* in
+  Settings → Daemon and it also finds, in every project, conversations and
+  files that mean the same in other words, in Japanese or English. That
+  downloads a 150 MB model once and then reads everything on this machine,
+  which takes the CPU a few minutes; nothing is sent anywhere.
 - *Copy terminal context* in the palette copies the terminal's last lines,
   scrollback included; a program's own copy (OSC 52, as in vim or tmux)
   reaches the clipboard.

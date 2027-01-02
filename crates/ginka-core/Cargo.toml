@@ -16,6 +16,7 @@ name = "ginka-fake-agent"
 path = "src/bin/fake_agent.rs"
 
 [dependencies]
+ginka-embed.workspace = true
 ginka-protocol.workspace = true
 nucleo-matcher.workspace = true
 lsp-types.workspace = true

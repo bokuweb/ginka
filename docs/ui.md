@@ -948,6 +948,7 @@ Four things are not in any library and are load-bearing for the product's identi
 ## 6. Interaction rules
 
 - **The palette is a list of groups until it is typed in.** *Window*, *This workspace*, *Quick commands*, *Terminal*, *This project* and *Go to* each have a heading, every row has an icon, and the row chosen with the keys scrolls into view. A query drops the headings and ranks what matches.
+- **Search by meaning.** *Search everywhere* lists the literal hits first and at once; *Similar conversations* and *Similar files* follow about a quarter of a second after typing stops, without repeating a conversation or file already listed. One muted line under the results says when it is off, still reading or failed. A similar conversation opens at the message that was found, since there are no words to search it for.
 - **Keyboard-first.** Every action reachable from the command palette (`⌘K`); no action mouse-only. When nothing holds the focus the shell itself does, so the shortcuts work wherever the last press was, and closing the palette hands the focus back. `⌘P` quick open, `⌘⇧F` search, `⌘1..9` switch among the first nine conversations the sidebar shows, across projects, `⌘[` / `⌘]` moves through project/session history (`Ctrl+Alt+↑/↓` elsewhere), `⌘⇧[` / `⌘⇧]` cycles terminal tabs while the terminal is focused (`Ctrl+PageUp/PageDown` elsewhere), and `⌘⌥←/→` cycles surfaces. Session numbers follow the same pinned/folder/attention stable order as the list; archived, collapsed or search-hidden rows do not take a number, and a number beyond the visible rows does nothing.
 - **Panels open and close independently**, on VS Code's chords: `⌘B` sidebar, `⌘⌥B` right panel, `⌘J` terminal dock (`ctrl` elsewhere). Each also has a title-bar control, and the control's icon reports the *state* rather than the action — an open panel shows the "close" variant — so it reads without hovering. A closed panel keeps its size. Sidebar visibility and width are global navigation preferences; right-panel visibility/width, terminal visibility/height and the active surface persist by immutable workspace id in `app.json`, so switching or restarting restores what that workspace last showed. The centre column is not a panel and cannot be closed.
 - **Focus is explicit.** A visible ring on the focused pane; `⌘K` never steals focus from a running terminal without returning it.
@@ -975,3 +976,16 @@ The **silver flower** (銀花): six prompt chevrons (`❯`) pointing in at an op
 The mark is always one colour, all six chevrons alike: the theme's `text.primary`, `#F2F2F4` on dark and `#141416` on light. It never takes the accent, because colour here is information (§1) and a logo has none to give, and it is never rotated.
 
 `packaging/macos/AppIcon.icns` and `packaging/linux/ginka.png` (256 px) are rendered from `ginka-icon.svg`; render both again when it changes.
+
+## 9. Terminal client
+
+`ginka tui` draws the sidebar's session list, one conversation and a composer in a terminal (`crates/ginka-tui`).
+
+- **Layout.** From 80 columns the list (32 columns) sits beside the conversation; below that the two take turns, and Tab switches. Under 20×8 it only says the window is too small.
+- **Colour.** The tokens in §2 do not apply: text takes a role (`style.rs`) that maps to the terminal's own sixteen colours, so the reader's theme picks the shades. Every state also has a glyph or a word, and `NO_COLOR` leaves only weight.
+- **Keys.** Enter sends, Ctrl+J or Alt+Enter starts a line, Page Up/Down scrolls, Ctrl+X stops the agent, Ctrl+C leaves. Escape deliberately does nothing: over a slow link the escape that begins an arrow key can arrive alone.
+- **Questions.** Choices are numbered and picked by number or name; anything else is sent as typed. A plan is approved or turned down the same way, and several questions take a line each. The option picked is ticked.
+- **Another machine.** With `--host` its name stands beside the list's heading.
+- **Scrolling.** The view follows new text until the reader scrolls up, and then stays where they put it. Only blocks on screen are laid out.
+- **Untrusted text.** Everything from a transcript is stripped of escape sequences, control characters and bidirectional overrides before it is drawn.
+- **Mouse.** Not captured, so the terminal's own text selection keeps working.

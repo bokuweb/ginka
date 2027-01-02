@@ -113,6 +113,11 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         days: u32,
     },
+    /// Follow and answer conversations in this terminal.
+    Tui {
+        /// The session to open, by id. The most recent one otherwise.
+        session: Option<String>,
+    },
     /// Store a file the daemon keeps, and print the reference a message
     /// refers to it by.
     ///
@@ -134,6 +139,22 @@ enum Command {
         /// What to look for. Any subsequence of a path will do.
         query: Option<String>,
         /// Maximum number of paths to return.
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Find conversations and files that mean something like a query, in every
+    /// project, whatever words they use.
+    ///
+    /// A model on this machine compares them. It is off until
+    /// `ginka settings set similar_search true`, which downloads it, some
+    /// 150 MB. Without a query, says how far it has come.
+    Similar {
+        /// What to look for, as you would say it.
+        query: Option<String>,
+        /// Only one project, by name.
+        #[arg(long)]
+        project: Option<String>,
+        /// Maximum hits of each kind; 5 otherwise.
         #[arg(long)]
         limit: Option<u32>,
     },
@@ -2103,6 +2124,7 @@ fn main() -> Result<()> {
             days,
             ..
         } => import(&at, &path, days, cli.json),
+        Command::Tui { session } => ginka_tui::run(at, cli.host.as_deref(), session),
         Command::Commit {
             workspace,
             generate: true,
@@ -2700,6 +2722,16 @@ fn request_for(command: Command) -> Result<Request> {
             query,
             limit,
         },
+        Command::Similar {
+            query: Some(query),
+            project,
+            limit,
+        } => Request::SearchSimilar {
+            query,
+            project: project.map(ProjectName),
+            limit,
+        },
+        Command::Similar { query: None, .. } => Request::SimilarState,
         Command::Review(ReviewCommand::Add {
             workspace,
             path,
@@ -3415,6 +3447,7 @@ fn request_for(command: Command) -> Result<Request> {
         | Command::Host(_)
         | Command::Session(SessionCommand::Wait { .. })
         | Command::Session(SessionCommand::Suggest { .. })
+        | Command::Tui { .. }
         | Command::Workspace(WorkspaceCommand::Index { .. }) => unreachable!("handled in main"),
     })
 }
@@ -4280,6 +4313,18 @@ fn print(response: Response, patch: bool) {
                 println!("{}:{}:{}: {}", hit.workspace, hit.path, hit.line, hit.text);
             }
         }
+        Response::Similar {
+            conversations,
+            files,
+        } => {
+            if !conversations.is_empty() || files.is_empty() {
+                print_matches(&conversations);
+            }
+            for hit in files {
+                println!("{}:{}:{}: {}", hit.workspace, hit.path, hit.line, hit.text);
+            }
+        }
+        Response::SimilarState { state } => print_similar(&state),
         Response::Terminal { terminal } => println!("{terminal}"),
         Response::Terminals { terminals } => {
             for terminal in terminals {
@@ -4728,6 +4773,30 @@ fn print_matches(matches: &[SessionMatch]) {
             found.title.clone().unwrap_or_default(),
             found.excerpt
         );
+    }
+}
+
+/// What similarity search is doing, and how much it has read.
+fn print_similar(state: &ginka_protocol::model::SimilarState) {
+    use ginka_protocol::model::SimilarPhase;
+    let phase = serde_json::to_value(state.phase).unwrap_or_default();
+    let mut phase = phase.as_str().unwrap_or_default().to_string();
+    if state.total > 0 {
+        phase = format!("{phase} ({}/{})", state.done, state.total);
+    }
+    println!("{}", rust_i18n::t!("cli.similar.state", phase = phase));
+    if state.phase == SimilarPhase::Ready {
+        println!(
+            "{}",
+            rust_i18n::t!(
+                "cli.similar.known",
+                conversations = state.conversations,
+                files = state.files
+            )
+        );
+    }
+    if let Some(error) = &state.error {
+        println!("{error}");
     }
 }
 

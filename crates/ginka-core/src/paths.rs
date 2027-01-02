@@ -128,6 +128,12 @@ impl Paths {
         self.root.join("acp")
     }
 
+    /// The model and the index similarity search is made of
+    /// ([`crate::similar`]). All of it can be made again.
+    pub fn similar(&self) -> PathBuf {
+        self.root.join("similar")
+    }
+
     /// The embedded browser's profile: its cache, and the cookies it keeps
     /// or was given from Chrome. Private to the user, like the connectors'
     /// secrets.

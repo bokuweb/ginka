@@ -188,6 +188,8 @@ pub struct Service {
     /// (`suggestion`), with the last prompt's position when it was asked for; `None` while it
     /// is being written. Not stored: one lost to a restart is asked for again.
     suggestions: Arc<Mutex<HashMap<SessionId, Suggestion>>>,
+    /// Finding by meaning, shared with the thread that keeps it up to date.
+    similar: Arc<crate::similar::Similar>,
     /// What each workspace's git status was the last time it was polled.
     ///
     /// Kept so the poller can push only what changed: a client redrawing its
@@ -287,6 +289,11 @@ impl Service {
         let rates = crate::usage::RateTable::load(&paths.rates_cache())
             .ok()
             .flatten();
+        let similar = Arc::new(crate::similar::Similar::new(
+            paths.similar(),
+            paths.database(),
+        ));
+        similar.set(settings.similar_search);
         let service = Self {
             cli,
             sessions: Supervisor::new(
@@ -301,6 +308,7 @@ impl Service {
             terminals: crate::terminal::Terminals::new(events.clone()),
             in_cli: Arc::default(),
             suggestions: Arc::default(),
+            similar,
             conn,
             events,
             drivers: Arc::new(Registry::with_defaults()),
@@ -525,6 +533,7 @@ impl Service {
     /// Run with these settings from now on.
     fn take_settings(&mut self, settings: crate::settings::DaemonSettings) {
         self.settings = settings;
+        self.similar.set(self.settings.similar_search);
         // What was probed under the old settings is stale.
         self.accounts = None;
         self.agents = None;
@@ -831,6 +840,30 @@ impl Service {
                     Box::new(move |_: &mut Service| {
                         let (files, matches) = found.map_err(failed)?;
                         Ok(Response::WorkspaceMatches { files, matches })
+                    })
+                }))
+            }
+            // The model takes a moment to load, and every passage is looked at.
+            Request::SearchSimilar {
+                query,
+                project,
+                limit,
+            } => {
+                if let Some(name) = &project
+                    && let Err(error) = self.project(name)
+                {
+                    return Step::Done(Err(error));
+                }
+                let (similar, roots) = (self.similar.clone(), self.similar_roots());
+                let limit = limit.unwrap_or(5).clamp(1, 50) as usize;
+                Step::Away(Box::new(move || {
+                    let found = similar.search(&query, limit, project.as_ref(), &roots);
+                    Box::new(move |_: &mut Service| {
+                        let found = found.map_err(failed)?;
+                        Ok(Response::Similar {
+                            conversations: found.conversations,
+                            files: found.files,
+                        })
                     })
                 }))
             }
@@ -1419,6 +1452,7 @@ impl Service {
             | Request::WorkspaceFiles { .. }
             | Request::SearchContent { .. }
             | Request::SearchProject { .. }
+            | Request::SearchSimilar { .. }
             | Request::PreviewCleanup { .. } => self.handle(request),
 
             Request::ListProjects => Ok(Response::Projects {
@@ -2211,6 +2245,9 @@ impl Service {
             Request::FindSessions { query, limit } => Ok(Response::Sessions {
                 sessions: session::find_by_title(&self.conn(), &query, limit.unwrap_or(20))
                     .map_err(failed)?,
+            }),
+            Request::SimilarState => Ok(Response::SimilarState {
+                state: self.similar.state(),
             }),
             Request::SearchSessions {
                 workspace,
@@ -6477,6 +6514,32 @@ impl Service {
                 }
             }
         }
+    }
+
+    /// Similarity search, to be tended off the service's lock.
+    pub fn similar(&self) -> Arc<crate::similar::Similar> {
+        self.similar.clone()
+    }
+
+    /// The repositories whose files similarity search reads: each project's
+    /// own checkout, and the other repositories in it. Its worktrees hold the
+    /// same files but for what is being changed in them.
+    pub fn similar_roots(&self) -> Vec<crate::similar::Root> {
+        let projects = self.projects().unwrap_or_default();
+        projects
+            .iter()
+            .filter_map(|project| {
+                let checkout = self.project_checkout(&project.name)?;
+                let roots = self.checkouts_of(&project.name).ok()?;
+                Some(
+                    roots
+                        .into_iter()
+                        .filter(move |(workspace, _)| workspace.workspace() == checkout)
+                        .map(|(workspace, path)| crate::similar::Root { workspace, path }),
+                )
+            })
+            .flatten()
+            .collect()
     }
 
     /// The workspace that is the project's own checkout — where a job with no

@@ -10,7 +10,7 @@ use crate::model::{
     Account, AgentStatus, Attachment, BranchInfo, ChangeSource, Changes, Checkpoint,
     CleanupCandidate, ConnectorState, ContentMatch, DiffSide, FileContent, FileEntry, GitCommit,
     MachineInfo, Note, PlanSnapshot, Project, ReviewComment, Session, SessionMatch, SessionOrigin,
-    Skill, SlashCommand, TerminalInfo, TerminalSizeMark, TranscriptEntry, UsageRow,
+    SimilarState, Skill, SlashCommand, TerminalInfo, TerminalSizeMark, TranscriptEntry, UsageRow,
     WorkspaceContentMatch, WorkspaceFileMatch, WorkspaceFolder, WorkspaceSummary,
 };
 use crate::provider::{AccessMode, ProviderKind};
@@ -1547,6 +1547,21 @@ pub enum Request {
         limit: Option<u32>,
     },
 
+    /// Find conversations and files that mean something like `query`,
+    /// whatever words they use. Refused while the `similar_search` setting is
+    /// off or its model is not here yet.
+    SearchSimilar {
+        /// What to look for, as one would say it.
+        query: String,
+        /// Only this project's conversations and files. Every project's when
+        /// absent.
+        project: Option<ProjectName>,
+        /// Maximum hits of each kind; 5 when absent.
+        limit: Option<u32>,
+    },
+    /// How far similarity search has come.
+    SimilarState,
+
     /// Read one of a workspace's files, for the panel that shows it.
     ///
     /// Bounded and resolved inside the worktree by the daemon: a client asking
@@ -2071,6 +2086,18 @@ pub enum Response {
         files: Vec<WorkspaceFileMatch>,
         /// Literal content hits, under their own shared project-wide limit.
         matches: Vec<WorkspaceContentMatch>,
+    },
+    /// Answers [`Request::SearchSimilar`], nearest first.
+    Similar {
+        /// Conversations, each at the place nearest the query.
+        conversations: Vec<SessionMatch>,
+        /// Files of each project's own checkout, likewise.
+        files: Vec<WorkspaceContentMatch>,
+    },
+    /// Answers [`Request::SimilarState`].
+    SimilarState {
+        /// What it is doing, and what it knows.
+        state: SimilarState,
     },
     /// Answers [`Request::WorkspaceTerminals`].
     Terminals {

@@ -1,0 +1,17 @@
+[package]
+name = "ginka-view"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "View models shared by the window and the terminal client"
+
+[dependencies]
+ginka-protocol.workspace = true
+lsp-types.workspace = true
+rust-i18n.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

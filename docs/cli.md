@@ -147,6 +147,18 @@ Start and steer agent sessions
 - A prompt cites another conversation as `@chat:#<id>`, of which the first eight characters do, and one message of it as `@chat:#<id>/<number>`; the agent is given a digest of it, or the message
 - `ginka session log` — Print a session's transcript (`ginka session log <SESSION>`)
 
+## `ginka tui`
+
+Follow and answer conversations in this terminal
+
+`ginka tui [SESSION]`
+
+The session list, one conversation and a composer, for a terminal wide enough
+or not; the most recent conversation opens unless one is named. What the agent
+asks is answered by typing a choice's number or name, or in words; several
+questions at once take one line each. The keys are on the last row. Leaving it
+stops nothing. With `--host` it shows another machine's conversations.
+
 ## `ginka import`
 
 Bring in the conversations the agents' own CLIs keep on this machine
@@ -189,6 +201,15 @@ Ask the same question in several worktrees at once
 Find lines in a workspace's files
 
 `ginka search <WORKSPACE> <QUERY>`
+
+## `ginka similar`
+
+Find conversations and files that mean something like a query, in every project, whatever words they use: `ginka similar "why do we keep the lock short"`. Japanese and English both work, and each finds the other.
+
+- `ginka similar <QUERY> [--project <PROJECT>] [--limit <LIMIT>]` — nearest first: conversations as `ginka session search` prints them, then files as `workspace:path:line: text`
+- `ginka similar` — How far it has come: downloading, indexing, ready or failed
+
+Off until `ginka settings set similar_search true`. The daemon then downloads a model of some 150 MB once ([ruri-v3-30m](https://huggingface.co/cl-nagoya/ruri-v3-30m), Apache-2.0) and reads every conversation and the committed or staged files of each project's own checkout, on up to half the cores; what changes later is read within minutes. Nothing is sent anywhere. It keeps its data in `~/.ginka/similar`, which can be deleted once the setting is off.
 
 ## `ginka show`
 

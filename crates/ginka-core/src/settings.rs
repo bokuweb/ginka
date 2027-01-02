@@ -359,6 +359,10 @@ pub struct DaemonSettings {
     /// has ended. Off until asked for: each suggestion is a small request on
     /// the user's plan.
     pub suggest_prompts: bool,
+    /// Find conversations and files by what they mean, with a model that runs
+    /// on this machine ([`crate::similar`]). Off until asked for: it downloads
+    /// some 150 MB and keeps a few cores busy while it reads everything once.
+    pub similar_search: bool,
     /// When a turn is refused by a usage limit whose reset time is known,
     /// hold the queue — with a "continue" prompt in it if it was empty — and
     /// let it go once the window resets (MonoCode's auto-resume). The held
@@ -551,6 +555,7 @@ impl Default for DaemonSettings {
             checkpoint_limit: 200,
             keep_awake: true,
             suggest_prompts: false,
+            similar_search: false,
             resume_after_limit: true,
             archive_idle_days: 0,
             archive_closed_pull_requests: false,
