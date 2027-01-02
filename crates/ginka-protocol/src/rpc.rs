@@ -35,6 +35,32 @@ pub enum Request {
         #[serde(default)]
         label: Option<String>,
     },
+    /// Clone a repository with git and register it. Answers with the project
+    /// once the clone is done.
+    CloneProject {
+        /// What `git clone` takes, or `owner/name` for one on GitHub.
+        url: String,
+        /// The directory to make for it, on the daemon's host; one named after
+        /// the repository in Ginka's own directory when absent.
+        #[serde(default)]
+        into: Option<PathBuf>,
+        /// Optional reader-facing name, as for [`Request::AddProject`].
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// Make a GitHub repository for a project that has no `origin`, and push
+    /// its current branch there, with `gh`. Answers with its address.
+    PublishProject {
+        /// The project to publish.
+        project: ProjectName,
+        /// `name`, or `owner/name` for an organisation's; the project folder's
+        /// name when absent.
+        #[serde(default)]
+        repository: Option<String>,
+        /// Whether anyone can read it. Private unless asked.
+        #[serde(default)]
+        public: bool,
+    },
     /// Forget a project. The worktrees on disk are left alone: the daemon
     /// registered them, it did not create the user's code.
     RemoveProject {
@@ -1149,6 +1175,19 @@ pub enum Request {
         /// The workspace whose branch's pull request to read.
         workspace: WorkspaceId,
     },
+    /// Watch the pull request open from a workspace's branch: failed and
+    /// passed checks, reviews, comments by people who can push, and conflicts
+    /// are sent to a conversation as they happen, while it is idle. Ends by
+    /// itself ([`crate::model::WatchEnd`]).
+    WatchPullRequest {
+        /// The workspace whose branch's pull request to watch.
+        workspace: WorkspaceId,
+        /// `false` stops watching.
+        watch: bool,
+        /// The conversation to tell; the workspace's latest when absent.
+        #[serde(default)]
+        session: Option<SessionId>,
+    },
     /// Hand the failing checks of the workspace's pull request to an agent
     /// to fix — Orca's "Fix broken checks". Routed like `ResolveConflicts`;
     /// refused when nothing failed. Answers with the conversation.
@@ -1708,6 +1747,11 @@ pub enum Response {
     McpServers {
         /// One row per server, provider and scope.
         servers: Vec<crate::model::McpServerEntry>,
+    },
+    /// Answers [`Request::PublishProject`].
+    Published {
+        /// Where the new repository is read.
+        url: String,
     },
     /// A pull request's checks, in the order `gh` lists them.
     Checks {

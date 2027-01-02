@@ -187,6 +187,15 @@ pub fn forget_worktree(conn: &Connection, workspace: &WorkspaceId) -> Result<()>
     Ok(())
 }
 
+/// Record whether a project has a remote called `origin`.
+pub fn set_has_origin(conn: &Connection, project: &ProjectName, has: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE projects SET has_origin = ?2 WHERE name = ?1",
+        rusqlite::params![project.0, has],
+    )?;
+    Ok(())
+}
+
 /// Put a workspace aside until `until`, or wake it. Returns whether a row
 /// was affected.
 pub fn set_snooze(conn: &Connection, workspace: &WorkspaceId, until: Option<i64>) -> Result<bool> {

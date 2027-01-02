@@ -144,6 +144,13 @@ pub struct SurfacePanel {
     /// The workspace's branch has an open pull request, so its checks can
     /// be handed to the agent.
     open_pull_request: bool,
+    /// The watch on that pull request, going on or ended.
+    pull_request_watch: Option<ginka_protocol::PullRequestWatch>,
+    /// The project has no `origin`, so publishing it is offered — and `true`
+    /// once the reader has asked once and must confirm.
+    publish: Option<bool>,
+    /// The project is being published.
+    publishing: bool,
     /// The pull request's checks are listed under the remote actions.
     checks_open: bool,
     /// Its checks, failures first, or why they could not be read; `None`
@@ -327,6 +334,11 @@ pub enum SurfaceEvent {
     FixCommit { message: String, output: String },
     /// Hand the failing checks of the branch's pull request to the agent.
     FixChecks,
+    /// Start telling the workspace's conversation what happens on the
+    /// branch's pull request, or stop.
+    WatchPullRequest(bool),
+    /// Make a private GitHub repository for the project and push to it.
+    Publish,
     /// Read the checks of the branch's pull request; they come back
     /// through [`Surfaces::set_checks`].
     LoadChecks,
@@ -547,6 +559,9 @@ impl SurfacePanel {
             lease_push: None,
             commit_refused: false,
             open_pull_request: false,
+            pull_request_watch: None,
+            publish: None,
+            publishing: false,
             checks_open: false,
             checks: None,
             preview_next: false,
@@ -1396,6 +1411,24 @@ impl SurfacePanel {
         self.open_pull_request = open;
     }
 
+    /// The watch on that pull request.
+    pub fn set_pull_request_watch(&mut self, watch: Option<ginka_protocol::PullRequestWatch>) {
+        self.pull_request_watch = watch;
+    }
+
+    /// Whether the workspace's project has no remote to push to.
+    pub fn set_unpublished(&mut self, unpublished: bool) {
+        if unpublished != self.publish.is_some() {
+            self.publish = unpublished.then_some(false);
+        }
+    }
+
+    /// Where the project was published, or why it was not.
+    pub fn set_published(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        self.publishing = false;
+        self.set_pull_request(result, cx);
+    }
+
     /// The checks read for `workspace`'s pull request, or why they could
     /// not be. Dropped when the reader has moved to another workspace since.
     pub fn set_checks(
@@ -1791,6 +1824,7 @@ impl SurfacePanel {
         self.commit_selection.clear();
         self.checks_open = false;
         self.checks = None;
+        self.publish = None;
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = window;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2059,6 +2093,7 @@ impl SurfacePanel {
                 .flex_1()
                 .child(self.git_remote_actions(cx))
                 .children(self.pull_request_line(cx))
+                .children(self.watch_line(cx))
                 .children(self.git_checks(cx))
                 .when(self.history_open, |this| this.child(self.git_history(cx)))
                 .when(self.turns_open, |this| this.child(self.git_turns(cx)))
@@ -2095,6 +2130,7 @@ impl SurfacePanel {
             .overflow_y_scroll()
             .child(self.git_remote_actions(cx))
             .children(self.pull_request_line(cx))
+            .children(self.watch_line(cx))
             .children(self.git_checks(cx))
             .when(self.history_open, |this| this.child(self.git_history(cx)))
             .when(self.turns_open, |this| this.child(self.git_turns(cx)))
@@ -2277,6 +2313,10 @@ impl SurfacePanel {
         let history_open = self.history_open;
         let turns_open = self.turns_open;
         let checks_open = self.checks_open;
+        let watching = self
+            .pull_request_watch
+            .as_ref()
+            .is_some_and(|watch| watch.ended.is_none());
         h_flex()
             .w_full()
             .px_3()
@@ -2338,6 +2378,31 @@ impl SurfacePanel {
                         cx.notify();
                     }))
             }))
+            .children(self.publish.map(|armed| {
+                // Two activations: the code leaves this machine.
+                Button::new("git-publish")
+                    .ghost()
+                    .compact()
+                    .small()
+                    .label(if self.publishing {
+                        rust_i18n::t!("surface.git.publish.working").to_string()
+                    } else if armed {
+                        rust_i18n::t!("surface.git.publish.confirm").to_string()
+                    } else {
+                        rust_i18n::t!("surface.git.publish").to_string()
+                    })
+                    .tooltip(rust_i18n::t!("surface.git.publish_tooltip").to_string())
+                    .disabled(self.publishing)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.publish = Some(!armed);
+                        if armed {
+                            this.publishing = true;
+                            this.pull_request = None;
+                            cx.emit(SurfaceEvent::Publish);
+                        }
+                        cx.notify();
+                    }))
+            }))
             .child(
                 Button::new("git-create-pr")
                     .ghost()
@@ -2368,6 +2433,22 @@ impl SurfacePanel {
                         .label(rust_i18n::t!("surface.git.fix_checks").to_string())
                         .tooltip(rust_i18n::t!("surface.git.fix_checks_tooltip").to_string())
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::FixChecks))),
+                )
+                .child(
+                    Button::new("git-watch-pr")
+                        .ghost()
+                        .compact()
+                        .small()
+                        .selected(watching)
+                        .label(if watching {
+                            rust_i18n::t!("surface.git.watching").to_string()
+                        } else {
+                            rust_i18n::t!("surface.git.watch").to_string()
+                        })
+                        .tooltip(rust_i18n::t!("surface.git.watch_tooltip").to_string())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SurfaceEvent::WatchPullRequest(!watching))
+                        })),
                 )
                 .child(
                     Button::new("git-checks")
@@ -2429,6 +2510,20 @@ impl SurfacePanel {
                         cx.notify();
                     })),
             )
+    }
+
+    /// Why the open pull request is no longer being watched.
+    fn watch_line(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let why = self.pull_request_watch.as_ref()?.ended?;
+        self.open_pull_request.then(|| {
+            div()
+                .w_full()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(Tokens::global(cx).colors().text_muted)
+                .child(ginka_ui::checks::watch_ended(why))
+        })
     }
 
     /// The pull request's checks, failures first, under a line that sums

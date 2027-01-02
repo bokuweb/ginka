@@ -223,6 +223,39 @@ pub struct PullRequest {
     pub closed_at: Option<i64>,
 }
 
+/// A pull request whose news is sent to a conversation as it happens.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestWatch {
+    /// The pull request's number.
+    pub number: u32,
+    /// The conversation that is told.
+    pub session: SessionId,
+    /// Why it stopped; `None` while it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<WatchEnd>,
+}
+
+/// Why a [`PullRequestWatch`] stopped by itself.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchEnd {
+    /// The pull request was merged.
+    Merged,
+    /// It was closed without being merged.
+    Closed,
+    /// Its workspace was archived.
+    Archived,
+    /// Someone stopped the conversation that was told.
+    Stopped,
+    /// Too many messages in a row were about comments alone.
+    OnlyComments,
+    /// It could not be read, or the conversation not reached, too many times
+    /// in a row.
+    Unreadable,
+}
+
 /// One agent conversation, scoped to one workspace and one driver.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1420,6 +1453,10 @@ pub struct WorkspaceSummary {
     /// MCP, or by a person — and when. Orca's worktree comment.
     #[serde(default)]
     pub status_note: Option<StatusNote>,
+    /// The watch on its pull request, going on or ended; `None` when none
+    /// was ever asked for, or it was turned off.
+    #[serde(default)]
+    pub pull_request_watch: Option<PullRequestWatch>,
 }
 
 /// The provider word for the MCP servers Ginka hands to every agent it
@@ -1705,6 +1742,7 @@ mod tests {
             queued: 0,
             pull_request: None,
             status_note: None,
+            pull_request_watch: None,
         };
         assert!(summary.needs_attention());
         assert_eq!(summary.id().0, "comet/bright-harbor");
@@ -1753,6 +1791,7 @@ mod tests {
             queued: 0,
             pull_request: None,
             status_note: None,
+            pull_request_watch: None,
         })
         .unwrap();
         let mut object = json.as_object().unwrap().clone();

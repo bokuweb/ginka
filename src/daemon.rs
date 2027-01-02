@@ -829,6 +829,39 @@ impl DaemonLink {
         }
     }
 
+    /// Clone a repository into `into`, or into Ginka's own directory, and
+    /// register it. The refusal is git's own.
+    pub async fn clone_project(
+        &self,
+        url: String,
+        into: Option<PathBuf>,
+        label: Option<String>,
+    ) -> Result<Project, String> {
+        match self
+            .ask_result(Request::CloneProject { url, into, label })
+            .await?
+        {
+            Response::Project { project } => Ok(project),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Make a private GitHub repository for a project and push it there.
+    /// Answers with its address.
+    pub async fn publish_project(&self, project: ProjectName) -> Result<String, String> {
+        match self
+            .ask_result(Request::PublishProject {
+                project,
+                repository: None,
+                public: false,
+            })
+            .await?
+        {
+            Response::Published { url } => Ok(url),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
     pub async fn stage(&self, workspace: &WorkspaceId, path: &str, staged: bool) {
         self.ask(Request::StageFile {
             workspace: workspace.clone(),
@@ -2088,6 +2121,22 @@ impl DaemonLink {
         self.ask_result(Request::FixFailingChecks {
             workspace: workspace.clone(),
             agent: None,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Have the workspace's latest conversation told what happens on its
+    /// pull request, or stop that.
+    pub async fn watch_pull_request(
+        &self,
+        workspace: &WorkspaceId,
+        watch: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::WatchPullRequest {
+            workspace: workspace.clone(),
+            watch,
+            session: None,
         })
         .await
         .map(|_| ())

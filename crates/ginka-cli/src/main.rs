@@ -332,6 +332,19 @@ enum Command {
         #[arg(long, requires = "fix")]
         agent: Option<String>,
     },
+    /// Watch the pull request open from a workspace's branch, and send its
+    /// conversation a message when checks fail or all pass, someone who can
+    /// push reviews or comments, or it comes to conflict with its base.
+    WatchPr {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// Stop watching.
+        #[arg(long)]
+        off: bool,
+        /// Tell this conversation instead of the workspace's latest one.
+        #[arg(long, conflicts_with = "off")]
+        session: Option<String>,
+    },
     /// Hand a stopped merge, rebase or cherry-pick's conflicts to an agent
     /// to resolve and finish.
     Resolve {
@@ -460,6 +473,29 @@ enum ProjectCommand {
         /// Reader-facing name; the stable project key still follows the folder.
         #[arg(long)]
         label: Option<String>,
+    },
+    /// Clone a repository and register it.
+    Clone {
+        /// What `git clone` takes, or `owner/name` for one on GitHub.
+        url: String,
+        /// The directory to make for it; one named after the repository in
+        /// the current directory when omitted.
+        path: Option<PathBuf>,
+        /// Reader-facing name; the stable project key still follows the folder.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Make a GitHub repository for a project that has no `origin` and push
+    /// its current branch there, with `gh`. Private unless `--public`.
+    Publish {
+        /// The project's name, as shown by `project list`.
+        project: String,
+        /// `name`, or `owner/name`; the folder's name when omitted.
+        #[arg(long)]
+        name: Option<String>,
+        /// Let anyone read it.
+        #[arg(long)]
+        public: bool,
     },
     /// List registered projects.
     List,
@@ -1974,11 +2010,35 @@ fn body_or_stdin(body: Option<String>) -> Result<String> {
 fn request_for(command: Command) -> Result<Request> {
     Ok(match command {
         Command::Project(ProjectCommand::Add { path, label }) => Request::AddProject {
-            path: match path {
-                Some(path) => path,
-                None => std::env::current_dir()?,
-            },
+            // From here: the daemon would read `.` from where it was started.
+            path: std::env::current_dir()?.join(path.unwrap_or_default()),
             label,
+        },
+        Command::Project(ProjectCommand::Clone { url, path, label }) => {
+            let here = std::env::current_dir()?;
+            let into = match path {
+                Some(path) => here.join(path),
+                None => here.join(ginka_core::clone::folder_for(&url)?),
+            };
+            // A path names a repository here, not where the daemon runs.
+            let url = match std::path::Path::new(&url).canonicalize() {
+                Ok(path) => path.display().to_string(),
+                Err(_) => url,
+            };
+            Request::CloneProject {
+                url,
+                into: Some(into),
+                label,
+            }
+        }
+        Command::Project(ProjectCommand::Publish {
+            project,
+            name,
+            public,
+        }) => Request::PublishProject {
+            project: ProjectName(project),
+            repository: name,
+            public,
         },
         Command::Project(ProjectCommand::List) => Request::ListProjects,
         Command::Project(ProjectCommand::Search {
@@ -2483,6 +2543,15 @@ fn request_for(command: Command) -> Result<Request> {
         } => Request::FixFailingChecks {
             workspace: WorkspaceId(workspace),
             agent,
+        },
+        Command::WatchPr {
+            workspace,
+            off,
+            session,
+        } => Request::WatchPullRequest {
+            workspace: WorkspaceId(workspace),
+            watch: !off,
+            session: session.map(SessionId),
         },
         Command::Resolve { workspace, agent } => Request::ResolveConflicts {
             workspace: WorkspaceId(workspace),
@@ -3430,7 +3499,7 @@ fn print(response: Response, patch: bool) {
         Response::Agents { agents } => print_agents(&agents),
         Response::Accounts { accounts } => print_accounts(&accounts, &[]),
         Response::Connectors { connectors } => print_connectors(&connectors),
-        Response::PullRequest { url } => println!("{url}"),
+        Response::PullRequest { url } | Response::Published { url } => println!("{url}"),
         Response::Synced { pulled, pushed } => match (pulled, pushed) {
             (false, false) => println!("already in step with the remote"),
             (true, false) => println!("pulled"),

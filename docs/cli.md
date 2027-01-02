@@ -28,6 +28,8 @@ Inspect and control the background daemon
 Manage registered projects
 
 - `ginka project add` — Register a repository or folder
+- `ginka project clone` — Clone a repository and register it (`ginka project clone <URL> [PATH] [--label <LABEL>]`). The address is what `git clone` takes, or `owner/name` for one on GitHub; without a path it goes into the current directory
+- `ginka project publish` — Make a GitHub repository for a project that has no `origin` and push its current branch there, with `gh` (`ginka project publish <PROJECT> [--name <NAME>] [--public]`). Private unless `--public`
 - `ginka project list` — List registered projects
 - `ginka project search` — Find literal source lines across every active workspace (`ginka project search <PROJECT> <QUERY>`)
 - `ginka project remove` — Forget a project. Its files are left alone (`ginka project remove <PROJECT>`)
@@ -289,6 +291,12 @@ The MCP servers Ginka hands to every agent (`all`), and those Claude Code and Co
 The checks on the workspace branch's pull request, read with `gh`; `--fix` hands the failing ones to the workspace's agent
 
 `ginka checks <WORKSPACE> [--fix] [--agent <AGENT>]`
+
+## `ginka watch-pr`
+
+Send a conversation the news on the pull request open from a workspace's branch: checks that failed, all of them passing, reviews and comments by people who can push, and conflicts. Nothing is sent while the agent works. It ends when the pull request is merged or closed, the conversation is stopped or the workspace archived
+
+`ginka watch-pr <WORKSPACE> [--off] [--session <SESSION>]`
 
 ## `ginka resolve`
 

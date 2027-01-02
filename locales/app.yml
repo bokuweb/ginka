@@ -124,6 +124,21 @@ project.add.cancel:
 project.add.submit:
   en: Create project
   ja: プロジェクトを作成
+project.add.url.placeholder:
+  en: Or clone one — a Git address, or owner/name on GitHub
+  ja: またはクローン — Git のアドレス、GitHub なら owner/name
+project.add.url.into:
+  en: Clone into
+  ja: クローン先
+project.add.url.hint:
+  en: Without a folder, it goes into Ginka's own
+  ja: 選ばなければ Ginka のフォルダーに入ります
+project.add.url.submit:
+  en: Clone project
+  ja: クローンして作成
+project.add.url.working:
+  en: Cloning…
+  ja: クローン中…
 project.add.failed:
   en: Ginka could not add this project
   ja: プロジェクトを追加できませんでした
@@ -2544,6 +2559,45 @@ cli.checks.none:
 surface.git.fix_checks:
   en: Fix failing checks
   ja: 失敗したチェックを直させる
+surface.git.watch:
+  en: Watch PR
+  ja: PR を見張る
+surface.git.watching:
+  en: Watching PR
+  ja: PR を見張り中
+surface.git.watch_tooltip:
+  en: Send this workspace's conversation a message when checks fail or all pass, someone who can push reviews or comments, or the pull request comes to conflict. Each message starts a turn.
+  ja: チェックの失敗や全通過、プッシュ権限のある人のレビューやコメント、競合の発生を、このワークスペースの会話に送ります。届くたびにエージェントが動きます。
+surface.git.publish:
+  en: Publish to GitHub
+  ja: GitHub に公開
+surface.git.publish.confirm:
+  en: Create a private repository and push?
+  ja: 非公開リポジトリを作ってプッシュしますか？
+surface.git.publish.working:
+  en: Publishing…
+  ja: 公開中…
+surface.git.publish_tooltip:
+  en: This project has no origin. Make a private GitHub repository named after its folder and push the current branch; `ginka project publish` takes another name or --public.
+  ja: このプロジェクトには origin がありません。フォルダー名で非公開の GitHub リポジトリを作り、現在のブランチをプッシュします。別の名前や --public は `ginka project publish` で指定できます。
+checks.watch.merged:
+  en: "No longer watched: it was merged"
+  ja: 見張りを終えました（マージされました）
+checks.watch.closed:
+  en: "No longer watched: it was closed"
+  ja: 見張りを終えました（クローズされました）
+checks.watch.archived:
+  en: "No longer watched: the workspace was archived"
+  ja: 見張りを終えました（ワークスペースがアーカイブされました）
+checks.watch.stopped:
+  en: "No longer watched: the conversation was stopped"
+  ja: 見張りを終えました（会話が停止されました）
+checks.watch.only_comments:
+  en: "No longer watched: ten messages in a row were only comments"
+  ja: 見張りを終えました（コメントだけの知らせが10回続きました）
+checks.watch.unreadable:
+  en: "No longer watched: it could not be read eight times in a row"
+  ja: 見張りを終えました（8回続けて読み取れませんでした）
 surface.git.fix_checks_tooltip:
   en: Send the pull request's failing checks, with their log links, to this workspace's conversation to fix
   ja: プルリクエストの失敗したチェックをログのリンク付きでこのワークスペースの会話に送り、直させます

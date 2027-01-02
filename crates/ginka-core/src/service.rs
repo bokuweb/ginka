@@ -32,7 +32,9 @@ use rusqlite::Connection;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod cleanup;
+mod pr_watch;
 pub use cleanup::clean_up_shared;
+pub use pr_watch::{WatchPlan, poll_watches_shared};
 
 /// Where the service announces things that happened.
 ///
@@ -1090,6 +1092,65 @@ impl Service {
                     Ok(Response::Checks { checks })
                 })
             }
+            Request::WatchPullRequest {
+                workspace,
+                watch: true,
+                session,
+            } => self.away_in(
+                &workspace,
+                crate::pr_watch::open_from,
+                move |service, worktree, (number, url)| {
+                    service.watch_pull_request(&worktree.workspace_id(), session, number, &url)
+                },
+            ),
+            Request::WatchPullRequest {
+                workspace,
+                watch: false,
+                ..
+            } => Step::Done(self.unwatch_pull_request(&workspace)),
+            // A clone takes as long as the repository is large.
+            Request::CloneProject { url, into, label } => {
+                let taken: Vec<String> = match self.projects() {
+                    Ok(projects) => projects.into_iter().map(|known| known.name.0).collect(),
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                let planned = crate::clone::plan(&url, into, &self.paths.repositories(), &taken);
+                let (url, into) = match planned {
+                    Ok(planned) => planned,
+                    Err(error) => return Step::Done(Err(failed(error))),
+                };
+                Step::Away(Box::new(move || {
+                    let cloned = crate::clone::clone(&url, &into);
+                    Box::new(move |service: &mut Service| {
+                        cloned.map_err(failed)?;
+                        service.add_project(&into, label.as_deref())
+                    })
+                }))
+            }
+            Request::PublishProject {
+                project,
+                repository,
+                public,
+            } => {
+                let project = match self.project(&project) {
+                    Ok(project) => project,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                Step::Away(Box::new(move || {
+                    let published =
+                        crate::clone::publish(&project.path, repository.as_deref(), public);
+                    Box::new(move |service: &mut Service| {
+                        let url = published.map_err(failed)?;
+                        project::set_has_origin(&service.conn(), &project.name, true)
+                            .map_err(failed)?;
+                        service.events.emit(DaemonEvent::ProjectsChanged);
+                        service.events.emit(DaemonEvent::WorkspacesChanged {
+                            project: project.name,
+                        });
+                        Ok(Response::Published { url })
+                    })
+                }))
+            }
             Request::FixFailingChecks { workspace, agent } => self.away_in(
                 &workspace,
                 crate::checks::read,
@@ -1130,6 +1191,21 @@ impl Service {
         }))
     }
 
+    /// Register a folder and adopt the worktrees it has.
+    fn add_project(
+        &mut self,
+        path: &std::path::Path,
+        label: Option<&str>,
+    ) -> Result<Response, RpcError> {
+        let project = registry::register_project_as(&self.conn(), path, label).map_err(failed)?;
+        registry::sync_worktrees(&self.conn(), &project).map_err(failed)?;
+        self.events.emit(DaemonEvent::ProjectsChanged);
+        self.events.emit(DaemonEvent::WorkspacesChanged {
+            project: project.name.clone(),
+        });
+        Ok(Response::Project { project })
+    }
+
     /// Answer a request that needs nothing from the network, start to end
     /// under the lock.
     fn answer(&mut self, request: Request) -> Result<Response, RpcError> {
@@ -1147,6 +1223,9 @@ impl Service {
             | Request::CreatePullRequest { .. }
             | Request::PullRequestChecks { .. }
             | Request::FixFailingChecks { .. }
+            | Request::WatchPullRequest { .. }
+            | Request::CloneProject { .. }
+            | Request::PublishProject { .. }
             | Request::CreateWorkspace { .. }
             | Request::FanOut { .. }
             | Request::CheckoutBranch { .. }
@@ -1187,16 +1266,7 @@ impl Service {
                 self.events.emit(DaemonEvent::ProjectsChanged);
                 Ok(Response::Ack)
             }
-            Request::AddProject { path, label } => {
-                let project = registry::register_project_as(&self.conn(), &path, label.as_deref())
-                    .map_err(failed)?;
-                registry::sync_worktrees(&self.conn(), &project).map_err(failed)?;
-                self.events.emit(DaemonEvent::ProjectsChanged);
-                self.events.emit(DaemonEvent::WorkspacesChanged {
-                    project: project.name.clone(),
-                });
-                Ok(Response::Project { project })
-            }
+            Request::AddProject { path, label } => self.add_project(&path, label.as_deref()),
             Request::RemoveProject { project } => {
                 self.refuse_while_running(|workspace| {
                     workspace.parts().is_some_and(|(owner, _)| owner == project)
@@ -1846,6 +1916,7 @@ impl Service {
             Request::CancelSession { session } => {
                 self.session(&session)?;
                 self.sessions.cancel(&session);
+                self.end_watches_of(&session);
                 Ok(Response::Ack)
             }
             Request::SessionTranscriptTail {
@@ -5557,6 +5628,15 @@ impl Service {
             .map(|session| self.sessions.queued_count(&session.id))
             .unwrap_or(0);
         let id = worktree.workspace_id();
+        // Bound first: a guard in the literal below is held to its end, and
+        // a second one there would wait on it forever.
+        let (status_note, pull_request_watch) = {
+            let conn = self.conn();
+            (
+                project::status_note(&conn, &id).unwrap_or_default(),
+                crate::pr_watch::shown(&conn, &id).unwrap_or_default(),
+            )
+        };
         WorkspaceSummary {
             indexed,
             worktree,
@@ -5565,7 +5645,8 @@ impl Service {
             last_commit_at,
             queued,
             pull_request: self.pull_requests.get(&id).cloned(),
-            status_note: project::status_note(&self.conn(), &id).unwrap_or_default(),
+            status_note,
+            pull_request_watch,
         }
     }
 }

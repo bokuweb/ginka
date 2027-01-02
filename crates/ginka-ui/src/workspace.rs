@@ -56,6 +56,8 @@ pub struct ProjectRow {
     pub default_branch: SharedString,
     /// Git repository or plain folder; a plain folder hides branch, pull-request and worktree controls.
     pub kind: ProjectKind,
+    /// A repository with no `origin`, which can be published to GitHub.
+    pub unpublished: bool,
 }
 
 impl ProjectRow {
@@ -71,6 +73,7 @@ impl ProjectRow {
             path: project.path.to_string_lossy().to_string().into(),
             default_branch: project.default_branch.clone().into(),
             kind: project.kind,
+            unpublished: project.kind == ProjectKind::Git && project.has_origin == Some(false),
         }
     }
 }
@@ -500,6 +503,8 @@ pub struct SessionRow {
     pub indexed: bool,
     /// The pull request opened from the branch, drawn as its state's mark.
     pub pull_request: Option<PullRequest>,
+    /// The watch on that pull request, going on or ended.
+    pub pull_request_watch: Option<ginka_protocol::PullRequestWatch>,
     /// The line of status last written on the workspace, drawn under the
     /// title in the row's quietest colour.
     pub status_note: Option<SharedString>,
@@ -595,6 +600,7 @@ impl SessionRow {
             queued: summary.queued,
             indexed: summary.indexed,
             pull_request: summary.pull_request.clone(),
+            pull_request_watch: summary.pull_request_watch.clone(),
             status_note: summary
                 .status_note
                 .as_ref()
@@ -694,6 +700,7 @@ impl SessionRow {
             queued: 0,
             indexed: false,
             pull_request: None,
+            pull_request_watch: None,
             status_note: None,
             session_state: None,
             updated_at: None,
@@ -1154,6 +1161,7 @@ mod tests {
             indexed: false,
             queued: 0,
             pull_request: None,
+            pull_request_watch: None,
             status_note: None,
         }
     }
@@ -1323,6 +1331,7 @@ mod tests {
             path: format!("/tmp/{name}").into(),
             default_branch: default_branch.into(),
             kind: ProjectKind::Git,
+            unpublished: false,
         }
     }
 
@@ -1426,6 +1435,7 @@ mod tests {
         let id = row.workspace.clone();
         let folder = ProjectRow {
             kind: ProjectKind::Plain,
+            unpublished: false,
             ..project_row("notes", "")
         };
         assert_eq!(workspace_for_new_chat(&[row], &folder), Some(id));

@@ -6031,3 +6031,181 @@ fn a_codex_fork_branches_the_thread_over_the_app_server() {
         Some("th-fake")
     );
 }
+
+/// A read of a watched pull request with one failed check and, when given, a
+/// comment by someone who can push.
+fn watched(run: u32, comment: Option<&str>) -> ginka_core::pr_watch::Reading {
+    use ginka_core::pr_watch::{Reading, Remark, RemarkKind};
+    use ginka_protocol::model::{CheckRun, CheckState};
+    Reading {
+        head: "abc".into(),
+        checks: vec![CheckRun {
+            name: "test".into(),
+            workflow: Some("CI".into()),
+            state: CheckState::Failed,
+            link: Some(format!("https://github.com/o/r/actions/runs/{run}")),
+        }],
+        remarks: comment
+            .map(|id| Remark {
+                id: id.into(),
+                author: "ada".into(),
+                trusted: true,
+                own: false,
+                at: 0,
+                kind: RemarkKind::Comment,
+                url: format!("https://github.com/o/r/pull/7#{id}"),
+            })
+            .into_iter()
+            .collect(),
+        ..Reading::default()
+    }
+}
+
+/// How the workspace's watch stands, as the listing shows it.
+fn watch_shown(fixture: &mut Fixture) -> Option<ginka_protocol::PullRequestWatch> {
+    match fixture.ask(Request::ListWorkspaces { project: None }) {
+        Response::Workspaces { workspaces } => workspaces
+            .into_iter()
+            .find(|summary| summary.id() == fixture.workspace)
+            .and_then(|summary| summary.pull_request_watch),
+        other => panic!("expected workspaces, got {other:?}"),
+    }
+}
+
+/// The next read of the watched pull request, once its conversation is let go
+/// of: that comes a moment after its turn is stored as finished.
+fn next_read(fixture: &mut Fixture) -> ginka_core::service::WatchPlan {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(plan) = fixture.service.watch_plan().pop() {
+            return plan;
+        }
+        assert!(Instant::now() < deadline, "it was never due again");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A finished conversation watching pull request 7.
+fn watching() -> (Fixture, SessionId) {
+    let mut fixture = Fixture::new();
+    let answer = [
+        r#"{"type":"system","subtype":"init","session_id":"vendor-watch"}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"vendor-watch"}"#,
+    ]
+    .join("\n");
+    let session = fixture.start(&answer, "open a pull request");
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    let workspace = fixture.workspace.clone();
+    fixture
+        .service
+        .watch_pull_request(&workspace, None, 7, "https://github.com/o/r/pull/7")
+        .unwrap();
+    (fixture, session)
+}
+
+#[test]
+fn news_on_a_watched_pull_request_wakes_its_conversation_once() {
+    let (mut fixture, session) = watching();
+    let shown = watch_shown(&mut fixture).unwrap();
+    assert_eq!((shown.number, shown.ended), (7, None));
+    assert_eq!(shown.session, session);
+
+    let plan = next_read(&mut fixture);
+    fixture.service.take_watch(plan, Ok(watched(1, None)));
+    assert_eq!(fixture.settle(&session), SessionState::Finished);
+    let sent = prompts(&mut fixture, &session);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("CI / test"), "{}", sent[1]);
+
+    // The same read again says nothing, also after a restart.
+    fixture.restart();
+    let plan = next_read(&mut fixture);
+    fixture.service.take_watch(plan, Ok(watched(1, None)));
+    assert_eq!(prompts(&mut fixture, &session).len(), 2);
+
+    // Merged: nothing more to watch, and the listing says why.
+    let plan = next_read(&mut fixture);
+    let merged = ginka_core::pr_watch::Reading {
+        over: Some(ginka_protocol::model::WatchEnd::Merged),
+        ..Default::default()
+    };
+    fixture.service.take_watch(plan, Ok(merged));
+    assert!(fixture.service.watch_plan().is_empty());
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(ginka_protocol::model::WatchEnd::Merged)
+    );
+    assert_eq!(prompts(&mut fixture, &session).len(), 2);
+}
+
+#[test]
+fn a_read_that_lost_its_watch_meanwhile_wakes_nobody() {
+    let (mut fixture, session) = watching();
+    let plan = next_read(&mut fixture);
+    fixture.ask(Request::WatchPullRequest {
+        workspace: fixture.workspace.clone(),
+        watch: false,
+        session: None,
+    });
+    assert_eq!(watch_shown(&mut fixture), None);
+    fixture.service.take_watch(plan, Ok(watched(1, None)));
+    assert_eq!(prompts(&mut fixture, &session).len(), 1);
+}
+
+#[test]
+fn stopping_the_conversation_or_archiving_its_workspace_ends_the_watch() {
+    use ginka_protocol::model::WatchEnd;
+    let (mut fixture, session) = watching();
+    fixture.ask(Request::CancelSession { session });
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(WatchEnd::Stopped)
+    );
+
+    let (mut fixture, _) = watching();
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: fixture.workspace.clone(),
+        archived: true,
+    });
+    assert!(fixture.service.watch_plan().is_empty());
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(WatchEnd::Archived)
+    );
+}
+
+#[test]
+fn a_watch_gives_up_on_endless_comments_and_on_endless_failures() {
+    use ginka_core::pr_watch::{MAX_COMMENT_WAKES, MAX_FAILURES};
+    use ginka_protocol::model::WatchEnd;
+    let (mut fixture, session) = watching();
+    let plan = next_read(&mut fixture);
+    fixture.service.take_watch(plan, Ok(watched(1, None)));
+    for comment in 0..=MAX_COMMENT_WAKES {
+        fixture.settle(&session);
+        let plan = next_read(&mut fixture);
+        let reading = watched(1, Some(&format!("c{comment}")));
+        fixture.service.take_watch(plan, Ok(reading));
+    }
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(WatchEnd::OnlyComments)
+    );
+    assert_eq!(
+        prompts(&mut fixture, &session).len() as u32,
+        2 + MAX_COMMENT_WAKES
+    );
+
+    let (mut fixture, session) = watching();
+    for _ in 0..MAX_FAILURES {
+        let plan = next_read(&mut fixture);
+        fixture
+            .service
+            .take_watch(plan, Err(anyhow::anyhow!("no network")));
+    }
+    assert_eq!(
+        watch_shown(&mut fixture).unwrap().ended,
+        Some(WatchEnd::Unreadable)
+    );
+    assert_eq!(prompts(&mut fixture, &session).len(), 1);
+}

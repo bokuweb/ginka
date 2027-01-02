@@ -128,7 +128,7 @@ fn project_exists(conn: &Connection, name: &str) -> Result<bool> {
 /// Slugified so it is safe in paths, ids and shell arguments. A directory whose
 /// name slugifies to nothing — one written entirely in a non-ASCII script —
 /// falls back to a fixed word rather than producing an empty primary key.
-fn project_name_for(root: &Path) -> String {
+pub(crate) fn project_name_for(root: &Path) -> String {
     let raw = root
         .file_name()
         .map(|name| name.to_string_lossy().to_string())

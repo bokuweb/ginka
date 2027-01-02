@@ -1346,6 +1346,17 @@ impl Shell {
                         .detach();
                     }
                 }
+                crate::surfaces::SurfaceEvent::WatchPullRequest(watch) => {
+                    if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
+                    {
+                        let (link, watch) = (this.link.clone(), *watch);
+                        this.after_row_change(
+                            async move { link.watch_pull_request(&workspace, watch).await },
+                            cx,
+                        );
+                    }
+                }
+                crate::surfaces::SurfaceEvent::Publish => this.publish_project(cx),
                 crate::surfaces::SurfaceEvent::FixCommit { message, output } => {
                     if let Some(workspace) = this.session.as_ref().map(|row| row.workspace.clone())
                     {
@@ -2353,13 +2364,23 @@ impl Shell {
                 cx.notify();
             }
         });
+        let url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(rust_i18n::t!("project.add.url.placeholder").to_string())
+        });
+        let url_changed = cx.subscribe(&url, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         name.read(cx).focus_handle(cx).focus(window, cx);
         self.add_project = Some(AddProject {
             name,
+            url,
             path: None,
             error: None,
             busy: false,
-            _name_changed: name_changed,
+            _changed: [name_changed, url_changed],
         });
         cx.notify();
     }
@@ -2390,7 +2411,10 @@ impl Shell {
                 let Some(dialog) = this.add_project.as_mut() else {
                     return;
                 };
+                // With an address typed, this is where the clone goes, not
+                // what it is called.
                 if dialog.name.read(cx).value().trim().is_empty()
+                    && dialog.url.read(cx).value().trim().is_empty()
                     && let Some(folder) = path.file_name().and_then(|name| name.to_str())
                 {
                     dialog
@@ -2769,6 +2793,10 @@ impl Shell {
         if dialog.busy {
             return;
         }
+        let url = dialog.url.read(cx).value().trim().to_string();
+        if !url.is_empty() {
+            return self.submit_clone(url, window, cx);
+        }
         let draft = match validate_project_draft(
             dialog.name.read(cx).value().as_ref(),
             dialog.path.clone(),
@@ -2804,6 +2832,59 @@ impl Shell {
                     dialog.busy = false;
                     dialog.error = Some(rust_i18n::t!("project.add.failed").to_string());
                     cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Clone what the dialog names, into the folder it chose or Ginka's own.
+    fn submit_clone(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.add_project.as_mut() else {
+            return;
+        };
+        let into = match (
+            dialog.path.clone(),
+            ginka_core::clone::folder_for(&url).map_err(|error| error.to_string()),
+        ) {
+            (_, Err(error)) => {
+                dialog.error = Some(error);
+                cx.notify();
+                return;
+            }
+            (folder, Ok(name)) => folder.map(|folder| folder.join(name)),
+        };
+        let label =
+            Some(dialog.name.read(cx).value().trim().to_string()).filter(|label| !label.is_empty());
+        dialog.busy = true;
+        dialog.error = None;
+        cx.notify();
+
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let cloned = cx
+                .background_spawn(async move { link.clone_project(url, into, label).await })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                // Closed while it was cloning: the project is in the list,
+                // and the reader is left where they went.
+                let Some(dialog) = this.add_project.as_mut() else {
+                    if let Err(error) = cloned {
+                        this.show_notice(error, cx);
+                    }
+                    return;
+                };
+                match cloned {
+                    Ok(project) => {
+                        this.add_project = None;
+                        this.start_new_chat(Some(project.name), window, cx);
+                    }
+                    Err(error) => {
+                        dialog.busy = false;
+                        dialog.error = Some(error);
+                        cx.notify();
+                    }
                 }
             })
             .ok();
@@ -4163,6 +4244,22 @@ impl Shell {
                 .background_spawn(async move { link.create_pull_request(&workspace).await })
                 .await;
             surfaces.update(cx, |surfaces, cx| surfaces.set_pull_request(result, cx));
+        })
+        .detach();
+    }
+
+    /// Put the project on GitHub, and say where it is.
+    fn publish_project(&mut self, cx: &mut Context<Self>) {
+        let Some((project, _)) = self.session.as_ref().and_then(|row| row.workspace.parts()) else {
+            return;
+        };
+        let link = self.link.clone();
+        let surfaces = self.surfaces.clone();
+        cx.spawn(async move |_, cx| {
+            let result = cx
+                .background_spawn(async move { link.publish_project(project).await })
+                .await;
+            surfaces.update(cx, |surfaces, cx| surfaces.set_published(result, cx));
         })
         .detach();
     }
@@ -16142,9 +16239,19 @@ impl Shell {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| rust_i18n::t!("project.add.source.empty").to_string());
+        let cloning = !dialog.url.read(cx).value().trim().is_empty();
         let ready = !dialog.busy
-            && validate_project_draft(dialog.name.read(cx).value().as_ref(), dialog.path.clone())
-                .is_ok();
+            && (cloning
+                || validate_project_draft(
+                    dialog.name.read(cx).value().as_ref(),
+                    dialog.path.clone(),
+                )
+                .is_ok());
+        let url_focused = dialog
+            .url
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
         // The box is the field's border, so it is the box that shows focus;
         // the field inside draws none of its own.
         let name_focused = dialog
@@ -16235,10 +16342,41 @@ impl Shell {
                                 ),
                         )
                         .child(
+                            h_flex()
+                                .w_full()
+                                .h(px(46.))
+                                .px_3()
+                                .gap_2()
+                                .items_center()
+                                .rounded(px(tokens.radius.control()))
+                                .border_1()
+                                .border_color(if url_focused {
+                                    cx.theme().ring
+                                } else {
+                                    tokens.colors().border_subtle
+                                })
+                                .child(
+                                    Icon::new(IconName::Globe)
+                                        .size_4()
+                                        .text_color(tokens.colors().text_secondary),
+                                )
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&dialog.url)
+                                            .appearance(false)
+                                            .focus_bordered(false),
+                                    ),
+                                ),
+                        )
+                        .child(
                             div()
                                 .text_sm()
                                 .text_color(tokens.colors().text_secondary)
-                                .child(rust_i18n::t!("project.add.source.label").to_string()),
+                                .child(if cloning {
+                                    rust_i18n::t!("project.add.url.into").to_string()
+                                } else {
+                                    rust_i18n::t!("project.add.source.label").to_string()
+                                }),
                         )
                         .child(
                             v_flex()
@@ -16272,9 +16410,11 @@ impl Shell {
                                     div()
                                         .text_xs()
                                         .text_color(tokens.colors().text_muted)
-                                        .child(
-                                            rust_i18n::t!("project.add.source.hint").to_string(),
-                                        ),
+                                        .child(if cloning {
+                                            rust_i18n::t!("project.add.url.hint").to_string()
+                                        } else {
+                                            rust_i18n::t!("project.add.source.hint").to_string()
+                                        }),
                                 ),
                         )
                         .children(dialog.error.clone().map(|error| {
@@ -16325,7 +16465,15 @@ impl Shell {
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_add_project(window, cx)
                                         }))
-                                        .child(rust_i18n::t!("project.add.submit").to_string()),
+                                        .child(match (cloning, dialog.busy) {
+                                            (true, true) => {
+                                                rust_i18n::t!("project.add.url.working").to_string()
+                                            }
+                                            (true, false) => {
+                                                rust_i18n::t!("project.add.url.submit").to_string()
+                                            }
+                                            _ => rust_i18n::t!("project.add.submit").to_string(),
+                                        }),
                                 ),
                         ),
                 )
@@ -18292,9 +18440,20 @@ impl Render for Shell {
                     )
                 })
             });
+            let watch = self
+                .session
+                .as_ref()
+                .and_then(|row| row.pull_request_watch.clone());
+            let unpublished = workspace.parts().is_some_and(|(name, _)| {
+                self.projects
+                    .iter()
+                    .any(|project| project.name == name && project.unpublished)
+            });
             self.surfaces.update(cx, |surfaces, cx| {
                 surfaces.set_workspace(workspace, window, cx);
                 surfaces.set_open_pull_request(open_pull_request);
+                surfaces.set_pull_request_watch(watch);
+                surfaces.set_unpublished(unpublished);
             });
         }
         // Copied out: the headers below bind listeners through `cx`, and a
@@ -18673,14 +18832,17 @@ struct LoginKey {
 struct AddProject {
     /// Reader-facing name stored separately from the stable path-derived key.
     name: Entity<InputState>,
-    /// Source folder selected through the platform picker.
+    /// A repository to clone, instead of a folder that is already here.
+    url: Entity<InputState>,
+    /// Source folder selected through the platform picker; with a `url`, the
+    /// one the clone goes into.
     path: Option<PathBuf>,
     /// What validation or the daemon refused.
     error: Option<String>,
     /// Set while the daemon is being asked, so Return twice is one request.
     busy: bool,
-    /// Keeps the name field driving the modal's validation state.
-    _name_changed: Subscription,
+    /// Keeps the fields driving the modal's validation state.
+    _changed: [Subscription; 2],
 }
 
 /// The palette's own state while it is open.

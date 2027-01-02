@@ -158,6 +158,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0037_cleanup",
         include_str!("../../../db/migrations/0037_cleanup.sql"),
     ),
+    (
+        "0038_pull_request_watches",
+        include_str!("../../../db/migrations/0038_pull_request_watches.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.

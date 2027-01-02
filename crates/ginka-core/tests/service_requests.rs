@@ -4328,3 +4328,74 @@ fn a_login_is_given_an_api_key_and_its_sign_in_is_not_replaced_unasked() {
     let settings = std::fs::read_to_string(home.path().join("state/settings.json")).unwrap();
     assert!(!settings.contains("sk-"), "{settings}");
 }
+
+#[test]
+fn a_cloned_repository_is_registered_and_nothing_is_cloned_over() {
+    let mut fixture = Fixture::new();
+    fixture.with_project();
+    let source = fixture.repo().display().to_string();
+    let clone = |into| Request::CloneProject {
+        url: source.clone(),
+        into,
+        label: Some("Copy".into()),
+    };
+    let into = fixture.work.path().join("copy");
+    let (named, unnamed) = (clone(Some(into.clone())), clone(None));
+    match fixture.ask(named.clone()) {
+        Response::Project { project } => {
+            assert_eq!(project.path, into.canonicalize().unwrap());
+            assert_eq!(project.label.as_deref(), Some("Copy"));
+            assert_eq!(project.has_origin, Some(true));
+        }
+        other => panic!("expected a project, got {other:?}"),
+    }
+    let error = fixture.service.handle(named).unwrap_err();
+    assert!(error.message.contains("already exists"), "{error}");
+
+    // With no directory named, in Ginka's own, and beside the project of the
+    // same name rather than in its place.
+    match fixture.ask(unnamed) {
+        Response::Project { project } => assert!(
+            project.path.ends_with("state/repositories/comet-2"),
+            "{}",
+            project.path.display()
+        ),
+        other => panic!("expected a project, got {other:?}"),
+    }
+
+    let elsewhere = fixture.work.path().join("elsewhere/comet");
+    let error = fixture
+        .service
+        .handle(clone(Some(elsewhere.clone())))
+        .unwrap_err();
+    assert!(error.message.contains("a project called comet"), "{error}");
+    assert!(!elsewhere.exists());
+
+    let gone = fixture.work.path().join("gone");
+    let missing = fixture.service.handle(Request::CloneProject {
+        url: fixture.work.path().join("nothing").display().to_string(),
+        into: Some(gone.clone()),
+        label: None,
+    });
+    assert!(missing.is_err());
+    assert!(!gone.exists(), "a failed clone leaves nothing behind");
+}
+
+#[test]
+fn a_project_with_an_origin_is_not_published_again() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    support::git(
+        &fixture.repo(),
+        &["remote", "add", "origin", "https://example.invalid/r.git"],
+    );
+    let error = fixture
+        .service
+        .handle(Request::PublishProject {
+            project,
+            repository: None,
+            public: false,
+        })
+        .unwrap_err();
+    assert!(error.message.contains("already has an origin"), "{error}");
+}

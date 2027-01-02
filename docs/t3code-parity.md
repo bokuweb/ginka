@@ -95,14 +95,14 @@ Known limit: a conversation whose directory no longer exists is not listed.
 | Commit, push, open a PR; written by an agent | **Done** through `gh`. |
 | Rewind with or without files | **Done.** |
 | Review, guide and merge PRs in the app | **Partial**: behind `--features github`. |
-| Watch a PR and wake the agent | **Partial**: checks are shown and handed over on request. |
+| Watch a PR and wake the agent | **Done**, *new*: `ginka watch-pr`, `ginka_watch_pr` and *Watch PR*. One per workspace; only comments by people who can push count, and a merge ends it without a wake. |
 | Stacked PRs | **Missing.** |
 | GitLab, Forgejo, Bitbucket, Azure DevOps and others; several `gh` accounts | **Missing.** |
 | Linear and Jira | **Out** (§3.2). |
 | Several repositories in one project; submodules; sparse checkout; custom layout scripts | **Missing.** |
 | Setup scripts on a new worktree | **Done** per project; not read from a file in the repository. |
 | Worktree cleanup rules | **Done**, *new*: `cleanup_archived_days`, off by default; only what loses nothing, and restoring makes the folder again. |
-| Clone or publish a repository | **Missing.** |
+| Clone or publish a repository | **Done**, *new*: `project clone`, `project publish`, the add-project dialog and the Git surface. Publishing is to GitHub only. |
 
 ## Tools beside the conversation
 
@@ -137,6 +137,11 @@ Known limit: a conversation whose directory no longer exists is not listed.
 
 ## Next, in order
 
-Nothing cheap is left that daily use would notice. Each of the large ones —
-remote clients, workflows, devices, several repositories per project — is a
-milestone and needs its own design.
+1. `@` a conversation, and cite a reply: what one conversation learned is
+   retyped into the next.
+2. Setup read from a file in the repository, so a clone is ready to work in.
+   It runs what the repository says, so it needs a trust question first.
+3. Move a conversation to another project.
+
+Each of the large ones — remote clients, workflows, devices, several
+repositories per project — is a milestone and needs its own design.

@@ -238,6 +238,7 @@ mod tests {
             path: format!("/tmp/{name}").into(),
             default_branch: "main".into(),
             kind: ProjectKind::Git,
+            unpublished: false,
         }
     }
 

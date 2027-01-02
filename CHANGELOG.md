@@ -4,6 +4,21 @@ Notable changes, newest first.
 
 ## Unreleased
 
+### Pull requests and repositories
+- A pull request can be watched: *Watch PR* in the Git surface,
+  `ginka watch-pr <workspace>`, or an agent asking with `ginka_watch_pr`. When
+  checks fail or all pass, someone who can push reviews or comments, or it
+  comes to conflict, the conversation is sent a message and goes on working.
+  It ends when the pull request is merged or closed, the conversation is
+  stopped, or the workspace is archived.
+- A project can be cloned: paste a Git address, or `owner/name`, in the
+  add-project dialog, or use `ginka project clone`.
+- A project with no remote can be published as a private GitHub repository
+  from the Git surface, or with `ginka project publish` (`--public`, `--name`).
+- `ginka checks` no longer fails on a pull request that has no checks yet.
+- `ginka project add .` adds the directory the command runs in, not the one
+  the daemon was started from.
+
 ### Agents
 - Ginka comes with an agent of its own, for an OpenAI API key and no other CLI.
   Enter the key on the home screen or with `ginka account api-key ginka`. It
