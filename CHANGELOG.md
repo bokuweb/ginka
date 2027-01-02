@@ -332,6 +332,13 @@ Notable changes, newest first.
 - Ginka has a logo and an app icon: six prompt chevrons set as a silver
   flower. The macOS bundle and the Linux desktop entry both carry it.
 
+### Speed
+- Checkpoints no longer read the whole repository at every turn, and nothing
+  waits on one being taken.
+- Long conversations draw faster, and fork faster.
+- An agent's text keeps streaming while the workspace list is read again, and
+  the list is read faster with many workspaces.
+
 ## 0.2.0 — 2026-10-05
 
 ### Agents and sessions
