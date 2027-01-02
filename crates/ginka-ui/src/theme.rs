@@ -550,7 +550,8 @@ impl Colors {
     // AppKit already supplies a tinted material behind the renderer.
     fn window_tint(&self, native: bool) -> Hsla {
         if native {
-            self.bg_window.opacity(0.52)
+            self.bg_window
+                .opacity(if self.light() { 0.24 } else { 0.36 })
         } else {
             self.bg_window
         }
@@ -558,7 +559,10 @@ impl Colors {
 
     fn sidebar_stops(&self) -> [Hsla; 2] {
         if self.light() {
-            [self.bg_surface.opacity(0.09), self.bg_surface.opacity(0.04)]
+            [
+                self.bg_surface.opacity(0.055),
+                self.bg_surface.opacity(0.015),
+            ]
         } else {
             [self.accent.opacity(0.085), self.bg_sidebar.opacity(0.35)]
         }
@@ -782,7 +786,10 @@ mod tests {
             }
             for tint in colors.sidebar_stops() {
                 let through = (1. - colors.window_tint(true).a) * (1. - tint.a);
-                assert!(through >= 0.60, "{mode:?}: {through}");
+                assert!(
+                    through >= if colors.light() { 0.79 } else { 0.60 },
+                    "{mode:?}: {through}"
+                );
             }
         }
     }

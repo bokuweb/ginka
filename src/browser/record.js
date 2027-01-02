@@ -58,8 +58,4 @@
     if (el) send("scroll", { target: selector(e.target), x: Math.round(el.scrollLeft), y: Math.round(el.scrollTop) });
   });
   window.__ginkaStopRecording = () => controller.abort();
-  // Let the confirmation row collapse before measuring the viewport.
-  requestAnimationFrame(() => requestAnimationFrame(() => {
-    if (!controller.signal.aborted) send("viewport", { width: innerWidth, height: innerHeight });
-  }));
 })();

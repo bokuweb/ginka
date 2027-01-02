@@ -1087,6 +1087,8 @@ impl Render for BrowserPane {
                     .border_2()
                     .border_color(tokens.colors().bg_surface)
             }));
+        #[cfg(target_os = "macos")]
+        let content = content.children(self.recording_preview(cx));
         let page = match self.viewport {
             None => div().flex_1().min_h_0().child(content),
             // Never larger than the panel: the page is a native view on
