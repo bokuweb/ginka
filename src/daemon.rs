@@ -426,9 +426,9 @@ impl DaemonLink {
     }
 
     /// Start an agent in a workspace, and return the session it created.
-    pub async fn start_session(&self, launch: SessionLaunch) -> Option<Session> {
+    pub async fn start_session(&self, launch: SessionLaunch) -> Result<Session, String> {
         match self
-            .ask(Request::StartSession {
+            .ask_result(Request::StartSession {
                 workspace: launch.workspace,
                 agent: launch.agent,
                 prompt: launch.prompt,
@@ -439,10 +439,10 @@ impl DaemonLink {
                 access_mode: launch.access,
                 origin: None,
             })
-            .await
+            .await?
         {
-            Some(Response::Session { session }) => Some(session),
-            _ => None,
+            Response::Session { session } => Ok(session),
+            other => Err(format!("unexpected answer {other:?}")),
         }
     }
 

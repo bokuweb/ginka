@@ -3645,3 +3645,45 @@ surface.git.restack_tooltip:
 sidebar.action.stack:
   en: New worktree on top…
   ja: この上に新しいワークツリー…
+side_chat.side:
+  en: "Side chat"
+  ja: "サイドチャット"
+side_chat.btw:
+  en: "Quick question, read-only"
+  ja: "ちょっとした質問（読み取り専用）"
+side_chat.of:
+  en: "%{kind} · from “%{title}”"
+  ja: "%{kind} · 「%{title}」から"
+side_chat.back:
+  en: "Back"
+  ja: "元の会話へ"
+side_chat.add:
+  en: "Add to chat"
+  ja: "会話に追加"
+side_chat.add.tooltip:
+  en: "Cite it in the prompt, so the agent reads what it came to"
+  ja: "プロンプトに引用し、内容をエージェントに渡します"
+side_chat.open:
+  en: "Open"
+  ja: "全体を開く"
+side_chat.open.tooltip:
+  en: "Go to it as a conversation of its own"
+  ja: "独立した会話として表示"
+side_chat.close:
+  en: "Close"
+  ja: "閉じる"
+side_chat.close.tooltip:
+  en: "Put it away; it stays under Conversations"
+  ja: "閉じても「会話を切り替え」に残ります"
+side_chat.stop:
+  en: "Stop"
+  ja: "停止"
+side_chat.waiting:
+  en: "It needs your answer: open it"
+  ja: "回答が必要です。「全体を開く」から答えてください"
+side_chat.failed:
+  en: "The turn failed"
+  ja: "ターンが失敗しました"
+side_chat.placeholder:
+  en: "Ask aside…"
+  ja: "ここで続けて質問…"

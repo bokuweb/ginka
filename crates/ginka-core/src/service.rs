@@ -26,7 +26,7 @@ use ginka_protocol::ids::slugify;
 use ginka_protocol::model::TranscriptPayload;
 use ginka_protocol::model::{
     AgentStatus, ChangeSource, Changes, Checkpoint, EVERY_AGENT, Project, ProjectKind, Session,
-    SessionOrigin, SessionState, WorkspaceRepository, WorkspaceSummary, Worktree,
+    SessionOrigin, SessionState, SideKind, SideOf, WorkspaceRepository, WorkspaceSummary, Worktree,
 };
 use ginka_protocol::provider::{AccessMode, OptionOutcome, ProviderKind, SessionOptions};
 use ginka_protocol::rpc::{ProviderSetting, Request, Response};
@@ -3786,6 +3786,7 @@ impl Service {
             preamble,
             goal,
             first_turn,
+            None,
         )
     }
 
@@ -3805,6 +3806,7 @@ impl Service {
         preamble: Option<String>,
         goal: Option<String>,
         first_turn: Option<AccessMode>,
+        side_of: Option<SideOf>,
     ) -> Result<Response, RpcError> {
         let worktree = self.worktree(&workspace)?;
         let driver = self.driver(agent)?;
@@ -3836,6 +3838,7 @@ impl Service {
             vendor_session_id: None,
             access_mode,
             origin,
+            side_of,
             created_at: now,
             updated_at: now,
         };
@@ -4001,6 +4004,7 @@ impl Service {
             vendor_session_id: None,
             access_mode: original.access_mode,
             origin: original.origin.clone(),
+            side_of: original.side_of.clone(),
             created_at,
             updated_at: created_at,
         };
@@ -4017,6 +4021,8 @@ impl Service {
                 crate::conversation_commands::set_goal(&tx, &replacement.id, Some(&objective))
                     .map_err(failed)?;
             }
+            crate::conversation_commands::move_sides(&tx, &original.id, &replacement.id)
+                .map_err(failed)?;
             session::copy_transcript(&tx, &original.id, &replacement.id, None).map_err(failed)?;
             session::copy_subdirectory(&tx, &original.id, &replacement.id).map_err(failed)?;
             let carried = session::transcript(&tx, &replacement.id, None, None).map_err(failed)?;
@@ -4113,6 +4119,9 @@ impl Service {
             // the original.
             access_mode: original.access_mode,
             origin: None,
+            // An edited prompt is the same aside taken another way; a fork is
+            // a conversation of its own.
+            side_of: original.side_of.clone().filter(|_| fresh_thread),
             // A fork has not run anything yet.
             state: SessionState::Idle,
             title: Some(match (&original.title, moved) {
@@ -4326,6 +4335,7 @@ impl Service {
             service_tier: None,
             access_mode: AccessMode::default(),
             origin: None,
+            side_of: None,
             state: SessionState::Idle,
             title: Some(found.session.title.clone()).filter(|title| !title.is_empty()),
             summary: Some(format!("resumed from the {} CLI", found.session.agent)),
@@ -4901,6 +4911,14 @@ impl Service {
                     "This is a connected side conversation. Use the main conversation as context, but keep this conversation's messages separate."
                 };
                 let preamble = format!("{instruction}\n\n{digest}");
+                let side_of = Some(SideOf {
+                    session: id.clone(),
+                    kind: if is_btw {
+                        SideKind::Btw
+                    } else {
+                        SideKind::Side
+                    },
+                });
                 if question.is_empty() {
                     let now = now();
                     let side = Session {
@@ -4917,6 +4935,7 @@ impl Service {
                         vendor_session_id: None,
                         access_mode: stored.access_mode,
                         origin: None,
+                        side_of,
                         created_at: now,
                         updated_at: now,
                     };
@@ -4924,13 +4943,12 @@ impl Service {
                     session::insert(&conn, &side).map_err(failed)?;
                     session::set_handoff(&conn, &side.id, &preamble).map_err(failed)?;
                     session::copy_subdirectory(&conn, id, &side.id).map_err(failed)?;
-                    conversation::link_side(&conn, &side.id, id, "side").map_err(failed)?;
                     self.events.emit(DaemonEvent::SessionStarted {
                         session: Box::new(side.clone()),
                     });
                     return Ok(Response::Session { session: side });
                 }
-                let result = self.start_session_with_context(
+                return self.start_session_with_context(
                     stored.workspace.clone(),
                     &stored.agent,
                     question.to_owned(),
@@ -4947,17 +4965,8 @@ impl Service {
                     Some(preamble),
                     None,
                     None,
-                )?;
-                if let Response::Session { session } = &result {
-                    conversation::link_side(
-                        &self.conn(),
-                        &session.id,
-                        id,
-                        if is_btw { "btw" } else { "side" },
-                    )
-                    .map_err(failed)?;
-                }
-                return Ok(result);
+                    side_of,
+                );
             }
             None => {}
         }
