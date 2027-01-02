@@ -5957,7 +5957,7 @@ impl Render for SurfacePanel {
 
         v_flex()
             .size_full()
-            // The same second coat as the conversation: a diff is read, too.
+            // Keep the right panel opaque, including when maximized.
             .bg(surface_bg)
             .border_l_1()
             .border_color(border)

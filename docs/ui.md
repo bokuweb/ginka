@@ -30,7 +30,7 @@ conversation itself, and a right panel that is there when it is wanted.
 
 Seven properties define the look:
 
-1. **Glass over the desktop.** The window is translucent with a vibrancy blur; the user's wallpaper shows through at low contrast. Rounded window corners, no native title bar.
+1. **Glass over the desktop.** The sidebar shows a blurred backdrop at low contrast. The workspace is opaque. Rounded window corners, no native title bar.
 2. **Chromeless.** Borders are 6–8 % white hairlines, never solid lines. Panels are separated by tone, not by rules.
 3. **Density with air.** The sidebar is dense (one line per row, two for the row you are on), the transcript is generous (22 px lines, a 720 px measure).
 4. **Status is ambient.** Agent state appears as a small animated glyph and a coloured word, never as a modal or a toast.
@@ -46,7 +46,7 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 36 % of the dark opacity and 24 % of the light opacity |
+| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode. AppKit uses 15 % of those opacities |
 | `bg.sidebar` | `#FFFFFF` @ 4 % | sidebar tint base |
 | `bg.surface` | `#17171A` @ 69 % | cards, composer, fields |
 | `bg.raised` | `#222225` @ 78 % | raised surfaces |
@@ -73,24 +73,17 @@ glass into cardboard.
 On macOS an active `NSVisualEffectView` with the sidebar material blends
 behind the window, underneath GPUI's transparent renderer. The renderer
 and backdrop share a layer-backed parent and resize together. Because the native material
-already has a tint, the window paint is reduced to 19 % dark and 15 % light.
+already has a tint, the window paint is reduced to 8 % dark and 10 % light.
+At least 86 % of the native material shows through the two app tints. This
+measures the app layers only. AppKit controls the blur and material opacity.
 The sidebar highlight is cool in dark mode and neutral white in light mode.
-Other platforms use
-GPUI's blurred background, also the fallback if the native view is unavailable.
+If AppKit cannot install the effect, macOS falls back to an opaque window.
+Other platforms request GPUI's blurred background.
 
-**Every surface carries alpha**, not only the window: a fully opaque panel over
-a blurred window looks like a mistake rather than a choice. What keeps them from
-stacking into an opaque sheet is that **exactly one surface paints each pixel** —
-the toolkit's own background is clear, `Root` paints the window once, and the
-sidebar, the centre column and each card paint themselves once. Three coats of
-70 % is 97 %, which is no longer glass. (Both rules are pedro's, whose palette
-solved the same problem.)
-
-The one deliberate exception is where text is read at length: the conversation
-column and the right panel lay a second coat of the window colour for a combined
-88 % opacity in dark mode and 97 % in light mode (`Colors::reading`). Tests keep
-at least 60 % of the native material visible through the sidebar and
-hold paragraph text to AA over a white and over a black desktop.
+**Only the sidebar exposes the desktop.** The centre column, including Settings,
+and the right panel each paint a solid window colour (`Colors::reading`).
+Cards and controls blend with their own panel. The sidebar retains its native
+blur and tint, without an additional full-window coat.
 
 Depth is derived too, never stored (`Colors::{tray, lifted, tile, lit, wash,
 lift_shadow, float_shadow}`). A tray is a 3.5 % (dark) or 2.6 % (light) tint of

@@ -155,8 +155,8 @@ fn main() -> Result<()> {
             cx.open_window(options, |window, cx| {
                 #[cfg(target_os = "macos")]
                 if backdrop::install(window).is_none() {
-                    tracing::warn!("AppKit backdrop unavailable, using GPUI blur");
-                    window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+                    tracing::warn!("AppKit backdrop unavailable, using an opaque window");
+                    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 }
                 // The window opens with no rows and fills in as soon as the
                 // daemon answers: starting one takes long enough that waiting
