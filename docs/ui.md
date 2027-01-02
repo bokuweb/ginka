@@ -184,6 +184,12 @@ the same glance.
   offer *Restore* and *Delete*, which asks again before removing the worktree
   and is refused while it has uncommitted work. A change the daemon refuses
   says why in a notice at the foot of the window. A row with prompts waiting says how many.
+- **Row mark** — each row leads with what it is: the worktree mark for a linked
+  worktree, a folder for the project's own checkout or a plain folder
+  (`ginka_ui::workspace::Checkout`), with the kind and path in its tooltip. A
+  row with no conversation says so on a second line, because its title is only
+  the worktree's name made readable and would otherwise pass for a
+  conversation's.
 - **Status filter** — the filter icon cycles *All*, *Working*, *Needs you* and
   *Done* across every project, and is lit while it is not *All*.
 - **Conversation search** — filters as the reader types, with an explicit clear
@@ -211,6 +217,13 @@ the same glance.
   shows how many conversations it holds; the choice is kept in `app.json`
   (`collapsed_projects`), and a search or a filter opens it for as long as it
   lasts. Projects stay in the order the reader put them in.
+- **New worktree** — a `+` on each git project's heading, always drawn, and
+  *New worktree…* in its `…` menu and the palette. It opens a field under the
+  heading for the branch; ↩ cuts it from the project's default branch and opens
+  the new row ready for a first message, unless the reader has moved to another
+  conversation meanwhile. Spaces become hyphens, leaving the field cancels, and
+  a name git refuses is explained in the notice. *New chat* still never cuts a
+  branch.
 - **Nothing registered** — one muted line under the section label. The adjacent
   `+` remains the single visual way into project registration; the CLI remains
   available without being repeated in the empty list.
