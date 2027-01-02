@@ -239,6 +239,11 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
+/// Whether agents are given Ginka's own bridge: wanted, and there to give.
+pub fn offers_bridge(settings: &ToolSettings, cli: Option<&Path>) -> bool {
+    settings.ginka && cli.is_some()
+}
+
 /// The servers an agent starting in `worktree` is given.
 ///
 /// `session` is the session the agent runs as, handed to the bridge so its
@@ -258,7 +263,7 @@ pub fn servers_for(
     zg: Option<&Path>,
 ) -> Vec<McpServer> {
     let mut servers = Vec::new();
-    if settings.ginka
+    if offers_bridge(settings, cli)
         && let Some(cli) = cli
     {
         // So the bridge finds *this* daemon, whichever state directory it

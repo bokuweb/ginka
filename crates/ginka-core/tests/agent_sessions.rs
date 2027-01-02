@@ -1919,6 +1919,7 @@ fn a_fork_onto_another_agent_is_handed_the_record_rather_than_the_thread() {
     // the second; the daemon's own transcript can be read by anyone. So the
     // fork gets a digest of it in front of its first prompt, once.
     let mut fixture = Fixture::new();
+    fixture.service = fixture.service.with_cli("/opt/ginka/bin/ginka");
     let session = fixture.start(
         &[
             r#"{"type":"system","subtype":"init","session_id":"vendor-1"}"#,
@@ -1979,6 +1980,13 @@ fn a_fork_onto_another_agent_is_handed_the_record_rather_than_the_thread() {
     );
     assert!(told.contains("tidy the parser"), "{told}");
     assert!(told.contains("claude: I renamed the tokenizer"), "{told}");
+    // What the digest leaves out can be read: the fork is pointed at its own
+    // copy of the record, over the bridge it was started with.
+    assert!(
+        told.contains(&format!("The full record is session `{}`", forked.id)),
+        "{told}"
+    );
+    assert!(told.contains("ginka_transcript"), "{told}");
     assert!(told.contains("carry on"), "{told}");
     assert!(!told.contains("resume"), "nothing to resume: {told}");
     // The reader's transcript shows what they typed, not what the agent was
