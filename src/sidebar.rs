@@ -90,6 +90,10 @@ impl SelectItem for MoveOption {
 /// the sidebar is drawn.
 pub enum SidebarEvent {
     Selected,
+    /// A workspace was chosen that another window shows.
+    Elsewhere(WorkspaceId),
+    /// Give a workspace a window of its own.
+    PopOut(WorkspaceId),
     /// Switch between the dark and the light theme.
     ToggleAppearance,
     /// A project was picked, and no workspace under it. The centre column has
@@ -287,6 +291,8 @@ pub struct SessionSidebar {
     /// checks out something else inside the worktree must not move the
     /// selection out from under the reader mid-answer.
     selected: Option<WorkspaceId>,
+    /// Which workspaces this window shows itself.
+    holds: ginka_ui::popout::Holds,
     /// Which project the next chat belongs to. Set by picking a heading, and
     /// by picking a row under one.
     selected_project: Option<ProjectName>,
@@ -374,6 +380,7 @@ impl SessionSidebar {
             projects: Vec::new(),
             rows: rows.into(),
             selected: None,
+            holds: Default::default(),
             selected_project: None,
             unlisted: 0,
             archived_open: false,
@@ -524,6 +531,12 @@ impl SessionSidebar {
         {
             self.seen.mark_seen(row);
         }
+        // So is that of one in a window of its own.
+        for row in self.rows.iter() {
+            if !self.holds.here(&row.workspace) {
+                self.seen.mark_seen(row);
+            }
+        }
         match &self.selected {
             Some(selected) if !self.rows.iter().any(|row| &row.workspace == selected) => {
                 self.unlisted += 1;
@@ -534,6 +547,18 @@ impl SessionSidebar {
             }
             _ => self.unlisted = 0,
         }
+        cx.notify();
+    }
+
+    /// Which workspaces this window shows itself.
+    pub fn holds(&self) -> &ginka_ui::popout::Holds {
+        &self.holds
+    }
+
+    /// Say which workspaces this window shows itself. Choosing another is
+    /// announced as [`SidebarEvent::Elsewhere`] and selects nothing.
+    pub fn set_holds(&mut self, holds: ginka_ui::popout::Holds, cx: &mut Context<Self>) {
+        self.holds = holds;
         cx.notify();
     }
 
@@ -678,6 +703,10 @@ impl SessionSidebar {
 
     /// Select a workspace by name, which is how the palette switches to one.
     pub fn select_workspace(&mut self, workspace: &WorkspaceId, cx: &mut Context<Self>) {
+        if !self.holds.here(workspace) {
+            cx.emit(SidebarEvent::Elsewhere(workspace.clone()));
+            return;
+        }
         self.batch.anchor(workspace);
         if self.selected.as_ref() == Some(workspace) && self.place == Place::Workspace {
             return;
@@ -693,7 +722,10 @@ impl SessionSidebar {
     /// Select the conversation after (or before) the selected one in the
     /// list as it is shown — filtered and sorted — wrapping at the ends.
     pub fn select_adjacent(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let visible = self.listing().live();
+        // One in another window is passed over: choosing it moves nothing
+        // here, so the next step would stop at it again.
+        let mut visible = self.listing().live();
+        visible.retain(|workspace| self.holds.here(workspace));
         if let Some(next) =
             ginka_ui::workspace::adjacent_session(&visible, self.selected.as_ref(), forward)
         {
@@ -1658,6 +1690,13 @@ impl SessionSidebar {
                             )
                         })
                         .children(self.pull_request_mark(index, row, cx))
+                        .when(!self.holds.here(&row.workspace), |this| {
+                            this.child(
+                                Icon::new(IconName::ExternalLink)
+                                    .size_3()
+                                    .text_color(tokens.colors().text_muted),
+                            )
+                        })
                         .when(row.pinned, |this| {
                             this.child(
                                 Icon::new(IconName::StarFill)
@@ -2566,6 +2605,21 @@ impl SessionSidebar {
                 cx.notify();
             }))
         });
+        let pop_out = self.holds.here(&row.workspace).then(|| {
+            let workspace = row.workspace.clone();
+            menu_item(
+                &tokens,
+                format!("pop-out:{key}"),
+                Icon::new(IconName::ExternalLink),
+                rust_i18n::t!("sidebar.action.pop_out").to_string(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.menu_for = None;
+                cx.emit(SidebarEvent::PopOut(workspace.clone()));
+                cx.notify();
+            }))
+        });
         let copy_link = row.session.clone().map(|session| {
             menu_item(
                 &tokens,
@@ -2676,6 +2730,7 @@ impl SessionSidebar {
                 .chain([note, folder])
                 .chain(on_top)
                 .chain(relocate)
+                .chain(pop_out)
                 .chain(copy_id)
                 .chain(copy_link)
                 .chain([pin, snooze, archive])

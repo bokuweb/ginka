@@ -65,6 +65,12 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["fo
 gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "5a564d4e798f18b66e9c0d85b651e96d3450b0a7", features = ["tree-sitter-languages"] }
 gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "5a564d4e798f18b66e9c0d85b651e96d3450b0a7" }
 gpui-base = { git = "https://github.com/longbridge/gpui-component", rev = "5a564d4e798f18b66e9c0d85b651e96d3450b0a7" }
+# Typesets the formulas of an answer. Without its chemistry extension, which
+# brings two more regex engines.
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-svg = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
+ratex-types = "0.1.16"
 
 # The turn engine of the built-in agent (`crates/ginka-agent`): the loop,
 # budgets, compaction and crash recovery. Only its core: the store beside it

@@ -28,14 +28,11 @@ mod shell;
 mod sidebar;
 mod surface_dock;
 mod surfaces;
+mod window;
 
 use anyhow::Result;
 use ginka_core::{Paths, settings};
-use gpui::{
-    App, AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, point, px, size,
-};
-use gpui_component::Root;
+use gpui::{App, AppContext as _, Bounds, px, size};
 
 fn main() -> Result<()> {
     let home = Paths::from_env()?;
@@ -138,50 +135,18 @@ fn main() -> Result<()> {
         }
 
         cx.spawn(async move |cx| {
-            // No title bar of any kind: the columns run to the top of the
-            // window and carry their own controls (`docs/ui.md` §3.1). What is
-            // left for the platform is the traffic lights, positioned to sit
-            // on the same line as those controls.
-            let mut options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: None,
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(13.), px(15.))),
-                }),
-                // Our own header strips move the window with
-                // `start_window_move`, so AppKit must not also treat them as a
-                // system drag region: it would handle double clicks itself and
-                // delay every click while it disambiguated them.
-                app_owns_titlebar_drag: true,
-                ..Default::default()
-            };
-            options.window_min_size = Some(size(ginka_ui::layout::WINDOW_MIN_WIDTH, px(560.)));
-            // What a Linux desktop matches against `ginka.desktop`, and so how
-            // the running window gets the installed icon.
-            options.app_id = Some("ginka".into());
-            // The glass surface of docs/ui.md §1: the window is translucent and
-            // the desktop behind it is blurred. The theme's `bg.window` carries
-            // the alpha, so painting it opaque anywhere would cancel this out.
-            options.window_background = if cfg!(target_os = "macos") {
-                WindowBackgroundAppearance::Transparent
-            } else {
-                WindowBackgroundAppearance::Blurred
-            };
-            options.window_bounds = Some(cx.update(|cx| {
-                WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(920.)), cx))
-            }));
-
-            cx.open_window(options, |window, cx| {
-                // The window opens with no rows and fills in as soon as the
-                // daemon answers: starting one takes long enough that waiting
-                // for it here would show a blank screen instead of a window.
-                let shell = cx.new(|cx| shell::Shell::new(places, app_settings, window, cx));
-                #[cfg(target_os = "macos")]
-                if backdrop::install(window, cx).is_none() {
-                    tracing::warn!("AppKit backdrop unavailable, using an opaque window");
-                    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                }
-                cx.new(|cx| Root::new(shell, window, cx))
+            cx.update(|cx| {
+                let bounds = Bounds::centered(None, size(px(1440.), px(920.)), cx);
+                window::open(
+                    bounds,
+                    ginka_ui::layout::WINDOW_MIN_WIDTH,
+                    cx,
+                    // The window opens with no rows and fills in as soon as
+                    // the daemon answers: starting one takes long enough that
+                    // waiting for it here would show a blank screen instead
+                    // of a window.
+                    |window, cx| cx.new(|cx| shell::Shell::new(places, app_settings, window, cx)),
+                )
             })
             .expect("failed to open the main window");
 

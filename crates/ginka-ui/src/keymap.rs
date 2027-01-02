@@ -19,6 +19,8 @@ use serde::Deserialize;
 /// The actions a keymap may bind, by the name the file uses.
 pub const ACTIONS: &[&str] = &[
     "toggle_sidebar",
+    "conversation_alone",
+    "pop_out",
     "toggle_right_panel",
     "toggle_terminal_dock",
     "toggle_palette",

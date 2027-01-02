@@ -228,6 +228,7 @@ impl Client {
 
         let pump = {
             let pending = pending.clone();
+            let unanswered = pending.clone();
             let resync_needed = resync_needed.clone();
             smol::spawn(async move {
                 let writing = async move {
@@ -268,22 +269,23 @@ impl Client {
                             ServerMessage::Welcome { .. } | ServerMessage::Rejected { .. } => {}
                         }
                     }
-                    // The socket is gone: fail everything still waiting rather
-                    // than leaving a caller blocked forever.
-                    let waiting: Vec<_> = pending
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .drain()
-                        .collect();
-                    for (_, sender) in waiting {
-                        sender
-                            .send(Err(RpcError::failed("the daemon closed the connection")))
-                            .await
-                            .ok();
-                    }
                 };
 
                 futures_util::future::select(Box::pin(writing), Box::pin(reading)).await;
+                // The connection is over, whichever end closed it: fail
+                // everything still waiting rather than leaving a caller
+                // blocked forever.
+                let waiting: Vec<_> = unanswered
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .drain()
+                    .collect();
+                for (_, sender) in waiting {
+                    sender
+                        .send(Err(RpcError::failed("the daemon closed the connection")))
+                        .await
+                        .ok();
+                }
             })
         };
 
@@ -347,6 +349,12 @@ impl Client {
                 Err(RpcError::failed("the daemon closed the connection"))
             }
         }
+    }
+
+    /// End the connection once what was already asked has been sent. Whoever is
+    /// waiting, for an answer or for the next push, is told that it is over.
+    pub fn close(&self) {
+        self.outgoing.close();
     }
 
     /// Whether the connection has ended, so that only a new one will do.

@@ -440,6 +440,33 @@ the same glance.
   any message of 600 characters or more never fold. A search hit inside folded
   work opens it, and a turn that ends while the reader is up in its steps stays
   open. What was opened is forgotten with the conversation.
+  Settings → General → *Steps while an agent works* says how much of a turn
+  still going is shown: all, the running step and the failed ones, or the
+  answer only. What is left out is one line, *So far · 4 steps · 1 failed*,
+  that opens it. With the answer only, a message under 600 characters waits
+  for the end of the turn, because until then nothing tells an answer from a
+  remark on the way, and one shown at once would vanish with the next step.
+- **Formulas** — `$$…$$`, `\[…\]` and ```` ```math ```` are typeset in the
+  theme's text colour and scroll sideways when wide (`ginka_ui::math`). `$…$`
+  and `\(…\)` in a sentence become the characters Unicode has for them, so
+  they wrap and are selected like words; the markdown view has no place for a
+  drawing on a line of text. A formula neither can show stays as its source.
+  A dollar sign counts only where it hugs what is inside and nothing touches
+  it outside, so prices and shell variables are left alone. The same goes for
+  notes, plans and markdown previews, and a setting turns it off.
+- **The conversation alone** — a palette command, and `conversation_alone` in
+  the keymap, closes every panel and brings the same ones back.
+- **A window of its own** — *Open in its own window* in a row's menu, *Open
+  this conversation in a window of its own* in the palette, and `pop_out` in
+  the keymap. The window holds one workspace: its conversations, panels and
+  terminals, with no sidebar, no tabs and no way to another workspace. Its
+  header has a button back to the main window where that has *New chat*. The
+  main window lets go of the workspace meanwhile: its row carries an arrow,
+  next and previous pass over it, and choosing it from anywhere, a `ginka://`
+  link included, brings its window forward. New chat, settings and the agents
+  board open in the main window. A theme, the steps shown and the last model
+  chosen hold in every window. Closing the window, or archiving the workspace,
+  gives it back; closing the main window closes the others.
 - **End of a turn** — when its edits name files, a card counts them, lists up
   to five that open in the Files editor, and offers *Review changes*, which
   brings up the Git surface. Under it one left-aligned line holds the answer's

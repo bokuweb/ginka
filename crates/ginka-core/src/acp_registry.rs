@@ -585,6 +585,24 @@ pub fn prune(root: &Path, id: &str, kept: Option<&AcpAgentSettings>) {
     let _ = std::fs::remove_dir(&home);
 }
 
+/// Start a program that may just have been written. A child that another thread
+/// starts meanwhile holds the file open for writing until it runs its own
+/// program, and Linux refuses to run a file that is, so that is waited out.
+fn spawn_written(process: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match process.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A conversation with an agent outside of any turn: to see that it answers,
 /// and to sign in.
 pub struct Connection {
@@ -601,12 +619,12 @@ impl Connection {
         process.args(&command.args).current_dir(cwd);
         crate::agent::sanitize(&mut process);
         process.envs(command.env.iter().map(|(key, value)| (key, value)));
-        let mut child = process
+        process
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("starting {}", command.program))?;
+            .stderr(Stdio::piped());
+        let mut child =
+            spawn_written(&mut process).with_context(|| format!("starting {}", command.program))?;
         let stdout = child.stdout.take().context("the agent has no output")?;
         let mut stderr = child.stderr.take().context("the agent has no errors")?;
         let (sender, lines) = std::sync::mpsc::channel();
@@ -969,6 +987,28 @@ mod tests {
         let second = install(&good, "a", root.path()).unwrap();
         assert_ne!(first.program, second.program);
         assert_eq!(left(), 2);
+    }
+
+    /// Writing to a program is how another thread's child looks for a moment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_still_open_for_writing_is_waited_for() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let agent = home.path().join("agent");
+        std::fs::write(&agent, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&agent)
+            .unwrap();
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(writer);
+        });
+        let command = CommandSpec::new(agent.to_string_lossy());
+        Connection::open(&command, home.path()).unwrap();
+        closing.join().unwrap();
     }
 
     #[test]

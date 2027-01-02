@@ -7,6 +7,7 @@
 //! already running there, and the transcript is folded from the daemon's event
 //! stream. The terminal is still a placeholder (M3).
 
+mod popout;
 mod side_chat;
 
 use crate::daemon::{DaemonLink, SessionLaunch};
@@ -64,6 +65,8 @@ actions!(
     shell,
     [
         ToggleSidebar,
+        ConversationAlone,
+        PopOut,
         ToggleRightPanel,
         ToggleTerminalDock,
         TogglePalette,
@@ -206,6 +209,8 @@ pub fn apply_keymap(cx: &mut App, overrides: &[ginka_ui::keymap::Override]) {
             match entry.action.as_deref() {
                 None => KeyBinding::new(keys, gpui::NoAction, context),
                 Some("toggle_sidebar") => KeyBinding::new(keys, ToggleSidebar, context),
+                Some("conversation_alone") => KeyBinding::new(keys, ConversationAlone, context),
+                Some("pop_out") => KeyBinding::new(keys, PopOut, context),
                 Some("toggle_right_panel") => KeyBinding::new(keys, ToggleRightPanel, context),
                 Some("toggle_terminal_dock") => KeyBinding::new(keys, ToggleTerminalDock, context),
                 Some("toggle_palette") => KeyBinding::new(keys, TogglePalette, context),
@@ -765,6 +770,12 @@ fn markup_tool_label(tool: ginka_ui::markup::MarkupTool) -> String {
 }
 
 pub struct Shell {
+    /// What this window was opened with, for opening another.
+    places: Places,
+    /// The main window, when this one is a workspace's own.
+    home: Option<popout::Home>,
+    /// The windows this one gave a workspace to.
+    popouts: Vec<popout::Popout>,
     /// Where `app.json` lives, so a toggle can be written straight back.
     paths: Paths,
     /// Whether daemon-host paths are paths on this window's machine too.
@@ -819,6 +830,8 @@ pub struct Shell {
     /// What each agent CLI on this machine says about itself, so the composer
     /// can say which agent it would start and whether it will work.
     agents: Vec<AgentStatus>,
+    /// The panels closed to leave the conversation alone in the window.
+    put_away: Vec<Panel>,
     /// Provider settings from the daemon, shown in Settings.
     provider_settings: Vec<ginka_protocol::rpc::ProviderSetting>,
     /// The MCP servers the agent CLIs are configured with, for Settings.
@@ -1111,6 +1124,7 @@ pub struct Shell {
 }
 
 /// Where a window reads and keeps things.
+#[derive(Clone)]
 pub struct Places {
     /// This machine's Ginka directory.
     pub home: Paths,
@@ -1131,6 +1145,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let rows: Vec<SessionRow> = Vec::new();
+        let reopened = Places {
+            // Links are the main window's to take.
+            links: async_channel::bounded(1).1,
+            ..places.clone()
+        };
         let Places {
             home,
             view: paths,
@@ -1167,6 +1186,7 @@ impl Shell {
             },
         );
         sync_native_appearance(settings.appearance, cx);
+        ginka_ui::math::set_drawn(settings.math);
         // The window knows the real system appearance; the App-level default
         // applied at startup was a guess made before any window existed.
         apply_theme(
@@ -1878,6 +1898,8 @@ impl Shell {
                         let project = sidebar.read(cx).selected_project().cloned();
                         this.start_new_chat(project, window, cx);
                     }
+                    SidebarEvent::Elsewhere(workspace) => this.show_elsewhere(workspace, cx),
+                    SidebarEvent::PopOut(workspace) => this.pop_out(workspace, window, cx),
                     SidebarEvent::Selected => {
                         let selected = sidebar.read(cx).selected_row().cloned();
                         let changed_workspace = this.session.as_ref().map(|row| &row.workspace)
@@ -2142,6 +2164,9 @@ impl Shell {
                         // No daemon, or it stopped. Wait rather than spinning
                         // on a socket that is not there; the tick reconnects.
                         cx.background_executor().timer(RECONNECT_DELAY).await;
+                        if this.upgrade().is_none() {
+                            return;
+                        }
                         // Another machine comes and goes; this one's daemon
                         // is started by whoever asks first.
                         if link.host().is_some() && pull_rows(&this, &link, cx).await.is_err() {
@@ -2194,7 +2219,8 @@ impl Shell {
                                 this.ask_for_suggestion(&session, before, state, cx);
                                 this.side_chat_state(&session, state, cx);
                                 if this.settings.notifications
-                                    && !this.window_active
+                                    && !this.is_popout()
+                                    && !this.is_watched(cx)
                                     && let Some(notable) = ginka_ui::notify::notable(before, state)
                                 {
                                     this.notify_desktop(&session, notable, cx);
@@ -2225,11 +2251,16 @@ impl Shell {
                         // CLI; what was said is pushed back entry by entry.
                         DaemonEvent::CliSessionClosed { session } => {
                             let link = link.clone();
-                            cx.background_spawn(
-                                async move { link.sync_cli_session(&session).await },
-                            )
-                            .detach();
-                            Ok(())
+                            this.update(cx, |this, cx| {
+                                // Once, whatever the number of windows.
+                                if !this.is_popout() {
+                                    cx.background_spawn(async move {
+                                        link.sync_cli_session(&session).await
+                                    })
+                                    .detach();
+                                }
+                            })
+                            .map_err(|_| ())
                         }
                         // A card came or went: re-read them if they are
                         // the shown workspace's.
@@ -2452,7 +2483,15 @@ impl Shell {
             this.refresh_tickets(cx);
         });
         let terminal_input = terminal_input_queue(link.clone(), cx);
+        cx.on_release(|this, cx| {
+            this.close_popouts(cx);
+            this.link.close();
+        })
+        .detach();
         Self {
+            places: reopened,
+            home: None,
+            popouts: Vec::new(),
             layout: Layout::from_settings(&settings),
             link,
             transcript: Transcript::new(),
@@ -2462,6 +2501,7 @@ impl Shell {
             question_form: None,
             prompt_outline_open: false,
             agents: Vec::new(),
+            put_away: Vec::new(),
             provider_settings: Vec::new(),
             mcp_servers: Vec::new(),
             daemon_toggles: Vec::new(),
@@ -3274,6 +3314,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let asked = project.clone();
+        if self.in_main_window(true, cx, move |main, window, cx| {
+            main.start_new_chat(asked, window, cx)
+        }) {
+            return;
+        }
         self.navigation
             .visit(NavigationTarget::Home(project.clone()));
         self.tabs.open(ginka_ui::tabs::Tab::New);
@@ -3339,6 +3385,7 @@ impl Shell {
     /// where the prompt is about to go, and waiting a tick to admit it exists
     /// would leave the reader watching an empty window.
     fn adopt(&mut self, row: SessionRow, cx: &mut Context<Self>) {
+        self.reclaim(&row.workspace, cx);
         let changed_workspace =
             self.session.as_ref().map(|current| &current.workspace) != Some(&row.workspace);
         if changed_workspace {
@@ -3917,6 +3964,9 @@ impl Shell {
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_popout() {
+            return window.remove_window();
+        }
         if let Some(index) = self.tabs.active_index() {
             self.close_tab(index, window, cx);
         }
@@ -3924,6 +3974,9 @@ impl Shell {
 
     /// Close every conversation tab and show the home screen.
     fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_popout() {
+            return;
+        }
         if self.tabs.close_all() > 0 {
             self.show_tab(None, window, cx);
         }
@@ -3931,6 +3984,9 @@ impl Shell {
 
     /// Bring up the agents board, as its rail row does.
     fn open_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_main_window(true, cx, |main, window, cx| main.open_board(window, cx)) {
+            return;
+        }
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_place(crate::sidebar::Place::Board, cx)
         });
@@ -4347,7 +4403,7 @@ impl Shell {
             return None;
         }
         self.work_stale = false;
-        let mut work = ginka_ui::work::layout(blocks, &self.work_opened);
+        let mut work = ginka_ui::work::layout(blocks, &self.work_opened, self.settings.steps);
         // A turn that ends while the reader is up in its steps stays open:
         // folding it would take the line they are reading away.
         if !another && !self.transcript_follows && !self.work.is_empty() {
@@ -4364,7 +4420,7 @@ impl Shell {
                 .collect::<Vec<_>>();
             if !ended.is_empty() {
                 self.work_opened.turns.extend(ended);
-                work = ginka_ui::work::layout(blocks, &self.work_opened);
+                work = ginka_ui::work::layout(blocks, &self.work_opened, self.settings.steps);
             }
         }
         let first = ginka_ui::work::first_change(&self.work, &work);
@@ -6959,6 +7015,9 @@ impl Shell {
     }
 
     fn toggle(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        if panel == Panel::Sidebar && self.is_popout() {
+            return;
+        }
         self.layout.toggle(panel);
         let opening = self.layout.is_open(panel);
         // A panel that fills the window and then closes leaves the window
@@ -7237,6 +7296,11 @@ impl Shell {
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_main_window(true, cx, |main, window, cx| {
+            main.on_open_settings(&OpenSettings, window, cx)
+        }) {
+            return;
+        }
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.set_place(crate::sidebar::Place::Settings, cx)
         });
@@ -7863,6 +7927,45 @@ impl Shell {
                     }),
             )
             .into_any_element();
+        let shown = self.settings.steps;
+        let steps_control = chrome::segmented(cx)
+            .children(
+                [
+                    (settings::Steps::All, "settings.steps.all"),
+                    (settings::Steps::Failed, "settings.steps.failed"),
+                    (settings::Steps::Hidden, "settings.steps.hidden"),
+                ]
+                .into_iter()
+                .map(|(steps, key)| {
+                    choice(
+                        format!("steps:{steps:?}"),
+                        rust_i18n::t!(key).to_string(),
+                        shown == steps,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_steps(steps, cx)))
+                }),
+            )
+            .into_any_element();
+        let drawing = self.settings.math;
+        let math_control = chrome::segmented(cx)
+            .children(
+                [(true, "settings.on"), (false, "settings.off")]
+                    .into_iter()
+                    .map(|(value, key)| {
+                        choice(
+                            format!("math:{value}"),
+                            rust_i18n::t!(key).to_string(),
+                            drawing == value,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.math = value;
+                            this.save_settings();
+                            ginka_ui::math::set_drawn(value);
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .into_any_element();
         let language_control = chrome::segmented(cx)
             .children(locales.into_iter().map(|(tag, label)| {
                 let on = locale.as_deref() == tag;
@@ -7900,6 +8003,18 @@ impl Shell {
                             rust_i18n::t!("settings.language").to_string(),
                             rust_i18n::t!("settings.language.note").to_string(),
                             language_control,
+                        ))
+                        .child(row(
+                            false,
+                            rust_i18n::t!("settings.steps").to_string(),
+                            rust_i18n::t!("settings.steps.note").to_string(),
+                            steps_control,
+                        ))
+                        .child(row(
+                            false,
+                            rust_i18n::t!("settings.math").to_string(),
+                            rust_i18n::t!("settings.math.note").to_string(),
+                            math_control,
                         ))
                         .child(row(
                             false,
@@ -8956,6 +9071,11 @@ impl Shell {
     }
 
     fn save_settings(&self) {
+        // The main window keeps the file, and is told what it should know
+        // (`popout`).
+        if self.is_popout() {
+            return;
+        }
         if let Err(error) = settings::save(&self.paths.app_settings(), &self.settings) {
             tracing::warn!(%error, "could not persist the panel layout");
         }
@@ -9086,6 +9206,15 @@ impl Shell {
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle(Panel::Sidebar, cx);
+    }
+
+    fn on_conversation_alone(
+        &mut self,
+        _: &ConversationAlone,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_conversation_alone(cx);
     }
 
     fn on_toggle_right_panel(
@@ -9484,6 +9613,12 @@ impl Shell {
                 command: ginka_ui::palette::Command::SwitchConversation(session.id.clone()),
             }
         }));
+        if self.session.is_some() {
+            entries.push(ginka_ui::popout::entry(self.is_popout()));
+        }
+        if self.is_popout() {
+            entries.retain(|entry| ginka_ui::popout::offers(&entry.command));
+        }
         ginka_ui::palette::filter(entries, &palette.typed)
     }
 
@@ -9536,6 +9671,9 @@ impl Shell {
             Command::ShowSurface(surface) => self.show_surface(surface, cx),
             Command::RunQuick(command) => self.run_quick(command, window, cx),
             Command::ToggleAppearance => self.toggle_appearance(window, cx),
+            Command::ShowSteps(steps) => self.show_steps(steps, cx),
+            Command::ConversationAlone => self.toggle_conversation_alone(cx),
+            Command::PopOut => self.on_pop_out(&PopOut, window, cx),
             Command::OpenHost(name) => {
                 if let Err(error) = crate::hosts::open_window(&name) {
                     self.show_notice(format!("{error:#}"), cx);
@@ -9798,7 +9936,7 @@ impl Shell {
         };
         // Only when the centre column is the leading one, which is the one
         // arrangement where the traffic lights sit over it.
-        let sidebar_toggle = leading.then(|| {
+        let sidebar_toggle = (leading && !self.is_popout()).then(|| {
             self.panel_toggle(
                 Panel::Sidebar,
                 IconName::PanelLeftClose,
@@ -9831,7 +9969,7 @@ impl Shell {
         );
         // One conversation is named by the breadcrumb; a strip earns its place
         // when there is a second one to switch to.
-        let has_tabs = self.tabs.tabs().len() > 1;
+        let has_tabs = self.tabs.tabs().len() > 1 && !self.is_popout();
         let attempts = self.session.as_ref().map_or(0, |row| {
             ginka_ui::fan_out::siblings(self.sidebar.read(cx).rows(), row).len()
         });
@@ -9898,7 +10036,8 @@ impl Shell {
                     .gap_1()
                     .items_center()
                     .children(compare_chip)
-                    .child(new_chat)
+                    .children((!self.is_popout()).then_some(new_chat))
+                    .children(self.return_button(cx))
                     .child(dock_toggle)
                     .child(right_toggle),
             )
@@ -10939,7 +11078,7 @@ impl Shell {
                     .line_height(px(PROSE_LINE))
                     .text_color(tokens.colors().text_primary)
                     .child(
-                        TextView::markdown(("plan", index), plan.to_string())
+                        ginka_ui::math::view(("plan", index), plan)
                             .style(chrome::answer_style(cx))
                             .selectable(true),
                     ),
@@ -11546,9 +11685,10 @@ impl Shell {
                         formatted,
                         &row.path,
                         &other_roots(row),
+                        ginka_ui::math::writer(),
                     ),
                     None => Arc::new(ginka_ui::transcript::LinkedMarkdown {
-                        markdown: formatted.to_string().into(),
+                        markdown: ginka_ui::math::shown(formatted).into_owned().into(),
                         targets: Vec::new(),
                     }),
                 };
@@ -11566,6 +11706,7 @@ impl Shell {
                     .when(role == Role::Aside, |this| this.opacity(0.72))
                     .children((!formatted.is_empty()).then(|| {
                         TextView::markdown(("assistant", index), linked.markdown.clone())
+                            .markdown_extensions(ginka_ui::math::extensions())
                             .style(chrome::answer_style(cx))
                             .selectable(true)
                             .on_link_click(move |href, event, window, cx| {
@@ -12322,7 +12463,7 @@ impl Shell {
                             .text_sm()
                             .text_color(tokens.colors().text_secondary)
                             .child(
-                                TextView::markdown(("compare-answer", index), answer)
+                                ginka_ui::math::view(("compare-answer", index), &answer)
                                     .style(chrome::answer_style(cx))
                                     .selectable(true),
                             )
@@ -12829,6 +12970,23 @@ impl Shell {
                     open,
                 )
             }
+            Heading::SoFar {
+                run,
+                steps,
+                failed,
+                open,
+            } => (
+                format!("so-far-{run}"),
+                rust_i18n::t!("transcript.work.so_far").to_string(),
+                match steps {
+                    0 => String::new(),
+                    1 => rust_i18n::t!("transcript.work.step").to_string(),
+                    _ => rust_i18n::t!("transcript.work.steps", count = steps).to_string(),
+                },
+                (failed > 0)
+                    .then(|| rust_i18n::t!("transcript.work.failed", count = failed).to_string()),
+                open,
+            ),
             Heading::Earlier { run, hidden } => (
                 format!("earlier-{run}"),
                 rust_i18n::t!("transcript.work.earlier", count = hidden).to_string(),
@@ -12852,7 +13010,7 @@ impl Shell {
                         .into_any_element()
                 })
                 .collect(),
-            Heading::Earlier { .. } => Vec::new(),
+            Heading::SoFar { .. } | Heading::Earlier { .. } => Vec::new(),
         };
         let button = Button::new(SharedString::from(id))
             .ghost()
@@ -12866,6 +13024,11 @@ impl Shell {
                     Heading::Work { turn, .. } => {
                         if !this.work_opened.turns.remove(&turn) {
                             this.work_opened.turns.insert(turn);
+                        }
+                    }
+                    Heading::SoFar { run, .. } => {
+                        if !this.work_opened.runs.remove(&run) {
+                            this.work_opened.runs.insert(run);
                         }
                     }
                     Heading::Earlier { run, .. } => {
@@ -12912,7 +13075,9 @@ impl Shell {
             );
         h_flex()
             .w_full()
-            .when(matches!(heading, Heading::Work { .. }), |this| this.mb_3())
+            .when(!matches!(heading, Heading::Earlier { .. }), |this| {
+                this.mb_3()
+            })
             .child(button)
             .into_any_element()
     }
@@ -14486,6 +14651,9 @@ impl Shell {
                                 rust_i18n::t!("mention.conversation", workspace = workspace)
                                     .to_string(),
                             ),
+                            ginka_ui::mentions::Mention::Model { agent_name, .. } => {
+                                Some(rust_i18n::t!("mention.model", agent = agent_name).to_string())
+                            }
                             file => file.place(),
                         },
                         at == self.picker_at,
@@ -15689,14 +15857,21 @@ impl Shell {
                     }
                 }
                 if let Some((agent, model, effort, tier)) = accepted {
-                    match model {
-                        Some(model) => {
-                            this.settings.remember_model(&agent, &model);
-                            this.settings
-                                .remember_model_options(&agent, &model, effort, tier);
-                        }
-                        None => this.settings.forget_model(&agent),
-                    }
+                    this.change_settings(
+                        move |settings| match &model {
+                            Some(model) => {
+                                settings.remember_model(&agent, model);
+                                settings.remember_model_options(
+                                    &agent,
+                                    model,
+                                    effort.clone(),
+                                    tier.clone(),
+                                );
+                            }
+                            None => settings.forget_model(&agent),
+                        },
+                        cx,
+                    );
                     this.persist();
                 }
                 cx.notify();
@@ -15914,6 +16089,7 @@ impl Shell {
                 let query = query.to_string();
                 let asked = query.clone();
                 let link = self.link.clone();
+                let (models, only_models) = ginka_ui::mentions::models_named(&self.agents, &query);
                 let current = self.session.as_ref().and_then(|row| row.session.clone());
                 let others: Vec<(WorkspaceId, String)> = self
                     .session
@@ -15934,12 +16110,13 @@ impl Shell {
                                 found.push((Some(name), named, files));
                             }
                             let (title, wanted) = ginka_ui::mentions::conversation_query(&query);
-                            ginka_ui::mentions::with_conversations(
+                            let offered = ginka_ui::mentions::with_conversations(
                                 ginka_ui::mentions::ranked(found),
                                 link.find_sessions(title).await,
                                 wanted,
                                 current.as_ref(),
-                            )
+                            );
+                            ginka_ui::mentions::with_models(offered, models, only_models)
                         })
                         .await;
                     this.update(cx, |this, cx| {
@@ -16559,13 +16736,20 @@ impl Shell {
             return;
         };
         if self.session.as_ref().map(|row| &row.workspace) != Some(&workspace) {
-            // The reader went elsewhere, unless it is still on its way.
-            if self.sidebar.read(cx).selection() != Some(&workspace) {
+            // The reader went elsewhere, unless it is still on its way, or
+            // about to be handed to the window that has it.
+            let sidebar = self.sidebar.read(cx);
+            if sidebar.selection() != Some(&workspace) && sidebar.holds().here(&workspace) {
                 self.pending_conversation = None;
             }
             return;
         }
-        if self.workspace_sessions.is_empty() {
+        // One started a moment ago is listed by the next refresh.
+        if !self
+            .workspace_sessions
+            .iter()
+            .any(|known| known.id == session)
+        {
             return;
         }
         self.pending_conversation = None;
@@ -16578,6 +16762,7 @@ impl Shell {
     /// goes into the composer and no further, and never over a draft.
     fn open_link(&mut self, link: String, window: &mut Window, cx: &mut Context<Self>) {
         let daemon = self.link.clone();
+        let again = link.clone();
         cx.spawn_in(window, async move |this, cx| {
             let asking = daemon.clone();
             let found = cx
@@ -16597,6 +16782,12 @@ impl Shell {
                 .ok();
                 return;
             };
+            if this
+                .update(cx, |this, cx| this.link_to_popout(&workspace, again, cx))
+                .unwrap_or(true)
+            {
+                return;
+            }
             // The draft is the workspace's and the daemon's, so the prompt is
             // put there first and read with the workspace.
             let shown = this
@@ -16630,10 +16821,14 @@ impl Shell {
                 this.sidebar
                     .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
                 if on_screen {
-                    this.show_pending_conversation(cx);
-                    if !prompt.is_empty() && !kept {
-                        this.fill_composer(prompt, window, cx);
-                    }
+                    // After what coming back from another place sets off,
+                    // which puts the workspace's newest conversation there.
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.show_pending_conversation(cx);
+                        if !prompt.is_empty() && !kept {
+                            this.fill_composer(prompt, window, cx);
+                        }
+                    });
                 }
                 // What a conversation runs on is its own; only what the
                 // reader would miss is said.
@@ -20058,9 +20253,11 @@ async fn pull_rows(
                 surfaces.set_history(history, cx);
             });
         }
-        crate::dock::set_badge(ginka_ui::notify::badge(
-            rows.iter().filter(|row| !row.archived).map(|row| row.state),
-        ));
+        if !this.is_popout() {
+            crate::dock::set_badge(ginka_ui::notify::badge(
+                rows.iter().filter(|row| !row.archived).map(|row| row.state),
+            ));
+        }
         // The first time there are rows to choose from, open where the
         // window was left (`ginka_ui::tabs::restore_selection`).
         let restore = (!this.selection_restored && !rows.is_empty())
@@ -20090,6 +20287,7 @@ async fn pull_rows(
         this.refresh_quick_commands(cx);
         this.refresh_setups(cx);
         this.refresh_cron_jobs(cx);
+        this.close_if_gone(cx);
         match this.sidebar.read(cx).selected_row().cloned() {
             Some(mut row) => {
                 // The row a window opens on arrives here rather than through a
@@ -20252,6 +20450,7 @@ impl Render for Shell {
         self.write_a_little_more(window);
         self.sync_question_form(window, cx);
         self.sync_placeholder(window, cx);
+        self.sync_window_title(window);
         if let Some(workspace) = self.session.as_ref().map(|row| row.workspace.clone()) {
             // Whether the branch has an open pull request whose checks the
             // Git surface can offer to fix.
@@ -20384,6 +20583,8 @@ impl Render for Shell {
             // held the focus would take it from the composer at every press.
             .child(div().absolute().track_focus(&self.resting_focus))
             .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_conversation_alone))
+            .on_action(cx.listener(Self::on_pop_out))
             .on_action(cx.listener(Self::on_toggle_right_panel))
             .on_action(cx.listener(Self::on_toggle_terminal_dock))
             .on_action(cx.listener(Self::on_toggle_palette))
@@ -20694,6 +20895,9 @@ fn palette_icon(command: &ginka_ui::palette::Command) -> Icon {
             Icon::new(IconName::Search)
         }
         Command::ToggleAppearance => Icon::new(IconName::Sun),
+        Command::ShowSteps(_) => Icon::new(IconName::Eye),
+        Command::ConversationAlone => Icon::new(IconName::Maximize),
+        Command::PopOut => Icon::new(IconName::ExternalLink),
         Command::OpenHost(_) => Icon::new(IconName::Globe),
         Command::AttachFiles => path(ginka_ui::assets::icon::PAPERCLIP),
         Command::CopyConversationLink | Command::CopyPromptLink(_) => {
@@ -21107,11 +21311,25 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings.appearance = appearance;
-        self.save_settings();
+        self.change_settings(move |settings| settings.appearance = appearance, cx);
         sync_native_appearance(appearance, cx);
         apply_theme(ginka_ui::Mode::resolve(appearance, window.appearance()), cx);
         window.refresh();
+    }
+
+    /// Show this much of a turn that is still going, from now on.
+    fn show_steps(&mut self, steps: settings::Steps, cx: &mut Context<Self>) {
+        self.change_settings(move |settings| settings.steps = steps, cx);
+    }
+
+    /// Leave only the conversation in the window, or bring back the panels
+    /// that were put away for it.
+    fn toggle_conversation_alone(&mut self, cx: &mut Context<Self>) {
+        let (put_away, turned) = self.layout.alone(&self.put_away);
+        self.put_away = put_away;
+        for panel in turned {
+            self.toggle(panel, cx);
+        }
     }
 
     /// Switch to the other theme from the one on screen.
@@ -21193,6 +21411,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.sidebar.read(cx).holds().here(&workspace) {
+            return;
+        }
         let Some(needs_leave) = self.surfaces.update(cx, |surfaces, cx| {
             surfaces.browser_for_agent(&action, &workspace, window, cx)
         }) else {
