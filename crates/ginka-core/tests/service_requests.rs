@@ -10,7 +10,7 @@ mod support;
 use ginka_core::service::{EventSink, Service};
 use ginka_core::{Paths, db};
 use ginka_protocol::event::DaemonEvent;
-use ginka_protocol::model::ChangeSource;
+use ginka_protocol::model::{ChangeSource, WorkspaceSummary};
 use ginka_protocol::rpc::{Request, Response};
 use ginka_protocol::{ProjectName, WorkspaceId};
 use std::path::Path;
@@ -4782,4 +4782,205 @@ fn work_left_in_another_repository_is_found_again() {
     let again = new_workspace(&mut fixture, &project, "topic").unwrap();
     assert_eq!(again.repositories[0].path, there);
     assert!(there.join("draft.txt").exists());
+}
+
+/// A workspace on top of `on`.
+fn stacked(fixture: &mut Fixture, on: &WorkspaceId, branch: &str) -> WorkspaceSummary {
+    match fixture.ask(Request::StackWorkspace {
+        on: on.clone(),
+        branch: branch.into(),
+    }) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    }
+}
+
+fn summary_of(fixture: &mut Fixture, id: &WorkspaceId) -> WorkspaceSummary {
+    match fixture.ask(Request::ListWorkspaces { project: None }) {
+        Response::Workspaces { workspaces } => workspaces
+            .into_iter()
+            .find(|summary| summary.id() == *id)
+            .expect("the workspace is listed"),
+        other => panic!("expected workspaces, got {other:?}"),
+    }
+}
+
+fn commit_file(at: &std::path::Path, name: &str) {
+    std::fs::write(at.join(name), name).unwrap();
+    support::git(at, &["add", "-A"]);
+    support::git(at, &["commit", "-q", "-m", name]);
+}
+
+#[test]
+fn a_stacked_workspace_is_told_from_the_one_under_it_and_follows_it() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let main = match fixture.ask(Request::ListWorkspaces { project: None }) {
+        Response::Workspaces { workspaces } => workspaces[0].id(),
+        other => panic!("expected workspaces, got {other:?}"),
+    };
+    // On the default branch there is nothing to be stacked on.
+    let bottom = stacked(&mut fixture, &main, "bottom");
+    assert_eq!(bottom.stacked_on, None);
+    commit_file(&bottom.worktree.path, "bottom.txt");
+
+    let top = stacked(&mut fixture, &bottom.id(), "top");
+    let on = top.stacked_on.clone().expect("it is stacked");
+    assert_eq!((on.branch.as_str(), on.behind), ("bottom", false));
+    assert_eq!(on.workspace, Some(bottom.id()));
+    commit_file(&top.worktree.path, "top.txt");
+
+    match fixture.ask(Request::WorkspaceChanges {
+        workspace: top.id(),
+        source: ChangeSource::Branch { base: None },
+        context_lines: None,
+    }) {
+        Response::Changes { changes, .. } => {
+            let paths: Vec<&str> = changes
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect();
+            assert_eq!(paths, ["top.txt"]);
+        }
+        other => panic!("expected changes, got {other:?}"),
+    }
+
+    commit_file(&bottom.worktree.path, "later.txt");
+    assert!(
+        summary_of(&mut fixture, &top.id())
+            .stacked_on
+            .unwrap()
+            .behind
+    );
+    // Asked of the bottom one, which is on nothing itself.
+    match fixture.ask(Request::Restack {
+        workspace: bottom.id(),
+        push: false,
+    }) {
+        Response::Restacked { outcome } => {
+            assert_eq!(outcome.moved.len(), 1);
+            assert_eq!(outcome.moved[0].workspace, top.id());
+        }
+        other => panic!("expected a restack, got {other:?}"),
+    }
+    assert!(top.worktree.path.join("later.txt").is_file());
+    assert!(
+        !summary_of(&mut fixture, &top.id())
+            .stacked_on
+            .unwrap()
+            .behind
+    );
+
+    // Merged, as the poller finds out: what is on it is told of again.
+    fixture.recorder.taken();
+    fixture.service.set_pull_requests(vec![(
+        bottom.id(),
+        Some(ginka_protocol::model::PullRequest {
+            number: 1,
+            url: "https://github.com/o/r/pull/1".into(),
+            state: ginka_protocol::model::PullRequestState::Merged,
+            closed_at: None,
+        }),
+    )]);
+    assert!(
+        fixture
+            .recorder
+            .taken()
+            .contains(&DaemonEvent::WorkspacesChanged {
+                project: project.clone()
+            })
+    );
+    assert!(
+        summary_of(&mut fixture, &top.id())
+            .stacked_on
+            .unwrap()
+            .merged
+    );
+    fixture.service.set_pull_requests(vec![(bottom.id(), None)]);
+
+    // Free again, and refused what would go round or go nowhere.
+    let refused = |fixture: &mut Fixture, workspace: &WorkspaceId, on: &WorkspaceId| {
+        fixture
+            .service
+            .handle(Request::SetStackedOn {
+                workspace: workspace.clone(),
+                on: Some(on.clone()),
+            })
+            .unwrap_err()
+            .message
+    };
+    assert!(refused(&mut fixture, &bottom.id(), &top.id()).contains("itself stacked"));
+    assert!(refused(&mut fixture, &bottom.id(), &main).contains("default branch"));
+    // Its pull request needs one under it.
+    let unpushed = fixture
+        .service
+        .handle(Request::CreatePullRequest {
+            workspace: top.id(),
+            draft: false,
+        })
+        .unwrap_err();
+    assert!(unpushed.message.contains("never pushed"), "{unpushed:?}");
+
+    fixture.ask(Request::SetStackedOn {
+        workspace: top.id(),
+        on: None,
+    });
+    assert_eq!(summary_of(&mut fixture, &top.id()).stacked_on, None);
+    assert!(
+        fixture
+            .service
+            .handle(Request::Restack {
+                workspace: WorkspaceId::new(&project, "top"),
+                push: false,
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn a_restack_stopped_on_a_conflict_keeps_its_place_in_the_stack() {
+    let mut fixture = Fixture::new();
+    fixture.with_project();
+    let bottom = match fixture.ask(Request::CreateWorkspace {
+        project: ProjectName("comet".into()),
+        branch: "bottom".into(),
+        base: None,
+    }) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    let top = stacked(&mut fixture, &bottom.id(), "top");
+    for (at, text) in [(&bottom, "below"), (&top, "above")] {
+        std::fs::write(at.worktree.path.join("README.md"), text).unwrap();
+        support::git(&at.worktree.path, &["commit", "-q", "-a", "-m", text]);
+    }
+    let restack = Request::Restack {
+        workspace: top.id(),
+        push: false,
+    };
+    match fixture.ask(restack.clone()) {
+        Response::Restacked { outcome } => {
+            let stopped = outcome.stopped.expect("it conflicts");
+            assert_eq!(stopped.workspace, top.id());
+            assert_eq!(stopped.paths, ["README.md"]);
+        }
+        other => panic!("expected a restack, got {other:?}"),
+    }
+    let summary = summary_of(&mut fixture, &top.id());
+    assert!(summary.status.conflict);
+    assert_eq!(summary.stacked_on.unwrap().branch, "bottom");
+    let open = fixture.service.handle(restack.clone()).unwrap_err();
+    assert!(open.message.contains("still open"), "{open:?}");
+
+    support::git(&top.worktree.path, &["checkout", "--theirs", "README.md"]);
+    support::git(&top.worktree.path, &["add", "README.md"]);
+    support::git(
+        &top.worktree.path,
+        &["-c", "core.editor=true", "rebase", "--continue"],
+    );
+    match fixture.ask(restack) {
+        Response::Restacked { outcome } => assert_eq!(outcome, Default::default()),
+        other => panic!("expected a restack, got {other:?}"),
+    }
 }

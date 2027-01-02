@@ -3519,3 +3519,48 @@ surface.browser.preview_recording:
 surface.browser.record_steps:
   en: "%{count} actions"
   ja: "%{count} 操作"
+cli.restacked.level:
+  en: The stack is in order already.
+  ja: スタックはすでに揃っています。
+cli.restacked.moved:
+  en: "%{workspace} is now on %{onto}"
+  ja: "%{workspace} を %{onto} の上に載せ直しました"
+cli.restacked.pushed:
+  en: "pushed %{workspace}"
+  ja: "%{workspace} をプッシュしました"
+cli.restacked.stopped:
+  en: "%{workspace} stopped on conflicts in %{files}. Finish that rebase, by hand or with `ginka resolve`, then restack again."
+  ja: "%{workspace} が競合で止まりました（%{files}）。手作業か `ginka resolve` でリベースを終えてから、もう一度スタックを揃えてください。"
+stack.on:
+  en: "Stacked on %{branch}"
+  ja: "%{branch} の上に積んでいます"
+stack.on.behind:
+  en: "Stacked on %{branch}, which has moved on"
+  ja: "%{branch} の上に積んでいますが、%{branch} が先に進んでいます"
+stack.on.merged:
+  en: "Stacked on %{branch}, which was merged"
+  ja: "%{branch} の上に積んでいますが、%{branch} はマージ済みです"
+stack.under:
+  en: "%{branches} is stacked on this"
+  ja: "この上に %{branches} が積まれています"
+stack.level:
+  en: The stack is in order already.
+  ja: スタックはすでに揃っています。
+stack.done:
+  en: "Restacked: %{moved} rebased, %{pushed} pushed."
+  ja: "スタックを揃えました（リベース %{moved} 件、プッシュ %{pushed} 件）。"
+stack.stopped:
+  en: "%{workspace} stopped on conflicts in %{files}. Resolve them there, by hand or from the row's menu, then restack again."
+  ja: "%{workspace} が競合で止まりました（%{files}）。手作業か行のメニューから解決して、もう一度スタックを揃えてください。"
+surface.git.restack:
+  en: Restack
+  ja: スタックを揃える
+surface.git.restack.working:
+  en: Restacking…
+  ja: 揃えています…
+surface.git.restack_tooltip:
+  en: Rebase each branch of the stack onto the one under it, past any that was merged. Those already pushed are pushed again, replacing their history, and their pull requests are pointed at the branch they are on. The branch at the bottom is left to Push.
+  ja: スタックの各ブランチを、すぐ下のブランチの上にリベースし直します。マージ済みのブランチは飛ばします。プッシュ済みのブランチは履歴を置き換えてプッシュし、PR のベースも付け替えます。一番下のブランチは動かさず、プッシュもしません。
+sidebar.action.stack:
+  en: New worktree on top…
+  ja: この上に新しいワークツリー…

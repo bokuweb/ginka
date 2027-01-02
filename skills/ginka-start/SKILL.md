@@ -40,6 +40,18 @@ Then follow it with the `ginka-chat` skill. Pick an agent that `ginka agents`
 reports ready; give the prompt everything the other agent needs, since it
 does not see this conversation.
 
+## On top of work not merged yet
+
+To send a large change to review in parts, build each on the one before:
+
+```bash
+ginka stack new <project>/<branch> <next-branch>   # commit there first
+ginka pr <project>/<next-branch>                   # against <branch>
+ginka stack restack <project>/<branch> --push      # after <branch> changed or was merged
+```
+
+A restack is refused while an agent works anywhere in the stack.
+
 ## On another machine
 
 When the task needs what this machine lacks, such as a GPU or another operating

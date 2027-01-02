@@ -12,6 +12,12 @@ Notable changes, newest first.
 - The model picker also lists an installed agent whose models are not known yet.
 
 ### Pull requests and repositories
+- A large change can go to review as a stack of pull requests. *New worktree on
+  top…* in a row's menu, or `ginka stack new`, builds a branch on another one;
+  its branch diff and its pull request are against that branch. *Restack* in
+  the Git surface, or `ginka stack restack --push`, rebases the whole stack
+  after a branch under it changed or was merged, and retargets the pull
+  requests.
 - A pull request can be watched: *Watch PR* in the Git surface,
   `ginka watch-pr <workspace>`, or an agent asking with `ginka_watch_pr`. When
   checks fail or all pass, someone who can push reviews or comments, or it
