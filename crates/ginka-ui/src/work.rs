@@ -14,6 +14,24 @@ use std::path::Path;
 
 use crate::transcript::{ALLOWED, Block};
 
+/// Whether a card is a permission the reader has given. The step it let run
+/// says what was done, so there is nothing left for the card to say. One that
+/// was refused stays: no step shows it.
+///
+/// Read from the words chosen, which are the agent's own: a grant worded some
+/// other way stays on screen rather than a question disappearing.
+fn is_given(block: &Block) -> bool {
+    matches!(block, Block::Question { chosen: Some(chosen), questions, .. }
+    if questions.is_empty() && {
+        let chosen = chosen.to_ascii_lowercase();
+        ["allow", "always allow"].iter().any(|word| {
+            chosen
+                .strip_prefix(word)
+                .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+        })
+    })
+}
+
 /// A run of steps longer than this shows only its newest [`RUN_TAIL`].
 const RUN_CAP: usize = 7;
 /// How many of a long run's steps are shown until it is opened.
@@ -150,6 +168,7 @@ pub fn layout(blocks: &[Block], opened: &Opened) -> Vec<Place> {
             .filter(|said| end.is_some() || !(*said..range.end).any(|at| is_step(blocks.get(at))));
         for index in range.clone() {
             places[index].role = match &blocks[index] {
+                block if is_given(block) => Role::Folded,
                 Block::Tool { .. } | Block::Reasoning { .. } => Role::Step,
                 Block::Assistant { .. } if end.is_some() && answer == Some(index) => Role::Answer,
                 Block::Assistant { text }
@@ -320,6 +339,29 @@ mod tests {
 
     fn asked() -> Block {
         Block::User { text: "go".into() }
+    }
+
+    fn card(chosen: Option<&str>) -> Block {
+        Block::Question {
+            id: "q".into(),
+            question: "Codex wants to run:\nls".into(),
+            options: vec!["Allow".into(), "Deny".into()],
+            questions: Vec::new(),
+            answered: chosen.is_some(),
+            chosen: chosen.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_permission_given_leaves_nothing_and_one_open_or_refused_stays() {
+        let role = |chosen| layout(&[asked(), card(chosen)], &Opened::default())[1].role;
+        assert_eq!(role(Some("Allow")), Role::Folded);
+        assert_eq!(role(Some("Allow for this session")), Role::Folded);
+        assert_eq!(role(Some("Always allow in this project")), Role::Folded);
+        assert_eq!(role(None), Role::Shown);
+        assert_eq!(role(Some("Deny")), Role::Shown);
+        assert_eq!(role(Some("SQLite")), Role::Shown);
+        assert_eq!(role(Some("Allowlist")), Role::Shown);
     }
 
     fn end(turn: u32) -> Block {

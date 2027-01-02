@@ -13,7 +13,7 @@ use std::io::{Read as _, Write as _};
 const USAGE: &str = "\
 Usage: ginka-agent <command>
 
-  acp [--access read-only|ask|auto]   Serve the Agent Client Protocol on stdio
+  acp [--access read-only|ask|auto|full]   Serve the Agent Client Protocol on stdio
   login --with-api-key                Keep the OpenAI API key read from stdin
   status                              Say whether there is a key
   logout                              Forget the key

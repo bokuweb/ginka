@@ -33,9 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// JSON-RPC's "method not found", for requests this client does not serve.
 const METHOD_NOT_FOUND: i64 = -32601;
 
-pub use crate::driver::ALLOW;
-/// The choice that lets it, and the same again, go ahead for the session.
-pub const ALLOW_SESSION: &str = "Allow for this session";
+pub use crate::driver::{ALLOW, ALLOW_SESSION};
 /// The choice that refuses it; the agent carries on without it.
 pub const DENY: &str = "Deny";
 
@@ -137,14 +135,16 @@ impl AppState {
 
 /// The sandbox and approval policy an access mode means to Codex.
 ///
-/// `ask` edits the worktree freely and asks about everything that is not
-/// plainly safe to run; `read-only` asks when the agent wants more than
-/// reading; `auto` never asks.
+/// `ask` edits and runs inside the worktree's sandbox and asks to leave it;
+/// `read-only` asks when the agent wants more than reading; `auto` never asks
+/// and never leaves; `full` has no sandbox. `untrusted` is not `ask`: Codex
+/// then asks about every edit and nearly every command, reads included.
 pub fn policy(access: AccessMode) -> (&'static str, &'static str) {
     match access {
         AccessMode::ReadOnly => ("read-only", "on-request"),
-        AccessMode::Ask => ("workspace-write", "untrusted"),
+        AccessMode::Ask => ("workspace-write", "on-request"),
         AccessMode::Auto => ("workspace-write", "never"),
+        AccessMode::Full => ("danger-full-access", "never"),
     }
 }
 
@@ -347,10 +347,16 @@ fn server_request(
             questions: Vec::new(),
         }],
         "item/fileChange/requestApproval" => {
-            let files = state
-                .codex
-                .files
-                .get(field("itemId"))
+            let known = state.codex.files.get(field("itemId")).cloned();
+            // Asked to open a whole directory, the files are not the whole of
+            // what is allowed, so they are not what is remembered.
+            let extra = match &known {
+                Some(files) if params.get("grantRoot").is_none_or(Value::is_null) => {
+                    json!({"files": files})
+                }
+                _ => json!({}),
+            };
+            let files = known
                 .map(|files| files.join("\n"))
                 .filter(|files| !files.is_empty())
                 .or_else(|| {
@@ -361,7 +367,7 @@ fn server_request(
                 })
                 .unwrap_or_else(|| "files in the workspace".to_string());
             vec![AgentEvent::AskUser {
-                id: card("file", json!({})),
+                id: card("file", extra),
                 question: with_reason(format!("Codex wants to change:\n{files}")),
                 options: vec![ALLOW.into(), ALLOW_SESSION.into(), DENY.into()],
                 questions: Vec::new(),
@@ -462,6 +468,24 @@ fn in_shell(command: &str) -> Option<&str> {
 pub fn standing(card: &str) -> Option<Subject> {
     let card: Value = serde_json::from_str(card).ok()?;
     Subject::command(card.get("standing")?.as_str()?)
+}
+
+/// What allowing a card for the session allows again: that command, or edits
+/// to those files.
+pub fn session_grants(card: &str) -> Vec<String> {
+    let Ok(card) = serde_json::from_str::<Value>(card) else {
+        return Vec::new();
+    };
+    if let Some(command) = card.get("standing").and_then(Value::as_str) {
+        return vec![format!("command:{command}")];
+    }
+    card.get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|file| format!("file:{file}"))
+        .collect()
 }
 
 /// The line that answers a card, from the id it carried and what was chosen.
@@ -956,10 +980,11 @@ mod tests {
         let open = sent(&lines[2]);
         assert_eq!(open["params"]["cwd"], "/work/comet");
         assert_eq!(open["params"]["sandbox"], "workspace-write");
-        assert_eq!(open["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(open["params"]["approvalPolicy"], "on-request");
         assert_eq!(open["params"]["model"], "gpt-5.6-luna");
         assert_eq!(policy(AccessMode::ReadOnly), ("read-only", "on-request"));
         assert_eq!(policy(AccessMode::Auto), ("workspace-write", "never"));
+        assert_eq!(policy(AccessMode::Full), ("danger-full-access", "never"));
     }
 
     #[test]
@@ -1055,10 +1080,21 @@ mod tests {
             &mut state,
             r#"{"method":"item/fileChange/requestApproval","id":5,"params":{"threadId":"th-1","turnId":"tu-1","itemId":"fc-1","startedAtMs":1}}"#,
         );
-        let [AgentEvent::AskUser { question, .. }] = events.as_slice() else {
+        let [AgentEvent::AskUser { id, question, .. }] = events.as_slice() else {
             panic!("expected a card, got {events:?}");
         };
         assert!(question.contains("src/lib.rs"), "{question}");
+        assert_eq!(session_grants(id), ["file:src/lib.rs"]);
+
+        // A whole directory is asked about each time.
+        let events = feed(
+            &mut state,
+            r#"{"method":"item/fileChange/requestApproval","id":6,"params":{"threadId":"th-1","turnId":"tu-1","itemId":"fc-1","startedAtMs":1,"grantRoot":"/elsewhere"}}"#,
+        );
+        let [AgentEvent::AskUser { id, .. }] = events.as_slice() else {
+            panic!("expected a card, got {events:?}");
+        };
+        assert!(session_grants(id).is_empty());
     }
 
     #[test]

@@ -226,6 +226,9 @@ pub enum Block {
         /// after a restart has to know as much as one that was watched, and
         /// what it knows is that the reader said something afterwards.
         answered: bool,
+        /// Which of `options` the reader chose, once they have. An answer in
+        /// their own words is a message instead.
+        chosen: Option<String>,
     },
     /// A plan the agent wants approved before acting.
     Plan {
@@ -542,9 +545,11 @@ impl Transcript {
                 Some(index)
             }
             TranscriptPayload::Response { request_id, text } => {
-                self.answer(request_id);
-                self.blocks.push(Block::User { text: text.clone() });
-                Some(self.blocks.len() - 1)
+                // A button pressed is the card's state, not something said.
+                self.answer(request_id, text).or_else(|| {
+                    self.blocks.push(Block::User { text: text.clone() });
+                    Some(self.blocks.len() - 1)
+                })
             }
             TranscriptPayload::Agent { event } => {
                 if matches!(event, AgentEvent::TurnEnd { .. })
@@ -672,6 +677,7 @@ impl Transcript {
                     options: options.clone(),
                     questions: questions.clone(),
                     answered: false,
+                    chosen: None,
                 });
                 Some(self.blocks.len() - 1)
             }
@@ -690,6 +696,7 @@ impl Transcript {
                     options: Vec::new(),
                     questions: Vec::new(),
                     answered: false,
+                    chosen: None,
                 });
                 Some(self.blocks.len() - 1)
             }
@@ -788,17 +795,28 @@ impl Transcript {
     /// Mark one question or plan answered, before the daemon says so.
     ///
     /// A card that stays clickable after it has been clicked invites a second
-    /// answer to a question that has one.
-    pub fn answer(&mut self, id: &str) {
+    /// answer to a question that has one. Returns the card when `said` is one
+    /// of its own choices, which it then shows.
+    pub fn answer(&mut self, id: &str, said: &str) -> Option<usize> {
         let mut touched = None;
+        let mut chose = None;
         for (index, block) in self.blocks.iter_mut().enumerate() {
             match block {
                 Block::Question {
                     id: asked,
+                    options,
                     answered,
+                    chosen,
                     ..
+                } if asked == id => {
+                    *answered = true;
+                    if let Some(option) = options.iter().find(|option| *option == said.trim()) {
+                        *chosen = Some(option.clone());
+                        chose = Some(index);
+                    }
+                    touched.get_or_insert(index);
                 }
-                | Block::Plan {
+                Block::Plan {
                     id: asked,
                     answered,
                     ..
@@ -812,6 +830,7 @@ impl Transcript {
         if let Some(index) = touched {
             self.touch(index);
         }
+        chose
     }
 
     /// Grow the open assistant paragraph, or start one.
@@ -1405,7 +1424,7 @@ mod tests {
             text(3, "waiting"),
         ]);
         transcript.take_changed();
-        transcript.answer("q1");
+        transcript.answer("q1", "");
         assert_eq!(transcript.take_changed(), Some(1));
     }
 
@@ -1669,7 +1688,7 @@ mod tests {
         ]);
         assert_eq!(transcript.open_request(), Some("new"));
 
-        transcript.answer("new");
+        transcript.answer("new", "");
         assert_eq!(transcript.open_request(), Some("old"));
     }
 
@@ -2450,7 +2469,7 @@ mod tests {
             transcript.open_questions(),
             Some(("ask-2", questions.as_slice()))
         );
-        transcript.answer("ask-2");
+        transcript.answer("ask-2", "");
         assert_eq!(transcript.open_questions(), None);
     }
 

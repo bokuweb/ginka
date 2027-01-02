@@ -341,14 +341,20 @@ composer.access.ask:
   en: Edit
   ja: 編集
 composer.access.ask.note:
-  en: Edits the worktree; commands are sandboxed or refused.
-  ja: worktree を編集します。コマンドは sandbox 内で動くか、拒否されます。
+  en: Edits the worktree, and asks before going outside it.
+  ja: worktree を編集します。その外に出る操作は確認します。
 composer.access.auto:
-  en: Full
-  ja: フル
+  en: Auto
+  ja: 自動
 composer.access.auto.note:
-  en: Edits and runs commands without asking.
-  ja: 確認なしで編集もコマンド実行も行います。
+  en: Never asks. Codex stays in its sandbox; what needs more fails.
+  ja: 確認しません。Codex は sandbox 内にとどまり、外に出る操作は失敗します。
+composer.access.full:
+  en: Full access
+  ja: フルアクセス
+composer.access.full.note:
+  en: Never asks, and no sandbox. Can touch anything on this machine.
+  ja: 確認も sandbox もありません。このマシン上のすべてを操作できます。
 composer.account.pick:
   en: Choose which login runs this
   ja: 実行するログイン（アカウント）を選ぶ

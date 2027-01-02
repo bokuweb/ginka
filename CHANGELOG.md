@@ -17,6 +17,13 @@ Notable changes, newest first.
   was.
 - Ginka's MCP tools that return an image return it as one, so Claude Code and
   Codex can look at it too.
+- Codex no longer asks about every step: in *Edit* it works freely inside the
+  worktree's sandbox and asks only to leave it. *Allow for this session* now
+  holds for the whole conversation rather than one turn.
+- A *Full access* mode (`--access full`) never asks and has no sandbox. What
+  was called *Full* is now *Auto*, and keeps Codex in its sandbox.
+- A permission that was given leaves the transcript, and the card asking for
+  one is smaller and names files from the worktree.
 - GitHub Copilot, Grok, Kimi Code and Qwen Code can be used, over the Agent
   Client Protocol.
 - The model and reasoning effort of every ACP agent, Gemini CLI and OpenCode

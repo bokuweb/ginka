@@ -281,7 +281,7 @@ From Claude Code channels: the five-letter request id without `l`, gating on `se
 Written as it was built, so the reasons are not lost.
 
 - **`FanOut` does not take an origin.** One origin maps to one session by the unique index in §7, and a fan-out is several sessions. A thread that wants a fan-out asks for one from the window; the connector starts one session per thread.
-- **The access mode is real now.** `Session.access_mode` and `StartSession.access_mode` exist, are stored, and reach the drivers (`--permission-mode` on `claude`, `--full-auto` / `--sandbox read-only` on `codex`). A follow-up runs with the mode the session was started with. The binding's `access_mode` is therefore a ceiling in fact, not only in prose.
+- **The access mode is real now.** `Session.access_mode` and `StartSession.access_mode` exist, are stored, and reach the drivers (`--permission-mode` on `claude`, `--sandbox` on `codex`). A follow-up runs with the mode the session was started with. The binding's `access_mode` is therefore a ceiling in fact, not only in prose.
 - **`CloseSessionOrigin` is a request.** The `new` control word needs the daemon to stop a session answering its thread, and rule 3 says that goes through the protocol. The origin stays on the record and `origin_active` flips, so the sidebar's chip survives.
 - **`ListSessions` takes an `origin`** rather than a new request: the thread-to-session lookup is a filter on a list the CLI already has.
 - **The transport's methods take the channel.** Slack addresses a message by channel and timestamp together; an adapter that had to remember which channel a message belonged to would be keeping the state the trait exists to avoid.

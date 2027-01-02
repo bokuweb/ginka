@@ -348,7 +348,7 @@ pub fn tools() -> Vec<Tool> {
                     "model": {"type": "string"},
                     "reasoning_effort": {"type": "string", "description": "A value advertised for the selected model"},
                     "service_tier": {"type": "string", "description": "A value advertised for the selected model"},
-                    "access": {"type": "string", "enum": ["read-only", "ask", "auto"], "description": "What the agent may touch; ask (edit freely, commands asked about) otherwise"},
+                    "access": {"type": "string", "enum": ["read-only", "ask", "auto"], "description": "What the agent may touch; ask (edit freely, asked about anything outside the worktree) otherwise. Full access is the user's to give, not an agent's"},
                     "account": {"type": "string", "description": "An account id from ginka_accounts; the provider's active account otherwise"},
                 },
                 "required": ["workspace", "agent", "prompt"],
@@ -1334,9 +1334,15 @@ pub fn request_as(tool: &str, arguments: &Value, caller: Option<&SessionId>) -> 
             service_tier: maybe("service_tier"),
             account: maybe("account").map(ginka_protocol::AccountId),
             access_mode: match maybe("access") {
-                Some(word) => Some(ginka_protocol::AccessMode::parse(&word).ok_or_else(|| {
-                    anyhow!("{tool}: access is read-only, ask or auto, not {word:?}")
-                })?),
+                // No full access from here: an agent held in a sandbox could
+                // otherwise start one that is not.
+                Some(word) => Some(
+                    ginka_protocol::AccessMode::parse(&word)
+                        .filter(|mode| *mode != ginka_protocol::AccessMode::Full)
+                        .ok_or_else(|| {
+                            anyhow!("{tool}: access is read-only, ask or auto, not {word:?}")
+                        })?,
+                ),
                 None => None,
             },
             origin: None,
@@ -2410,6 +2416,25 @@ mod tests {
                 ..
             } if effort == "high" && tier == "priority"
         ));
+    }
+
+    #[test]
+    fn an_agent_cannot_start_another_with_full_access() {
+        let start = |access: &str| {
+            request_for(
+                "ginka_session_start",
+                &json!({
+                    "workspace": "comet/harbor",
+                    "agent": "codex",
+                    "prompt": "go",
+                    "access": access
+                }),
+            )
+        };
+        assert!(start("auto").is_ok());
+        for word in ["full", "bypass", "full-access"] {
+            assert!(start(word).is_err(), "{word}");
+        }
     }
 
     #[test]

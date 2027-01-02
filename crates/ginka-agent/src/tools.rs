@@ -3,7 +3,7 @@
 //!
 //! The file tools stay inside the worktree, links followed. A command runs as
 //! the user and can reach whatever the user can, which is why commands are
-//! asked about in every mode but `auto`.
+//! asked about in every mode but `auto` and `full`.
 //!
 //! The tools of MCP servers are here too ([`crate::mcp`]). One that its server
 //! says only reads is used freely, and any other is asked about like a
@@ -70,12 +70,13 @@ pub enum Access {
 }
 
 impl Access {
-    /// Read the mode as Ginka spells it.
+    /// Read the mode as Ginka spells it. Commands have no sandbox here, so
+    /// `full` is no more than `auto`.
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "read-only" => Some(Self::ReadOnly),
             "ask" => Some(Self::Ask),
-            "auto" => Some(Self::Auto),
+            "auto" | "full" => Some(Self::Auto),
             _ => None,
         }
     }
@@ -1127,5 +1128,23 @@ impl Toolbox for Tools {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_access_mode_ginka_sends_is_known() {
+        for (word, access) in [
+            ("read-only", Access::ReadOnly),
+            ("ask", Access::Ask),
+            ("auto", Access::Auto),
+            ("full", Access::Auto),
+        ] {
+            assert_eq!(Access::parse(word), Some(access), "{word}");
+        }
+        assert_eq!(Access::parse("anything"), None);
     }
 }
