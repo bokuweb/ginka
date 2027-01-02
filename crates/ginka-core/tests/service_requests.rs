@@ -1885,6 +1885,8 @@ fn setups(fixture: &mut Fixture, project: &ProjectName) -> Vec<ginka_protocol::m
 
 /// Allow what `folder` asks for now.
 fn allow_setup(fixture: &mut Fixture, project: &ProjectName, folder: &std::path::Path) {
+    // As the daemon lists it: macOS's temporary folder is behind a link.
+    let folder = folder.canonicalize().unwrap();
     let setup = setups(fixture, project)
         .into_iter()
         .find(|setup| setup.folder == folder)
@@ -1912,7 +1914,9 @@ fn wait_for_file(path: &std::path::Path) {
 fn a_repositorys_commands_wait_until_the_user_allows_exactly_them() {
     let mut fixture = Fixture::new();
     let (project, api) = with_another_repository(&mut fixture);
-    let root = fixture.repo();
+    // As the daemon lists them: macOS's temporary folder is behind a link.
+    let root = fixture.repo().canonicalize().unwrap();
+    let api = api.canonicalize().unwrap();
     let asks = |folder: &std::path::Path, text: &str| {
         std::fs::create_dir_all(folder.join(".ginka")).unwrap();
         std::fs::write(folder.join(".ginka/config.json"), text).unwrap();
