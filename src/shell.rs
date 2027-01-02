@@ -5576,9 +5576,18 @@ impl Shell {
                 let history = cx
                     .background_spawn(async move { link.terminal_history(&asked).await })
                     .await;
-                if let Some(history) = history {
+                if let Some((history, sizes)) = history {
                     this.update(cx, |this, cx| {
-                        this.terminals.feed_replay(&terminal, &history);
+                        this.terminals.feed_replay(&terminal, &history, &sizes);
+                        // `resize_terminal` compares screens with the dock,
+                        // and an adopted screen already fits it.
+                        if let Some((rows, cols)) = this.terminals.size_to_tell(&terminal, &sizes) {
+                            let link = this.link.clone();
+                            cx.background_spawn(async move {
+                                link.resize_terminal(&terminal, rows, cols).await;
+                            })
+                            .detach();
+                        }
                         cx.notify();
                     })
                     .ok();

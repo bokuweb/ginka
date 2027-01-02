@@ -20,7 +20,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use ginka_protocol::TerminalId;
-use ginka_protocol::model::TerminalInfo;
+use ginka_protocol::model::{TerminalInfo, TerminalSizeMark};
 use gpui::Keystroke;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -347,6 +347,14 @@ pub struct TerminalScreen {
 /// program trying to stuff the clipboard.
 pub const MAX_OSC52_BYTES: usize = 1 << 20;
 
+/// Most rows or columns a replayed history is drawn at. Wider than any window,
+/// and small enough that a pty opened at a nonsense size costs no memory here.
+const MAX_REPLAY_CELLS: u16 = 1000;
+
+/// Fewest columns a replayed history is drawn at: the emulator cannot rewrap a
+/// double-width character into a narrower screen.
+const MIN_REPLAY_COLS: u16 = 2;
+
 /// Keeps the last clipboard write a program asked for (Orca's OSC 52). Only
 /// the clipboard proper — `c` — and only within [`MAX_OSC52_BYTES`]; the
 /// primary selection is not the clipboard, and reads are denied by the
@@ -628,9 +636,29 @@ impl TerminalScreen {
     /// terminal. It is history: a clipboard write in it already happened
     /// once, and doing it again would overwrite whatever the reader copied
     /// since. A write still waiting from live output is kept.
-    pub fn feed_replay(&mut self, data: &str) {
+    ///
+    /// Each part is drawn at the size `sizes` says it was written at, because
+    /// a shell wraps its own line editing at that width and returns to draw
+    /// over the margin; on another width the same bytes overwrite text. The
+    /// screen then goes back to the size it had, which rewraps without loss.
+    /// Output before the first mark is drawn at the present size.
+    pub fn feed_replay(&mut self, data: &str, sizes: &[TerminalSizeMark]) {
         let waiting = self.take_clipboard();
-        self.feed(data);
+        let (rows, cols) = (self.rows, self.cols);
+        let mut drawn = 0;
+        for mark in sizes {
+            // A mark that does not fit the text costs its size, never text.
+            if let Some(part) = data.get(drawn..mark.offset) {
+                self.feed(part);
+                drawn = mark.offset;
+            }
+            self.resize(
+                mark.rows.min(MAX_REPLAY_CELLS),
+                mark.cols.clamp(MIN_REPLAY_COLS, MAX_REPLAY_CELLS),
+            );
+        }
+        self.feed(&data[drawn..]);
+        self.resize(rows, cols);
         *self.clipboard.lock().unwrap_or_else(|e| e.into_inner()) = waiting;
     }
 
@@ -1057,14 +1085,23 @@ impl TerminalTabs {
     }
 
     /// [`TerminalScreen::feed_replay`] for the terminal with this id.
-    pub fn feed_replay(&mut self, id: &TerminalId, data: &str) -> bool {
+    pub fn feed_replay(&mut self, id: &TerminalId, data: &str, sizes: &[TerminalSizeMark]) -> bool {
         match self.tabs.iter_mut().find(|tab| &tab.id == id) {
             Some(tab) => {
-                tab.screen.feed_replay(data);
+                tab.screen.feed_replay(data, sizes);
                 true
             }
             None => false,
         }
+    }
+
+    /// The size a shell should be told after its history was replayed here:
+    /// this screen's, unless `sizes` says the shell has it already.
+    pub fn size_to_tell(&self, id: &TerminalId, sizes: &[TerminalSizeMark]) -> Option<(u16, u16)> {
+        let screen = &self.tabs.iter().find(|tab| &tab.id == id)?.screen;
+        let present = (screen.rows(), screen.cols());
+        let told = sizes.last().map(|mark| (mark.rows, mark.cols));
+        (told != Some(present)).then_some(present)
     }
 
     /// [`TerminalScreen::take_clipboard`] for the terminal with this id.
@@ -1401,7 +1438,7 @@ mod tests {
     fn replayed_output_and_oversized_writes_never_reach_the_clipboard() {
         let mut screen = TerminalScreen::new(5, 40);
         // A window reattaching is shown history, not asked to redo it.
-        screen.feed_replay("\x1b]52;c;aGVsbG8=\x07");
+        screen.feed_replay("\x1b]52;c;aGVsbG8=\x07", &[]);
         assert_eq!(screen.take_clipboard(), None);
 
         use base64::Engine as _;
@@ -1417,6 +1454,111 @@ mod tests {
         // The primary selection is not the clipboard; only `c` is honoured.
         screen.feed("\x1b]52;p;aGVsbG8=\x07");
         assert_eq!(screen.take_clipboard(), None);
+    }
+
+    /// Where a size takes effect in a replayed history.
+    fn size_mark(offset: usize, rows: u16, cols: u16) -> TerminalSizeMark {
+        TerminalSizeMark { offset, rows, cols }
+    }
+
+    /// Every cell in order, scrollback first, rows run together and blanks
+    /// kept: what survived, wherever it wraps now.
+    fn unwrapped(screen: &TerminalScreen) -> String {
+        let grid = screen.term.grid();
+        (grid.topmost_line().0..=grid.bottommost_line().0)
+            .flat_map(|line| (0..grid.columns()).map(move |column| (line, column)))
+            .map(|(line, column)| grid[Point::new(Line(line), Column(column))].c)
+            .collect()
+    }
+
+    // What bash printed for `echo ls --color=always done` on a pty 30 columns
+    // wide: readline wraps the line itself, writing a space past the margin
+    // and returning to draw over it.
+    const AT_30: &str = "\x1b[?2004h~/worktrees/paper-shop$ echo l \rs --color=always done\r\n\
+        \x1b[?2004l\rls --color=always done\r\n\x1b[?2004h~/worktrees/paper-shop$ ";
+    // The same shell after the pty became 50 wide, redrawing its prompt.
+    const AT_50: &str = "\r\x1b[K\r~/worktrees/paper-shop$ echo one two three four fi \r\
+        ve six seven eight\r\n\x1b[?2004l\rone two three four five six seven eight\r\n";
+
+    #[test]
+    fn history_replayed_at_another_width_keeps_every_character() {
+        for cols in [20, 24, 30, 47, 80] {
+            let mut screen = TerminalScreen::new(24, cols);
+            screen.feed_replay(AT_30, &[size_mark(0, 12, 30)]);
+            assert_eq!((screen.rows(), screen.cols()), (24, cols));
+            let text = unwrapped(&screen);
+            assert!(
+                text.contains("~/worktrees/paper-shop$ echo ls --color=always done"),
+                "at {cols} columns: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_part_of_a_history_is_replayed_at_its_own_size() {
+        let history = format!("{AT_30}{AT_50}");
+        let sizes = [size_mark(0, 12, 30), size_mark(AT_30.len(), 12, 50)];
+        for cols in [20, 30, 40, 50, 120] {
+            let mut screen = TerminalScreen::new(24, cols);
+            screen.feed_replay(&history, &sizes);
+            let text = unwrapped(&screen);
+            for line in [
+                "~/worktrees/paper-shop$ echo ls --color=always done",
+                "~/worktrees/paper-shop$ echo one two three four five six seven eight",
+            ] {
+                assert!(text.contains(line), "at {cols} columns: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_history_without_usable_sizes_is_still_drawn() {
+        // Kept by something that did not record them: the present size is all
+        // there is to go on.
+        let mut screen = TerminalScreen::new(5, 40);
+        screen.feed_replay("old words", &[]);
+        assert_eq!(screen.text(), "old words");
+
+        // Marks that do not fit the text must not lose any of it.
+        let mut screen = TerminalScreen::new(5, 40);
+        screen.feed_replay("あいう", &[size_mark(1, 5, 30), size_mark(99, 5, 20)]);
+        assert_eq!(screen.text().replace(' ', ""), "あいう");
+
+        // Too narrow for a double-width character, which must not hang.
+        let mut screen = TerminalScreen::new(5, 40);
+        screen.feed_replay("あいう", &[size_mark(0, 5, 40), size_mark(9, 5, 1)]);
+        assert!(
+            unwrapped(&screen).replace(' ', "").contains("あいう"),
+            "nothing lost"
+        );
+
+        // A size nobody has a screen for is not allocated.
+        let mut screen = TerminalScreen::new(5, 40);
+        screen.feed_replay("big", &[size_mark(0, u16::MAX, u16::MAX)]);
+        assert_eq!(screen.text(), "big");
+        assert_eq!((screen.rows(), screen.cols()), (5, 40));
+    }
+
+    #[test]
+    fn a_reattached_shell_is_told_the_size_it_is_now_shown_at() {
+        // The adopted screen already has the present size, so nothing else
+        // would notice that the shell still wraps at the old one.
+        let mut terminals = TerminalTabs::default();
+        terminals.adopt(&[info("one", "shell 1")], 12, 40);
+        let id = TerminalId("one".into());
+        assert_eq!(
+            terminals.size_to_tell(&id, &[size_mark(0, 12, 40), size_mark(9, 12, 30)]),
+            Some((12, 40))
+        );
+        assert_eq!(
+            terminals.size_to_tell(&id, &[size_mark(0, 12, 30), size_mark(9, 12, 40)]),
+            None
+        );
+        assert_eq!(terminals.size_to_tell(&id, &[]), Some((12, 40)));
+        assert_eq!(
+            terminals.size_to_tell(&TerminalId("gone".into()), &[]),
+            None
+        );
     }
 
     #[test]
