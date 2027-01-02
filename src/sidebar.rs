@@ -609,7 +609,7 @@ impl SessionSidebar {
                     })
             })
             .when(!on, |this| {
-                this.hover(|this| this.bg(tokens.colors().row_hover()))
+                this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
             })
             .on_click(cx.listener(move |this, _, _, cx| this.open(place, cx)))
             .child(icon.size_4().text_color(if on {
@@ -726,7 +726,7 @@ impl SessionSidebar {
     }
 
     /// Finding a conversation, narrowing the list, picking several rows and
-    /// starting a new chat: one line, with no box around it.
+    /// starting a new chat share one line.
     ///
     /// It is the first thing in the column because a new conversation is the
     /// first thing a reader does here, and a control they have to find inside
@@ -759,10 +759,19 @@ impl SessionSidebar {
                 gpui::transparent_black()
             })
             .child(
-                Icon::new(IconName::Search)
-                    .size_4()
+                h_flex()
+                    .id("focus-sidebar-search")
+                    .h_full()
                     .flex_shrink_0()
-                    .text_color(tokens.colors().text_muted),
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.search.read(cx).focus_handle(cx).focus(window, cx);
+                    }))
+                    .child(Icon::new(IconName::Search).size_4().text_color(if focused {
+                        tokens.colors().accent
+                    } else {
+                        tokens.colors().text_muted
+                    })),
             )
             .child(
                 div()
@@ -780,7 +789,17 @@ impl SessionSidebar {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.search
                                 .update(cx, |search, cx| search.set_value("", window, cx));
+                            this.search.read(cx).focus_handle(cx).focus(window, cx);
                         })),
+                )
+            })
+            .when(tokens.colors().light(), |row| {
+                row.child(
+                    div()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .flex_shrink_0()
+                        .bg(tokens.colors().border_subtle),
                 )
             })
             .child(
@@ -1099,7 +1118,7 @@ impl SessionSidebar {
                     })
             })
             .when(!selected, |this| {
-                this.hover(|this| this.bg(tokens.colors().row_hover()))
+                this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
             })
             .child(chrome::project_mark(&project.0, &label, cx))
             .child(
@@ -1416,7 +1435,7 @@ impl SessionSidebar {
                     this.bg(tokens.colors().row_active())
                 })
                 .when(!selected && !checked, |this| {
-                    this.hover(|this| this.bg(tokens.colors().row_hover()))
+                    this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
                 })
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     if event.modifiers().shift && this.in_batch_project(&workspace) {

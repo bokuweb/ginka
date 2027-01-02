@@ -566,6 +566,15 @@ impl Colors {
         }
     }
 
+    /// Leave the current row distinct when the pointer moves to its neighbour.
+    pub fn sidebar_hover(&self) -> Hsla {
+        if self.light() {
+            self.text_primary.opacity(0.03)
+        } else {
+            self.row_hover()
+        }
+    }
+
     /// Keep the light rail flat, with one neutral highlight for the current row.
     pub fn sidebar_selection(&self) -> Hsla {
         if self.light() {
@@ -790,12 +799,13 @@ mod tests {
     fn light_sidebar_keeps_secondary_labels_readable_on_frosted_glass() {
         let colors = Tokens::load(Mode::Light).colors;
         let glass: Hsla = gpui::rgb(0xe0e0e0).into();
+        assert!(colors.sidebar_selection().a >= 2. * colors.sidebar_hover().a);
         for tint in colors.sidebar_stops() {
             let sidebar = colors.window_tint(true);
             let rail = glass.blend(sidebar).blend(tint);
             for fill in [
                 rail,
-                rail.blend(colors.row_hover()),
+                rail.blend(colors.sidebar_hover()),
                 rail.blend(colors.sidebar_selection()),
             ] {
                 assert!(contrast(colors.text_muted, fill) >= 4.5);

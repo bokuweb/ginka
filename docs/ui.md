@@ -196,7 +196,9 @@ conversation in it. Where the reader is, and what else is waiting, are then
 the same glance.
 
 - **Search row** — the field, then *filter*, *select* (when a project is
-  selected) and *new chat* as icons, each named by its tooltip.
+  selected) and *new chat* as icons, each named by its tooltip. Clicking the
+  magnifier focuses the input. Clearing the query keeps it ready for typing.
+  In light mode a short divider separates the search field from the actions.
 - **Places** — **Agents**, **Inbox** and **Notes**, an icon and a word each. A
   place replaces the centre column and the right panel with columns of its own
   (§3.5–3.7), and picking a project or a conversation comes back. A lit place
