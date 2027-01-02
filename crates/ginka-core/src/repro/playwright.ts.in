@@ -1,0 +1,54 @@
+import { test, expect } from '@playwright/test';
+
+// Review the recorded steps and replace the text check with a domain assertion.
+type Step = Record<string, unknown> & {
+  action: string; target?: string | null; point?: [number, number];
+  end?: [number, number]; key?: string; variable?: string;
+};
+const recording: Record<string, unknown> & { start: string; viewport: number[] | null; events: Step[]; truncated: boolean } = /*RECORDING*/;
+
+function required(name: string) {
+  const value = process.env[name];
+  if (!value) throw new Error(`Set ${name} using local test data`);
+  return value;
+}
+
+test.use({ serviceWorkers: 'block' });
+
+test('recorded browser regression', async ({ page }) => {
+  const url = new URL(required('GINKA_REPRO_URL'));
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
+      !['http:', 'https:'].includes(url.protocol) || url.username || url.password)
+    throw new Error('Use a local test server');
+  if (recording.truncated) throw new Error('Incomplete recording. Review the log first.');
+  const expected = required('GINKA_EXPECT_TEXT');
+  const size = recording.viewport;
+  if (size) await page.setViewportSize({ width: size[0], height: size[1] });
+  // Review and explicitly allow any extra origins your local fixtures need.
+  await page.context().route('**/*', route =>
+    new URL(route.request().url()).origin === url.origin ? route.continue() : route.abort());
+  await page.goto(url.href);
+  for (const step of recording.events) {
+    const target = step.target ? page.locator(step.target) : null;
+    switch (step.action) {
+      case 'click':
+        if (target) await target.click();
+        else await page.mouse.click(...step.point!);
+        break;
+      case 'fill': await target!.fill(required(step.variable!)); break;
+      case 'select': await target!.selectOption(required(step.variable!)); break;
+      case 'press': await page.keyboard.press(step.key!); break;
+      case 'scroll':
+        if (target) await target.evaluate((el, [x, y]) => el.scrollTo(x, y), step.point!);
+        else await page.evaluate(([x, y]) => window.scrollTo(x, y), step.point!);
+        break;
+      case 'drag':
+        await page.mouse.move(...step.point!);
+        await page.mouse.down();
+        await page.mouse.move(...step.end!, { steps: 12 });
+        await page.mouse.up();
+        break;
+    }
+  }
+  await expect(page.getByText(expected, { exact: true }).first()).toBeVisible();
+});

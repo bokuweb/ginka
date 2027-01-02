@@ -7,7 +7,10 @@
 //! theme a data change instead of a refactor.
 
 use ginka_core::settings::Appearance;
-use gpui::{App, Global, Hsla, Rgba, WindowAppearance};
+use gpui::{
+    App, Background, BoxShadow, Global, Hsla, Rgba, WindowAppearance, linear_color_stop,
+    linear_gradient, px,
+};
 use serde::{Deserialize, Deserializer};
 use std::time::Duration;
 
@@ -124,7 +127,7 @@ pub struct Colors {
     /// Timestamps and placeholders; `text.muted`.
     #[serde(rename = "text.muted", deserialize_with = "hex")]
     pub text_muted: Hsla,
-    /// Selection, links, focus ring and primary actions; row tints are derived from it.
+    /// Links, focus, text selection and the unread mark: never a fill behind a row.
     #[serde(deserialize_with = "hex")]
     pub accent: Hsla,
     /// An agent that is running; `status.working`.
@@ -321,7 +324,7 @@ pub fn apply(mode: Mode, cx: &mut App) {
         Mode::Light => gpui_component::ThemeMode::Light,
     };
 
-    theme.colors.background = tokens.bg_window;
+    theme.colors.background = tokens.window_tint(cfg!(target_os = "macos"));
     theme.colors.foreground = tokens.text_primary;
     theme.colors.muted = tokens.bg_surface;
     theme.colors.muted_foreground = tokens.text_secondary;
@@ -336,6 +339,11 @@ pub fn apply(mode: Mode, cx: &mut App) {
     theme.colors.ring = tokens.accent.opacity(0.45);
     theme.colors.selection = tokens.accent.opacity(0.32);
     theme.colors.caret = tokens.accent;
+    // Unset, a link is the stock light theme's near-black, which is unreadable
+    // on the dark surface.
+    theme.colors.link = tokens.accent;
+    theme.colors.link_hover = tokens.accent;
+    theme.colors.link_active = tokens.accent;
 
     theme.colors.secondary = tokens.bg_surface;
     // Ghost buttons — the Git and terminal toolbars, the file tabs — read in
@@ -373,21 +381,15 @@ pub fn apply(mode: Mode, cx: &mut App) {
     // A placeholder bar (e1's loading skeletons): fainter than a hovered row,
     // so the ghost of a list never reads heavier than the list itself. Left
     // unset it falls back to the stock theme's opaque `secondary`.
-    theme.colors.skeleton = tokens
-        .accent
-        .opacity(if tokens.light() { 0.05 } else { 0.07 });
+    theme.colors.skeleton = tokens.text_primary.opacity(0.04);
 
-    // A markdown table's header row: the accent at a fraction of itself, like
-    // a row. Left unset these keep the toolkit's stock light values, which in
-    // the dark theme paint a near-white band across an agent's answer.
+    // A markdown table is ruled, not filled: its rows are told apart by space
+    // and a hairline. Left unset these keep the toolkit's stock light values,
+    // which in the dark theme paint a near-white band across an answer.
     theme.colors.table = tokens.transparent_surface();
-    theme.colors.table_head = tokens
-        .accent
-        .opacity(if tokens.light() { 0.06 } else { 0.10 });
+    theme.colors.table_head = tokens.transparent_surface();
     theme.colors.table_head_foreground = tokens.text_primary;
-    theme.colors.table_even = tokens
-        .accent
-        .opacity(if tokens.light() { 0.02 } else { 0.03 });
+    theme.colors.table_even = tokens.transparent_surface();
     theme.colors.table_hover = tokens.row_hover();
     theme.colors.table_active = tokens.row_active();
     theme.colors.table_active_border = tokens.accent;
@@ -395,15 +397,15 @@ pub fn apply(mode: Mode, cx: &mut App) {
 
     // Buttons, for the same reason: unset, a plain button is the stock light
     // theme's white slab. A plain button is a raised surface like a chip, and
-    // a primary one is the accent fill our own primary actions use.
-    theme.colors.button = tokens.bg_raised;
+    // a primary one is the light fill our own primary actions use.
+    theme.colors.button = tokens.lifted();
     theme.colors.button_foreground = tokens.text_primary;
     theme.colors.button_hover = tokens.surface_hover();
     theme.colors.button_active = tokens.row_active();
     theme.colors.button_primary = tokens.primary_fill();
     theme.colors.button_primary_foreground = tokens.bg_window_opaque();
-    theme.colors.button_primary_hover = tokens.accent;
-    theme.colors.button_primary_active = tokens.accent.opacity(0.8);
+    theme.colors.button_primary_hover = tokens.primary_hover();
+    theme.colors.button_primary_active = tokens.text_primary.opacity(0.8);
     theme.colors.button_secondary = tokens.bg_surface;
     theme.colors.button_secondary_foreground = tokens.text_primary;
     theme.colors.button_secondary_hover = tokens.surface_hover();
@@ -440,6 +442,7 @@ pub fn apply(mode: Mode, cx: &mut App) {
     // rather than from `colors`. Without regenerating them the window keeps the
     // toolkit's opaque default background, which cancels the glass surface.
     theme.tokens = (&theme.colors).into();
+    theme.tokens.button_primary.background = tokens.primary_gradient();
 
     // The Base layer mirrors radius/colour for scrollbars and resize handles;
     // without this they keep the previous theme's values.
@@ -459,16 +462,202 @@ impl Colors {
         self.appearance == ThemeAppearance::Light
     }
 
+    /// The recess cards sit in: a tint of the text colour, like a row's, so it
+    /// tones what is behind it without adding a coat of its own.
+    pub fn tray(&self) -> Hsla {
+        self.text_primary
+            .opacity(if self.light() { 0.026 } else { 0.035 })
+    }
+
+    /// The fill of what sits in a [`Self::tray`]: the lightest surface the
+    /// theme has, so a card reads as nearer than what it lies in. Close to
+    /// solid, because its own shadow lies under it and would grey it.
+    pub fn lifted(&self) -> Hsla {
+        let mut color = if self.light() {
+            self.bg_surface
+        } else {
+            self.bg_raised
+        };
+        color.a = 0.94;
+        color
+    }
+
+    /// The fill for a raised choice in a question.
+    pub fn lit(&self) -> Hsla {
+        if self.light() {
+            self.lifted()
+        } else {
+            self.row_active()
+        }
+    }
+
+    /// [`Self::lifted`] with nothing showing through, for tiles that overlap.
+    pub fn tile(&self) -> Hsla {
+        self.bg_window_opaque()
+            .blend(self.tray())
+            .blend(self.lifted())
+    }
+
+    /// The edge of something lifted: a hairline and the shadow it casts. Drawn
+    /// as shadows, so putting one on does not change a control's size.
+    pub fn lift_shadow(&self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow::new(px(0.), px(0.), self.border_subtle).spread_radius(px(1.)),
+            self.cast(1., 2., 0., if self.light() { 0.045 } else { 0.3 }),
+        ]
+    }
+
+    /// The shadow under a menu, a dialog or the palette: wide and pulled in
+    /// at the sides, so it says "above" without drawing a second outline.
+    pub fn float_shadow(&self) -> Vec<BoxShadow> {
+        let (far, near) = if self.light() {
+            (0.2, 0.07)
+        } else {
+            (0.6, 0.3)
+        };
+        vec![
+            self.cast(18., 40., -12., far),
+            self.cast(4., 12., -4., near),
+        ]
+    }
+
+    fn cast(&self, down: f32, blur: f32, spread: f32, strength: f32) -> BoxShadow {
+        BoxShadow::new(px(0.), px(down), gpui::black().opacity(strength))
+            .blur_radius(px(blur))
+            .spread_radius(px(spread))
+    }
+
+    /// The wash behind a status word, in the word's own colour.
+    pub fn wash(&self, status: Hsla) -> Hsla {
+        status.opacity(if self.light() { 0.1 } else { 0.16 })
+    }
+
+    /// The fill of a primary action: [`Self::primary_fill`], a shade lighter
+    /// at its top edge, which is what makes it read as a key to press.
+    pub fn primary_gradient(&self) -> Background {
+        let (top, bottom) = if self.light() {
+            (0.84, 0.97)
+        } else {
+            (1., 0.86)
+        };
+        linear_gradient(
+            180.,
+            linear_color_stop(self.text_primary.opacity(top), 0.),
+            linear_color_stop(self.text_primary.opacity(bottom), 1.),
+        )
+    }
+
+    // AppKit already supplies a tinted material behind the renderer.
+    fn window_tint(&self, native: bool) -> Hsla {
+        if native {
+            self.bg_window.opacity(0.15)
+        } else {
+            self.bg_window
+        }
+    }
+
+    fn sidebar_stops(&self) -> [Hsla; 2] {
+        if self.light() {
+            [
+                self.bg_surface.opacity(0.055),
+                self.bg_surface.opacity(0.015),
+            ]
+        } else {
+            [self.accent.opacity(0.035), self.bg_sidebar.opacity(0.2)]
+        }
+    }
+
+    /// Leave the current row distinct when the pointer moves to its neighbour.
+    pub fn sidebar_hover(&self) -> Hsla {
+        self.text_primary
+            .opacity(if self.light() { 0.03 } else { 0.04 })
+    }
+
+    /// A flat tint over glass, shared by navigation and note lists.
+    pub fn sidebar_selection(&self) -> Hsla {
+        self.text_primary
+            .opacity(if self.light() { 0.06 } else { 0.08 })
+    }
+
+    /// A subtle highlight near the window controls fading into the backdrop.
+    pub fn sidebar_glass(&self) -> Background {
+        let [top, bottom] = self.sidebar_stops();
+        linear_gradient(
+            162.,
+            linear_color_stop(top, 0.),
+            linear_color_stop(bottom, 0.82),
+        )
+    }
+
+    fn menu_stops(&self) -> [Hsla; 2] {
+        let base = self.popover();
+        let highlight = if self.light() {
+            gpui::white().opacity(0.72)
+        } else {
+            self.text_primary.opacity(0.065)
+        };
+        [base.blend(highlight), base]
+    }
+
+    /// Lift the upper edge of a menu while fully covering the text below it.
+    pub fn menu_gradient(&self) -> Background {
+        let [top, bottom] = self.menu_stops();
+        linear_gradient(
+            168.,
+            linear_color_stop(top, 0.),
+            linear_color_stop(bottom, 1.),
+        )
+    }
+
+    /// The effort scale runs from the active accent towards violet.
+    pub fn effort_gradient(&self) -> Background {
+        let mut end = self.accent;
+        end.h = (end.h + 0.105) % 1.;
+        linear_gradient(
+            90.,
+            linear_color_stop(self.accent, 0.),
+            linear_color_stop(end, 1.),
+        )
+    }
+
     /// Opaque raised fill for content that floats above text.
     pub fn popover(&self) -> Hsla {
         let mut color = self.bg_raised;
         color.a = 1.0;
         color
     }
-    /// The fill of a primary action — Send, Commit, Approve: the accent, just
-    /// short of full strength so hovering it has somewhere to go.
+    /// The fill of a primary action — Send, Commit, Approve: the text colour,
+    /// just short of full strength so hovering it has somewhere to go. The
+    /// surface has no hue of its own, so the strongest thing on it is light.
     pub fn primary_fill(&self) -> Hsla {
-        self.accent.opacity(0.9)
+        self.text_primary.opacity(0.9)
+    }
+
+    /// A [`Self::primary_fill`] under the pointer.
+    pub fn primary_hover(&self) -> Hsla {
+        self.text_primary
+    }
+
+    /// A solid base for every non-sidebar panel, including Settings.
+    pub fn reading(&self) -> Hsla {
+        self.bg_window_opaque()
+    }
+
+    /// A project's own colour, for the square beside its name.
+    ///
+    /// Taken from the name so it is the same on every machine and survives a
+    /// restart, at one lightness so that no project is louder than another.
+    pub fn project_tint(&self, name: &str) -> Hsla {
+        // FNV-1a: the standard hasher is not promised to be stable.
+        let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        let hue = (hash % 12) as f32 / 12.;
+        if self.light() {
+            gpui::hsla(hue, 0.55, 0.42, 1.)
+        } else {
+            gpui::hsla(hue, 0.50, 0.66, 1.)
+        }
     }
 
     /// The window colour without its translucency, for text and icons drawn
@@ -489,17 +678,18 @@ impl Colors {
 
     /// A row under the pointer.
     ///
-    /// The accent at a fraction of itself rather than a grey fill: rows are
-    /// told apart by the space between them, and the one being pointed at only
-    /// needs a tint to say so. Ported from bokuweb/pedro's palette, where the
-    /// same rule keeps a translucent window from turning into a grey one.
+    /// The text colour at a fraction of itself rather than a grey fill: it
+    /// lifts whatever the glass is showing instead of covering it, and it adds
+    /// no hue, so colour on this surface always means something.
     pub fn row_hover(&self) -> Hsla {
-        self.accent.opacity(if self.light() { 0.08 } else { 0.14 })
+        self.text_primary
+            .opacity(if self.light() { 0.05 } else { 0.06 })
     }
 
     /// The row you are on.
     pub fn row_active(&self) -> Hsla {
-        self.accent.opacity(if self.light() { 0.14 } else { 0.22 })
+        self.text_primary
+            .opacity(if self.light() { 0.09 } else { 0.11 })
     }
 
     /// A raised control the pointer is over.
@@ -525,6 +715,23 @@ pub fn font_smoothing_override(current: Option<i64>) -> Option<i64> {
 mod tests {
     use super::*;
 
+    /// WCAG contrast between a text colour and the opaque fill under it.
+    fn contrast(text: Hsla, fill: Hsla) -> f32 {
+        fn luminance(colour: Hsla) -> f32 {
+            let rgb = Rgba::from(colour);
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+        }
+        let (a, b) = (luminance(text), luminance(fill));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     #[test]
     fn both_built_in_themes_parse() {
         for mode in [Mode::Dark, Mode::Light] {
@@ -542,14 +749,15 @@ mod tests {
     }
 
     #[test]
-    fn corners_are_tight_enough_to_read_as_a_tool() {
-        // Softer than this reads as a toy at this density; the window's own
-        // corner is the platform's and stays as it is.
+    fn each_corner_sits_inside_the_one_around_it() {
+        // A card in a tray, a row in a card, a mark in a row: each is a step
+        // tighter than what holds it, so nested corners stay concentric. The
+        // window's own corner is the platform's and stays as it is.
         for mode in [Mode::Dark, Mode::Light] {
             let radius = Tokens::load(mode).radius;
             assert_eq!(
                 (radius.card, radius.panel, radius.row, radius.control()),
-                (10.0, 7.0, 6.0, 3.0)
+                (14.0, 10.0, 8.0, 5.0)
             );
         }
     }
@@ -558,6 +766,79 @@ mod tests {
     fn appearance_matches_the_file_it_came_from() {
         assert_eq!(Tokens::load(Mode::Dark).appearance, ThemeAppearance::Dark);
         assert_eq!(Tokens::load(Mode::Light).appearance, ThemeAppearance::Light);
+    }
+
+    #[test]
+    fn menus_mask_the_transcript_but_the_sidebar_shows_the_native_material() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            for fill in colors.menu_stops() {
+                assert_eq!(fill.a, 1.);
+                assert!(contrast(colors.text_secondary, fill) >= 4.5);
+            }
+            for tint in colors.sidebar_stops() {
+                let through = (1. - colors.window_tint(true).a) * (1. - tint.a);
+                assert!(through >= 0.86, "{mode:?}: {through}");
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_selection_is_a_subtle_tint_distinct_from_hover() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let selection = colors.sidebar_selection();
+            assert!(selection.a >= 2. * colors.sidebar_hover().a);
+            assert!(selection.a < colors.row_active().a);
+        }
+    }
+
+    #[test]
+    fn light_sidebar_keeps_secondary_labels_readable_on_frosted_glass() {
+        let colors = Tokens::load(Mode::Light).colors;
+        let glass: Hsla = gpui::rgb(0xe0e0e0).into();
+        for tint in colors.sidebar_stops() {
+            let sidebar = colors.window_tint(true);
+            let rail = glass.blend(sidebar).blend(tint);
+            for fill in [
+                rail,
+                rail.blend(colors.sidebar_hover()),
+                rail.blend(colors.sidebar_selection()),
+            ] {
+                assert!(contrast(colors.text_muted, fill) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_program_prints_can_be_read_on_the_terminal() {
+        // The terminal's colours are the theme's own (`terminal_colour` in the
+        // shell), so its ground has to be one they were chosen for.
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            for (name, text) in [
+                ("primary", colors.text_primary),
+                ("secondary", colors.text_secondary),
+                ("muted", colors.text_muted),
+                ("accent", colors.accent),
+                ("working", colors.status_working),
+                ("attention", colors.status_attention),
+                ("done", colors.status_done),
+                ("error", colors.status_error),
+            ] {
+                let ratio = contrast(text, colors.bg_terminal);
+                assert!(ratio >= 4.5, "{mode:?} {name}: {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_keeps_at_least_one_third_of_the_blurred_backdrop() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let through = (1. - colors.bg_window.a) * (1. - colors.bg_sidebar.a);
+            assert!(through >= 1. / 3., "{mode:?}: {through}");
+        }
     }
 
     #[test]
@@ -575,11 +856,9 @@ mod tests {
     }
 
     #[test]
-    fn every_surface_lets_the_blur_through() {
-        // A fully opaque panel over a blurred window looks like a mistake
-        // rather than a choice, so the surfaces carry alpha as well as the
-        // window does. What keeps them from stacking into an opaque sheet is
-        // that exactly one of them paints each pixel — see `docs/ui.md` §1.
+    fn overlay_tokens_blend_with_their_own_backing() {
+        // The sidebar blends with the desktop. Cards inside the workspace
+        // blend with the opaque reading surface.
         let dark = Tokens::load(Mode::Dark);
         for (name, colour) in [
             ("bg.window", dark.colors.bg_window),
@@ -587,21 +866,145 @@ mod tests {
             ("bg.surface", dark.colors.bg_surface),
             ("bg.raised", dark.colors.bg_raised),
         ] {
-            assert!(colour.a < 1.0, "{name} must let the blur through");
+            assert!(colour.a < 1.0, "{name} must blend with its backing");
         }
     }
 
     #[test]
-    fn a_row_is_tinted_by_the_accent_rather_than_filled_with_grey() {
+    fn every_text_colour_reads_on_every_surface() {
+        // `docs/ui.md` §7 promises AA for every pair, in both themes; the
+        // muted text is the one that quietly slips under it.
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let window = colors.bg_window_opaque();
+            for (surface, fill) in [
+                ("bg.window", window),
+                ("bg.surface", window.blend(colors.bg_surface)),
+                ("bg.raised", window.blend(colors.bg_raised)),
+                ("a tray", window.blend(colors.tray())),
+                (
+                    "a card in a tray",
+                    window.blend(colors.tray()).blend(colors.lifted()),
+                ),
+            ] {
+                for (name, text) in [
+                    ("text.primary", colors.text_primary),
+                    ("text.secondary", colors.text_secondary),
+                    ("text.muted", colors.text_muted),
+                    ("accent", colors.accent),
+                    ("status.working", colors.status_working),
+                    ("status.attention", colors.status_attention),
+                    ("status.done", colors.status_done),
+                    ("status.error", colors.status_error),
+                ] {
+                    let contrast = contrast(text, fill);
+                    assert!(
+                        contrast >= 4.5,
+                        "{mode:?}: {name} on {surface} is {contrast:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_word_reads_on_its_own_wash() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let window = colors.bg_window_opaque();
+            let tray = window.blend(colors.tray());
+            for (surface, fill) in [
+                ("the window", window),
+                ("a tray", tray),
+                ("a card", tray.blend(colors.lifted())),
+            ] {
+                for (name, status) in [
+                    ("status.working", colors.status_working),
+                    ("status.attention", colors.status_attention),
+                    ("status.done", colors.status_done),
+                    ("status.error", colors.status_error),
+                ] {
+                    let contrast = contrast(status, fill.blend(colors.wash(status)));
+                    assert!(
+                        contrast >= 4.5,
+                        "{mode:?}: {name} on {surface} is {contrast:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_is_nearer_than_the_tray_it_lies_in() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let tray = colors.bg_window_opaque().blend(colors.tray());
+            let card = tray.blend(colors.lifted());
+            assert!(card.l > tray.l + 0.02, "{mode:?}: {} {}", card.l, tray.l);
+        }
+    }
+
+    #[test]
+    fn an_answer_holds_against_any_desktop_behind_the_glass() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let fill = colors.reading();
+            assert_eq!(fill.a, 1., "{mode:?} must fully mask the desktop");
+            assert!(colors.window_tint(true).a < 1.);
+            for (name, text) in [
+                ("text.primary", colors.text_primary),
+                ("text.secondary", colors.text_secondary),
+            ] {
+                let contrast = contrast(text, fill);
+                assert!(contrast >= 4.5, "{mode:?}: {name} is {contrast:.2}:1");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_is_lifted_without_a_hue_of_its_own() {
         // Rows are told apart by the space between them; the one being pointed
-        // at only needs a tint, and a grey fill over a translucent window is
-        // what turns glass into cardboard.
-        let dark = Tokens::load(Mode::Dark);
-        let hover = dark.colors.row_hover();
-        let active = dark.colors.row_active();
-        assert_eq!(hover.h, dark.colors.accent.h, "the tint is the accent");
-        assert!(hover.a < active.a, "the row you are on is the stronger one");
-        assert!(active.a < 0.4, "a tint, not a fill");
+        // at only needs lifting. A hue there would compete with the colours
+        // that mean something, and a heavy fill turns glass into cardboard.
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            let (hover, active) = (colors.row_hover(), colors.row_active());
+            let text = colors.text_primary;
+            assert_eq!((hover.h, hover.s, hover.l), (text.h, text.s, text.l));
+            assert!(hover.a < active.a, "the row you are on is the stronger one");
+            assert!(active.a < 0.2, "a tint, not a fill");
+        }
+    }
+
+    #[test]
+    fn the_surfaces_have_no_hue() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let colors = Tokens::load(mode).colors;
+            for colour in [
+                colors.bg_window,
+                colors.bg_sidebar,
+                colors.bg_surface,
+                colors.bg_raised,
+                colors.text_primary,
+                colors.text_secondary,
+                colors.text_muted,
+            ] {
+                let rgb = Rgba::from(colour);
+                let spread = rgb.r.max(rgb.g).max(rgb.b) - rgb.r.min(rgb.g).min(rgb.b);
+                assert!(spread < 0.04, "{mode:?}: {rgb:?} reads as a colour");
+            }
+        }
+    }
+
+    #[test]
+    fn a_projects_colour_is_its_own_and_does_not_change() {
+        let colors = Tokens::load(Mode::Dark).colors;
+        assert_eq!(colors.project_tint("ginka"), colors.project_tint("ginka"));
+        let hues: std::collections::BTreeSet<u32> = ["ginka", "comet", "aurora", "nebula", "halo"]
+            .iter()
+            .map(|name| (colors.project_tint(name).h * 100.) as u32)
+            .collect();
+        assert!(hues.len() >= 3, "neighbours are told apart: {hues:?}");
     }
 
     #[test]

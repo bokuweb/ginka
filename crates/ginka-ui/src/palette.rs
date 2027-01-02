@@ -63,6 +63,8 @@ pub enum Command {
     IndexWorkspace,
     /// Choose files for the next prompt.
     AttachFiles,
+    /// Put the prompt being written aside, or bring the last one back.
+    StashPrompt,
     /// Find persisted text in the open conversation.
     FindTranscript,
     /// Show or hide the open conversation's prompt outline.
@@ -83,6 +85,50 @@ pub enum Command {
     SearchEverywhere,
     /// Bring in a conversation started in an agent's own CLI.
     ResumeFromCli,
+    /// Look for conversations started in an agent's own CLI in every
+    /// directory, and bring a directory's in.
+    ImportFromCli,
+    /// Carry the conversation on in the agent's own CLI, in a terminal tab.
+    OpenInCli,
+    /// Copy the command that does so, for a terminal of the reader's own.
+    CopyCliCommand,
+    /// Copy a link to the conversation on screen.
+    CopyConversationLink,
+    /// Copy a link that puts what is in the composer in another one; `true`
+    /// names the repository, the agent and the model too.
+    CopyPromptLink(bool),
+    /// Open a window on another machine's daemon.
+    OpenHost(String),
+}
+
+/// Copying what is in the composer as a link, while there is something;
+/// `placed` says there is a repository to name.
+pub fn prompt_link_entries(written: bool, placed: bool) -> Vec<Entry> {
+    [("plain", false), ("placed", true)]
+        .into_iter()
+        .filter(|(_, whole)| written && (placed || !whole))
+        .map(|(id, whole)| Entry {
+            id: format!("prompt-link:{id}"),
+            label: rust_i18n::t!(format!("palette.prompt_link.{id}")).to_string(),
+            hint: None,
+            command: Command::CopyPromptLink(whole),
+        })
+        .collect()
+}
+
+/// A window on each of the other machines there are; not on `current`, the
+/// one this window is already for.
+pub fn host_entries(names: &[String], current: Option<&str>) -> Vec<Entry> {
+    names
+        .iter()
+        .filter(|name| Some(name.as_str()) != current)
+        .map(|name| Entry {
+            id: format!("host:{name}"),
+            label: rust_i18n::t!("palette.host.open", name = name).to_string(),
+            hint: None,
+            command: Command::OpenHost(name.clone()),
+        })
+        .collect()
 }
 
 /// The sidebar row menu's actions, offered here so a keyboard reaches them
@@ -92,10 +138,18 @@ pub enum Command {
 pub enum RowAction {
     /// Give the selected conversation a title of the reader's own.
     Rename,
+    /// Carry the selected conversation on in another workspace.
+    Move,
     /// Write or clear the selected workspace's status note.
     StatusNote,
+    /// Move the selected workspace to a named sidebar folder or ungroup it.
+    Folder,
     /// Pin or unpin the selected workspace.
     TogglePin,
+    /// Put the selected workspace aside for a while.
+    Snooze(crate::snooze::SnoozeFor),
+    /// Bring the selected workspace back from being put aside.
+    Wake,
     /// Move the selected workspace to the archived section.
     Archive,
     /// Hand the selected workspace's merge conflicts to an agent.
@@ -126,7 +180,25 @@ pub fn row_entries(row: Option<&SessionRow>) -> Vec<Entry> {
     if row.session.is_some() {
         entries.push(entry("rename", "palette.row.rename", RowAction::Rename));
     }
+    if crate::moving::can_move(row) {
+        entries.push(entry("move", "palette.row.move", RowAction::Move));
+    }
+    if row.session.is_some() {
+        for (id, command) in [
+            ("open-cli", Command::OpenInCli),
+            ("copy-cli", Command::CopyCliCommand),
+            ("copy-link", Command::CopyConversationLink),
+        ] {
+            entries.push(Entry {
+                id: format!("session:{id}"),
+                label: rust_i18n::t!(format!("palette.session.{id}")).to_string(),
+                hint: None,
+                command,
+            });
+        }
+    }
     entries.push(entry("note", "palette.row.note", RowAction::StatusNote));
+    entries.push(entry("folder", "palette.row.folder", RowAction::Folder));
     entries.push(entry(
         "pin",
         if row.pinned {
@@ -136,6 +208,16 @@ pub fn row_entries(row: Option<&SessionRow>) -> Vec<Entry> {
         },
         RowAction::TogglePin,
     ));
+    if row.snoozed_until.is_some() {
+        entries.push(entry("wake", "palette.row.wake", RowAction::Wake));
+    } else {
+        entries.extend(crate::snooze::SnoozeFor::CHOICES.map(|choice| Entry {
+            id: format!("row:snooze:{choice:?}"),
+            label: rust_i18n::t!("palette.row.snooze", how_long = choice.label()).to_string(),
+            hint: None,
+            command: Command::Row(RowAction::Snooze(choice)),
+        }));
+    }
     entries.push(entry("archive", "palette.row.archive", RowAction::Archive));
     entries
 }
@@ -144,11 +226,13 @@ pub fn row_entries(row: Option<&SessionRow>) -> Vec<Entry> {
 /// project is left to the menu, whose second click is its confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectAction {
+    /// Name a branch and cut a worktree on it in the selected project.
+    NewWorktree,
     /// Show the selected project under another name.
     Rename,
-    /// Put the selected project one place earlier in the rail.
+    /// Put the selected project one place earlier in the sidebar.
     MoveUp,
-    /// Put the selected project one place later in the rail.
+    /// Put the selected project one place later in the sidebar.
     MoveDown,
     /// Mute the selected project's notifications for a while.
     Mute(crate::notify::MuteFor),
@@ -159,12 +243,14 @@ pub enum ProjectAction {
 /// Where the selected project stands, for [`project_entries`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProjectPlace {
-    /// Its position in the rail, 0 first.
+    /// Its position in the sidebar, 0 first.
     pub index: usize,
     /// How many projects the rail has.
     pub count: usize,
     /// Whether its notifications are muted now.
     pub muted: bool,
+    /// Whether it is a git repository, and so can have worktrees.
+    pub git: bool,
 }
 
 /// The project actions that apply to the selected project: moving only
@@ -184,6 +270,13 @@ pub fn project_entries(project: Option<ProjectPlace>) -> Vec<Entry> {
         rust_i18n::t!("palette.project.rename").to_string(),
         ProjectAction::Rename,
     )];
+    if project.git {
+        entries.push(entry(
+            "new-worktree".into(),
+            rust_i18n::t!("palette.project.new_worktree").to_string(),
+            ProjectAction::NewWorktree,
+        ));
+    }
     if project.index > 0 {
         entries.push(entry(
             "up".into(),
@@ -288,7 +381,7 @@ pub fn terminal_entries(state: TerminalActions) -> Vec<Entry> {
         Entry {
             id: "terminal:find".into(),
             label: rust_i18n::t!("terminal.search.open").to_string(),
-            hint: Some(terminal_find_shortcut().into()),
+            hint: Some(keys("⌘F", "Ctrl+F").into()),
             command: Command::FindTerminal,
         },
         Entry {
@@ -346,13 +439,13 @@ pub fn terminal_entries(state: TerminalActions) -> Vec<Entry> {
             Entry {
                 id: "terminal:next".into(),
                 label: rust_i18n::t!("palette.terminal.next").to_string(),
-                hint: Some(next_terminal_shortcut().into()),
+                hint: Some(keys("⌘⇧]", "Ctrl+PageDown").into()),
                 command: Command::NextTerminal,
             },
             Entry {
                 id: "terminal:previous".into(),
                 label: rust_i18n::t!("palette.terminal.previous").to_string(),
-                hint: Some(previous_terminal_shortcut().into()),
+                hint: Some(keys("⌘⇧[", "Ctrl+PageUp").into()),
                 command: Command::PreviousTerminal,
             },
         ]);
@@ -381,34 +474,92 @@ pub fn transcript_entries(has_selection: bool) -> Vec<Entry> {
         .collect()
 }
 
-#[cfg(target_os = "macos")]
-fn terminal_find_shortcut() -> &'static str {
-    "⌘F"
+/// A shortcut as this platform's keyboard and its `bind_keys` have it.
+fn keys(mac: &'static str, elsewhere: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") {
+        mac
+    } else {
+        elsewhere
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn terminal_find_shortcut() -> &'static str {
-    "Ctrl+F"
+/// What a run of the palette's lines acts on, in the order the runs are
+/// listed. Conversations are last: they are the longest run, and the one most
+/// likely to be reached by typing a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Group {
+    /// The window: its panels, surfaces, history, search and theme.
+    Window,
+    /// The open conversation, its composer and its worktree.
+    Workspace,
+    /// What the reader saved to run again.
+    Quick,
+    /// The workspace's shells.
+    Terminal,
+    /// The selected project.
+    Project,
+    /// Somewhere else to go.
+    Conversations,
 }
 
-#[cfg(target_os = "macos")]
-fn next_terminal_shortcut() -> &'static str {
-    "⌘⇧]"
+impl Group {
+    /// The locale key of the heading over the group.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Window => "palette.group.window",
+            Self::Workspace => "palette.group.workspace",
+            Self::Quick => "palette.group.quick",
+            Self::Terminal => "palette.group.terminal",
+            Self::Project => "palette.group.project",
+            Self::Conversations => "palette.group.conversations",
+        }
+    }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn next_terminal_shortcut() -> &'static str {
-    "Ctrl+PageDown"
-}
-
-#[cfg(target_os = "macos")]
-fn previous_terminal_shortcut() -> &'static str {
-    "⌘⇧["
-}
-
-#[cfg(not(target_os = "macos"))]
-fn previous_terminal_shortcut() -> &'static str {
-    "Ctrl+PageUp"
+impl Command {
+    /// The run this command is listed in.
+    pub fn group(&self) -> Group {
+        match self {
+            Self::TogglePanel(_)
+            | Self::ShowSurface(_)
+            | Self::OpenBoard
+            | Self::NextSession
+            | Self::PreviousSession
+            | Self::CloseAllTabs
+            | Self::NavigateBack
+            | Self::NavigateForward
+            | Self::SearchEverywhere
+            | Self::ImportFromCli
+            | Self::ToggleAppearance
+            | Self::OpenHost(_) => Group::Window,
+            Self::Row(_)
+            | Self::QuoteTranscriptSelection
+            | Self::IndexWorkspace
+            | Self::AttachFiles
+            | Self::StashPrompt
+            | Self::FindTranscript
+            | Self::TogglePromptOutline
+            | Self::ResumeFromCli
+            | Self::OpenInCli
+            | Self::CopyCliCommand
+            | Self::CopyConversationLink
+            | Self::CopyPromptLink(_) => Group::Workspace,
+            Self::RunQuick(_) => Group::Quick,
+            Self::NewTerminal
+            | Self::ToggleTerminalSplit
+            | Self::FocusOtherTerminalPane
+            | Self::FindTerminal
+            | Self::CopyTerminalOutput
+            | Self::CopyTerminalContext
+            | Self::QuoteTerminalSelection
+            | Self::NextTerminal
+            | Self::PreviousTerminal
+            | Self::TerminalToLive
+            | Self::CloseTerminal => Group::Terminal,
+            Self::Project(_) => Group::Project,
+            Self::Switch(_) | Self::SwitchConversation(_) => Group::Conversations,
+        }
+    }
 }
 
 /// One line of the palette.
@@ -442,9 +593,9 @@ pub fn entries(
         all.push(Entry {
             id: format!("panel:{}", panel.label()),
             label: if open {
-                rust_i18n::t!("palette.panel.close", panel = panel.label()).to_string()
+                rust_i18n::t!("palette.panel.close", panel = panel.title()).to_string()
             } else {
-                rust_i18n::t!("palette.panel.open", panel = panel.label()).to_string()
+                rust_i18n::t!("palette.panel.open", panel = panel.title()).to_string()
             },
             hint: Some(shortcut(*panel).to_string()),
             command: Command::TogglePanel(*panel),
@@ -453,7 +604,7 @@ pub fn entries(
     for surface in Surface::ALL {
         all.push(Entry {
             id: format!("surface:{}", surface.label()),
-            label: rust_i18n::t!("palette.surface", surface = surface.label()).to_string(),
+            label: rust_i18n::t!("palette.surface", surface = surface.title()).to_string(),
             hint: None,
             command: Command::ShowSurface(*surface),
         });
@@ -463,13 +614,13 @@ pub fn entries(
         all.push(Entry {
             id: "session:next".into(),
             label: rust_i18n::t!("palette.session.next").to_string(),
-            hint: Some("⌥⌘↓".into()),
+            hint: Some(keys("⌥⌘↓", "Alt+Shift+↓").into()),
             command: Command::NextSession,
         });
         all.push(Entry {
             id: "session:previous".into(),
             label: rust_i18n::t!("palette.session.previous").to_string(),
-            hint: Some("⌥⌘↑".into()),
+            hint: Some(keys("⌥⌘↑", "Alt+Shift+↑").into()),
             command: Command::PreviousSession,
         });
     }
@@ -489,7 +640,7 @@ pub fn entries(
         all.push(Entry {
             id: "navigation:back".into(),
             label: rust_i18n::t!("palette.navigation.back").to_string(),
-            hint: Some("⌘[".into()),
+            hint: Some(keys("⌘[", "Ctrl+Alt+↑").into()),
             command: Command::NavigateBack,
         });
     }
@@ -497,7 +648,7 @@ pub fn entries(
         all.push(Entry {
             id: "navigation:forward".into(),
             label: rust_i18n::t!("palette.navigation.forward").to_string(),
-            hint: Some("⌘]".into()),
+            hint: Some(keys("⌘]", "Ctrl+Alt+↓").into()),
             command: Command::NavigateForward,
         });
     }
@@ -512,14 +663,7 @@ pub fn entries(
     all.push(Entry {
         id: "search:everywhere".into(),
         label: rust_i18n::t!("palette.search.everywhere").to_string(),
-        hint: Some(
-            if cfg!(target_os = "macos") {
-                "⌘⇧F"
-            } else {
-                "Ctrl+Shift+F"
-            }
-            .into(),
-        ),
+        hint: Some(keys("⌘⇧F", "Ctrl+Shift+F").into()),
         command: Command::SearchEverywhere,
     });
     // Only where there is a workspace: its directory is what is looked in.
@@ -532,6 +676,12 @@ pub fn entries(
         });
     }
     all.push(Entry {
+        id: "session:import-cli".into(),
+        label: rust_i18n::t!("palette.import").to_string(),
+        hint: None,
+        command: Command::ImportFromCli,
+    });
+    all.push(Entry {
         id: "appearance:toggle".into(),
         label: rust_i18n::t!("palette.appearance.toggle").to_string(),
         hint: None,
@@ -542,6 +692,12 @@ pub fn entries(
         label: rust_i18n::t!("palette.composer.attach").to_string(),
         hint: None,
         command: Command::AttachFiles,
+    });
+    all.push(Entry {
+        id: "composer:stash".into(),
+        label: rust_i18n::t!("palette.stash").to_string(),
+        hint: None,
+        command: Command::StashPrompt,
     });
     if let Some(indexed) = workspace_indexed {
         all.push(Entry {
@@ -559,7 +715,7 @@ pub fn entries(
         all.push(Entry {
             id: "transcript:find".into(),
             label: rust_i18n::t!("palette.transcript.find").to_string(),
-            hint: Some(rust_i18n::t!("palette.transcript.find.hint").to_string()),
+            hint: Some(keys("⌘F", "Ctrl+F").to_string()),
             command: Command::FindTranscript,
         });
         all.push(Entry {
@@ -582,11 +738,13 @@ pub fn entries(
 
 /// The entries that match `query`, best first.
 ///
-/// An empty query is the whole list in the order it was built: a palette that
-/// shuffled itself before anything was typed would be unreadable.
-pub fn filter(entries: Vec<Entry>, query: &str) -> Vec<Entry> {
+/// An empty query is the whole list, one [`Group`] after another and each in
+/// the order it was built: a palette that shuffled itself before anything was
+/// typed would be unreadable.
+pub fn filter(mut entries: Vec<Entry>, query: &str) -> Vec<Entry> {
     let query = query.trim();
     if query.is_empty() {
+        entries.sort_by_key(|entry| entry.command.group());
         return entries;
     }
     let mut matcher = Matcher::new(Config::DEFAULT);
@@ -612,9 +770,9 @@ pub fn filter(entries: Vec<Entry>, query: &str) -> Vec<Entry> {
 /// The keystroke that toggles a panel, as `docs/ui.md` §6 assigns them.
 fn shortcut(panel: Panel) -> &'static str {
     match panel {
-        Panel::Sidebar => "⌘B",
-        Panel::RightPanel => "⌘⌥B",
-        Panel::TerminalDock => "⌘J",
+        Panel::Sidebar => keys("⌘B", "Ctrl+B"),
+        Panel::RightPanel => keys("⌘⌥B", "Ctrl+Alt+B"),
+        Panel::TerminalDock => keys("⌘J", "Ctrl+J"),
     }
 }
 
@@ -637,12 +795,19 @@ mod tests {
         row.status.conflict = false;
         let offered = commands(Some(&row));
         assert!(offered.contains(&Command::Row(RowAction::StatusNote)));
+        assert!(offered.contains(&Command::Row(RowAction::Folder)));
         assert!(offered.contains(&Command::Row(RowAction::TogglePin)));
         assert!(offered.contains(&Command::Row(RowAction::Archive)));
         assert!(!offered.contains(&Command::Row(RowAction::ResolveConflicts)));
         assert_eq!(
             offered.contains(&Command::Row(RowAction::Rename)),
             row.session.is_some()
+        );
+
+        assert_eq!(
+            offered.contains(&Command::OpenInCli),
+            row.session.is_some(),
+            "only a conversation can be carried on elsewhere"
         );
 
         row.status.conflict = true;
@@ -669,7 +834,9 @@ mod tests {
             index: 0,
             count: 2,
             muted: false,
+            git: true,
         }));
+        assert!(first.contains(&Command::Project(ProjectAction::NewWorktree)));
         assert!(first.contains(&Command::Project(ProjectAction::Rename)));
         assert!(!first.contains(&Command::Project(ProjectAction::MoveUp)));
         assert!(first.contains(&Command::Project(ProjectAction::MoveDown)));
@@ -682,7 +849,9 @@ mod tests {
             index: 1,
             count: 2,
             muted: true,
+            git: false,
         }));
+        assert!(!last_muted.contains(&Command::Project(ProjectAction::NewWorktree)));
         assert!(last_muted.contains(&Command::Project(ProjectAction::MoveUp)));
         assert!(!last_muted.contains(&Command::Project(ProjectAction::MoveDown)));
         assert!(last_muted.contains(&Command::Project(ProjectAction::Unmute)));
@@ -889,6 +1058,32 @@ mod tests {
     }
 
     #[test]
+    fn an_untyped_list_keeps_each_group_in_one_run() {
+        let rows = SessionRow::samples();
+        let mut all = entries(&layout(), &rows, Some(false), true, true, true);
+        // Added after the conversations, as the window does.
+        all.extend(row_entries(rows.first()));
+        all.extend(terminal_entries(TerminalActions {
+            tabs: 1,
+            ..Default::default()
+        }));
+        let count = all.len();
+        let listed = filter(all, "  ");
+        assert_eq!(listed.len(), count);
+        let mut runs: Vec<Group> = listed.iter().map(|entry| entry.command.group()).collect();
+        runs.dedup();
+        assert_eq!(
+            runs,
+            [
+                Group::Window,
+                Group::Workspace,
+                Group::Terminal,
+                Group::Conversations
+            ]
+        );
+    }
+
+    #[test]
     fn searching_everywhere_is_always_offered() {
         let all = entries(&layout(), &[], None, false, false, false);
         assert_eq!(
@@ -908,6 +1103,12 @@ mod tests {
         };
         assert!(offered(Some(false)));
         assert!(!offered(None));
+        // The whole machine is looked through from anywhere.
+        assert!(
+            entries(&layout(), &[], None, false, false, false)
+                .iter()
+                .any(|entry| entry.command == Command::ImportFromCli)
+        );
     }
 
     #[test]
@@ -1028,5 +1229,14 @@ mod tests {
                 | Command::CopyTerminalContext
                 | Command::QuoteTerminalSelection
         )));
+    }
+
+    #[test]
+    fn every_other_machine_can_be_opened_from_the_keyboard() {
+        let names = ["gaming-pc".to_string(), "mac-studio".to_string()];
+        assert_eq!(host_entries(&names, None).len(), 2);
+        let from_one = host_entries(&names, Some("gaming-pc"));
+        assert_eq!(from_one.len(), 1);
+        assert_eq!(from_one[0].command, Command::OpenHost("mac-studio".into()));
     }
 }

@@ -20,6 +20,18 @@ use std::time::{Duration, Instant};
 
 use crate::terminal::{TerminalFileLink, file_links};
 
+/// Resolve a completed turn inside its owning conversation. Workspace-wide
+/// checkpoint lists can contain the same turn number from several sessions.
+pub fn checkpoint_for_turn<'a>(
+    checkpoints: &'a [ginka_protocol::Checkpoint],
+    session: &ginka_protocol::SessionId,
+    turn: u32,
+) -> Option<&'a ginka_protocol::Checkpoint> {
+    checkpoints
+        .iter()
+        .find(|point| &point.session == session && point.turn == turn && point.has_turn_start)
+}
+
 /// Markdown prepared for display with safe workspace file targets beside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkedMarkdown {
@@ -42,7 +54,7 @@ impl LinkedMarkdown {
 /// The detector is shared with the terminal so both surfaces enforce the same
 /// daemon-host worktree boundary. Inline-code locations become linked code;
 /// fenced output remains copyable verbatim.
-pub fn link_file_locations(markdown: &str, worktree: &Path) -> LinkedMarkdown {
+pub fn link_file_locations(markdown: &str, worktree: &Path, others: &[PathBuf]) -> LinkedMarkdown {
     let mut output = String::with_capacity(markdown.len());
     let mut targets = Vec::new();
     let mut fence: Option<char> = None;
@@ -75,7 +87,7 @@ pub fn link_file_locations(markdown: &str, worktree: &Path) -> LinkedMarkdown {
         let characters = body.chars().collect::<Vec<_>>();
         let protected = markdown_link_ranges(&characters);
         let mut copied = 0;
-        for target in file_links(body, worktree) {
+        for target in file_links(body, worktree, others) {
             if protected
                 .iter()
                 .any(|(start, end)| target.columns.start < *end && target.columns.end > *start)
@@ -123,7 +135,8 @@ pub fn link_file_locations(markdown: &str, worktree: &Path) -> LinkedMarkdown {
 /// text it was made from, so nothing has to say when it is stale.
 #[derive(Debug, Default)]
 pub struct LinkedAnswers {
-    worktree: PathBuf,
+    /// The worktree, then the other repositories its paths may be in.
+    roots: Vec<PathBuf>,
     by_block: HashMap<usize, (String, Arc<LinkedMarkdown>)>,
 }
 
@@ -133,11 +146,18 @@ impl LinkedAnswers {
     const KEPT: usize = 64;
 
     /// `markdown`, block `index`'s text, linked as [`link_file_locations`]
-    /// links it in `worktree`.
-    pub fn linked(&mut self, index: usize, markdown: &str, worktree: &Path) -> Arc<LinkedMarkdown> {
-        if self.worktree != worktree {
+    /// links it in `worktree` and `others`.
+    pub fn linked(
+        &mut self,
+        index: usize,
+        markdown: &str,
+        worktree: &Path,
+        others: &[PathBuf],
+    ) -> Arc<LinkedMarkdown> {
+        let roots = || std::iter::once(worktree).chain(others.iter().map(PathBuf::as_path));
+        if !self.roots.iter().map(PathBuf::as_path).eq(roots()) {
             self.by_block.clear();
-            self.worktree = worktree.to_path_buf();
+            self.roots = roots().map(Path::to_path_buf).collect();
         }
         if let Some((source, linked)) = self.by_block.get(&index)
             && source == markdown
@@ -147,7 +167,7 @@ impl LinkedAnswers {
         if self.by_block.len() >= Self::KEPT {
             self.by_block.clear();
         }
-        let linked = Arc::new(link_file_locations(markdown, worktree));
+        let linked = Arc::new(link_file_locations(markdown, worktree, others));
         self.by_block
             .insert(index, (markdown.to_string(), linked.clone()));
         linked
@@ -254,6 +274,9 @@ pub enum Block {
         /// after a restart has to know as much as one that was watched, and
         /// what it knows is that the reader said something afterwards.
         answered: bool,
+        /// Which of `options` the reader chose, once they have. An answer in
+        /// their own words is a message instead.
+        chosen: Option<String>,
     },
     /// A plan the agent wants approved before acting.
     Plan {
@@ -287,6 +310,10 @@ pub enum Block {
         summary: Option<String>,
     },
 }
+
+/// The name on the tool row that says an ask was answered by something the
+/// reader had allowed for good.
+pub const ALLOWED: &str = "always allowed";
 
 /// What applying an entry did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,6 +360,9 @@ pub struct Transcript {
     /// When the prompt being answered was sent, so the turn's end can say
     /// how long it took.
     asked_at: Option<i64>,
+    /// When the last prompt was sent: the one being answered, or one sent
+    /// into its turn, which does not start the clock again.
+    prompted_at: Option<i64>,
     /// When the entry being folded was recorded.
     folding_at: i64,
     /// How long each turn took and when it ended, by the index of its
@@ -369,6 +399,12 @@ impl Transcript {
     /// How long the turn that ends at block `index` took, and when it ended.
     pub fn turn_timing(&self, index: usize) -> Option<TurnTiming> {
         self.turn_times.get(&index).copied()
+    }
+
+    /// How long the turn being answered has been going at `now`, in Unix
+    /// seconds. `None` between turns, and when its prompt was not recorded.
+    pub fn working_for(&self, now: i64) -> Option<u64> {
+        self.asked_at.map(|asked| (now - asked).max(0) as u64)
     }
 
     /// An empty transcript, positioned before the first entry.
@@ -548,16 +584,19 @@ impl Transcript {
 
         let block = match &entry.payload {
             TranscriptPayload::User { text } => {
-                self.asked_at = Some(entry.at);
+                self.prompted_at = Some(entry.at);
+                self.asked_at.get_or_insert(entry.at);
                 self.blocks.push(Block::User { text: text.clone() });
                 let index = self.blocks.len() - 1;
                 self.prompt_indices.push(index);
                 Some(index)
             }
             TranscriptPayload::Response { request_id, text } => {
-                self.answer(request_id);
-                self.blocks.push(Block::User { text: text.clone() });
-                Some(self.blocks.len() - 1)
+                // A button pressed is the card's state, not something said.
+                self.answer(request_id, text).or_else(|| {
+                    self.blocks.push(Block::User { text: text.clone() });
+                    Some(self.blocks.len() - 1)
+                })
             }
             TranscriptPayload::Agent { event } => {
                 if matches!(event, AgentEvent::TurnEnd { .. })
@@ -572,11 +611,7 @@ impl Transcript {
         if let Some(index) = block {
             self.touch(index);
         }
-        // An entry starts at most one block, and is folded into the one it
-        // starts.
-        if self.started.len() < self.blocks.len() {
-            self.started.push(entry.seq);
-        }
+        self.started.resize(self.blocks.len(), entry.seq);
         self.positions.push(block);
         Applied::Added
     }
@@ -587,7 +622,9 @@ impl Transcript {
         self.changed_from.take()
     }
 
-    fn touch(&mut self, index: usize) {
+    /// Note that block `index` is drawn differently now, for a list that
+    /// measures again from the first block that changed.
+    pub fn touch(&mut self, index: usize) {
         self.changed_from = Some(self.changed_from.map_or(index, |from| from.min(index)));
     }
 
@@ -619,6 +656,24 @@ impl Transcript {
             AgentEvent::ToolCall { activity } => {
                 if let Some(tasks) = &activity.tasks {
                     return self.upsert_tasks(tasks.clone());
+                }
+                // The same call, now that the agent knows more about it. An
+                // id is an agent's to use again in a later turn.
+                let turn = self.prompt_indices.last().copied().unwrap_or(0);
+                let known = activity.id.as_deref().and_then(|id| {
+                    (turn..self.blocks.len()).rev().find(|index| {
+                        matches!(
+                            &self.blocks[*index],
+                            Block::Tool { id: open, output: None, .. } if open == id
+                        )
+                    })
+                });
+                if let Some(index) = known
+                    && let Block::Tool { name, input, .. } = &mut self.blocks[index]
+                {
+                    *name = activity.kind_str().to_string();
+                    *input = activity.title.clone();
+                    return Some(index);
                 }
                 self.blocks.push(Block::Tool {
                     id: activity.id.clone().unwrap_or_default(),
@@ -670,6 +725,7 @@ impl Transcript {
                     options: options.clone(),
                     questions: questions.clone(),
                     answered: false,
+                    chosen: None,
                 });
                 Some(self.blocks.len() - 1)
             }
@@ -688,6 +744,7 @@ impl Transcript {
                     options: Vec::new(),
                     questions: Vec::new(),
                     answered: false,
+                    chosen: None,
                 });
                 Some(self.blocks.len() - 1)
             }
@@ -737,12 +794,29 @@ impl Transcript {
             AgentEvent::Unsupported { shape } => {
                 self.append_text(&format!("(not understood: {shape})"))
             }
+            // Said once, quietly, among the tools it let run.
+            AgentEvent::PreApproved { request } => {
+                self.blocks.push(Block::Tool {
+                    id: String::new(),
+                    name: ALLOWED.to_string(),
+                    input: request
+                        .split_once('\n')
+                        .map_or(request.as_str(), |(_, what)| what)
+                        .to_string(),
+                    output: Some(String::new()),
+                    is_error: false,
+                });
+                Some(self.blocks.len() - 1)
+            }
             AgentEvent::TurnStarted {
                 provider,
                 model,
                 reasoning_effort,
                 service_tier,
             } => {
+                // A turn that was stopped has no end, so the clock can still
+                // be running from its prompt.
+                self.asked_at = self.prompted_at.or(self.asked_at);
                 self.turn_provider.clone_from(provider);
                 self.turn_model.clone_from(model);
                 self.turn_reasoning_effort.clone_from(reasoning_effort);
@@ -769,17 +843,28 @@ impl Transcript {
     /// Mark one question or plan answered, before the daemon says so.
     ///
     /// A card that stays clickable after it has been clicked invites a second
-    /// answer to a question that has one.
-    pub fn answer(&mut self, id: &str) {
+    /// answer to a question that has one. Returns the card when `said` is one
+    /// of its own choices, which it then shows.
+    pub fn answer(&mut self, id: &str, said: &str) -> Option<usize> {
         let mut touched = None;
+        let mut chose = None;
         for (index, block) in self.blocks.iter_mut().enumerate() {
             match block {
                 Block::Question {
                     id: asked,
+                    options,
                     answered,
+                    chosen,
                     ..
+                } if asked == id => {
+                    *answered = true;
+                    if let Some(option) = options.iter().find(|option| *option == said.trim()) {
+                        *chosen = Some(option.clone());
+                        chose = Some(index);
+                    }
+                    touched.get_or_insert(index);
                 }
-                | Block::Plan {
+                Block::Plan {
                     id: asked,
                     answered,
                     ..
@@ -793,6 +878,7 @@ impl Transcript {
         if let Some(index) = touched {
             self.touch(index);
         }
+        chose
     }
 
     /// Grow the open assistant paragraph, or start one.
@@ -1231,6 +1317,24 @@ pub fn head_of(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ginka_protocol::event::ActivityKind;
+
+    #[test]
+    fn an_ask_allowed_for_good_is_a_finished_row_not_a_card() {
+        let mut transcript = Transcript::new();
+        transcript.extend(&[agent(
+            1,
+            AgentEvent::PreApproved {
+                request: "Claude wants to use Bash:\ncargo test".into(),
+            },
+        )]);
+        assert!(matches!(
+            &transcript.blocks()[0],
+            Block::Tool { name, input, output: Some(_), .. }
+                if name == ALLOWED && input == "cargo test"
+        ));
+        assert_eq!(transcript.open_questions(), None);
+    }
 
     #[test]
     fn a_transcript_can_start_partway_and_still_find_its_positions() {
@@ -1261,6 +1365,66 @@ mod tests {
             "a transcript from the start has nothing before it"
         );
         assert_eq!(whole.first_seq(), 1);
+    }
+
+    #[test]
+    fn a_call_sent_again_while_it_is_open_is_the_same_row_and_a_reused_id_is_not() {
+        let call = |seq, kind, title: &str, over: bool| {
+            let activity = ActivityItem {
+                id: Some("call_1".into()),
+                kind,
+                title: title.into(),
+                tasks: None,
+                detail: over.then(|| "ok".into()),
+                failed: false,
+                complete: over,
+            };
+            agent(
+                seq,
+                if over {
+                    AgentEvent::ToolResult { activity }
+                } else {
+                    AgentEvent::ToolCall { activity }
+                },
+            )
+        };
+        let tools = |transcript: &Transcript| -> Vec<(String, String)> {
+            transcript
+                .blocks()
+                .iter()
+                .filter_map(|block| match block {
+                    Block::Tool { name, input, .. } => Some((name.clone(), input.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut transcript = Transcript::new();
+        transcript.extend(&[
+            user(1, "go"),
+            call(2, ActivityKind::Tool, "run_terminal_command", false),
+            TranscriptEntry {
+                seq: 3,
+                at: 0,
+                payload: TranscriptPayload::Response {
+                    request_id: "may-it".into(),
+                    text: "Approve once".into(),
+                },
+            },
+            call(4, ActivityKind::Command, "cargo test", false),
+        ]);
+        assert_eq!(
+            tools(&transcript),
+            [("run".to_string(), "cargo test".to_string())]
+        );
+
+        transcript.extend(&[
+            call(5, ActivityKind::Command, "cargo test", true),
+            call(6, ActivityKind::Command, "cargo fmt", false),
+            user(7, "never mind"),
+            call(8, ActivityKind::Command, "ls", false),
+        ]);
+        let titles: Vec<_> = tools(&transcript).into_iter().map(|tool| tool.1).collect();
+        assert_eq!(titles, ["cargo test", "cargo fmt", "ls"]);
     }
 
     #[test]
@@ -1309,7 +1473,7 @@ mod tests {
             text(3, "waiting"),
         ]);
         transcript.take_changed();
-        transcript.answer("q1");
+        transcript.answer("q1", "");
         assert_eq!(transcript.take_changed(), Some(1));
     }
 
@@ -1370,21 +1534,25 @@ mod tests {
     fn a_linked_answer_is_kept_until_its_text_or_worktree_changes() {
         let mut answers = LinkedAnswers::default();
         let (here, elsewhere) = (Path::new("/work/ginka"), Path::new("/work/other"));
-        let first = answers.linked(0, "see /work/ginka/a.rs:1", here);
+        let first = answers.linked(0, "see /work/ginka/a.rs:1", here, &[]);
         assert_eq!(first.targets.len(), 1);
         assert!(Arc::ptr_eq(
             &first,
-            &answers.linked(0, "see /work/ginka/a.rs:1", here)
+            &answers.linked(0, "see /work/ginka/a.rs:1", here, &[])
         ));
         // The same block of another conversation, or of this one grown.
-        let grown = answers.linked(0, "see /work/ginka/a.rs:1 b.rs:2", here);
+        let grown = answers.linked(0, "see /work/ginka/a.rs:1 b.rs:2", here, &[]);
         assert_eq!(grown.targets.len(), 2);
         // Another worktree has other files inside it.
-        let moved = answers.linked(0, "see /work/ginka/a.rs:1", elsewhere);
+        let moved = answers.linked(0, "see /work/ginka/a.rs:1", elsewhere, &[]);
         assert!(moved.targets.is_empty());
+        // Until that one is a repository of the same workspace.
+        let others = [PathBuf::from("/work/ginka")];
+        let joined = answers.linked(0, "see /work/ginka/a.rs:1", elsewhere, &others);
+        assert_eq!(joined.targets.len(), 1);
 
         for index in 0..LinkedAnswers::KEPT * 3 {
-            answers.linked(index, "a.rs:1", here);
+            answers.linked(index, "a.rs:1", here, &[]);
             assert!(answers.by_block.len() <= LinkedAnswers::KEPT);
         }
     }
@@ -1424,6 +1592,7 @@ mod tests {
         let linked = link_file_locations(
             "See src/main.rs:12:3 and `crates/ginka-ui/src/lib.rs:8`.",
             Path::new("/work/ginka"),
+            &[],
         );
 
         assert_eq!(
@@ -1441,7 +1610,7 @@ mod tests {
     #[test]
     fn fenced_code_and_existing_markdown_links_are_not_rewritten() {
         let source = "[docs](https://example.test/src/main.rs:1) [guide](docs/readme.md)\n\n```text\nsrc/main.rs:2\n```\n";
-        let linked = link_file_locations(source, Path::new("/work/ginka"));
+        let linked = link_file_locations(source, Path::new("/work/ginka"), &[]);
 
         assert_eq!(linked.markdown, source);
         assert!(linked.targets.is_empty());
@@ -1452,6 +1621,7 @@ mod tests {
         let linked = link_file_locations(
             "../secret.txt:1 /elsewhere/secret.txt:2 https://example.test/a.rs:3",
             Path::new("/work/ginka"),
+            &[],
         );
 
         assert!(linked.targets.is_empty());
@@ -1464,7 +1634,7 @@ mod tests {
     #[test]
     fn versions_and_domain_names_are_not_presented_as_files() {
         let source = "Version 1.2 fixes example.com while README.md has details.";
-        let linked = link_file_locations(source, Path::new("/work/ginka"));
+        let linked = link_file_locations(source, Path::new("/work/ginka"), &[]);
 
         assert_eq!(
             linked.markdown,
@@ -1499,6 +1669,30 @@ mod tests {
 
     fn text(seq: u64, text: &str) -> TranscriptEntry {
         agent(seq, AgentEvent::TextDelta { text: text.into() })
+    }
+
+    #[test]
+    fn a_message_into_a_turn_does_not_start_its_clock_again() {
+        let started = || AgentEvent::TurnStarted {
+            provider: None,
+            model: None,
+            reasoning_effort: None,
+            service_tier: None,
+        };
+        let at = |at: i64, entry: TranscriptEntry| TranscriptEntry { at, ..entry };
+        let mut transcript = Transcript::new();
+        transcript.extend(&[
+            at(100, user(1, "stopped before its end")),
+            at(100, agent(2, started())),
+            at(200, user(3, "go")),
+            at(200, agent(4, started())),
+            at(225, user(5, "use tabs")),
+            at(230, agent(6, AgentEvent::TurnEnd { turn: 1 })),
+        ]);
+        let end = transcript.blocks().len() - 1;
+        let timing = transcript.turn_timing(end).unwrap();
+        assert_eq!(timing.seconds, Some(30));
+        assert_eq!(transcript.working_for(240), None);
     }
 
     #[test]
@@ -1600,7 +1794,7 @@ mod tests {
         ]);
         assert_eq!(transcript.open_request(), Some("new"));
 
-        transcript.answer("new");
+        transcript.answer("new", "");
         assert_eq!(transcript.open_request(), Some("old"));
     }
 
@@ -2381,7 +2575,7 @@ mod tests {
             transcript.open_questions(),
             Some(("ask-2", questions.as_slice()))
         );
-        transcript.answer("ask-2");
+        transcript.answer("ask-2", "");
         assert_eq!(transcript.open_questions(), None);
     }
 
@@ -2446,8 +2640,39 @@ mod tests {
 /// counts at the end of what has been typed: `@src/main.rs and now what?` is a
 /// finished mention in a sentence, not a picker that should still be open.
 pub fn mention_being_typed(text: &str) -> Option<&str> {
+    word_being_typed(text, '@')
+}
+
+/// The skill being named, by `$`, under the same rules as a mention.
+pub fn skill_being_typed(text: &str) -> Option<&str> {
+    word_being_typed(text, '$')
+}
+
+/// The pull request being named, by `#`. Also right after a bracket or a
+/// full-width mark, where a mention of one often stands: `(#12`, `また、#12`.
+pub fn pull_request_being_typed(text: &str) -> Option<&str> {
     let last_line = text.rsplit('\n').next()?;
-    let at = last_line.rfind('@')?;
+    let at = last_line.rfind('#')?;
+    let starts_a_word = last_line[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|before| before.is_whitespace() || "([（「『【、。，：".contains(before));
+    let query = &last_line[at + 1..];
+    (starts_a_word && !query.contains(char::is_whitespace)).then_some(query)
+}
+
+/// Replace the pull request being typed with `reference`, `#12` or, in
+/// another repository, `owner/name#12`.
+pub fn complete_pull_request(text: &str, reference: &str) -> String {
+    let Some(query) = pull_request_being_typed(text) else {
+        return text.to_string();
+    };
+    format!("{}{reference} ", &text[..text.len() - query.len() - 1])
+}
+
+fn word_being_typed(text: &str, mark: char) -> Option<&str> {
+    let last_line = text.rsplit('\n').next()?;
+    let at = last_line.rfind(mark)?;
     // `foo@bar` is an address, not a mention: one has to start a word.
     let starts_a_word = at == 0
         || last_line[..at]
@@ -2477,6 +2702,14 @@ pub fn complete_command(text: &str, name: &str) -> String {
         return text.to_string();
     }
     format!("/{name} ")
+}
+
+/// Replace the skill being typed with `name`.
+pub fn complete_skill(text: &str, name: &str) -> String {
+    let Some(query) = skill_being_typed(text) else {
+        return text.to_string();
+    };
+    format!("{}{name} ", &text[..text.len() - query.len()])
 }
 
 /// Replace the mention being typed with `path`, and say what the text becomes.
@@ -2510,6 +2743,28 @@ mod mentions {
     #[test]
     fn an_address_is_not_a_mention() {
         assert_eq!(mention_being_typed("mail me at bob@example"), None);
+    }
+
+    #[test]
+    fn a_dollar_sign_names_a_skill_anywhere_in_a_prompt() {
+        assert_eq!(skill_being_typed("then $sh"), Some("sh"));
+        assert_eq!(skill_being_typed("$ship it"), None);
+        assert_eq!(skill_being_typed("US$5"), None);
+        assert_eq!(complete_skill("then $sh", "ship"), "then $ship ");
+        assert_eq!(complete_skill("nothing", "ship"), "nothing");
+    }
+
+    #[test]
+    fn a_hash_names_a_pull_request_but_no_heading_or_fragment() {
+        assert_eq!(pull_request_being_typed("see #1"), Some("1"));
+        assert_eq!(pull_request_being_typed("また、#カート"), Some("カート"));
+        assert_eq!(pull_request_being_typed("(#"), Some(""));
+        for other in ["# Title", "##", "a.html#top", "C#", "#12 and", "none"] {
+            assert_eq!(pull_request_being_typed(other), None, "{other}");
+        }
+        assert_eq!(complete_pull_request("like (#ca", "#12"), "like (#12 ");
+        assert_eq!(complete_pull_request("#", "o/api#3"), "o/api#3 ");
+        assert_eq!(complete_pull_request("none", "#12"), "none");
     }
 
     #[test]
@@ -2601,5 +2856,34 @@ mod mentions {
         assert_eq!(duration_label(60), "1m");
         assert_eq!(duration_label(125), "2m 5s");
         assert_eq!(duration_label(3840), "1h 4m");
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_selection_tests {
+    use super::checkpoint_for_turn;
+    use ginka_protocol::{Checkpoint, CheckpointId, SessionId, WorkspaceId};
+
+    #[test]
+    fn a_turn_action_cannot_restore_another_conversation_or_a_safety_snapshot() {
+        let point = |session: &str, completed| Checkpoint {
+            id: CheckpointId(session.into()),
+            session: SessionId(session.into()),
+            workspace: WorkspaceId("project/workspace".into()),
+            turn: 1,
+            commit: "commit".into(),
+            label: "turn".into(),
+            has_turn_start: completed,
+            can_undo: completed,
+            created_at: 0,
+        };
+        let points = vec![
+            point("other", true),
+            point("current", false),
+            point("current", true),
+        ];
+        let session = SessionId("current".into());
+        assert_eq!(checkpoint_for_turn(&points, &session, 1), Some(&points[2]));
+        assert!(checkpoint_for_turn(&points, &session, 2).is_none());
     }
 }

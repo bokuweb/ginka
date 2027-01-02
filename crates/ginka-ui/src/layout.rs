@@ -7,7 +7,7 @@
 
 use ginka_core::settings::{AppSettings, WorkspaceLayoutSettings};
 use ginka_protocol::WorkspaceId;
-use gpui::{Pixels, px};
+use gpui::{Pixels, Point, px};
 
 /// How tall the strip across the top of each column is.
 ///
@@ -17,33 +17,92 @@ use gpui::{Pixels, px};
 /// The three strips share this height so their contents sit on one line.
 pub const HEADER_HEIGHT: Pixels = px(44.);
 
-/// What macOS reserves at the leading edge for the traffic lights.
+/// Window coordinates cover the entire header even when a pane is empty.
+#[derive(Default)]
+pub struct HeaderDrag(Option<Point<Pixels>>);
+
+impl HeaderDrag {
+    /// Remember a primary press only if it starts inside the header.
+    pub fn press(&mut self, position: Point<Pixels>) {
+        self.0 = (px(0.)..HEADER_HEIGHT)
+            .contains(&position.y)
+            .then_some(position);
+    }
+
+    /// Begin moving once, unless the button was released or another drag took over.
+    pub fn moved(&mut self, position: Point<Pixels>, held: bool) -> bool {
+        if !held {
+            self.0 = None;
+        }
+        if let Some(start) = self.0
+            && (position - start).magnitude() >= 3.0
+        {
+            self.0 = None;
+            return true;
+        }
+        false
+    }
+
+    /// Return whether this was a click eligible for the system double-click action.
+    pub fn release(&mut self, position: Point<Pixels>) -> bool {
+        self.0
+            .take()
+            .is_some_and(|start| (position - start).magnitude() < 3.0)
+    }
+}
+
+/// What macOS reserves at the leading edge for the traffic lights; elsewhere
+/// the window's buttons are not ours to make room for, and this is a margin.
 ///
 /// Whichever column is leftmost has to leave this much room before its own
 /// controls start, so it moves from the sidebar to the centre column when the
 /// sidebar is closed.
-pub const TRAFFIC_LIGHT_INSET: Pixels = px(78.);
+pub const TRAFFIC_LIGHT_INSET: Pixels = if cfg!(target_os = "macos") {
+    px(78.)
+} else {
+    HEADER_MARGIN
+};
 
-/// Width of the always-present project navigation rail.
-pub const PROJECT_RAIL_WIDTH: Pixels = px(188.);
+/// The leading margin of a header with no traffic lights over it.
+const HEADER_MARGIN: Pixels = px(10.);
+
+/// How far the leading column's header starts from the window's edge.
+///
+/// A full-screen window has no traffic lights (macOS hides them with the menu
+/// bar), so room kept for them there is a hole beside the controls.
+pub const fn leading_inset(fullscreen: bool) -> Pixels {
+    if fullscreen {
+        HEADER_MARGIN
+    } else {
+        TRAFFIC_LIGHT_INSET
+    }
+}
+
+/// The narrowest and widest the sidebar can be dragged: a row's title beside
+/// its age at one end, and short of the old two-column navigator at the other.
+pub const SIDEBAR_RANGE: std::ops::Range<Pixels> = px(240.)..px(400.);
+
+/// The narrowest and widest the right panel can be dragged.
+pub const RIGHT_PANEL_RANGE: std::ops::Range<Pixels> = px(280.)..px(720.);
+
+/// How narrow the centre column may get before the panels beside it give way.
+///
+/// With both panels at their narrowest this is exactly what the smallest
+/// window leaves: any wider and the right panel runs off the window's edge.
+pub const CENTRE_MIN_WIDTH: Pixels = px(360.);
+
+/// The narrowest the window can be made.
+pub const WINDOW_MIN_WIDTH: Pixels = px(880.);
+
+/// The narrowest width the two-column navigator could be saved at. A saved
+/// width from here up describes that layout, not a single column.
+const TWO_COLUMN_WIDTH: f32 = 420.;
 
 /// Width of a place's own list column — the Inbox's items, the Notes list —
 /// and of any fixed pane a place opens beside its content.
 ///
 /// One value so moving between places does not shift the content edge.
 pub const PLACE_PANE_WIDTH: Pixels = px(360.);
-
-/// Width of the navigator for its current selection state.
-///
-/// The session column is contextual: before a project is selected the rail
-/// stands alone and the new-session surface gets the remaining room.
-pub fn navigator_width(project_selected: bool, expanded: Pixels) -> Pixels {
-    if project_selected {
-        expanded
-    } else {
-        PROJECT_RAIL_WIDTH
-    }
-}
 
 /// The panels the user can open and close.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,13 +119,24 @@ impl Panel {
     /// Every panel, in the order the View menu and palette list them.
     pub const ALL: &'static [Panel] = &[Panel::Sidebar, Panel::RightPanel, Panel::TerminalDock];
 
-    /// Shown in tooltips and the command palette.
+    /// The panel's stable English name, used as an element id; what the reader
+    /// sees is [`Panel::title`].
     pub fn label(self) -> &'static str {
         match self {
             Self::Sidebar => "Sidebar",
             Self::RightPanel => "Right Panel",
             Self::TerminalDock => "Terminal",
         }
+    }
+
+    /// The panel's name in the command palette, in the window's language.
+    pub fn title(self) -> String {
+        match self {
+            Self::Sidebar => rust_i18n::t!("panel.name.sidebar"),
+            Self::RightPanel => rust_i18n::t!("panel.name.right"),
+            Self::TerminalDock => rust_i18n::t!("panel.name.terminal"),
+        }
+        .to_string()
     }
 }
 
@@ -82,16 +152,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Restore the global arrangement, replacing a sidebar width saved before the two-pane navigator (under 420 px) with the 520 px default.
+    /// Restore the global arrangement, replacing a width saved for the two-column navigator (420 px and up) with the default.
     pub fn from_settings(settings: &AppSettings) -> Self {
         Self {
             sidebar_open: settings.sidebar_open,
             right_open: settings.right_panel_open,
             dock_open: settings.terminal_dock_open,
-            // Widths saved before the project rail existed describe a single
-            // column and cannot fit the new two-pane navigator.
-            sidebar_width: if settings.sidebar_width < 420.0 {
-                520.0
+            // The two-column navigator started where this one's range ends,
+            // so a width it saved would open as wide as the sidebar goes.
+            sidebar_width: if settings.sidebar_width >= TWO_COLUMN_WIDTH {
+                AppSettings::default().sidebar_width
             } else {
                 settings.sidebar_width
             },
@@ -252,6 +322,27 @@ mod tests {
     use super::*;
     use ginka_core::settings::SurfaceArrangement;
 
+    #[test]
+    fn drag_can_start_anywhere_across_the_header_and_only_once() {
+        let mut drag = HeaderDrag::default();
+        for x in [90., 310., 1100.] {
+            let at = |y| gpui::point(px(x), px(y));
+            drag.press(at(43.));
+            assert!(!drag.moved(at(44.), true));
+            assert!(drag.moved(at(49.), true));
+            assert!(!drag.moved(at(55.), true));
+            assert!(!drag.release(at(43.)));
+            drag.press(at(44.));
+            assert!(!drag.moved(at(20.), true));
+            drag.press(at(12.));
+            assert!(drag.release(at(13.)));
+            assert!(!drag.moved(at(24.), true));
+            drag.press(at(12.));
+            assert!(!drag.moved(at(22.), false));
+            assert!(!drag.moved(at(24.), true));
+        }
+    }
+
     /// Settings with every panel open.
     ///
     /// The defaults start the right panel and the dock closed — they have
@@ -264,6 +355,12 @@ mod tests {
             terminal_dock_open: true,
             ..AppSettings::default()
         }
+    }
+
+    #[test]
+    fn a_full_screen_header_keeps_no_room_for_absent_traffic_lights() {
+        assert_eq!(leading_inset(false), TRAFFIC_LIGHT_INSET);
+        assert_eq!(leading_inset(true), HEADER_MARGIN);
     }
 
     #[test]
@@ -292,19 +389,23 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_single_sidebar_width_expands_for_the_project_rail() {
-        let settings = AppSettings {
-            sidebar_width: 250.0,
-            ..AppSettings::default()
-        };
-        let layout = Layout::from_settings(&settings);
-        assert_eq!(layout.size(Panel::Sidebar), px(520.));
+    fn a_width_saved_for_two_columns_returns_to_the_default() {
+        for (saved, restored) in [(520., 288.), (420., 288.), (310., 310.)] {
+            let settings = AppSettings {
+                sidebar_width: saved,
+                ..AppSettings::default()
+            };
+            let layout = Layout::from_settings(&settings);
+            assert_eq!(layout.size(Panel::Sidebar), px(restored));
+        }
+        assert!(SIDEBAR_RANGE.contains(&px(AppSettings::default().sidebar_width)));
+        assert!(SIDEBAR_RANGE.end < px(TWO_COLUMN_WIDTH));
     }
 
     #[test]
-    fn the_session_column_appears_only_after_a_project_is_selected() {
-        assert_eq!(navigator_width(false, px(520.)), PROJECT_RAIL_WIDTH);
-        assert_eq!(navigator_width(true, px(520.)), px(520.));
+    fn every_column_fits_the_narrowest_window() {
+        let narrowest = SIDEBAR_RANGE.start + CENTRE_MIN_WIDTH + RIGHT_PANEL_RANGE.start;
+        assert!(narrowest <= WINDOW_MIN_WIDTH);
     }
 
     #[test]
@@ -373,7 +474,7 @@ mod tests {
         let mut settings = all_open();
         let mut layout = Layout::from_settings(&settings);
         layout.toggle(Panel::RightPanel);
-        layout.set_size(Panel::Sidebar, px(512.));
+        layout.set_size(Panel::Sidebar, px(352.));
         layout.set_size(Panel::TerminalDock, px(180.));
         layout.write_into(&mut settings);
         ginka_core::settings::save(&path, &settings).unwrap();
@@ -382,7 +483,7 @@ mod tests {
         let restored = Layout::from_settings(&reloaded);
         assert_eq!(restored, layout);
         assert!(!restored.is_open(Panel::RightPanel));
-        assert_eq!(restored.size(Panel::Sidebar), px(512.));
+        assert_eq!(restored.size(Panel::Sidebar), px(352.));
         assert_eq!(restored.size(Panel::TerminalDock), px(180.));
     }
 

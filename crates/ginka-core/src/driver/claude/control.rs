@@ -20,11 +20,11 @@
 //! by this client, and is answered with an error at once rather than left
 //! for the CLI to wait on.
 
+use crate::approval::Subject;
 use ginka_protocol::event::AgentEvent;
 use serde_json::{Value, json};
 
-/// The choice that lets a tool run.
-pub const ALLOW: &str = "Allow";
+pub use crate::driver::ALLOW;
 /// The choice that refuses it.
 pub const DENY: &str = "Deny";
 
@@ -32,7 +32,7 @@ pub const DENY: &str = "Deny";
 const PLAN_APPROVED: &str = "Approved";
 
 /// How long a command or path is shown in a card before it is cut.
-const SHOWN_CHARS: usize = 400;
+const SHOWN_CHARS: usize = crate::approval::LONGEST;
 
 /// Read one `control_request`: the card to show, and any line to write back
 /// at once.
@@ -52,8 +52,9 @@ pub fn request(message: &Value) -> (Vec<AgentEvent>, Option<String>) {
         .and_then(Value::as_str)
         .unwrap_or_default();
     let input = request.get("input").cloned().unwrap_or_else(|| json!({}));
-    let card =
-        |kind: &str| json!({"control": request_id, "kind": kind, "input": input}).to_string();
+    let card = |kind: &str| {
+        json!({"control": request_id, "kind": kind, "tool": tool, "input": input}).to_string()
+    };
     let event = match tool {
         "AskUserQuestion" => {
             let questions = crate::driver::questions_in(input.get("questions"));
@@ -93,6 +94,33 @@ pub fn request(message: &Value) -> (Vec<AgentEvent>, Option<String>) {
         },
     };
     (vec![event], None)
+}
+
+/// What a tool card asks, when it can be allowed for good: a command, or one
+/// of Ginka's own tools.
+pub fn standing(card: &str) -> Option<Subject> {
+    let card: Value = serde_json::from_str(card).ok()?;
+    if card.get("kind")?.as_str()? != "tool" {
+        return None;
+    }
+    let tool = card.get("tool")?.as_str()?;
+    if let Some(own) = tool.strip_prefix("mcp__ginka__") {
+        return Subject::own_tool(own, card.pointer("/input/host"));
+    }
+    if tool != "Bash" {
+        return None;
+    }
+    let input = card.get("input")?.as_object()?;
+    // Anything else said about the command — to run it outside the sandbox,
+    // say — is not in the card, so it is asked about each time.
+    let plain = input.iter().all(|(key, value)| {
+        matches!(
+            key.as_str(),
+            "command" | "description" | "timeout" | "run_in_background"
+        ) || value == &Value::Bool(false)
+            || value.is_null()
+    });
+    plain.then(|| Subject::command(input.get("command")?.as_str()?))?
 }
 
 /// The line that answers a card, from the id it carried and what was chosen.
@@ -184,6 +212,47 @@ fn describe(tool: &str, input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_command_or_one_of_our_tools_can_be_allowed_for_good() {
+        let standing_for = |tool: &str, input: Value| {
+            let (events, _) = request(&asked(tool, input));
+            let AgentEvent::AskUser { id, .. } = &events[0] else {
+                panic!("a card");
+            };
+            standing(id).map(|subject| subject.text)
+        };
+        assert_eq!(
+            standing_for(
+                "Bash",
+                json!({"command": "cargo test", "description": "Run it", "timeout": 60000})
+            )
+            .as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            standing_for("mcp__ginka__ginka_session_start", json!({"prompt": "x"})).as_deref(),
+            Some("ginka_session_start")
+        );
+        // Allowed here is not allowed on another machine.
+        assert_ne!(
+            standing_for("mcp__ginka__ginka_session_start", json!({"host": "pc"})),
+            standing_for("mcp__ginka__ginka_session_start", json!({})),
+        );
+        for (tool, input) in [
+            (
+                "Bash",
+                json!({"command": "cargo test", "dangerouslyDisableSandbox": true}),
+            ),
+            ("Bash", json!({"command": "x".repeat(500)})),
+            ("Write", json!({"file_path": "a", "content": "b"})),
+            ("mcp__github__delete_repo", json!({})),
+            ("mcp__ginka__ginka_session_respond", json!({})),
+            ("AskUserQuestion", json!({"questions": []})),
+        ] {
+            assert_eq!(standing_for(tool, input), None, "{tool}");
+        }
+    }
 
     fn asked(tool: &str, input: Value) -> Value {
         json!({

@@ -1,5 +1,7 @@
 //! Composer action decisions that stay independent of GPUI rendering.
 
+use ginka_protocol::model::SessionState;
+
 /// The one primary action shown at the trailing edge of the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryAction {
@@ -16,6 +18,14 @@ pub fn primary_action(working: bool, draft: &str, has_attachments: bool) -> Prim
     } else {
         PrimaryAction::Send
     }
+}
+
+/// Whether pressing Send would send anything.
+///
+/// The button is drawn filled only when it would: an accent that is always lit
+/// says nothing about whether there is a message to send.
+pub fn ready_to_send(draft: &str, has_attachments: bool) -> bool {
+    !draft.trim().is_empty() || has_attachments
 }
 
 /// Whether the composer can accept another attachment intake request.
@@ -48,6 +58,28 @@ pub fn submission(draft: &str, attachment_references: &[&str]) -> Option<String>
         (false, true) => Some(draft.to_string()),
         (true, false) => Some(attachments),
         (false, false) => Some(format!("{draft}\n\n{attachments}")),
+    }
+}
+
+/// Which sent prompt the arrow keys show next, counted back from the newest.
+///
+/// `at` is the one on screen, `None` for an empty box. Going back stops at
+/// the oldest; coming forward past the newest empties the box again.
+pub fn recall(sent: usize, at: Option<usize>, back: bool) -> Option<usize> {
+    match (at, back) {
+        (None, true) => (sent > 0).then_some(0),
+        (None, false) => None,
+        (Some(at), true) => Some((at + 1).min(sent.saturating_sub(1))),
+        (Some(at), false) => at.checked_sub(1),
+    }
+}
+
+/// The row an arrow key moves to in a list of `rows`, going round at the ends.
+pub fn step(at: usize, rows: usize, up: bool) -> usize {
+    match (rows, up) {
+        (0, _) => 0,
+        (_, true) => at.checked_sub(1).unwrap_or(rows - 1).min(rows - 1),
+        (_, false) => (at + 1) % rows,
     }
 }
 
@@ -84,9 +116,37 @@ pub fn append_quote(draft: &str, message: &str) -> String {
     format!("{draft}{separator}{quote}\n\n")
 }
 
+/// Whether a turn that left `before` for `now` ended in a way that leaves the
+/// user the next word.
+pub fn turn_ended(before: Option<SessionState>, now: SessionState) -> bool {
+    matches!(
+        before,
+        Some(SessionState::Starting | SessionState::Running | SessionState::AwaitingInput)
+    ) && matches!(now, SessionState::Idle | SessionState::Finished)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_keys_go_round_a_list() {
+        assert_eq!([step(0, 3, false), step(2, 3, false)], [1, 0]);
+        assert_eq!([step(0, 3, true), step(2, 3, true)], [2, 1]);
+        // The list got shorter under the highlight.
+        assert_eq!([step(9, 3, true), step(0, 0, true)], [2, 0]);
+    }
+
+    #[test]
+    fn the_arrows_walk_the_sent_prompts_and_come_back_to_an_empty_box() {
+        assert_eq!(recall(0, None, true), None, "nothing was sent");
+        assert_eq!(recall(2, None, true), Some(0));
+        assert_eq!(recall(2, Some(0), true), Some(1));
+        assert_eq!(recall(2, Some(1), true), Some(1), "the oldest is the end");
+        assert_eq!(recall(2, Some(1), false), Some(0));
+        assert_eq!(recall(2, Some(0), false), None);
+        assert_eq!(recall(2, None, false), None);
+    }
 
     #[test]
     fn typing_during_a_turn_replaces_stop_with_send() {
@@ -98,6 +158,14 @@ mod tests {
         );
         assert_eq!(primary_action(true, "", true), PrimaryAction::Send);
         assert_eq!(primary_action(false, "", false), PrimaryAction::Send);
+    }
+
+    #[test]
+    fn send_lights_up_only_when_there_is_something_to_send() {
+        assert!(!ready_to_send("", false));
+        assert!(!ready_to_send("  \n", false));
+        assert!(ready_to_send("fix the build", false));
+        assert!(ready_to_send("", true));
     }
 
     #[test]
@@ -149,5 +217,21 @@ mod tests {
     #[test]
     fn quote_ignores_a_whitespace_only_message() {
         assert_eq!(append_quote("draft", " \r\n  "), "draft");
+    }
+
+    #[test]
+    fn only_a_turn_that_ended_well_leaves_the_user_the_next_word() {
+        use SessionState::*;
+        assert!(turn_ended(Some(Running), Finished));
+        assert!(turn_ended(Some(AwaitingInput), Idle));
+        for (before, now) in [
+            (Some(Running), Failed),
+            (Some(Running), Cancelled),
+            (Some(Running), AwaitingInput),
+            (Some(Idle), Finished),
+            (None, Finished),
+        ] {
+            assert!(!turn_ended(before, now), "{before:?} to {now:?}");
+        }
     }
 }

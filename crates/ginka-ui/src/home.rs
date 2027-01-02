@@ -10,7 +10,9 @@
 //! they can be tested and translated in one place (`AGENTS.md` rule 8).
 
 use crate::assets::icon;
-use ginka_protocol::model::AgentStatus;
+use crate::board::{Column, columns};
+use crate::workspace::SessionRow;
+use ginka_protocol::model::{AgentStatus, SessionState};
 use gpui::SharedString;
 
 /// One of the four ways in the home screen offers.
@@ -30,6 +32,111 @@ pub struct Starter {
     pub prompt: SharedString,
 }
 
+/// How many conversations each of the home screen's cards names. More is the
+/// agents board's work; this is the handful worth a glance before typing.
+const CARD_ROWS: usize = 4;
+
+/// Why a conversation is on the home screen, which is also what its button
+/// offers to do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The agent asked something and is waiting for the answer.
+    Asked,
+    /// The last run failed.
+    Failed,
+    /// The worktree is stopped on merge conflicts.
+    Conflict,
+    /// The last run finished and left changes to look at.
+    Review,
+    /// The last run finished and left nothing behind.
+    Done,
+}
+
+impl Reason {
+    /// Why `row` is waiting, read from its own state.
+    pub fn of(row: &SessionRow) -> Self {
+        if row.status.conflict {
+            return Self::Conflict;
+        }
+        match (row.session_state, Column::of(row)) {
+            (Some(SessionState::AwaitingInput), _) => Self::Asked,
+            (Some(SessionState::Failed), _) => Self::Failed,
+            (_, Column::Review) => Self::Review,
+            _ => Self::Done,
+        }
+    }
+
+    /// The line under the title.
+    pub fn label(self) -> String {
+        match self {
+            Self::Asked => rust_i18n::t!("home.reason.asked"),
+            Self::Failed => rust_i18n::t!("home.reason.failed"),
+            Self::Conflict => rust_i18n::t!("home.reason.conflict"),
+            Self::Review => rust_i18n::t!("home.reason.review"),
+            Self::Done => rust_i18n::t!("home.reason.done"),
+        }
+        .to_string()
+    }
+
+    /// The button: the verb for what is waiting, not a general "open".
+    pub fn action(self) -> String {
+        match self {
+            Self::Asked => rust_i18n::t!("home.action.answer"),
+            Self::Review => rust_i18n::t!("home.action.review"),
+            Self::Failed | Self::Conflict | Self::Done => rust_i18n::t!("home.action.open"),
+        }
+        .to_string()
+    }
+}
+
+/// The conversations the home screen offers to return to.
+#[derive(Debug, Default)]
+pub struct Returning<'a> {
+    /// Waiting on the reader, and how many there are in all.
+    pub needs_you: (Vec<(&'a SessionRow, Reason)>, usize),
+    /// Finished ones, the most recent first, and how many there are in all.
+    pub pick_up: (Vec<(&'a SessionRow, Reason)>, usize),
+}
+
+impl Returning<'_> {
+    /// Nothing to return to: the home screen offers its starters instead.
+    pub fn is_empty(&self) -> bool {
+        self.needs_you.1 == 0 && self.pick_up.1 == 0
+    }
+}
+
+/// What is worth returning to, from the same sorting the agents board uses.
+///
+/// A workspace nobody has talked in is not somewhere the reader left off, and
+/// one that is running needs nothing from them, so neither is listed.
+pub fn returning(rows: &[SessionRow]) -> Returning<'_> {
+    let mut returning = Returning::default();
+    for (column, members) in columns(rows, None) {
+        let members = members
+            .into_iter()
+            .filter(|row| row.session.is_some() || row.status.conflict)
+            .map(|row| (row, Reason::of(row)));
+        match column {
+            Column::NeedsYou => returning.needs_you.0.extend(members),
+            Column::Review | Column::Idle => returning.pick_up.0.extend(members),
+            Column::Working => {}
+        }
+    }
+    for (list, total) in [&mut returning.needs_you, &mut returning.pick_up] {
+        list.sort_by_key(|(row, _)| std::cmp::Reverse(row.updated_at));
+        *total = list.len();
+        list.truncate(CARD_ROWS);
+    }
+    returning
+}
+
+/// The agents a machine without any is offered the install commands of: three
+/// are a choice, all of them a table.
+const SUGGESTED: [&str; 3] = ["claude", "codex", "opencode"];
+
+/// The agent Ginka ships with: always there, and signed in with an API key.
+const BUILT_IN: &str = "ginka";
+
 /// What still stands between a first run and a first prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupStep {
@@ -37,11 +144,17 @@ pub enum SetupStep {
     InstallAgent {
         /// What the agents are called, in offering order.
         agents: Vec<String>,
+        /// What installs the first few of them: `(name, command)`.
+        commands: Vec<(String, String)>,
+        /// Whether Ginka's own agent is here and only needs a key.
+        built_in: bool,
     },
     /// Agents are installed but none is signed in: these ones say so.
     SignIn {
         /// `(driver id, display name)` of each one signed out.
         agents: Vec<(String, String)>,
+        /// Whether Ginka's own agent is here and only needs a key.
+        built_in: bool,
     },
     /// No project is registered yet.
     AddProject,
@@ -56,18 +169,32 @@ pub fn setup_steps(agents: &[AgentStatus], projects: usize) -> Vec<SetupStep> {
     if !agents.is_empty() && !agents.iter().any(AgentStatus::is_ready) {
         let signed_out: Vec<(String, String)> = agents
             .iter()
+            .filter(|agent| agent.id != BUILT_IN)
             .filter(|agent| agent.installed && agent.authenticated == Some(false))
             .map(|agent| (agent.id.clone(), agent.display_name.clone()))
             .collect();
+        let built_in = agents
+            .iter()
+            .any(|agent| agent.id == BUILT_IN && agent.installed);
         steps.push(if signed_out.is_empty() {
             SetupStep::InstallAgent {
                 agents: agents
                     .iter()
+                    .filter(|agent| agent.id != BUILT_IN)
                     .map(|agent| agent.display_name.clone())
                     .collect(),
+                commands: agents
+                    .iter()
+                    .filter(|agent| SUGGESTED.contains(&agent.id.as_str()))
+                    .filter_map(|agent| Some((agent.display_name.clone(), agent.install.clone()?)))
+                    .collect(),
+                built_in,
             }
         } else {
-            SetupStep::SignIn { agents: signed_out }
+            SetupStep::SignIn {
+                agents: signed_out,
+                built_in,
+            }
         });
     }
     if projects == 0 {
@@ -137,6 +264,66 @@ pub fn greeting(project: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    fn row(name: &str, state: Option<SessionState>, updated_at: i64) -> SessionRow {
+        let mut row = SessionRow::samples().remove(0);
+        row.workspace = ginka_protocol::WorkspaceId(format!("comet/{name}"));
+        row.title = name.to_string().into();
+        row.session = state.map(|_| ginka_protocol::SessionId(name.into()));
+        row.session_state = state;
+        row.updated_at = Some(updated_at);
+        row.archived = false;
+        row.queued = 0;
+        row.status = Default::default();
+        row
+    }
+
+    #[test]
+    fn the_home_screen_returns_to_what_waits_and_what_finished_last() {
+        let mut rows = vec![
+            row("asked", Some(SessionState::AwaitingInput), 1),
+            row("failed", Some(SessionState::Failed), 9),
+            row("running", Some(SessionState::Running), 8),
+            row("old", Some(SessionState::Finished), 2),
+            row("changes", Some(SessionState::Finished), 7),
+            row("untouched", None, 10),
+            row("put-away", Some(SessionState::Finished), 11),
+        ];
+        rows[4].status.dirty = true;
+        rows[6].archived = true;
+        let returning = returning(&rows);
+        let named = |list: &[(&SessionRow, Reason)]| {
+            list.iter()
+                .map(|(row, reason)| (row.title.to_string(), *reason))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(&returning.needs_you.0),
+            [
+                ("failed".into(), Reason::Failed),
+                ("asked".into(), Reason::Asked)
+            ]
+        );
+        assert_eq!(
+            named(&returning.pick_up.0),
+            [
+                ("changes".into(), Reason::Review),
+                ("old".into(), Reason::Done)
+            ]
+        );
+        assert!(!returning.is_empty());
+    }
+
+    #[test]
+    fn a_card_names_a_handful_and_counts_the_rest() {
+        let rows: Vec<_> = (0..7)
+            .map(|n| row(&format!("t{n}"), Some(SessionState::Finished), n))
+            .collect();
+        let (listed, total) = returning(&rows).pick_up;
+        assert_eq!((listed.len(), total), (CARD_ROWS, 7));
+        assert_eq!(listed[0].0.title, "t6");
+        assert!(returning(&[row("untouched", None, 1)]).is_empty());
+    }
+
     #[test]
     fn every_starter_carries_a_prompt_and_a_mark() {
         let starters = starters();
@@ -176,6 +363,8 @@ mod setup_tests {
 
     fn agent(id: &str, installed: bool, authenticated: Option<bool>) -> AgentStatus {
         AgentStatus {
+            takes_unlisted_models: false,
+            install: (id != "qwen").then(|| format!("npm install -g {id}")),
             id: id.into(),
             display_name: id.to_uppercase(),
             program: id.into(),
@@ -195,16 +384,53 @@ mod setup_tests {
 
     #[test]
     fn with_nothing_installed_the_first_step_is_an_agent() {
-        let agents = [agent("claude", false, None), agent("codex", false, None)];
+        let agents = [
+            agent("claude", false, None),
+            agent("codex", false, None),
+            agent("qwen", false, None),
+        ];
         assert_eq!(
             setup_steps(&agents, 0),
             [
                 SetupStep::InstallAgent {
-                    agents: vec!["CLAUDE".into(), "CODEX".into()]
+                    agents: vec!["CLAUDE".into(), "CODEX".into(), "QWEN".into()],
+                    commands: vec![
+                        ("CLAUDE".into(), "npm install -g claude".into()),
+                        ("CODEX".into(), "npm install -g codex".into()),
+                    ],
+                    built_in: false,
                 },
                 SetupStep::AddProject
             ]
         );
+    }
+
+    #[test]
+    fn the_agent_that_ships_with_ginka_is_a_way_in_and_not_one_to_install() {
+        let agents = [
+            agent("codex", false, None),
+            agent("ginka", true, Some(false)),
+        ];
+        assert_eq!(
+            setup_steps(&agents, 1),
+            [SetupStep::InstallAgent {
+                agents: vec!["CODEX".into()],
+                commands: vec![("CODEX".into(), "npm install -g codex".into())],
+                built_in: true,
+            }]
+        );
+        let agents = [
+            agent("codex", true, Some(false)),
+            agent("ginka", true, Some(false)),
+        ];
+        assert_eq!(
+            setup_steps(&agents, 1),
+            [SetupStep::SignIn {
+                agents: vec![("codex".into(), "CODEX".into())],
+                built_in: true,
+            }]
+        );
+        assert_eq!(setup_steps(&[agent("ginka", true, Some(true))], 1), []);
     }
 
     #[test]
@@ -216,7 +442,8 @@ mod setup_tests {
         assert_eq!(
             setup_steps(&agents, 1),
             [SetupStep::SignIn {
-                agents: vec![("claude".into(), "CLAUDE".into())]
+                agents: vec![("claude".into(), "CLAUDE".into())],
+                built_in: false,
             }]
         );
     }

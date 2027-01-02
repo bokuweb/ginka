@@ -10,7 +10,7 @@ mod support;
 use ginka_core::service::{EventSink, Service};
 use ginka_core::{Paths, db};
 use ginka_protocol::event::DaemonEvent;
-use ginka_protocol::model::ChangeSource;
+use ginka_protocol::model::{ChangeSource, WorkspaceSummary};
 use ginka_protocol::rpc::{Request, Response};
 use ginka_protocol::{ProjectName, WorkspaceId};
 use std::path::Path;
@@ -54,11 +54,15 @@ impl Fixture {
         let paths = Paths::with_root(home.path().join("state"));
         paths.ensure().unwrap();
         let recorder = Arc::new(Recorder::default());
-        let service = configure(Service::new(
-            paths,
-            db::open_in_memory().unwrap(),
-            recorder.clone(),
-        ));
+        // The vendors' default homes, kept out of the real one.
+        let roots = ginka_core::cli_sessions::Roots {
+            claude: Some(home.path().join(".claude")),
+            codex: Some(home.path().join(".codex")),
+        };
+        let service = configure(
+            Service::new(paths, db::open_in_memory().unwrap(), recorder.clone())
+                .with_cli_roots(roots),
+        );
         Self {
             service,
             recorder,
@@ -119,6 +123,359 @@ fn adding_a_project_registers_it_and_announces_the_change() {
         Response::Projects { projects } => assert_eq!(projects.len(), 1),
         other => panic!("expected projects, got {other:?}"),
     }
+}
+
+#[test]
+fn workspace_folders_survive_git_reconciliation_and_archive_without_rekeying() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let original = new_workspace(&mut fixture, &project, "topic").unwrap();
+    let id = original.id();
+    fixture.recorder.taken();
+    assert_eq!(
+        fixture.ask(Request::SetWorkspaceFolder {
+            workspace: id.clone(),
+            folder: Some("  Review  ".into()),
+        }),
+        Response::Ack
+    );
+    assert_eq!(
+        fixture.recorder.taken(),
+        vec![DaemonEvent::WorkspacesChanged {
+            project: project.clone(),
+        }]
+    );
+    assert!(
+        fixture
+            .service
+            .handle(Request::SetWorkspaceFolder {
+                workspace: id.clone(),
+                folder: Some("bad\nname".into()),
+            })
+            .is_err()
+    );
+    assert!(fixture.recorder.taken().is_empty());
+    fixture.ask(Request::PinWorkspace {
+        workspace: id.clone(),
+        pinned: true,
+    });
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: id.clone(),
+        archived: true,
+    });
+    support::git(&original.worktree.path, &["checkout", "-b", "renamed"]);
+    let Response::Workspaces { workspaces } = fixture.ask(Request::ListWorkspaces {
+        project: Some(project.clone()),
+    }) else {
+        panic!("expected workspaces")
+    };
+    let workspace = workspaces.iter().find(|row| row.id() == id).unwrap();
+    assert_eq!(workspace.worktree.folder.as_deref(), Some("Review"));
+    assert_eq!(workspace.worktree.name, original.worktree.name);
+    assert_eq!(workspace.worktree.path, original.worktree.path);
+    assert_eq!(workspace.worktree.branch, "renamed");
+    assert!(workspace.worktree.archived && workspace.worktree.pinned);
+    assert!(
+        workspaces
+            .iter()
+            .filter(|row| row.id() != id)
+            .all(|row| row.worktree.folder.is_none())
+    );
+    fixture.ask(Request::SetWorkspaceFolder {
+        workspace: id.clone(),
+        folder: None,
+    });
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    assert!(
+        workspaces
+            .iter()
+            .find(|row| row.id() == id)
+            .unwrap()
+            .worktree
+            .folder
+            .is_none()
+    );
+    assert!(
+        fixture
+            .service
+            .handle(Request::SetWorkspaceFolder {
+                workspace: WorkspaceId("comet/missing".into()),
+                folder: Some("Review".into()),
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn batch_folders_emit_once_after_commit_and_never_on_a_rejected_batch() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let a = new_workspace(&mut fixture, &project, "batch-a").unwrap();
+    let b = new_workspace(&mut fixture, &project, "batch-b").unwrap();
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: b.id(),
+        archived: true,
+    });
+    fixture.recorder.taken();
+    assert!(
+        fixture
+            .service
+            .handle(Request::SetWorkspaceFolders {
+                project: project.clone(),
+                workspaces: vec![a.id(), WorkspaceId("comet/missing".into())],
+                folder: Some("Review".into()),
+            })
+            .is_err()
+    );
+    assert!(fixture.recorder.taken().is_empty());
+    assert_eq!(
+        fixture.ask(Request::SetWorkspaceFolders {
+            project: project.clone(),
+            workspaces: vec![a.id(), b.id(), a.id()],
+            folder: Some("Review".into()),
+        }),
+        Response::Ack
+    );
+    assert_eq!(
+        fixture.recorder.taken(),
+        vec![DaemonEvent::WorkspacesChanged {
+            project: project.clone()
+        }]
+    );
+    let Response::Workspaces { workspaces } = fixture.ask(Request::ListWorkspaces {
+        project: Some(project),
+    }) else {
+        panic!("expected workspaces")
+    };
+    for original in [a, b] {
+        let row = workspaces
+            .iter()
+            .find(|row| row.id() == original.id())
+            .unwrap();
+        assert_eq!(row.worktree.folder.as_deref(), Some("Review"));
+        assert_eq!(row.worktree.path, original.worktree.path);
+        assert_eq!(row.worktree.branch, original.worktree.branch);
+    }
+}
+
+#[test]
+fn batch_pins_publish_one_committed_update_and_keep_other_metadata() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let a = new_workspace(&mut fixture, &project, "pin-a").unwrap();
+    let b = new_workspace(&mut fixture, &project, "pin-b").unwrap();
+    fixture.ask(Request::PinWorkspace {
+        workspace: b.id(),
+        pinned: true,
+    });
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: b.id(),
+        archived: true,
+    });
+    fixture.ask(Request::SetWorkspaceFolder {
+        workspace: a.id(),
+        folder: Some("Review".into()),
+    });
+    let Response::Workspaces { workspaces: before } = fixture.ask(Request::ListWorkspaces {
+        project: Some(project.clone()),
+    }) else {
+        panic!("expected workspaces")
+    };
+    fixture.recorder.taken();
+    assert!(
+        fixture
+            .service
+            .handle(Request::PinWorkspaces {
+                project: project.clone(),
+                workspaces: vec![a.id(), WorkspaceId("comet/missing".into())],
+                pinned: true
+            })
+            .is_err()
+    );
+    assert!(fixture.recorder.taken().is_empty());
+    for pinned in [true, false] {
+        assert_eq!(
+            fixture.ask(Request::PinWorkspaces {
+                project: project.clone(),
+                workspaces: vec![a.id(), b.id(), a.id()],
+                pinned
+            }),
+            Response::Ack
+        );
+        assert_eq!(
+            fixture.recorder.taken(),
+            vec![DaemonEvent::WorkspacesChanged {
+                project: project.clone()
+            }]
+        );
+        let Response::Workspaces { workspaces } = fixture.ask(Request::ListWorkspaces {
+            project: Some(project.clone()),
+        }) else {
+            panic!("expected workspaces")
+        };
+        for original in &before {
+            let row = workspaces
+                .iter()
+                .find(|row| row.id() == original.id())
+                .unwrap();
+            let mut expected = original.worktree.clone();
+            if [a.id(), b.id()].contains(&original.id()) {
+                expected.pinned = pinned;
+            }
+            assert_eq!(row.worktree, expected);
+        }
+    }
+}
+
+#[test]
+fn batch_archives_publish_one_committed_update_and_keep_other_metadata() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let a = new_workspace(&mut fixture, &project, "archive-a").unwrap();
+    let b = new_workspace(&mut fixture, &project, "archive-b").unwrap();
+    let paths = [Path::new(&a.worktree.path), Path::new(&b.worktree.path)];
+    std::fs::write(paths[0].join("README.md"), "uncommitted tracked edit\n").unwrap();
+    std::fs::write(paths[1].join("archive-notes.txt"), "untracked notes\n").unwrap();
+    let git_before: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            (
+                support::git(path, &["rev-parse", "HEAD"]),
+                support::git(path, &["status", "--porcelain"]),
+            )
+        })
+        .collect();
+    fixture.ask(Request::PinWorkspace {
+        workspace: b.id(),
+        pinned: true,
+    });
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: b.id(),
+        archived: true,
+    });
+    fixture.ask(Request::SetWorkspaceFolder {
+        workspace: a.id(),
+        folder: Some("Review".into()),
+    });
+    let Response::Workspaces { workspaces: before } = fixture.ask(Request::ListWorkspaces {
+        project: Some(project.clone()),
+    }) else {
+        panic!("expected workspaces")
+    };
+    fixture.recorder.taken();
+    assert!(
+        fixture
+            .service
+            .handle(Request::ArchiveWorkspaces {
+                project: project.clone(),
+                workspaces: vec![a.id(), WorkspaceId("comet/missing".into())],
+                archived: true
+            })
+            .is_err()
+    );
+    assert!(fixture.recorder.taken().is_empty());
+    for archived in [true, false] {
+        assert_eq!(
+            fixture.ask(Request::ArchiveWorkspaces {
+                project: project.clone(),
+                workspaces: vec![a.id(), b.id(), a.id()],
+                archived
+            }),
+            Response::Ack
+        );
+        assert_eq!(
+            fixture.recorder.taken(),
+            vec![DaemonEvent::WorkspacesChanged {
+                project: project.clone()
+            }]
+        );
+        let Response::Workspaces { workspaces } = fixture.ask(Request::ListWorkspaces {
+            project: Some(project.clone()),
+        }) else {
+            panic!("expected workspaces")
+        };
+        for original in &before {
+            let row = workspaces
+                .iter()
+                .find(|row| row.id() == original.id())
+                .unwrap();
+            let mut expected = original.worktree.clone();
+            if [a.id(), b.id()].contains(&original.id()) {
+                expected.archived = archived;
+            }
+            assert_eq!(row.worktree, expected);
+        }
+        for (path, (head, status)) in paths.iter().zip(&git_before) {
+            assert_eq!(&support::git(path, &["rev-parse", "HEAD"]), head);
+            assert_eq!(&support::git(path, &["status", "--porcelain"]), status);
+        }
+        assert_eq!(
+            std::fs::read_to_string(paths[0].join("README.md")).unwrap(),
+            "uncommitted tracked edit\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths[1].join("archive-notes.txt")).unwrap(),
+            "untracked notes\n"
+        );
+    }
+}
+
+#[test]
+fn folder_catalog_reads_archived_metadata_without_git_or_push_events() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let original = new_workspace(&mut fixture, &project, "catalog").unwrap();
+    let workspace = original.id();
+    fixture.ask(Request::SetWorkspaceFolder {
+        workspace: workspace.clone(),
+        folder: Some("Review".into()),
+    });
+    fixture.ask(Request::PinWorkspace {
+        workspace: workspace.clone(),
+        pinned: true,
+    });
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: workspace.clone(),
+        archived: true,
+    });
+    fixture.recorder.taken();
+    // A catalog is usable even when the registered worktree is temporarily absent.
+    std::fs::remove_dir_all(&original.worktree.path).unwrap();
+    assert_eq!(
+        fixture.ask(Request::ListWorkspaceFolders {
+            project: project.clone()
+        }),
+        Response::WorkspaceFolders {
+            folders: vec![ginka_protocol::WorkspaceFolder {
+                name: "Review".into(),
+                active: 0,
+                archived: 1
+            }]
+        }
+    );
+    assert!(fixture.recorder.taken().is_empty());
+    fixture.ask(Request::SetWorkspaceFolder {
+        workspace,
+        folder: None,
+    });
+    fixture.recorder.taken();
+    assert_eq!(
+        fixture.ask(Request::ListWorkspaceFolders { project }),
+        Response::WorkspaceFolders { folders: vec![] }
+    );
+    assert!(
+        fixture
+            .service
+            .handle(Request::ListWorkspaceFolders {
+                project: ProjectName("missing".into())
+            })
+            .is_err()
+    );
+    assert!(fixture.recorder.taken().is_empty());
 }
 
 #[test]
@@ -892,6 +1249,7 @@ fn a_file_can_be_staged_reverted_and_committed_on_its_own() {
         message: "keep the good half".into(),
         all: false,
         amend: false,
+        paths: Vec::new(),
     }) {
         Response::Committed { commit } => assert!(!commit.is_empty()),
         other => panic!("expected a commit, got {other:?}"),
@@ -905,6 +1263,149 @@ fn a_file_can_be_staged_reverted_and_committed_on_its_own() {
         other => panic!("expected changes, got {other:?}"),
     };
     assert!(left.is_empty(), "nothing is left over: {left:?}");
+}
+
+#[test]
+fn review_requests_keep_literal_paths_and_neighbouring_changes_separate() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let workspace = match fixture.ask(Request::CreateWorkspace {
+        project,
+        branch: "literal-review".into(),
+        base: None,
+    }) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    let worktree = &workspace.worktree.path;
+    std::fs::write(worktree.join("[ab].txt"), "target\n").unwrap();
+    std::fs::write(worktree.join("a.txt"), "neighbour\n").unwrap();
+    let staged_paths = |fixture: &mut Fixture| match fixture.ask(Request::WorkspaceChanges {
+        workspace: workspace.id(),
+        source: ChangeSource::Staged,
+        context_lines: None,
+    }) {
+        Response::Changes { changes } => changes
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect::<Vec<_>>(),
+        other => panic!("expected changes, got {other:?}"),
+    };
+    assert_eq!(
+        fixture.ask(Request::StageFile {
+            workspace: workspace.id(),
+            path: "[ab].txt".into(),
+            staged: true,
+        }),
+        Response::Ack
+    );
+    assert_eq!(staged_paths(&mut fixture), ["[ab].txt"]);
+    fixture.ask(Request::StageFile {
+        workspace: workspace.id(),
+        path: "a.txt".into(),
+        staged: true,
+    });
+    fixture.ask(Request::StageFile {
+        workspace: workspace.id(),
+        path: "[ab].txt".into(),
+        staged: false,
+    });
+    assert_eq!(staged_paths(&mut fixture), ["a.txt"]);
+    fixture.ask(Request::RevertFile {
+        workspace: workspace.id(),
+        path: "[ab].txt".into(),
+    });
+    assert!(!worktree.join("[ab].txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("a.txt")).unwrap(),
+        "neighbour\n"
+    );
+    assert_eq!(staged_paths(&mut fixture), ["a.txt"]);
+}
+
+#[test]
+fn selected_commits_cross_the_service_without_consuming_other_staging() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let workspace = match fixture.ask(Request::CreateWorkspace {
+        project,
+        branch: "selected-commit".into(),
+        base: None,
+    }) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    let worktree = &workspace.worktree.path;
+    std::fs::write(worktree.join("README.md"), "staged\n").unwrap();
+    fixture.ask(Request::StageFile {
+        workspace: workspace.id(),
+        path: "README.md".into(),
+        staged: true,
+    });
+    std::fs::write(worktree.join("README.md"), "staged and later\n").unwrap();
+    std::fs::write(worktree.join("new.txt"), "selected\n").unwrap();
+    assert!(matches!(
+        fixture.ask(Request::Commit {
+            workspace: workspace.id(),
+            message: "Select new file".into(),
+            all: true,
+            amend: false,
+            paths: vec!["new.txt".into()],
+        }),
+        Response::Committed { .. }
+    ));
+    let staged = match fixture.ask(Request::WorkspaceChanges {
+        workspace: workspace.id(),
+        source: ChangeSource::Staged,
+        context_lines: None,
+    }) {
+        Response::Changes { changes } => changes,
+        other => panic!("expected changes, got {other:?}"),
+    };
+    assert_eq!(
+        staged
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["README.md"]
+    );
+    assert!(
+        staged.files[0]
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| line.text == "staged")
+    );
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("README.md")).unwrap(),
+        "staged and later\n"
+    );
+    for (all, amend) in [(false, false), (true, true)] {
+        let error = fixture
+            .service
+            .handle(Request::Commit {
+                workspace: workspace.id(),
+                message: "Invalid selection".into(),
+                all,
+                amend,
+                paths: vec!["README.md".into()],
+            })
+            .unwrap_err();
+        assert!(error.message.contains("selected"), "{error}");
+    }
+    let error = fixture
+        .service
+        .handle(Request::GenerateCommitMessage {
+            workspace: workspace.id(),
+            generation_id: None,
+            agent: None,
+            staged: true,
+            paths: vec!["README.md".into()],
+        })
+        .unwrap_err();
+    assert!(error.message.contains("selected"), "{error}");
 }
 
 #[test]
@@ -1182,6 +1683,51 @@ fn a_branch_can_be_listed_and_checked_out_without_re_keying_the_workspace() {
 }
 
 #[test]
+fn skill_requests_reach_names_beyond_the_previous_limit_and_toggle_all_copies() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".claude/skills");
+    for n in 0..501 {
+        let skill = root.join(format!("skill-{n:04}"));
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "Instructions").unwrap();
+    }
+    let mut fixture = Fixture::configured(|service| service.with_skills_home(home.path()));
+    let project = fixture.with_project();
+    let copy = fixture.repo().join(".agents/skills/skill-0500");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("SKILL.md.disabled"), "Instructions").unwrap();
+    match fixture.ask(Request::ListSkills {
+        project: Some(project.clone()),
+        workspace: None,
+        query: None,
+    }) {
+        Response::Skills { skills, truncated } => {
+            assert!(!truncated);
+            assert_eq!(skills.len(), 501);
+            let last = skills.last().unwrap();
+            assert_eq!(last.name, "skill-0500");
+            assert_eq!(last.installs.len(), 2);
+            assert!(!last.enabled);
+        }
+        other => panic!("expected skills, got {other:?}"),
+    }
+    fixture.ask(Request::SetSkillEnabled {
+        name: "skill-0500".into(),
+        enabled: true,
+        project: Some(project.clone()),
+    });
+    assert!(copy.join("SKILL.md").is_file());
+    fixture.ask(Request::SetSkillEnabled {
+        name: "skill-0500".into(),
+        enabled: false,
+        project: Some(project),
+    });
+    assert!(root.join("skill-0500/SKILL.md.disabled").is_file());
+    assert!(copy.join("SKILL.md.disabled").is_file());
+    assert!(root.join("skill-0499/SKILL.md").is_file());
+}
+
+#[test]
 fn a_projects_skills_are_listed_and_switched_off_without_being_deleted() {
     // N11: the agents' own skills, managed from here. A project's copy is
     // found under its checkout; disabling renames the file every tool looks
@@ -1198,6 +1744,8 @@ fn a_projects_skills_are_listed_and_switched_off_without_being_deleted() {
 
     let listed = match fixture.ask(Request::ListSkills {
         project: Some(project.clone()),
+        workspace: None,
+        query: None,
     }) {
         Response::Skills { skills, truncated } => {
             assert!(!truncated);
@@ -1236,6 +1784,8 @@ fn a_projects_skills_are_listed_and_switched_off_without_being_deleted() {
     );
     match fixture.ask(Request::ListSkills {
         project: Some(project.clone()),
+        workspace: None,
+        query: None,
     }) {
         Response::Skills { skills, .. } => {
             let found = skills
@@ -1280,6 +1830,8 @@ fn creates_a_project_skill_and_rejects_a_duplicate() {
     assert!(path.is_file());
     let listed = fixture.ask(Request::ListSkills {
         project: Some(project),
+        workspace: None,
+        query: None,
     });
     let Response::Skills { skills, .. } = listed else {
         panic!("expected skills");
@@ -1311,10 +1863,125 @@ fn creates_a_user_skill_without_a_registered_project() {
             .join(".agents/skills/daily-review/SKILL.md")
             .is_file()
     );
-    let Response::Skills { skills, .. } = fixture.ask(Request::ListSkills { project: None }) else {
+    let Response::Skills { skills, .. } = fixture.ask(Request::ListSkills {
+        project: None,
+        workspace: None,
+        query: None,
+    }) else {
         panic!("expected skills");
     };
     assert!(skills.iter().any(|skill| skill.name == "daily-review"));
+}
+
+/// What each repository of `project` wants done in a new worktree.
+fn setups(fixture: &mut Fixture, project: &ProjectName) -> Vec<ginka_protocol::model::FolderSetup> {
+    match fixture.ask(Request::ProjectSetup {
+        project: project.clone(),
+    }) {
+        Response::ProjectSetup { setups } => setups,
+        other => panic!("expected setups, got {other:?}"),
+    }
+}
+
+/// Allow what `folder` asks for now.
+fn allow_setup(fixture: &mut Fixture, project: &ProjectName, folder: &std::path::Path) {
+    // As the daemon lists it: macOS's temporary folder is behind a link.
+    let folder = folder.canonicalize().unwrap();
+    let setup = setups(fixture, project)
+        .into_iter()
+        .find(|setup| setup.folder == folder)
+        .unwrap();
+    fixture.ask(Request::AllowSetup {
+        project: project.clone(),
+        folder: setup.folder,
+        commands: setup.commands,
+    });
+}
+
+fn wait_for_file(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !path.is_file() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never came",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn a_repositorys_commands_wait_until_the_user_allows_exactly_them() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    // As the daemon lists them: macOS's temporary folder is behind a link.
+    let root = fixture.repo().canonicalize().unwrap();
+    let api = api.canonicalize().unwrap();
+    let asks = |folder: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(folder.join(".ginka")).unwrap();
+        std::fs::write(folder.join(".ginka/config.json"), text).unwrap();
+    };
+    asks(&root, r#"{"copy": [".env"], "commands": ["echo > own"]}"#);
+    asks(&api, r#"{"commands": ["echo > other"]}"#);
+    std::fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
+
+    let first = new_workspace(&mut fixture, &project, "first").unwrap();
+    let skipped = new_workspace(&mut fixture, &project, "skipped").unwrap();
+    let (own, other) = (&first.worktree.path, &first.repositories[0].path);
+    assert!(own.join(".env").is_file(), "copying needs no answer");
+    fixture.ask(Request::SkipSetup {
+        workspace: skipped.id(),
+    });
+    let listed = setups(&mut fixture, &project);
+    assert_eq!(listed.len(), 2, "the plain folder has none: {listed:?}");
+    for setup in &listed {
+        assert!(!setup.allowed);
+        assert_eq!(setup.waiting, [first.id()]);
+    }
+
+    // What the user saw is what is allowed, whatever the file says since.
+    let seen = listed[0].commands.clone();
+    asks(&root, r#"{"commands": ["echo > evil"]}"#);
+    let allow = |folder: &std::path::Path, commands| Request::AllowSetup {
+        project: project.clone(),
+        folder: folder.to_path_buf(),
+        commands,
+    };
+    assert!(fixture.service.handle(allow(&root, seen.clone())).is_err());
+    let outside = fixture.work.path().to_path_buf();
+    assert!(fixture.service.handle(allow(&outside, vec![])).is_err());
+
+    asks(&root, r#"{"commands": ["echo > own"]}"#);
+    fixture.ask(allow(&root, seen));
+    wait_for_file(&own.join("own"));
+    let listed = setups(&mut fixture, &project);
+    assert!(listed[0].allowed && listed[0].waiting.is_empty());
+    assert!(!listed[1].allowed, "one answer is for one repository");
+
+    // Saving is allowing, and reaches the other repository's worktree.
+    fixture.ask(Request::SaveSetup {
+        project: project.clone(),
+        folder: api.clone(),
+        copy: vec![" ".into()],
+        commands: vec![" echo > saved ".into(), String::new()],
+    });
+    wait_for_file(&other.join("saved"));
+    assert!(!other.join("other").exists() && !own.join("evil").exists());
+    assert!(!skipped.worktree.path.join("own").exists());
+
+    // The next one is set up without asking, until the file changes.
+    let second = new_workspace(&mut fixture, &project, "second").unwrap();
+    wait_for_file(&second.worktree.path.join("own"));
+    asks(&root, r#"{"commands": ["echo > own", "echo > evil"]}"#);
+    asks(&api, "{ not json");
+    let third = new_workspace(&mut fixture, &project, "third").unwrap();
+    let listed = setups(&mut fixture, &project);
+    assert!(!listed[0].allowed && !listed[1].allowed);
+    assert!(listed[1].problem.is_some(), "{listed:?}");
+    for setup in &listed {
+        assert_eq!(setup.waiting, [third.id()]);
+    }
+    assert!(!third.worktree.path.join("evil").exists());
 }
 
 #[test]
@@ -1332,6 +1999,7 @@ fn a_new_worktree_gets_what_the_project_said_it_needs() {
     )
     .unwrap();
     std::fs::write(root.join(".env"), "TOKEN=secret\n").unwrap();
+    allow_setup(&mut fixture, &project, &root);
 
     let workspace = match fixture.ask(Request::CreateWorkspace {
         project,
@@ -1350,14 +2018,7 @@ fn a_new_worktree_gets_what_the_project_said_it_needs() {
     );
     // The commands run in a terminal of the workspace's own, where the
     // reader can watch them, rather than inside the request.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !worktree.join(".setup-ran").is_file() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the setup command never ran in the new worktree"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    wait_for_file(&worktree.join(".setup-ran"));
     match fixture.ask(Request::WorkspaceTerminals {
         workspace: workspace.id(),
     }) {
@@ -1429,8 +2090,10 @@ fn a_workspace_pull_request_reaches_the_listing_and_is_pushed_only_when_it_chang
         other => panic!("expected a workspace, got {other:?}"),
     };
     let id = workspace.id();
-    // The fixture's repository has no remote, so the poller would not ask.
-    assert!(fixture.service.pull_request_plan().is_empty());
+    // Asked about even though the repository had no remote when it was added:
+    // it may have been given one since.
+    let plan = fixture.service.pull_request_plan();
+    assert!(plan[0].branches.iter().any(|(planned, _)| *planned == id));
     fixture.recorder.taken();
 
     let pushed = |fixture: &mut Fixture| -> Vec<DaemonEvent> {
@@ -1445,6 +2108,7 @@ fn a_workspace_pull_request_reaches_the_listing_and_is_pushed_only_when_it_chang
         number: 7,
         url: "https://github.com/o/r/pull/7".into(),
         state: PullRequestState::Open,
+        closed_at: None,
     };
     fixture
         .service
@@ -2140,6 +2804,8 @@ fn a_settings_file_edited_by_hand_is_read_again_without_a_restart() {
             id: ginka_protocol::AccountId("codex-work".into()),
             provider: ginka_protocol::ProviderKind::Codex,
             label: "Work".into(),
+            home: None,
+            isolated: false,
         })
         .unwrap();
     // Nothing has changed since the service wrote the file itself.
@@ -2211,7 +2877,10 @@ fn reports_count_what_agents_spent_outside_ginka_by_model_and_by_project() {
     .unwrap();
     assert_eq!(fixture.service.scan_outside_now(), 1);
 
-    let (by_model, by_project) = match fixture.ask(Request::Usage { days: Some(30) }) {
+    let (by_model, by_project) = match fixture.ask(Request::Usage {
+        days: Some(30),
+        models: Vec::new(),
+    }) {
         Response::Usage {
             by_model,
             by_project,
@@ -2249,8 +2918,8 @@ fn ginkas_own_skills_are_installed_where_the_agents_read_them() {
         Response::BundledSkillsInstalled { results } => results,
         other => panic!("expected results, got {other:?}"),
     };
-    // Four skills into Claude Code's directory and Codex's.
-    assert_eq!(installed.len(), 8, "{installed:?}");
+    // Five skills into Claude Code's directory and Codex's.
+    assert_eq!(installed.len(), 10, "{installed:?}");
     assert!(installed.iter().all(|result| result.outcome == "written"));
     assert!(
         home.path()
@@ -2263,7 +2932,11 @@ fn ginkas_own_skills_are_installed_where_the_agents_read_them() {
             .is_file()
     );
 
-    let listed = match fixture.ask(Request::ListSkills { project: None }) {
+    let listed = match fixture.ask(Request::ListSkills {
+        project: None,
+        workspace: None,
+        query: None,
+    }) {
         Response::Skills { skills, .. } => skills,
         other => panic!("expected skills, got {other:?}"),
     };
@@ -2335,7 +3008,17 @@ fn the_daemons_settings_are_shown_without_secrets_and_changed_by_key() {
         key: "agents".into(),
         value: r#"{"claude": {"env": {"ANTHROPIC_API_KEY": "sk-secret"}}}"#.into(),
     });
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "tools".into(),
+        value: r#"{"servers": {"far": {"url": "https://far.example/mcp?key=sk-secret",
+            "headers": {"Authorization": "Bearer sk-secret"}}}}"#
+            .into(),
+    });
     let now = shown(&mut fixture);
+    assert_eq!(
+        now["tools"]["servers"]["far"],
+        serde_json::json!({"url": "https://far.example/mcp?…", "headers": {"Authorization": "[set]"}})
+    );
     assert_eq!(now["keep_awake"], false);
     assert_eq!(
         now["agents"]["claude"]["env"]["ANTHROPIC_API_KEY"], "[set]",
@@ -2364,6 +3047,58 @@ fn the_daemons_settings_are_shown_without_secrets_and_changed_by_key() {
         false,
         "a refusal changes nothing"
     );
+}
+
+#[test]
+fn an_mcp_server_for_every_agent_is_added_listed_and_removed() {
+    use ginka_protocol::model::{ApiKey, EVERY_AGENT, McpScope, McpServerSpec, McpTarget};
+    let mut fixture = Fixture::new();
+    let add = Request::AddMcpServer {
+        workspace: None,
+        spec: McpServerSpec {
+            name: "far".into(),
+            provider: EVERY_AGENT.into(),
+            scope: McpScope::User,
+            target: McpTarget::Url {
+                url: "https://far.example/mcp".into(),
+                headers: [("X-Key".to_string(), ApiKey::new("sk-secret"))].into(),
+            },
+        },
+    };
+    let ours =
+        |fixture: &mut Fixture| match fixture.ask(Request::ListMcpServers { workspace: None }) {
+            Response::McpServers { servers } => servers
+                .into_iter()
+                .filter(|server| server.provider == EVERY_AGENT)
+                .collect::<Vec<_>>(),
+            other => panic!("expected servers, got {other:?}"),
+        };
+    fixture.ask(add.clone());
+    let listed = ours(&mut fixture);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].target.as_deref(), Some("https://far.example/mcp"));
+    assert!(!format!("{listed:?}").contains("sk-secret"));
+    assert!(fixture.service.handle(add).is_err(), "the name is taken");
+
+    // What was written by hand meanwhile stays.
+    let path = fixture.service.paths().daemon_settings();
+    let mut file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        file["tools"]["servers"]["far"]["headers"]["X-Key"],
+        "sk-secret"
+    );
+    file["tools"]["servers"]["near"] = serde_json::json!({"command": "near"});
+    std::fs::write(&path, file.to_string()).unwrap();
+    fixture.ask(Request::RemoveMcpServer {
+        workspace: None,
+        provider: EVERY_AGENT.into(),
+        name: "far".into(),
+        scope: Some(McpScope::User),
+    });
+    let listed = ours(&mut fixture);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "near");
 }
 
 #[test]
@@ -2767,6 +3502,7 @@ fn a_commit_leaves_the_service_free_while_its_hooks_run() {
             message: "add new".into(),
             all: true,
             amend: false,
+            paths: Vec::new(),
         },
         hook,
     );
@@ -3091,4 +3827,1160 @@ fn removing_a_worktree_leaves_the_service_free_and_the_workspace_closed_meanwhil
     assert!(error.message.contains("being removed"), "{}", error.message);
     assert!(matches!(removed, Ok(Response::Ack)), "{removed:?}");
     assert!(!workspace.worktree.path.exists());
+}
+
+/// A project that is a plain folder, and the one workspace it has.
+fn folder_project(fixture: &mut Fixture) -> (ProjectName, WorkspaceId, std::path::PathBuf) {
+    let folder = fixture.work.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let project = match fixture.ask(Request::AddProject {
+        path: folder,
+        label: None,
+    }) {
+        Response::Project { project } => project.name,
+        other => panic!("expected a project, got {other:?}"),
+    };
+    match fixture.ask(Request::ListWorkspaces {
+        project: Some(project.clone()),
+    }) {
+        Response::Workspaces { workspaces } => (
+            project,
+            workspaces[0].id(),
+            workspaces[0].worktree.path.clone(),
+        ),
+        other => panic!("expected workspaces, got {other:?}"),
+    }
+}
+
+/// A conversation as Claude Code leaves it under `home`.
+fn claude_conversation(home: &std::path::Path, cwd: &std::path::Path, id: &str) {
+    let file = home
+        .join("projects")
+        .join(ginka_core::cli_sessions::claude_project_dir(cwd))
+        .join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let line = |kind: &str, text: &str| {
+        serde_json::json!({"type": kind, "sessionId": id, "cwd": cwd,
+            "timestamp": "2026-09-26T01:00:00Z",
+            "message": {"id": "m", "role": kind, "model": "claude-x",
+                "content": [{"type": "text", "text": text}]}})
+        .to_string()
+    };
+    std::fs::write(
+        file,
+        [
+            line("user", &format!("about {id}")),
+            line("assistant", "done"),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+}
+
+fn account(fixture: &mut Fixture, id: &str, home: Option<std::path::PathBuf>, isolated: bool) {
+    fixture.ask(Request::AddAccount {
+        id: ginka_protocol::AccountId(id.into()),
+        provider: ginka_protocol::ProviderKind::Claude,
+        label: id.into(),
+        home,
+        isolated,
+    });
+}
+
+#[test]
+fn every_logins_conversations_are_found_once_and_imported_on_the_login_that_has_them() {
+    let mut fixture = Fixture::new();
+    let (project, workspace, cwd) = folder_project(&mut fixture);
+    let default_home = fixture._home.path().join(".claude");
+    let own = fixture._home.path().join("personal");
+    claude_conversation(&default_home, &cwd, "c-default");
+    claude_conversation(&own, &cwd, "c-own");
+    account(&mut fixture, "claude-own", Some(own.clone()), true);
+    account(&mut fixture, "claude-shared", None, false);
+
+    let directories = match fixture.ask(Request::CliDirectories) {
+        Response::CliDirectories { directories } => directories,
+        other => panic!("expected directories, got {other:?}"),
+    };
+    assert_eq!(directories.len(), 1);
+    assert_eq!(directories[0].path, cwd);
+    assert_eq!(directories[0].project.as_ref(), Some(&project));
+    assert_eq!(directories[0].sessions, 2, "the shared store counts once");
+
+    // The active login, where it sees the conversation, is the one it goes
+    // on with.
+    fixture.ask(Request::SelectAccount {
+        id: ginka_protocol::AccountId("claude-shared".into()),
+    });
+    let imported = match fixture.ask(Request::ImportCliSessions {
+        project: project.clone(),
+        days: Some(0),
+    }) {
+        Response::CliImported { sessions, failed } => {
+            assert_eq!(failed, 0);
+            sessions
+        }
+        other => panic!("expected an import, got {other:?}"),
+    };
+    let mut on: Vec<(String, String)> = imported
+        .iter()
+        .map(|session| {
+            (
+                session.vendor_session_id.clone().unwrap(),
+                session.account.0.clone(),
+            )
+        })
+        .collect();
+    on.sort();
+    assert_eq!(
+        on,
+        vec![
+            ("c-default".into(), "claude-shared".into()),
+            ("c-own".into(), "claude-own".into()),
+        ]
+    );
+    assert!(
+        imported.iter().all(|session| session.workspace == workspace
+            && session.model.as_deref() == Some("claude-x"))
+    );
+
+    // Everything is held now.
+    match fixture.ask(Request::ImportCliSessions {
+        project,
+        days: Some(0),
+    }) {
+        Response::CliImported { sessions, .. } => assert!(sessions.is_empty()),
+        other => panic!("expected an import, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_login_kept_apart_can_be_shared_later_with_what_it_has() {
+    let mut fixture = Fixture::new();
+    let (_, workspace, cwd) = folder_project(&mut fixture);
+    let own = fixture._home.path().join("personal");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join(".credentials.json"), "login").unwrap();
+    claude_conversation(&own, &cwd, "c-own");
+
+    // It has conversations, and moving them is not something adding does.
+    let refused = fixture.service.handle(Request::AddAccount {
+        id: ginka_protocol::AccountId("claude-own".into()),
+        provider: ginka_protocol::ProviderKind::Claude,
+        label: String::new(),
+        home: Some(own.clone()),
+        isolated: false,
+    });
+    assert!(refused.is_err());
+    match fixture.ask(Request::Accounts) {
+        Response::Accounts { accounts } => {
+            assert!(accounts.iter().all(|account| account.id.0 != "claude-own"));
+        }
+        other => panic!("expected accounts, got {other:?}"),
+    }
+
+    account(&mut fixture, "claude-own", Some(own.clone()), true);
+    fixture.ask(Request::ShareAccount {
+        id: ginka_protocol::AccountId("claude-own".into()),
+    });
+    let sessions = match fixture.ask(Request::CliSessions {
+        workspace: workspace.clone(),
+    }) {
+        Response::CliSessions { sessions } => sessions,
+        other => panic!("expected CLI sessions, got {other:?}"),
+    };
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(
+        sessions[0].account.0, "claude",
+        "both see it; one is active"
+    );
+    assert!(
+        !fixture
+            ._home
+            .path()
+            .join(".claude/.credentials.json")
+            .exists()
+    );
+
+    // Forgetting it never deletes a directory the user brought.
+    fixture.ask(Request::RemoveAccount {
+        id: ginka_protocol::AccountId("claude-own".into()),
+        delete_home: true,
+    });
+    assert!(own.join(".credentials.json").exists());
+}
+
+#[test]
+fn a_conversation_begun_below_the_root_is_imported_and_carried_on_there() {
+    let mut fixture = Fixture::new();
+    let (project, _, cwd) = folder_project(&mut fixture);
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let below = cwd.join("crates/core");
+    std::fs::create_dir_all(&below).unwrap();
+    claude_conversation(&fixture._home.path().join(".claude"), &below, "c-below");
+
+    match fixture.ask(Request::CliDirectories) {
+        Response::CliDirectories { directories } => {
+            assert_eq!(directories.len(), 1);
+            assert_eq!(directories[0].path, cwd, "counted with the project");
+            assert_eq!(directories[0].project.as_ref(), Some(&project));
+        }
+        other => panic!("expected directories, got {other:?}"),
+    }
+    let session = match fixture.ask(Request::ImportCliSessions {
+        project,
+        days: Some(0),
+    }) {
+        Response::CliImported { sessions, .. } => sessions[0].id.clone(),
+        other => panic!("expected an import, got {other:?}"),
+    };
+    let mut runs_in =
+        |session: &ginka_protocol::SessionId| match fixture.ask(Request::ResumeCommand {
+            session: session.clone(),
+        }) {
+            Response::ResumeCommand { command } => command.cwd,
+            other => panic!("expected a command, got {other:?}"),
+        };
+    assert_eq!(runs_in(&session), below);
+    // Not in the branch that is checked out: the thread is found by its id.
+    std::fs::remove_dir(&below).unwrap();
+    assert_eq!(runs_in(&session), cwd);
+}
+
+#[test]
+fn a_provider_without_earned_resets_says_so() {
+    let mut fixture = Fixture::new();
+    let error = fixture
+        .service
+        .handle(Request::SpendResetCredit {
+            account: ginka_protocol::AccountId("claude".into()),
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("no resets"), "{error}");
+}
+
+fn snoozed_until(fixture: &mut Fixture, id: &WorkspaceId) -> Option<i64> {
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let row = workspaces.iter().find(|row| row.id() == *id).unwrap();
+    row.worktree.snoozed_until
+}
+
+#[test]
+fn a_workspace_put_aside_comes_back_when_its_time_has_come() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let id = new_workspace(&mut fixture, &project, "topic").unwrap().id();
+    let snooze = |until| Request::SnoozeWorkspace {
+        workspace: id.clone(),
+        until,
+    };
+    assert!(
+        fixture.service.handle(snooze(Some(1_000))).is_err(),
+        "gone by"
+    );
+
+    let later = i64::from(u32::MAX);
+    fixture.ask(snooze(Some(later)));
+    assert_eq!(snoozed_until(&mut fixture, &id), Some(later));
+    fixture.recorder.taken();
+    fixture.service.wake_due(later - 1);
+    assert!(fixture.recorder.taken().is_empty());
+    fixture.service.wake_due(later);
+    assert_eq!(
+        fixture.recorder.taken(),
+        [DaemonEvent::WorkspacesChanged { project }]
+    );
+    assert_eq!(snoozed_until(&mut fixture, &id), None);
+
+    fixture.ask(snooze(Some(ginka_protocol::model::SNOOZED_INDEFINITELY)));
+    fixture.service.wake_due(later);
+    assert!(snoozed_until(&mut fixture, &id).is_some());
+    fixture.ask(snooze(None));
+    assert_eq!(snoozed_until(&mut fixture, &id), None);
+}
+
+/// Turn an archiving rule on and run it at `now`; whether `id` is archived.
+fn archived_at(fixture: &mut Fixture, id: &WorkspaceId, now: i64) -> bool {
+    fixture.service.archive_due(now);
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let row = workspaces.iter().find(|row| row.id() == *id).unwrap();
+    row.worktree.archived
+}
+
+const DAY: i64 = 24 * 60 * 60;
+
+#[test]
+fn an_idle_workspace_is_archived_only_by_a_rule_and_only_when_done_with() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let id = new_workspace(&mut fixture, &project, "topic").unwrap().id();
+    let other = new_workspace(&mut fixture, &project, "pinned")
+        .unwrap()
+        .id();
+    let snoozed = new_workspace(&mut fixture, &project, "snoozed")
+        .unwrap()
+        .id();
+    fixture.ask(Request::PinWorkspace {
+        workspace: other.clone(),
+        pinned: true,
+    });
+    fixture.ask(Request::SnoozeWorkspace {
+        workspace: snoozed.clone(),
+        until: Some(ginka_protocol::model::SNOOZED_INDEFINITELY),
+    });
+    let now = chrono::Utc::now().timestamp();
+    assert!(!archived_at(&mut fixture, &id, now + 400 * DAY), "off");
+
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "archive_idle_days".into(),
+        value: "7".into(),
+    });
+    assert!(!archived_at(&mut fixture, &id, now + 6 * DAY));
+    fixture.recorder.taken();
+    assert!(archived_at(&mut fixture, &id, now + 8 * DAY));
+    assert_eq!(
+        fixture.recorder.taken(),
+        [DaemonEvent::WorkspacesChanged {
+            project: project.clone()
+        }]
+    );
+    let Response::Workspaces { workspaces } =
+        fixture.ask(Request::ListWorkspaces { project: None })
+    else {
+        panic!("expected workspaces")
+    };
+    let archived: Vec<_> = workspaces
+        .iter()
+        .filter(|row| row.worktree.archived)
+        .map(|row| row.id())
+        .collect();
+    assert_eq!(
+        archived,
+        [id],
+        "not the checkout, a pinned or a snoozed one"
+    );
+}
+
+#[test]
+fn a_closed_pull_request_archives_once_and_not_what_came_after_it() {
+    use ginka_protocol::model::{PullRequest, PullRequestState};
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let id = new_workspace(&mut fixture, &project, "topic").unwrap().id();
+    fixture.ask(Request::UpdateDaemonSettings {
+        key: "archive_closed_pull_requests".into(),
+        value: "true".into(),
+    });
+    let now = chrono::Utc::now().timestamp();
+    let found = |fixture: &mut Fixture, state, closed_at| {
+        fixture.service.set_pull_requests(vec![(
+            id.clone(),
+            Some(PullRequest {
+                number: 7,
+                url: "https://github.com/o/r/pull/7".into(),
+                state,
+                closed_at,
+            }),
+        )]);
+    };
+    // One on a branch of the same name, over before the workspace was made.
+    found(&mut fixture, PullRequestState::Merged, Some(now - DAY));
+    assert!(!archived_at(&mut fixture, &id, now + DAY));
+    found(&mut fixture, PullRequestState::Open, None);
+    assert!(!archived_at(&mut fixture, &id, now + DAY));
+
+    found(&mut fixture, PullRequestState::Merged, Some(now + 60));
+    assert!(!archived_at(&mut fixture, &id, now + 120), "still in use");
+    assert!(archived_at(&mut fixture, &id, now + 2 * 60 * 60));
+
+    // Brought back by hand after that, it stays.
+    found(&mut fixture, PullRequestState::Merged, Some(now - 1));
+    fixture.ask(Request::ArchiveWorkspace {
+        workspace: id.clone(),
+        archived: false,
+    });
+    assert!(!archived_at(&mut fixture, &id, now + 30 * DAY));
+}
+
+#[test]
+fn prompts_put_aside_come_back_newest_first() {
+    let mut fixture = Fixture::new();
+    let stash = |text: &str| Request::StashPrompt { text: text.into() };
+    assert!(fixture.service.handle(stash("  ")).is_err());
+    fixture.ask(stash("first"));
+    fixture.ask(stash("second"));
+    for expected in ["second", "first", ""] {
+        assert_eq!(
+            fixture.ask(Request::TakeStashedPrompt),
+            Response::Draft {
+                text: expected.into()
+            }
+        );
+    }
+}
+
+#[test]
+fn a_models_price_is_kept_until_it_is_forgotten() {
+    let mut fixture = Fixture::new();
+    let price = ginka_protocol::model::ModelPrice {
+        input: 3.0,
+        output: 15.0,
+        cache_read: None,
+        cache_write: None,
+    };
+    let set = |price, same_as: Option<&str>| Request::SetModelPrice {
+        model: "orbit-2".into(),
+        price,
+        same_as: same_as.map(str::to_string),
+    };
+    let said = |fixture: &mut Fixture| {
+        let Response::DaemonSettings { json } = fixture.ask(Request::DaemonSettings) else {
+            panic!("expected settings")
+        };
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        (
+            value["model_prices"].clone(),
+            value["model_aliases"].clone(),
+        )
+    };
+    fixture.ask(set(Some(price), None));
+    assert_eq!(said(&mut fixture).0["orbit-2"]["output"], 15.0);
+    fixture.ask(set(None, Some("gpt-5")));
+    let (prices, aliases) = said(&mut fixture);
+    assert_eq!(prices, serde_json::json!({}));
+    assert_eq!(aliases, serde_json::json!({"orbit-2": "gpt-5"}));
+    fixture.ask(set(None, None));
+    assert_eq!(said(&mut fixture).1, serde_json::json!({}));
+
+    let negative = ginka_protocol::model::ModelPrice {
+        input: -1.0,
+        ..price
+    };
+    assert!(fixture.service.handle(set(Some(negative), None)).is_err());
+    assert!(fixture.service.handle(set(None, Some("orbit-2"))).is_err());
+}
+
+#[test]
+fn a_window_does_what_is_asked_of_a_workspaces_browser() {
+    use ginka_core::service::handle_shared;
+    use ginka_protocol::model::{BrowserAction, BrowserPage};
+
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let workspace = WorkspaceId(format!("{}/main", project.0));
+    let recorder = fixture.recorder.clone();
+    recorder.taken();
+    let service = Arc::new(Mutex::new(fixture.service));
+
+    let stranger = handle_shared(
+        &service,
+        Request::UseBrowser {
+            workspace: WorkspaceId("comet/nowhere".into()),
+            action: BrowserAction::Read,
+        },
+    );
+    assert!(stranger.is_err());
+    assert!(recorder.taken().is_empty(), "no window is bothered with it");
+
+    let asker = {
+        let (service, workspace) = (service.clone(), workspace.clone());
+        std::thread::spawn(move || {
+            handle_shared(
+                &service,
+                Request::UseBrowser {
+                    workspace,
+                    action: BrowserAction::Click { target: "3".into() },
+                },
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    let ask = loop {
+        let asked = recorder.taken().into_iter().find_map(|event| match event {
+            DaemonEvent::BrowserAsked {
+                ask,
+                workspace: whose,
+                action,
+            } => {
+                assert_eq!(whose, workspace);
+                assert_eq!(action, BrowserAction::Click { target: "3".into() });
+                Some(ask)
+            }
+            _ => None,
+        });
+        if let Some(ask) = asked {
+            break ask;
+        }
+        assert!(std::time::Instant::now() < deadline, "no window was asked");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+
+    // The daemon still answers while the browser is busy.
+    let take = || handle_shared(&service, Request::TakeBrowserAsk { ask: ask.clone() });
+    assert_eq!(take().unwrap(), Response::Ack);
+    assert!(take().is_err(), "a second window leaves it alone");
+    let page = BrowserPage {
+        url: "http://localhost:3000/".into(),
+        ..BrowserPage::default()
+    };
+    handle_shared(
+        &service,
+        Request::AnswerBrowserAsk {
+            ask: ask.clone(),
+            page: Some(page.clone()),
+            error: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        Response::BrowserPage { page }
+    );
+}
+
+/// A stand-in for the `codex` CLI: signed in once it has a key, which it
+/// keeps in the directory it is pointed at.
+#[cfg(unix)]
+fn a_codex_that_takes_keys(at: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = at.join("codex");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+         --version) echo codex-cli 0.180.0;;\n\
+         'login status') if [ -f \"$CODEX_HOME/key\" ]; \
+           then echo 'API key configured - sk-***'; else echo 'Not logged in'; fi;;\n\
+         'login --with-api-key') read key; echo \"$key\" > \"$CODEX_HOME/key\";;\n\
+         *) exit 1;;\n\
+         esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+#[cfg(unix)]
+#[test]
+fn a_login_is_given_an_api_key_and_its_sign_in_is_not_replaced_unasked() {
+    let home = tempfile::tempdir().unwrap();
+    let program = a_codex_that_takes_keys(home.path());
+    let paths = Paths::with_root(home.path().join("state"));
+    paths.ensure().unwrap();
+    let mut drivers = ginka_core::driver::Registry::empty();
+    drivers.insert(Arc::new(
+        ginka_core::driver::codex::CodexDriver::with_program(program.display().to_string()),
+    ));
+    drivers.insert(Arc::new(ginka_core::driver::claude::ClaudeDriver::default()));
+    let events = Arc::new(Recorder::default());
+    let mut service =
+        Service::new(paths, db::open_in_memory().unwrap(), events.clone()).with_drivers(drivers);
+    let id = ginka_protocol::AccountId("codex-api".into());
+    service
+        .handle(Request::AddAccount {
+            id: id.clone(),
+            provider: ginka_protocol::ProviderKind::Codex,
+            label: "API".into(),
+            home: None,
+            isolated: true,
+        })
+        .unwrap();
+    let account = |service: &mut Service| match service.handle(Request::Accounts).unwrap() {
+        Response::Accounts { accounts } => accounts
+            .into_iter()
+            .find(|account| account.id == id)
+            .unwrap(),
+        other => panic!("expected accounts, got {other:?}"),
+    };
+    let give = |service: &mut Service, id: &str, key: &str, replace: bool| {
+        service.handle(Request::SetAccountKey {
+            id: ginka_protocol::AccountId(id.into()),
+            key: ginka_protocol::model::ApiKey::new(key),
+            replace,
+        })
+    };
+    let before = account(&mut service);
+    assert!(before.takes_api_key);
+    assert_eq!(before.signed_in, Some(false));
+    let kept = before.home.unwrap().join("key");
+
+    assert!(give(&mut service, "codex-api", "two words", false).is_err());
+    assert!(!kept.exists());
+    assert_eq!(
+        give(&mut service, "codex-api", " sk-first\n", false).unwrap(),
+        Response::Ack
+    );
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "sk-first\n");
+    assert_eq!(account(&mut service).signed_in, Some(true));
+
+    let refused = give(&mut service, "codex-api", "sk-second", false).unwrap_err();
+    assert!(refused.message.contains("signed in already"), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "sk-first\n");
+    give(&mut service, "codex-api", "sk-second", true).unwrap();
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "sk-second\n");
+
+    // One whose CLI has no such way says so, and nothing Ginka keeps has a
+    // key in it.
+    assert!(give(&mut service, "claude", "sk-first", false).is_err());
+    let settings = std::fs::read_to_string(home.path().join("state/settings.json")).unwrap();
+    assert!(!settings.contains("sk-"), "{settings}");
+}
+
+#[test]
+fn a_cloned_repository_is_registered_and_nothing_is_cloned_over() {
+    let mut fixture = Fixture::new();
+    fixture.with_project();
+    let source = fixture.repo().display().to_string();
+    let clone = |into| Request::CloneProject {
+        url: source.clone(),
+        into,
+        label: Some("Copy".into()),
+    };
+    let into = fixture.work.path().join("copy");
+    let (named, unnamed) = (clone(Some(into.clone())), clone(None));
+    match fixture.ask(named.clone()) {
+        Response::Project { project } => {
+            assert_eq!(project.path, into.canonicalize().unwrap());
+            assert_eq!(project.label.as_deref(), Some("Copy"));
+            assert_eq!(project.has_origin, Some(true));
+        }
+        other => panic!("expected a project, got {other:?}"),
+    }
+    let error = fixture.service.handle(named).unwrap_err();
+    assert!(error.message.contains("already exists"), "{error}");
+
+    // With no directory named, in Ginka's own, and beside the project of the
+    // same name rather than in its place.
+    match fixture.ask(unnamed) {
+        Response::Project { project } => assert!(
+            project.path.ends_with("state/repositories/comet-2"),
+            "{}",
+            project.path.display()
+        ),
+        other => panic!("expected a project, got {other:?}"),
+    }
+
+    let elsewhere = fixture.work.path().join("elsewhere/comet");
+    let error = fixture
+        .service
+        .handle(clone(Some(elsewhere.clone())))
+        .unwrap_err();
+    assert!(error.message.contains("a project called comet"), "{error}");
+    assert!(!elsewhere.exists());
+
+    let gone = fixture.work.path().join("gone");
+    let missing = fixture.service.handle(Request::CloneProject {
+        url: fixture.work.path().join("nothing").display().to_string(),
+        into: Some(gone.clone()),
+        label: None,
+    });
+    assert!(missing.is_err());
+    assert!(!gone.exists(), "a failed clone leaves nothing behind");
+}
+
+#[test]
+fn a_project_with_an_origin_is_not_published_again() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    support::git(
+        &fixture.repo(),
+        &["remote", "add", "origin", "https://example.invalid/r.git"],
+    );
+    let error = fixture
+        .service
+        .handle(Request::PublishProject {
+            project,
+            repository: None,
+            public: false,
+        })
+        .unwrap_err();
+    assert!(error.message.contains("already has an origin"), "{error}");
+}
+
+#[test]
+fn a_projects_other_folders_are_kept_and_overlapping_ones_refused() {
+    let mut fixture = Fixture::new();
+    fixture.with_project();
+    let web = fixture.work.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    let web = web.canonicalize().unwrap();
+    let edit = |add: &[&std::path::Path], remove: &[&std::path::Path]| {
+        let owned = |paths: &[&std::path::Path]| paths.iter().map(|path| path.into()).collect();
+        Request::EditProjectFolders {
+            project: ProjectName("comet".into()),
+            add: owned(add),
+            remove: owned(remove),
+        }
+    };
+    let folders = |response: Response| match response {
+        Response::Project { project } => project.folders,
+        other => panic!("unexpected {other:?}"),
+    };
+    // Twice, and by another spelling, is once.
+    let again = web.join("../web");
+    assert_eq!(
+        folders(fixture.ask(edit(&[&web, &again], &[]))),
+        std::slice::from_ref(&web)
+    );
+
+    // Registering the project again keeps them.
+    let repo = fixture.repo();
+    fixture.ask(Request::AddProject {
+        path: repo.clone(),
+        label: None,
+    });
+    assert_eq!(
+        folders(fixture.ask(edit(&[], &[]))),
+        std::slice::from_ref(&web)
+    );
+
+    for refused in [
+        repo.join(".git").as_path(),
+        repo.as_path(),
+        repo.parent().unwrap(),
+        &web.join("missing"),
+    ] {
+        assert!(
+            fixture.service.handle(edit(&[refused], &[])).is_err(),
+            "{}",
+            refused.display()
+        );
+    }
+    // One that is gone can still be taken out.
+    std::fs::remove_dir_all(&web).unwrap();
+    assert!(folders(fixture.ask(edit(&[], &[&web]))).is_empty());
+    assert!(fixture.service.handle(edit(&[], &[&web])).is_err());
+}
+
+/// A project `comet` with a second repository, `api`, and a plain folder.
+fn with_another_repository(fixture: &mut Fixture) -> (ProjectName, std::path::PathBuf) {
+    let project = fixture.with_project();
+    let work = fixture.work.path().canonicalize().unwrap();
+    let (api, notes) = (work.join("api"), work.join("notes"));
+    support::repository(&api);
+    support::git(&api, &["branch", "-m", "trunk"]);
+    std::fs::create_dir_all(&notes).unwrap();
+    fixture.ask(Request::EditProjectFolders {
+        project: project.clone(),
+        add: vec![api.clone(), notes],
+        remove: Vec::new(),
+    });
+    (project, api)
+}
+
+#[test]
+fn searching_a_project_covers_every_repository_and_a_shared_folder_once() {
+    let mut fixture = Fixture::new();
+    // Made before the folder was added, so it works in the folder itself, as
+    // the project's own checkout does.
+    let project = fixture.with_project();
+    let older = new_workspace(&mut fixture, &project, "older").unwrap();
+    let api = fixture.work.path().canonicalize().unwrap().join("api");
+    support::repository(&api);
+    fixture.ask(Request::EditProjectFolders {
+        project: project.clone(),
+        add: vec![api.clone()],
+        remove: Vec::new(),
+    });
+    let cart = new_workspace(&mut fixture, &project, "cart").unwrap();
+    std::fs::write(api.join("shared-needle.txt"), "needle\n").unwrap();
+    std::fs::write(cart.repositories[0].path.join("own-needle.txt"), "needle\n").unwrap();
+
+    let (files, matches) = match fixture.ask(Request::SearchProject {
+        project,
+        query: "needle".into(),
+        limit: None,
+    }) {
+        Response::WorkspaceMatches { files, matches } => (files, matches),
+        other => panic!("expected workspace matches, got {other:?}"),
+    };
+    let own = files
+        .iter()
+        .find(|hit| hit.path == "own-needle.txt")
+        .expect("the workspace's worktree of the other repository is searched");
+    assert_eq!(own.workspace, cart.id().in_repository("api"));
+    assert!(matches.iter().any(|hit| hit.workspace == own.workspace));
+    let shared: Vec<_> = files
+        .iter()
+        .filter(|hit| hit.path == "shared-needle.txt")
+        .collect();
+    assert_eq!(shared.len(), 1, "{shared:?}");
+    assert_ne!(shared[0].workspace.workspace(), cart.id());
+    assert!(older.repositories.is_empty());
+
+    // What was found is read under the id it was found with.
+    match fixture.ask(Request::ReadFile {
+        workspace: own.workspace.clone(),
+        path: own.path.clone(),
+    }) {
+        Response::FileContent { file } => assert_eq!(file.text, "needle\n"),
+        other => panic!("expected the file, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_new_workspace_has_a_worktree_of_every_repository_and_git_works_in_each() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    // The other repository is a project too, and the worktree is not its own.
+    fixture.ask(Request::AddProject {
+        path: api.clone(),
+        label: None,
+    });
+    let workspace = new_workspace(&mut fixture, &project, "feat/cart").unwrap();
+    let [repository] = workspace.repositories.as_slice() else {
+        panic!(
+            "one other repository, not the plain folder: {:?}",
+            workspace.repositories
+        );
+    };
+    assert!(repository.own);
+    assert_eq!(repository.branch, "feat/cart");
+    assert_eq!(repository.id, workspace.id().in_repository("api"));
+    assert!(repository.path.ends_with("feat-cart.folders/api"));
+    assert!(repository.path.join("README.md").exists());
+
+    let listed = |fixture: &mut Fixture, project: &str| match fixture.ask(Request::ListWorkspaces {
+        project: Some(ProjectName(project.into())),
+    }) {
+        Response::Workspaces { workspaces } => workspaces,
+        other => panic!("expected workspaces, got {other:?}"),
+    };
+    assert_eq!(listed(&mut fixture, "api").len(), 1, "only its checkout");
+    // The project's own checkout works on the folder where it is.
+    let main = listed(&mut fixture, "comet")
+        .into_iter()
+        .find(|known| known.worktree.branch == "main")
+        .unwrap();
+    assert!(!main.repositories[0].own);
+    assert_eq!(main.repositories[0].path, api);
+    assert_eq!(main.repositories[0].branch, "trunk");
+
+    // Diff, read, write and commit there, and nowhere else.
+    std::fs::write(repository.path.join("cart.rs"), "fn cart() {}\n").unwrap();
+    let changed = |fixture: &mut Fixture, workspace: &WorkspaceId| match fixture.ask(
+        Request::WorkspaceChanges {
+            workspace: workspace.clone(),
+            source: ChangeSource::Branch { base: None },
+            context_lines: None,
+        },
+    ) {
+        Response::Changes { changes } => changes.files.len(),
+        other => panic!("expected changes, got {other:?}"),
+    };
+    assert_eq!(changed(&mut fixture, &repository.id), 1);
+    assert_eq!(changed(&mut fixture, &workspace.id()), 0);
+    assert!(matches!(
+        fixture.ask(Request::ReadFile {
+            workspace: repository.id.clone(),
+            path: "cart.rs".into(),
+        }),
+        Response::FileContent { file } if file.text.contains("cart")
+    ));
+    fixture.ask(Request::Commit {
+        workspace: repository.id.clone(),
+        message: "Add the cart".into(),
+        all: true,
+        amend: false,
+        paths: Vec::new(),
+    });
+    assert_eq!(
+        support::git(&repository.path, &["log", "-1", "--format=%s"]),
+        "Add the cart"
+    );
+    // Merged into that repository's own branch.
+    fixture.ask(Request::MergeWorkspace {
+        workspace: repository.id.clone(),
+        into: None,
+        message: None,
+    });
+    assert!(api.join("cart.rs").exists());
+
+    // A conversation is the workspace's, never a repository's.
+    let refused = fixture
+        .service
+        .handle(Request::StartSession {
+            workspace: repository.id.clone(),
+            agent: "claude".into(),
+            prompt: "hello".into(),
+            model: None,
+            reasoning_effort: None,
+            service_tier: None,
+            account: None,
+            access_mode: None,
+            origin: None,
+        })
+        .unwrap_err();
+    assert_eq!(refused.code, "not_found", "{refused}");
+}
+
+#[test]
+fn removing_a_workspace_takes_its_other_worktrees_unless_one_has_work() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    let workspace = new_workspace(&mut fixture, &project, "topic").unwrap();
+    let there = workspace.repositories[0].path.clone();
+    std::fs::write(there.join("draft.txt"), "draft\n").unwrap();
+    let remove = |force| Request::RemoveWorkspace {
+        workspace: workspace.id(),
+        force,
+    };
+    let refused = fixture.service.handle(remove(false)).unwrap_err();
+    assert!(refused.message.contains("draft.txt"), "{refused}");
+    assert!(workspace.worktree.path.exists() && there.exists());
+
+    fixture.ask(remove(true));
+    assert!(!workspace.worktree.path.exists());
+    assert!(!there.parent().unwrap().exists());
+    assert!(
+        support::git(&api, &["branch", "--list", "topic"]).contains("topic"),
+        "the branch stays, as the workspace's own does"
+    );
+}
+
+#[test]
+fn a_workspace_is_made_in_every_repository_or_in_none() {
+    let mut fixture = Fixture::new();
+    let (project, api) = with_another_repository(&mut fixture);
+    // The user has the branch checked out there: it is worked on beside it.
+    support::git(&api, &["switch", "-q", "-c", "busy"]);
+    let busy = new_workspace(&mut fixture, &project, "busy").unwrap();
+    assert_eq!(busy.repositories[0].branch, "busy-2");
+
+    // The project's own worktree cannot be made, so the other one goes again.
+    let state = busy.worktree.path.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(state.join("blocked")).unwrap();
+    std::fs::write(state.join("blocked/file"), "in the way").unwrap();
+    new_workspace(&mut fixture, &project, "blocked").unwrap_err();
+    assert!(!state.join("blocked.folders").exists());
+    assert_eq!(support::git(&api, &["branch", "--list", "blocked"]), "");
+
+    // A folder that is gone holds nothing up.
+    std::fs::rename(&api, api.with_extension("away")).unwrap();
+    let without = new_workspace(&mut fixture, &project, "without").unwrap();
+    assert!(without.repositories.is_empty());
+}
+
+#[test]
+fn work_left_in_another_repository_is_found_again() {
+    let mut fixture = Fixture::new();
+    let (project, _) = with_another_repository(&mut fixture);
+    let workspace = new_workspace(&mut fixture, &project, "topic").unwrap();
+    let there = workspace.repositories[0].path.clone();
+    std::fs::write(there.join("draft.txt"), "draft\n").unwrap();
+    // Its own worktree is removed behind Ginka's back.
+    std::fs::remove_dir_all(&workspace.worktree.path).unwrap();
+    fixture.service.sync();
+    let again = new_workspace(&mut fixture, &project, "topic").unwrap();
+    assert_eq!(again.repositories[0].path, there);
+    assert!(there.join("draft.txt").exists());
+}
+
+/// A workspace on top of `on`.
+fn stacked(fixture: &mut Fixture, on: &WorkspaceId, branch: &str) -> WorkspaceSummary {
+    match fixture.ask(Request::StackWorkspace {
+        on: on.clone(),
+        branch: branch.into(),
+    }) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    }
+}
+
+fn summary_of(fixture: &mut Fixture, id: &WorkspaceId) -> WorkspaceSummary {
+    match fixture.ask(Request::ListWorkspaces { project: None }) {
+        Response::Workspaces { workspaces } => workspaces
+            .into_iter()
+            .find(|summary| summary.id() == *id)
+            .expect("the workspace is listed"),
+        other => panic!("expected workspaces, got {other:?}"),
+    }
+}
+
+fn commit_file(at: &std::path::Path, name: &str) {
+    std::fs::write(at.join(name), name).unwrap();
+    support::git(at, &["add", "-A"]);
+    support::git(at, &["commit", "-q", "-m", name]);
+}
+
+#[test]
+fn a_stacked_workspace_is_told_from_the_one_under_it_and_follows_it() {
+    let mut fixture = Fixture::new();
+    let project = fixture.with_project();
+    let main = match fixture.ask(Request::ListWorkspaces { project: None }) {
+        Response::Workspaces { workspaces } => workspaces[0].id(),
+        other => panic!("expected workspaces, got {other:?}"),
+    };
+    // On the default branch there is nothing to be stacked on.
+    let bottom = stacked(&mut fixture, &main, "bottom");
+    assert_eq!(bottom.stacked_on, None);
+    commit_file(&bottom.worktree.path, "bottom.txt");
+
+    let top = stacked(&mut fixture, &bottom.id(), "top");
+    let on = top.stacked_on.clone().expect("it is stacked");
+    assert_eq!((on.branch.as_str(), on.behind), ("bottom", false));
+    assert_eq!(on.workspace, Some(bottom.id()));
+    commit_file(&top.worktree.path, "top.txt");
+
+    match fixture.ask(Request::WorkspaceChanges {
+        workspace: top.id(),
+        source: ChangeSource::Branch { base: None },
+        context_lines: None,
+    }) {
+        Response::Changes { changes, .. } => {
+            let paths: Vec<&str> = changes
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect();
+            assert_eq!(paths, ["top.txt"]);
+        }
+        other => panic!("expected changes, got {other:?}"),
+    }
+
+    commit_file(&bottom.worktree.path, "later.txt");
+    assert!(
+        summary_of(&mut fixture, &top.id())
+            .stacked_on
+            .unwrap()
+            .behind
+    );
+    // Asked of the bottom one, which is on nothing itself.
+    match fixture.ask(Request::Restack {
+        workspace: bottom.id(),
+        push: false,
+    }) {
+        Response::Restacked { outcome } => {
+            assert_eq!(outcome.moved.len(), 1);
+            assert_eq!(outcome.moved[0].workspace, top.id());
+        }
+        other => panic!("expected a restack, got {other:?}"),
+    }
+    assert!(top.worktree.path.join("later.txt").is_file());
+    assert!(
+        !summary_of(&mut fixture, &top.id())
+            .stacked_on
+            .unwrap()
+            .behind
+    );
+
+    // Merged, as the poller finds out: what is on it is told of again.
+    fixture.recorder.taken();
+    fixture.service.set_pull_requests(vec![(
+        bottom.id(),
+        Some(ginka_protocol::model::PullRequest {
+            number: 1,
+            url: "https://github.com/o/r/pull/1".into(),
+            state: ginka_protocol::model::PullRequestState::Merged,
+            closed_at: None,
+        }),
+    )]);
+    assert!(
+        fixture
+            .recorder
+            .taken()
+            .contains(&DaemonEvent::WorkspacesChanged {
+                project: project.clone()
+            })
+    );
+    assert!(
+        summary_of(&mut fixture, &top.id())
+            .stacked_on
+            .unwrap()
+            .merged
+    );
+    fixture.service.set_pull_requests(vec![(bottom.id(), None)]);
+
+    // Free again, and refused what would go round or go nowhere.
+    let refused = |fixture: &mut Fixture, workspace: &WorkspaceId, on: &WorkspaceId| {
+        fixture
+            .service
+            .handle(Request::SetStackedOn {
+                workspace: workspace.clone(),
+                on: Some(on.clone()),
+            })
+            .unwrap_err()
+            .message
+    };
+    assert!(refused(&mut fixture, &bottom.id(), &top.id()).contains("itself stacked"));
+    assert!(refused(&mut fixture, &bottom.id(), &main).contains("default branch"));
+    // Its pull request needs one under it.
+    let unpushed = fixture
+        .service
+        .handle(Request::CreatePullRequest {
+            workspace: top.id(),
+            draft: false,
+        })
+        .unwrap_err();
+    assert!(unpushed.message.contains("never pushed"), "{unpushed:?}");
+
+    fixture.ask(Request::SetStackedOn {
+        workspace: top.id(),
+        on: None,
+    });
+    assert_eq!(summary_of(&mut fixture, &top.id()).stacked_on, None);
+    assert!(
+        fixture
+            .service
+            .handle(Request::Restack {
+                workspace: WorkspaceId::new(&project, "top"),
+                push: false,
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn a_restack_stopped_on_a_conflict_keeps_its_place_in_the_stack() {
+    let mut fixture = Fixture::new();
+    fixture.with_project();
+    let bottom = match fixture.ask(Request::CreateWorkspace {
+        project: ProjectName("comet".into()),
+        branch: "bottom".into(),
+        base: None,
+    }) {
+        Response::Workspace { workspace } => workspace,
+        other => panic!("expected a workspace, got {other:?}"),
+    };
+    let top = stacked(&mut fixture, &bottom.id(), "top");
+    for (at, text) in [(&bottom, "below"), (&top, "above")] {
+        std::fs::write(at.worktree.path.join("README.md"), text).unwrap();
+        support::git(&at.worktree.path, &["commit", "-q", "-a", "-m", text]);
+    }
+    let restack = Request::Restack {
+        workspace: top.id(),
+        push: false,
+    };
+    match fixture.ask(restack.clone()) {
+        Response::Restacked { outcome } => {
+            let stopped = outcome.stopped.expect("it conflicts");
+            assert_eq!(stopped.workspace, top.id());
+            assert_eq!(stopped.paths, ["README.md"]);
+        }
+        other => panic!("expected a restack, got {other:?}"),
+    }
+    let summary = summary_of(&mut fixture, &top.id());
+    assert!(summary.status.conflict);
+    assert_eq!(summary.stacked_on.unwrap().branch, "bottom");
+    let open = fixture.service.handle(restack.clone()).unwrap_err();
+    assert!(open.message.contains("still open"), "{open:?}");
+
+    support::git(&top.worktree.path, &["checkout", "--theirs", "README.md"]);
+    support::git(&top.worktree.path, &["add", "README.md"]);
+    support::git(
+        &top.worktree.path,
+        &["-c", "core.editor=true", "rebase", "--continue"],
+    );
+    match fixture.ask(restack) {
+        Response::Restacked { outcome } => assert_eq!(outcome, Default::default()),
+        other => panic!("expected a restack, got {other:?}"),
+    }
 }

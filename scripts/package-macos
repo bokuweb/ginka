@@ -8,8 +8,9 @@
 #
 # The window (built as `ginka`) is the bundle's executable, `ginka-app`; the
 # command line (`ginka-cli`) ships as `ginka` and the daemon as
-# `ginka-daemon`, all three in Contents/MacOS, where each finds the others
-# (roadmap N16: the daemon is bundled and signed with the app).
+# `ginka-daemon`, with the built-in agent `ginka-agent`, all in
+# Contents/MacOS, where each finds the others (roadmap N16: the daemon is
+# bundled and signed with the app).
 #
 # The workspace browser is Chromium: its framework goes in
 # Contents/Frameworks, and `ginka-helper` goes beside it as the five
@@ -46,8 +47,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-packages="-p ginka -p ginka-cli -p ginka-daemon"
-binaries="ginka ginka-helper ginka-cli ginka-daemon"
+packages="-p ginka -p ginka-cli -p ginka-daemon -p ginka-agent"
+binaries="ginka ginka-helper ginka-cli ginka-daemon ginka-agent"
 if [ -z "$bin_dir" ]; then
     if $universal; then
         for target in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -90,10 +91,12 @@ built=$("$bundler" --binaries "$inputs" --out "$work/bundle" --executable ginka-
     --helper ginka-helper --identifier "$bundle_id" --version "$version")
 mv "$built" "$app"
 mkdir -p "$app/Contents/Resources"
+cp "$root/packaging/macos/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 cp "$bin_dir/ginka-cli" "$app/Contents/MacOS/ginka"
 cp "$bin_dir/ginka-daemon" "$app/Contents/MacOS/ginka-daemon"
+cp "$bin_dir/ginka-agent" "$app/Contents/MacOS/ginka-agent"
 chmod 0755 "$app/Contents/MacOS/"*
-sed -e "s|@BUNDLE_ID@|$bundle_id|" -e "s|@VERSION@|$version|" \
+sed -e "s|@BUNDLE_ID@|$bundle_id|g" -e "s|@VERSION@|$version|" \
     "$root/packaging/macos/Info.plist.in" >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
@@ -110,22 +113,40 @@ sign() {
             --sign "$identity" "$1"
     fi
 }
+# Chromium ships its libraries (libEGL, libGLESv2, the Vulkan and
+# SwiftShader ones, the sandbox) ad-hoc signed, and signing the framework
+# does not sign them again. Notarization takes only a Developer ID
+# signature with a secure timestamp, on every Mach-O inside.
+find "$app/Contents/Frameworks" -type f -name '*.dylib' | while IFS= read -r library; do
+    sign "$library"
+done
 sign "$app/Contents/Frameworks/Chromium Embedded Framework.framework"
 for helper in "$app/Contents/Frameworks/"*Helper*.app; do
     sign "$helper"
 done
-for tool in ginka ginka-daemon; do
+for tool in ginka ginka-daemon ginka-agent; do
     sign "$app/Contents/MacOS/$tool"
 done
 sign "$app"
 codesign --verify --strict "$app"
+
+# Whether a notarization was accepted; when it was not, Apple's log says
+# which file failed and why, which the status alone does not.
+accepted() {
+    if jq -e '.status == "Accepted"' "$1" >/dev/null; then
+        return 0
+    fi
+    cat "$1"
+    xcrun notarytool log "$(jq -r '.id' "$1")" --keychain-profile "$GINKA_NOTARY_PROFILE" || true
+    return 1
+}
 
 if $dmg && [ -n "${GINKA_NOTARY_PROFILE:-}" ]; then
     ditto -c -k --sequesterRsrc --keepParent "$app" "$work/Ginka-notarization.zip"
     xcrun notarytool submit "$work/Ginka-notarization.zip" \
         --keychain-profile "$GINKA_NOTARY_PROFILE" --wait \
         --output-format json > "$work/app-notary.json"
-    jq -e '.status == "Accepted"' "$work/app-notary.json"
+    accepted "$work/app-notary.json"
     xcrun stapler staple "$app"
     xcrun stapler validate "$app"
     codesign --verify --strict "$app"
@@ -152,7 +173,7 @@ fi
 if [ -n "${GINKA_NOTARY_PROFILE:-}" ]; then
     xcrun notarytool submit "$image" --keychain-profile "$GINKA_NOTARY_PROFILE" \
         --wait --output-format json > "$work/dmg-notary.json"
-    jq -e '.status == "Accepted"' "$work/dmg-notary.json"
+    accepted "$work/dmg-notary.json"
     xcrun stapler staple "$image"
 fi
 (cd "$out_dir" && shasum -a 256 "$(basename "$archive")" "$(basename "$image")" > SHA256SUMS)

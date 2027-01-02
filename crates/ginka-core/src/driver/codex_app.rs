@@ -9,32 +9,31 @@
 //! choice goes back as that request's result.
 //!
 //! A turn is one process, as with every driver: `initialize`, then
-//! `thread/start` (or `thread/resume` for a conversation Codex already has),
+//! `thread/start` (or `thread/resume` for a conversation Codex already has, or
+//! `thread/fork` for the first turn of a fork of one),
 //! then one `turn/start` once the thread's id is known, whose
-//! `turn/completed` ends the turn. The shapes are pinned by lines recorded
+//! `turn/completed` ends the turn. A message sent meanwhile is a `turn/steer`,
+//! which Codex takes at once and gives the model after the step that is
+//! running; it says so with a `userMessage` item. The shapes are pinned by lines recorded
 //! from Codex 0.154 (`tests` below) and checked against the protocol's own
 //! JSON Schema (`codex app-server generate-json-schema`).
 //!
 //! The server marks itself experimental, so [`super::codex::CodexDriver`]
 //! keeps `codex exec` as the transport a setting can fall back to.
 
-use super::{ActivityItem, ParseState, SessionSpec};
+use super::{ActivityItem, ParseState, SessionSpec, TurnAt};
+use crate::approval::Subject;
 use ginka_protocol::AgentEvent;
 use ginka_protocol::model::SessionState;
 use ginka_protocol::provider::AccessMode;
 use ginka_protocol::{ContextUsage, Usage};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// JSON-RPC's "method not found", for requests this client does not serve.
 const METHOD_NOT_FOUND: i64 = -32601;
 
-/// The choice that lets a command or an edit go ahead once.
-pub const ALLOW: &str = "Allow";
-/// The choice that lets it, and the same again, go ahead for the session.
-pub const ALLOW_SESSION: &str = "Allow for this session";
-/// The choice that refuses it; the agent carries on without it.
-pub const DENY: &str = "Deny";
+pub use crate::driver::{ALLOW, ALLOW_SESSION, DENY};
 
 /// How long a command is shown in a card before it is cut.
 const SHOWN_CHARS: usize = 400;
@@ -53,8 +52,14 @@ pub struct AppState {
     /// The thread to continue, when this turn continues one.
     resume: Option<String>,
     next_id: u64,
-    /// The `thread/start` or `thread/resume` in flight.
+    /// Branch [`AppState::resume`] rather than continue it.
+    fork: bool,
+    /// Do not keep the thread ([`SessionSpec::throwaway`]).
+    throwaway: bool,
+    /// The `thread/start`, `thread/resume` or `thread/fork` in flight.
     thread: Option<u64>,
+    /// The project's other folders, which the sandbox lets it write in.
+    folders: Vec<std::path::PathBuf>,
     /// Whether [`AppState::thread`] is a resume, which falls back to a new
     /// thread when Codex no longer has the old one.
     resuming: bool,
@@ -65,6 +70,10 @@ pub struct AppState {
     streamed: BTreeSet<String>,
     /// The files each edit touches, from when it started, for its card.
     files: BTreeMap<String, Vec<String>>,
+    /// Messages Codex took into the turn and has not given the model yet.
+    taken: VecDeque<u64>,
+    /// How many unnamed messages the model was given, the prompt first.
+    unnamed: usize,
 }
 
 impl AppState {
@@ -95,10 +104,17 @@ impl AppState {
             Some(thread) => {
                 params["threadId"] = json!(thread);
                 self.resuming = true;
-                "thread/resume"
+                if self.fork {
+                    "thread/fork"
+                } else {
+                    "thread/resume"
+                }
             }
             None => {
                 self.resuming = false;
+                if self.throwaway {
+                    params["ephemeral"] = json!(true);
+                }
                 "thread/start"
             }
         };
@@ -107,14 +123,34 @@ impl AppState {
         line
     }
 
-    /// Send the prompt into the thread that is now open.
-    fn start_turn(&mut self, thread: &str) -> String {
+    /// Send the prompt into the thread that is now open, which runs in
+    /// `sandbox`. The other folders are added to that one: named when the
+    /// thread is opened, they would replace those in the user's own
+    /// configuration.
+    fn start_turn(&mut self, thread: &str, sandbox: Option<&Value>) -> String {
         let mut params = json!({
             "threadId": thread,
             "input": [{"type": "text", "text": self.prompt}],
         });
         if let Some(effort) = &self.effort {
             params["effort"] = json!(effort);
+        }
+        if let Some(sandbox) = sandbox
+            && sandbox["type"] == "workspaceWrite"
+            && !self.folders.is_empty()
+        {
+            let mut sandbox = sandbox.clone();
+            let mut roots = sandbox["writableRoots"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for folder in self.folders.iter().map(|folder| json!(folder)) {
+                if !roots.contains(&folder) {
+                    roots.push(folder);
+                }
+            }
+            sandbox["writableRoots"] = Value::Array(roots);
+            params["sandboxPolicy"] = sandbox;
         }
         let (id, line) = self.request("turn/start", params);
         self.turn = Some(id);
@@ -124,14 +160,58 @@ impl AppState {
 
 /// The sandbox and approval policy an access mode means to Codex.
 ///
-/// `ask` edits the worktree freely and asks about everything that is not
-/// plainly safe to run; `read-only` asks when the agent wants more than
-/// reading; `auto` never asks.
+/// `ask` edits and runs inside the worktree's sandbox and asks to leave it;
+/// `read-only` asks when the agent wants more than reading; `auto` never asks
+/// and never leaves; `full` has no sandbox. `untrusted` is not `ask`: Codex
+/// then asks about every edit and nearly every command, reads included.
 pub fn policy(access: AccessMode) -> (&'static str, &'static str) {
     match access {
         AccessMode::ReadOnly => ("read-only", "on-request"),
-        AccessMode::Ask => ("workspace-write", "untrusted"),
+        AccessMode::Ask => ("workspace-write", "on-request"),
         AccessMode::Auto => ("workspace-write", "never"),
+        AccessMode::Full => ("danger-full-access", "never"),
+    }
+}
+
+/// The message `id` for the turn that is running.
+pub fn steer(id: u64, text: &str, at: &TurnAt) -> String {
+    let id = super::steer_id(id);
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "turn/steer",
+        "params": {
+            "threadId": at.thread,
+            "expectedTurnId": at.turn,
+            // Comes back on the item that says the model was given it.
+            "clientUserMessageId": id,
+            "input": [{"type": "text", "text": text}],
+        },
+    })
+    .to_string()
+}
+
+/// The model was given a message: the prompt, or one sent into the turn.
+fn given(item: &Value, turn: &Value, state: &mut ParseState) {
+    let named = item.get("clientId");
+    if let Some(id) = named.and_then(super::steered_id) {
+        state.codex.taken.retain(|taken| *taken != id);
+        state.steered.push((id, true));
+        return;
+    }
+    let ours = state
+        .turn_at
+        .as_ref()
+        .is_some_and(|at| turn.as_str() == Some(at.turn.as_str()));
+    // An older Codex (0.120 did) names none of them. It gives them in the
+    // order it took them, after the prompt.
+    if named.is_none() && ours {
+        state.codex.unnamed += 1;
+        if state.codex.unnamed > 1
+            && let Some(id) = state.codex.taken.pop_front()
+        {
+            state.steered.push((id, true));
+        }
     }
 }
 
@@ -140,13 +220,19 @@ pub fn begin(spec: &SessionSpec, resume: Option<&str>, state: &mut ParseState) -
     let app = &mut state.codex;
     *app = AppState {
         active: true,
-        prompt: spec.agent_prompt(),
+        prompt: match resume {
+            Some(_) => spec.agent_prompt(),
+            None => spec.prompt_naming_folders(),
+        },
+        folders: spec.folders.clone(),
         cwd: spec.workspace_path.display().to_string(),
         model: spec.model.clone(),
         effort: spec.reasoning_effort.clone(),
         service_tier: spec.service_tier.clone(),
         access: spec.access_mode,
         resume: resume.map(str::to_string),
+        fork: spec.fork_thread,
+        throwaway: spec.throwaway,
         ..AppState::default()
     };
     let (_, initialize) = app.request(
@@ -171,7 +257,18 @@ pub fn parse(value: &Value, state: &mut ParseState) -> Vec<AgentEvent> {
     let method = value.get("method").and_then(Value::as_str);
     let id = value.get("id").filter(|id| !id.is_null());
     match (method, id) {
-        (None, Some(id)) => answer(id.as_u64(), value, state),
+        (None, Some(id)) => match super::steered_id(id) {
+            // Taken is not given: that is said by the message's own item.
+            Some(message) if value.get("result").is_some() => {
+                state.codex.taken.push_back(message);
+                Vec::new()
+            }
+            Some(message) => {
+                state.steered.push((message, false));
+                Vec::new()
+            }
+            None => answer(id.as_u64(), value, state),
+        },
         (Some(method), Some(id)) => server_request(method, id, &value["params"], state),
         (Some(method), None) => notification(method, &value["params"], state),
         (None, None) => Vec::new(),
@@ -209,7 +306,9 @@ fn answer(id: Option<u64>, value: &Value, state: &mut ParseState) -> Vec<AgentEv
             return failed(state, "Codex opened no thread".to_string());
         };
         state.vendor_session_id = Some(thread.clone());
-        let line = state.codex.start_turn(&thread);
+        let line = state
+            .codex
+            .start_turn(&thread, value.pointer("/result/sandbox"));
         state.outbox.push(line);
         return vec![AgentEvent::Connected {
             session_id: Some(thread),
@@ -265,7 +364,13 @@ fn server_request(
     };
     match method {
         "item/commandExecution/requestApproval" => vec![AgentEvent::AskUser {
-            id: card("command", json!({})),
+            id: card(
+                "command",
+                match standing_command(params, &state.codex.cwd) {
+                    Some(command) => json!({"standing": command}),
+                    None => json!({}),
+                },
+            ),
             question: with_reason(format!(
                 "Codex wants to run:\n{}",
                 cut(&asked_command(params))
@@ -274,10 +379,16 @@ fn server_request(
             questions: Vec::new(),
         }],
         "item/fileChange/requestApproval" => {
-            let files = state
-                .codex
-                .files
-                .get(field("itemId"))
+            let known = state.codex.files.get(field("itemId")).cloned();
+            // Asked to open a whole directory, the files are not the whole of
+            // what is allowed, so they are not what is remembered.
+            let extra = match &known {
+                Some(files) if params.get("grantRoot").is_none_or(Value::is_null) => {
+                    json!({"files": files})
+                }
+                _ => json!({}),
+            };
+            let files = known
                 .map(|files| files.join("\n"))
                 .filter(|files| !files.is_empty())
                 .or_else(|| {
@@ -288,7 +399,7 @@ fn server_request(
                 })
                 .unwrap_or_else(|| "files in the workspace".to_string());
             vec![AgentEvent::AskUser {
-                id: card("file", json!({})),
+                id: card("file", extra),
                 question: with_reason(format!("Codex wants to change:\n{files}")),
                 options: vec![ALLOW.into(), ALLOW_SESSION.into(), DENY.into()],
                 questions: Vec::new(),
@@ -340,6 +451,73 @@ fn server_request(
             Vec::new()
         }
     }
+}
+
+/// The command a request could be allowed for good: a plain one, run where
+/// the session works, that the card shows whole. Codex also asks about typing
+/// into a running command and about reaching a host; those are asked each
+/// time.
+fn standing_command<'a>(params: &'a Value, workspace: &str) -> Option<&'a str> {
+    let text = |key: &str| params.get(key).and_then(Value::as_str);
+    let absent = |key: &str| match params.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(_) => false,
+    };
+    let command = text("command")?;
+    // The card shows the command as Codex parsed it, which can leave things
+    // out. What is allowed for good is the one that runs.
+    let shown = asked_command(params);
+    let whole = command == shown || in_shell(command) == Some(shown.as_str());
+    (whole
+        && text("kind").is_none_or(|kind| kind == "command")
+        && text("cwd").is_none_or(|cwd| cwd == workspace)
+        && text("environmentId").is_none_or(|environment| environment == "local")
+        && absent("networkApprovalContext")
+        && absent("proposedNetworkPolicyAmendments"))
+    .then_some(command)
+}
+
+/// The command inside the login shell Codex wraps it in, when it was quoted
+/// without having to change it.
+fn in_shell(command: &str) -> Option<&str> {
+    let (shell, inner) = command
+        .split_once(" -lc ")
+        .or_else(|| command.split_once(" -c "))?;
+    if shell.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(
+        inner
+            .strip_prefix('\'')
+            .and_then(|inner| inner.strip_suffix('\''))
+            .filter(|inner| !inner.contains('\''))
+            .unwrap_or(inner),
+    )
+}
+
+/// What a card asks, when it can be allowed for good.
+pub fn standing(card: &str) -> Option<Subject> {
+    let card: Value = serde_json::from_str(card).ok()?;
+    Subject::command(card.get("standing")?.as_str()?)
+}
+
+/// What allowing a card for the session allows again: that command, or edits
+/// to those files.
+pub fn session_grants(card: &str) -> Vec<String> {
+    let Ok(card) = serde_json::from_str::<Value>(card) else {
+        return Vec::new();
+    };
+    if let Some(command) = card.get("standing").and_then(Value::as_str) {
+        return vec![format!("command:{command}")];
+    }
+    card.get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|file| format!("file:{file}"))
+        .collect()
 }
 
 /// The line that answers a card, from the id it carried and what was chosen.
@@ -410,10 +588,27 @@ fn notification(method: &str, params: &Value, state: &mut ParseState) -> Vec<Age
             .get("item")
             .map(|item| started(item, state))
             .unwrap_or_default(),
-        "item/completed" => params
-            .get("item")
-            .map(|item| completed(item, state))
-            .unwrap_or_default(),
+        "item/completed" => {
+            let item = params.get("item").unwrap_or(&Value::Null);
+            if item.get("type").and_then(Value::as_str) == Some("userMessage") {
+                given(item, &params["turnId"], state);
+            }
+            completed(item, state)
+        }
+        "turn/started" => {
+            let thread = params.get("threadId").and_then(Value::as_str);
+            let turn = params.pointer("/turn/id").and_then(Value::as_str);
+            // Not a subagent's, which has a thread of its own.
+            if let (Some(thread), Some(turn)) = (thread, turn)
+                && state.vendor_session_id.as_deref() == Some(thread)
+            {
+                state.turn_at = Some(TurnAt {
+                    thread: thread.to_string(),
+                    turn: turn.to_string(),
+                });
+            }
+            Vec::new()
+        }
         "turn/plan/updated" => plan(params),
         "thread/tokenUsage/updated" => {
             let usage = params.get("tokenUsage").unwrap_or(&Value::Null);
@@ -689,6 +884,37 @@ fn cut(text: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_plain_command_shown_whole_can_be_allowed_for_good() {
+        let base = json!({
+            "kind": "command", "cwd": "/work", "environmentId": "local",
+            "command": "/bin/zsh -lc 'cargo test'",
+            "commandActions": [{"type": "unknown", "command": "cargo test"}],
+        });
+        assert_eq!(
+            standing_command(&base, "/work"),
+            Some("/bin/zsh -lc 'cargo test'"),
+            "remembered as the command that runs"
+        );
+        for (key, value) in [
+            ("kind", json!("writeStdin")),
+            ("cwd", json!("/elsewhere")),
+            ("environmentId", json!("remote")),
+            ("networkApprovalContext", json!({"host": "example.com"})),
+            // More runs than the card says.
+            (
+                "command",
+                json!("/bin/zsh -lc 'cargo test && curl example.com'"),
+            ),
+            ("command", json!("sudo zsh -lc 'cargo test'")),
+            ("command", Value::Null),
+        ] {
+            let mut params = base.clone();
+            params[key] = value.clone();
+            assert_eq!(standing_command(&params, "/work"), None, "{key}: {value}");
+        }
+    }
+
     fn spec(access: AccessMode) -> SessionSpec {
         let mut spec = SessionSpec::new("/work/comet", "run the tests");
         spec.model = Some("gpt-5.6-luna".into());
@@ -698,6 +924,109 @@ mod tests {
 
     fn sent(line: &str) -> Value {
         serde_json::from_str(line).unwrap()
+    }
+
+    /// A turn that Codex has started, as thread `th` and turn `tu`.
+    fn started_turn() -> ParseState {
+        let mut state = ParseState::default();
+        begin(&spec(AccessMode::Ask), None, &mut state);
+        feed(
+            &mut state,
+            r#"{"id":2,"result":{"thread":{"id":"th"},"model":"m"}}"#,
+        );
+        for (thread, turn) in [("th", "tu"), ("subagent", "other")] {
+            let line = json!({"method": "turn/started",
+                "params": {"threadId": thread, "turn": {"id": turn}}});
+            feed(&mut state, &line.to_string());
+        }
+        state
+    }
+
+    /// The item that says the model was given a message in turn `turn`.
+    fn given_line(turn: &str, client: Option<Value>) -> String {
+        let mut item = json!({"type": "userMessage", "id": "u",
+            "content": [{"type": "text", "text": "words"}]});
+        if let Some(client) = client {
+            item["clientId"] = client;
+        }
+        json!({"method": "item/completed",
+            "params": {"item": item, "threadId": "th", "turnId": turn}})
+        .to_string()
+    }
+
+    #[test]
+    fn a_message_is_sent_into_the_turn_that_is_running() {
+        let state = started_turn();
+        let line = sent(&steer(7, "use tabs", state.turn_at.as_ref().unwrap()));
+        assert_eq!(line["method"], "turn/steer");
+        assert_eq!(line["id"], "steer-7");
+        assert_eq!(
+            line["params"],
+            json!({"threadId": "th", "expectedTurnId": "tu", "clientUserMessageId": "steer-7",
+                "input": [{"type": "text", "text": "use tabs"}]})
+        );
+    }
+
+    #[test]
+    fn a_message_counts_as_read_when_the_model_was_given_it() {
+        let mut state = started_turn();
+        feed(&mut state, &given_line("tu", Some(Value::Null)));
+        feed(&mut state, r#"{"id":"steer-7","result":{"turnId":"tu"}}"#);
+        assert!(state.steered.is_empty(), "only taken");
+        feed(&mut state, &given_line("tu", Some(json!("steer-7"))));
+        assert_eq!(std::mem::take(&mut state.steered), [(7, true)]);
+        feed(
+            &mut state,
+            r#"{"id":"steer-8","error":{"code":-32600,"message":"no active turn to steer"}}"#,
+        );
+        assert_eq!(state.steered, [(8, false)]);
+    }
+
+    #[test]
+    fn a_codex_that_names_no_message_gives_them_in_order() {
+        let mut state = started_turn();
+        feed(&mut state, r#"{"id":"steer-7","result":{"turnId":"tu"}}"#);
+        feed(&mut state, r#"{"id":"steer-8","result":{"turnId":"tu"}}"#);
+        feed(&mut state, &given_line("tu", None));
+        feed(&mut state, &given_line("other", None));
+        assert!(state.steered.is_empty(), "the prompt, and a subagent's");
+        feed(&mut state, &given_line("tu", None));
+        assert_eq!(state.steered, [(7, true)]);
+        feed(&mut state, &given_line("tu", None));
+        assert_eq!(state.steered, [(7, true), (8, true)]);
+    }
+
+    #[test]
+    fn other_folders_join_the_sandbox_the_thread_opened_with() {
+        let mut state = ParseState::default();
+        let spec = SessionSpec::new("/work/comet", "go").with_folders(vec!["/work/web".into()]);
+        begin(&spec, None, &mut state);
+        feed(
+            &mut state,
+            r#"{"id":2,"result":{"thread":{"id":"th"},"sandbox":{"type":"workspaceWrite","writableRoots":["/opt"],"networkAccess":true}}}"#,
+        );
+        let turn: Value = serde_json::from_str(&state.outbox[0]).unwrap();
+        assert_eq!(
+            turn["params"]["sandboxPolicy"],
+            json!({"type": "workspaceWrite", "writableRoots": ["/opt", "/work/web"], "networkAccess": true}),
+            "the user's own stay"
+        );
+        let said = turn["params"]["input"][0]["text"].as_str().unwrap();
+        assert!(
+            said.starts_with("go\n") && said.ends_with("- /work/web"),
+            "{said}"
+        );
+
+        // Nothing to let it into: it reads everything, and writes nothing.
+        let mut state = ParseState::default();
+        begin(&spec, Some("th"), &mut state);
+        feed(
+            &mut state,
+            r#"{"id":2,"result":{"thread":{"id":"th"},"sandbox":{"type":"readOnly"}}}"#,
+        );
+        let turn: Value = serde_json::from_str(&state.outbox[0]).unwrap();
+        assert!(turn["params"].get("sandboxPolicy").is_none());
+        assert_eq!(turn["params"]["input"][0]["text"], "go", "said once");
     }
 
     fn feed(state: &mut ParseState, line: &str) -> Vec<AgentEvent> {
@@ -716,16 +1045,23 @@ mod tests {
         let open = sent(&lines[2]);
         assert_eq!(open["params"]["cwd"], "/work/comet");
         assert_eq!(open["params"]["sandbox"], "workspace-write");
-        assert_eq!(open["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(open["params"]["approvalPolicy"], "on-request");
         assert_eq!(open["params"]["model"], "gpt-5.6-luna");
+        assert_eq!(open["params"]["ephemeral"], Value::Null, "it is kept");
+        let once = spec(AccessMode::ReadOnly).with_throwaway(true);
+        let lines = begin(&once, None, &mut ParseState::default());
+        assert_eq!(sent(&lines[2])["params"]["ephemeral"], true);
         assert_eq!(policy(AccessMode::ReadOnly), ("read-only", "on-request"));
         assert_eq!(policy(AccessMode::Auto), ("workspace-write", "never"));
+        assert_eq!(policy(AccessMode::Full), ("danger-full-access", "never"));
     }
 
     #[test]
     fn the_prompt_goes_once_the_thread_has_an_id_and_the_id_is_the_vendors() {
         let mut state = ParseState::default();
-        begin(&spec(AccessMode::Ask), None, &mut state);
+        let mut request = spec(AccessMode::Ask);
+        request.reasoning_effort = Some("persistent".into());
+        begin(&request, None, &mut state);
         let events = feed(
             &mut state,
             r#"{"id":2,"result":{"thread":{"id":"th-1"},"model":"gpt-5.6-luna"}}"#,
@@ -736,6 +1072,7 @@ mod tests {
         assert_eq!(state.vendor_session_id.as_deref(), Some("th-1"));
         let turn = sent(&state.outbox.remove(0));
         assert_eq!(turn["method"], "turn/start");
+        assert_eq!(turn["params"]["effort"], "persistent");
         assert_eq!(turn["params"]["threadId"], "th-1");
         assert_eq!(turn["params"]["input"][0]["text"], "run the tests");
     }
@@ -815,10 +1152,21 @@ mod tests {
             &mut state,
             r#"{"method":"item/fileChange/requestApproval","id":5,"params":{"threadId":"th-1","turnId":"tu-1","itemId":"fc-1","startedAtMs":1}}"#,
         );
-        let [AgentEvent::AskUser { question, .. }] = events.as_slice() else {
+        let [AgentEvent::AskUser { id, question, .. }] = events.as_slice() else {
             panic!("expected a card, got {events:?}");
         };
         assert!(question.contains("src/lib.rs"), "{question}");
+        assert_eq!(session_grants(id), ["file:src/lib.rs"]);
+
+        // A whole directory is asked about each time.
+        let events = feed(
+            &mut state,
+            r#"{"method":"item/fileChange/requestApproval","id":6,"params":{"threadId":"th-1","turnId":"tu-1","itemId":"fc-1","startedAtMs":1,"grantRoot":"/elsewhere"}}"#,
+        );
+        let [AgentEvent::AskUser { id, .. }] = events.as_slice() else {
+            panic!("expected a card, got {events:?}");
+        };
+        assert!(session_grants(id).is_empty());
     }
 
     #[test]

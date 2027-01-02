@@ -2,7 +2,9 @@
 Type=Application
 Name=Ginka
 Comment=Run coding agents in worktrees of their own
-Exec=@BIN@/ginka-app
+Exec=@BIN@/ginka-app %u
+Icon=ginka
 Terminal=false
 Categories=Development;
 StartupWMClass=ginka
+MimeType=x-scheme-handler/ginka;

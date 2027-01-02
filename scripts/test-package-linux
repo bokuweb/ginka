@@ -8,7 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 mkdir -p "$work/built"
-for binary in ginka ginka-cli ginka-daemon; do
+for binary in ginka ginka-cli ginka-daemon ginka-agent; do
     printf '#!/bin/sh\necho %s\n' "$binary" >"$work/built/$binary"
 done
 
@@ -27,13 +27,24 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 [ "$("$work/prefix/bin/ginka")" = "ginka-cli" ] || fail "ginka is the command line"
 [ "$("$work/prefix/bin/ginka-app")" = "ginka" ] || fail "ginka-app is the window"
 [ -x "$work/prefix/bin/ginka-daemon" ] || fail "the daemon sits beside them"
+[ -x "$work/prefix/bin/ginka-agent" ] || fail "and the built-in agent"
 grep -q "Exec=$work/prefix/bin/ginka-app" "$work/prefix/share/applications/ginka.desktop" \
     || fail "the desktop entry starts the installed window"
+
+grep -q '^MimeType=x-scheme-handler/ginka;$' "$work/prefix/share/applications/ginka.desktop" \
+    || fail "the desktop entry opens ginka:// links"
+grep -q '^Icon=ginka$' "$work/prefix/share/applications/ginka.desktop" || fail "the desktop entry names its icon"
+icons="$work/prefix/share/icons/hicolor"
+[ -s "$icons/scalable/apps/ginka.svg" ] || fail "the scalable icon is installed"
+[ -s "$icons/256x256/apps/ginka.png" ] || fail "the 256 px icon is installed"
 
 # Installing again over itself is fine.
 PREFIX="$work/prefix" sh "$unpacked/install.sh" >/dev/null
 
 PREFIX="$work/prefix" sh "$unpacked/install.sh" uninstall >/dev/null
 [ ! -e "$work/prefix/bin/ginka" ] || fail "uninstall removes the binaries"
+[ ! -e "$work/prefix/bin/ginka-agent" ] || fail "all of them"
 [ ! -e "$work/prefix/share/applications/ginka.desktop" ] || fail "and the desktop entry"
+[ ! -e "$icons/scalable/apps/ginka.svg" ] || fail "and the scalable icon"
+[ ! -e "$icons/256x256/apps/ginka.png" ] || fail "and the 256 px icon"
 echo "ok"

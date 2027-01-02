@@ -9,7 +9,7 @@ use ginka_protocol::event::{ActivityItem, SubagentStep, SubagentStepKind, Subage
 use ginka_protocol::event::{AgentEvent, ContextUsage, DaemonEvent, Usage};
 use ginka_protocol::model::{
     AgentStatus, FileContent, FileImage, ProjectKind, PullRequest, PullRequestState, SessionState,
-    TranscriptPayload,
+    TerminalSizeMark, TranscriptPayload,
 };
 use ginka_protocol::provider::{ProviderModel, ProviderOption};
 use ginka_protocol::rpc::{Request, Response};
@@ -19,6 +19,45 @@ use serde_json::{Value, json};
 
 fn wire<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).expect("serializes")
+}
+
+#[test]
+fn terminal_history_carries_the_sizes_it_was_written_at() {
+    let response = Response::TerminalHistory {
+        data: "wide\r\nnarrow".into(),
+        sizes: vec![
+            TerminalSizeMark {
+                offset: 0,
+                rows: 24,
+                cols: 80,
+            },
+            TerminalSizeMark {
+                offset: 6,
+                rows: 24,
+                cols: 40,
+            },
+        ],
+    };
+    let sent = wire(&response);
+    assert_eq!(sent["data"], "wide\r\nnarrow");
+    assert_eq!(
+        sent["sizes"],
+        json!([
+            {"offset": 0, "rows": 24, "cols": 80},
+            {"offset": 6, "rows": 24, "cols": 40},
+        ])
+    );
+
+    // A history kept before sizes were recorded still reads.
+    let mut old = sent;
+    old.as_object_mut().unwrap().remove("sizes");
+    assert_eq!(
+        serde_json::from_value::<Response>(old).unwrap(),
+        Response::TerminalHistory {
+            data: "wide\r\nnarrow".into(),
+            sizes: Vec::new(),
+        }
+    );
 }
 
 #[test]
@@ -152,6 +191,18 @@ fn an_existing_sessions_provider_options_cross_the_wire() {
 }
 
 #[test]
+fn an_access_change_crosses_the_wire() {
+    let request = Request::SetSessionAccess {
+        session: SessionId("session-1".into()),
+        access_mode: ginka_protocol::AccessMode::Full,
+    };
+    let wired = wire(&request);
+    assert_eq!(wired["method"], "set_session_access");
+    assert_eq!(wired["access_mode"], "full");
+    assert_eq!(serde_json::from_value::<Request>(wired).unwrap(), request);
+}
+
+#[test]
 fn a_response_is_tagged_by_result() {
     assert_eq!(wire(&Response::Ack), json!({ "result": "ack" }));
 }
@@ -199,6 +250,8 @@ fn an_agent_catalogue_keeps_the_options_each_model_accepts() {
         .with_service_tiers([ProviderOption::new("priority", "Fast")]);
     let response = Response::Agents {
         agents: vec![AgentStatus {
+            takes_unlisted_models: false,
+            install: None,
             id: "codex".into(),
             display_name: "Codex".into(),
             program: "codex".into(),
@@ -282,6 +335,7 @@ fn a_workspace_pull_request_is_pushed_with_its_state_and_its_absence() {
             number: 12,
             url: "https://github.com/o/r/pull/12".into(),
             state: PullRequestState::Merged,
+            closed_at: None,
         }),
     };
     assert_eq!(
@@ -610,5 +664,116 @@ fn a_check_says_its_state_in_a_word() {
         })
         .unwrap(),
         json!({"name": "test", "workflow": "CI", "state": "failed", "link": null})
+    );
+}
+
+#[test]
+fn batch_pins_require_the_requested_state_on_the_wire() {
+    for pinned in [true, false] {
+        let value = json!({"method": "pin_workspaces", "project": "comet", "workspaces": ["comet/a", "comet/b"], "pinned": pinned});
+        let request = Request::PinWorkspaces {
+            project: ProjectName("comet".into()),
+            workspaces: vec![WorkspaceId("comet/a".into()), WorkspaceId("comet/b".into())],
+            pinned,
+        };
+        assert_eq!(wire(&request), value);
+        assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+    }
+    assert!(
+        serde_json::from_value::<Request>(
+            json!({"method": "pin_workspaces", "project": "comet", "workspaces": ["comet/a"]})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn batch_archives_require_the_requested_state_on_the_wire() {
+    for archived in [true, false] {
+        let value = json!({"method": "archive_workspaces", "project": "comet", "workspaces": ["comet/a", "comet/b"], "archived": archived});
+        let request = Request::ArchiveWorkspaces {
+            project: ProjectName("comet".into()),
+            workspaces: vec![WorkspaceId("comet/a".into()), WorkspaceId("comet/b".into())],
+            archived,
+        };
+        assert_eq!(wire(&request), value);
+        assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+    }
+    assert!(
+        serde_json::from_value::<Request>(
+            json!({"method": "archive_workspaces", "project": "comet", "workspaces": ["comet/a"]})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn batch_folders_carry_a_project_and_every_target_on_the_wire() {
+    let value = json!({
+        "method": "set_workspace_folders",
+        "project": "comet",
+        "workspaces": ["comet/a", "comet/b"],
+        "folder": "Review",
+    });
+    let request = Request::SetWorkspaceFolders {
+        project: ProjectName("comet".into()),
+        workspaces: vec![WorkspaceId("comet/a".into()), WorkspaceId("comet/b".into())],
+        folder: Some("Review".into()),
+    };
+    assert_eq!(wire(&request), value);
+    assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+    let clear =
+        json!({"method": "set_workspace_folders", "project": "comet", "workspaces": ["comet/a"]});
+    assert!(matches!(
+        serde_json::from_value::<Request>(clear).unwrap(),
+        Request::SetWorkspaceFolders { folder: None, .. }
+    ));
+}
+
+#[test]
+fn an_mcp_server_can_carry_a_key_that_is_not_logged() {
+    use ginka_protocol::model::{ApiKey, EVERY_AGENT, McpScope, McpServerSpec, McpTarget};
+    let add = |headers: &[(&str, &str)]| Request::AddMcpServer {
+        workspace: None,
+        spec: McpServerSpec {
+            name: "far".into(),
+            provider: EVERY_AGENT.into(),
+            scope: McpScope::User,
+            target: McpTarget::Url {
+                url: "https://far.example/mcp".into(),
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), ApiKey::new(*value)))
+                    .collect(),
+            },
+        },
+    };
+    let request = add(&[("Authorization", "Bearer sk-secret")]);
+    assert!(!format!("{request:?}").contains("sk-secret"));
+    let sent = wire(&request);
+    assert_eq!(
+        sent["spec"]["target"]["headers"],
+        json!({"Authorization": "Bearer sk-secret"})
+    );
+    assert_eq!(serde_json::from_value::<Request>(sent).unwrap(), request);
+    assert_eq!(
+        wire(&add(&[]))["spec"]["target"],
+        json!({"kind": "url", "url": "https://far.example/mcp"})
+    );
+}
+
+#[test]
+fn a_request_with_an_api_key_can_be_logged_without_it() {
+    let request = Request::SetAccountKey {
+        id: "codex".into(),
+        key: ginka_protocol::model::ApiKey::new("sk-secret"),
+        replace: false,
+    };
+    assert!(!format!("{request:?}").contains("sk-secret"));
+    assert!(
+        serde_json::to_string(&request)
+            .unwrap()
+            .contains("\"key\":\"sk-secret\""),
+        "the daemon is given it all the same"
     );
 }

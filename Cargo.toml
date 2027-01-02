@@ -1,15 +1,17 @@
 [package]
 name = "ginka"
-version = "0.0.0"
+version = "0.2.0"
 edition = "2024"
 description = "An IDE-agnostic coding-agent orchestrator"
 publish = false
 
 [workspace]
+exclude = ["vendor/gpui-cef"]
 members = [
     "crates/aws",
     "crates/aws-sqs",
     "crates/aws-views",
+    "crates/ginka-agent",
     "crates/ginka-bundle",
     "crates/ginka-client",
     "crates/ginka-cli",
@@ -26,7 +28,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.0.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -34,6 +36,7 @@ publish = false
 aws-sqs = { path = "crates/aws-sqs" }
 aws-views = { path = "crates/aws-views" }
 shlex = "1.3"
+ginka-agent = { path = "crates/ginka-agent" }
 ginka-client = { path = "crates/ginka-client" }
 ginka-core = { path = "crates/ginka-core" }
 ginka-protocol = { path = "crates/ginka-protocol" }
@@ -52,6 +55,11 @@ gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["fo
 gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "5a564d4e798f18b66e9c0d85b651e96d3450b0a7", features = ["tree-sitter-languages"] }
 gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "5a564d4e798f18b66e9c0d85b651e96d3450b0a7" }
 gpui-base = { git = "https://github.com/longbridge/gpui-component", rev = "5a564d4e798f18b66e9c0d85b651e96d3450b0a7" }
+
+# The turn engine of the built-in agent (`crates/ginka-agent`): the loop,
+# budgets, compaction and crash recovery. Only its core: the store beside it
+# links another SQLite. See docs/roadmap.md, decision log.
+kirin-core = { git = "https://github.com/bokuweb/kirin", rev = "b3bba4f5fec2de07d72ab6e5b522ca1ffec7ce29" }
 
 # The terminal stack the roadmap picked (§4.3): the same one Zed and waku use.
 alacritty_terminal = "0.26"
@@ -72,9 +80,11 @@ async-tungstenite = "0.35"
 # needs is the client-side kind the server never uses.
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 # A blocking HTTPS client for the Slack Web API, run on the blocking pool.
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "platform-verifier"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+# Reads an API key at a terminal without showing it.
+rpassword = "7"
 dirs = "6"
 futures-lite = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink", "async-await"] }
@@ -96,13 +106,20 @@ rust-i18n = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol = "2"
+ruzstd = "0.9"
 sha2 = "0.10"
+# Unpacking the agents the ACP registry publishes (`ginka_core::acp_registry`).
+bzip2 = "0.6"
+flate2 = "1"
+tar = "0.4"
 thiserror = "2"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
+# The version gpui has, for the built-in agent to draw SVG attachments with.
+resvg = { version = "0.46.0", default-features = false, features = ["raster-images", "system-fonts", "text"] }
 
 [features]
 # The Inbox remains opt-in until it is finished.
@@ -135,20 +152,28 @@ serde_json.workspace = true
 smol.workspace = true
 tracing.workspace = true
 lsp-types.workspace = true
+uuid.workspace = true
+url.workspace = true
 
 # The Dock badge (`ginka_ui::notify::badge`), through AppKit directly: GPUI
 # has no Dock API. The same versions GPUI and wry already link.
+[dev-dependencies]
+tempfile = "3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # For `ginka-helper`, the program Chromium starts for its own processes; the
 # same version gpui-cef links.
 cef = "151"
+resvg.workspace = true
+sha2.workspace = true
+raw-window-handle = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder", "NSGraphics", "NSView", "NSWindow", "NSVisualEffectView"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSUserDefaults"] }
 
 # The workspace browser: Chromium off-screen on macOS, WebView2 on Windows.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-gpui-cef = { git = "https://github.com/bokuweb/gpui-cef", tag = "v0.1.1" }
+gpui-cef = { path = "vendor/gpui-cef" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

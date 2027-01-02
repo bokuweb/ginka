@@ -43,6 +43,26 @@ const ICONS: &[(&str, &str)] = &[
         include_str!("../../../assets/icons/agent-prompt.svg"),
     ),
     (
+        "icons/agent-copilot.svg",
+        include_str!("../../../assets/icons/agent-copilot.svg"),
+    ),
+    (
+        "icons/agent-grok.svg",
+        include_str!("../../../assets/icons/agent-grok.svg"),
+    ),
+    (
+        "icons/agent-kimi.svg",
+        include_str!("../../../assets/icons/agent-kimi.svg"),
+    ),
+    (
+        "icons/agent-qwen.svg",
+        include_str!("../../../assets/icons/agent-qwen.svg"),
+    ),
+    (
+        "icons/ginka-mark.svg",
+        include_str!("../../../assets/brand/ginka-mark.svg"),
+    ),
+    (
         "icons/logo-claude.svg",
         include_str!("../../../assets/icons/logo-claude.svg"),
     ),
@@ -95,6 +115,10 @@ const ICONS: &[(&str, &str)] = &[
         include_str!("../../../assets/icons/lock-open.svg"),
     ),
     (
+        "icons/at-sign.svg",
+        include_str!("../../../assets/icons/at-sign.svg"),
+    ),
+    (
         "icons/quote.svg",
         include_str!("../../../assets/icons/quote.svg"),
     ),
@@ -115,8 +139,16 @@ const ICONS: &[(&str, &str)] = &[
         include_str!("../../../assets/icons/git-pull-request-closed.svg"),
     ),
     (
+        "icons/filter.svg",
+        include_str!("../../../assets/icons/filter.svg"),
+    ),
+    (
         "icons/board.svg",
         include_str!("../../../assets/icons/board.svg"),
+    ),
+    (
+        "icons/worktree.svg",
+        include_str!("../../../assets/icons/worktree.svg"),
     ),
 ];
 
@@ -137,6 +169,18 @@ pub mod icon {
     pub const AGENT_SPARK: &str = "icons/agent-spark.svg";
     /// OpenCode's glyph in agent rows.
     pub const AGENT_PROMPT: &str = "icons/agent-prompt.svg";
+    /// GitHub Copilot's glyph, in agent rows and where providers are chosen.
+    pub const AGENT_COPILOT: &str = "icons/agent-copilot.svg";
+    /// Grok's glyph, in agent rows and where providers are chosen.
+    pub const AGENT_GROK: &str = "icons/agent-grok.svg";
+    /// Kimi Code's glyph, in agent rows and where providers are chosen.
+    pub const AGENT_KIMI: &str = "icons/agent-kimi.svg";
+    /// Qwen Code's glyph, in agent rows and where providers are chosen.
+    pub const AGENT_QWEN: &str = "icons/agent-qwen.svg";
+    /// An agent without a mark of its own here (the component library's).
+    pub const AGENT_OTHER: &str = "icons/bot.svg";
+    /// Ginka's own mark, one colour and tinted by the caller.
+    pub const GINKA_MARK: &str = "icons/ginka-mark.svg";
     /// Each provider's own mark, where the reader is choosing between
     /// vendors rather than scanning rows: the model picker's provider rail and
     /// its chip. Drawn here, single-colour, and tinted by the caller.
@@ -152,13 +196,15 @@ pub mod icon {
     pub const COMPASS: &str = "icons/compass.svg";
     /// The "build" starter.
     pub const HAMMER: &str = "icons/hammer.svg";
+    /// Three lines, each shorter: narrowing the session list.
+    pub const FILTER: &str = "icons/filter.svg";
     /// The "review" starter.
     pub const LIST_CHECK: &str = "icons/list-check.svg";
     /// The "fix" starter.
     pub const BUG: &str = "icons/bug.svg";
     /// The Reports surface: how close each login is to its wall.
     pub const GAUGE: &str = "icons/gauge.svg";
-    /// Notes, in the project rail.
+    /// Notes, in the sidebar.
     pub const NOTEBOOK: &str = "icons/notebook.svg";
     /// A new note.
     pub const FILE_PLUS: &str = "icons/file-plus.svg";
@@ -168,6 +214,8 @@ pub mod icon {
     pub const LOCK_OPEN: &str = "icons/lock-open.svg";
     /// Quoting a message into the composer: a bar beside the lines it quotes.
     pub const QUOTE: &str = "icons/quote.svg";
+    /// Citing a message in another conversation.
+    pub const AT_SIGN: &str = "icons/at-sign.svg";
     /// A workspace's pull request, one mark per state: open, draft, merged
     /// and closed.
     pub const GIT_PULL_REQUEST: &str = "icons/git-pull-request.svg";
@@ -177,8 +225,11 @@ pub mod icon {
     pub const GIT_MERGE: &str = "icons/git-merge.svg";
     /// A pull request closed without merging.
     pub const GIT_PULL_REQUEST_CLOSED: &str = "icons/git-pull-request-closed.svg";
-    /// The agents board, in the project rail: three columns of cards.
+    /// The agents board, in the sidebar: three columns of cards.
     pub const BOARD: &str = "icons/board.svg";
+    /// A linked worktree, on its row and on the way to make one: a checkout
+    /// with others hanging from it.
+    pub const WORKTREE: &str = "icons/worktree.svg";
 }
 
 impl AssetSource for Assets {
@@ -228,6 +279,11 @@ mod tests {
             icon::AGENT_ORBIT,
             icon::AGENT_SPARK,
             icon::AGENT_PROMPT,
+            icon::AGENT_COPILOT,
+            icon::AGENT_GROK,
+            icon::AGENT_KIMI,
+            icon::AGENT_QWEN,
+            icon::GINKA_MARK,
             icon::LOGO_CLAUDE,
             icon::LOGO_CODEX,
             icon::LOGO_GEMINI,
@@ -241,6 +297,8 @@ mod tests {
             icon::LOCK,
             icon::LOCK_OPEN,
             icon::QUOTE,
+            icon::AT_SIGN,
+            icon::WORKTREE,
         ] {
             assert!(
                 ICONS.iter().any(|(name, _)| *name == path),

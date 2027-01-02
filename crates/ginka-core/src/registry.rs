@@ -29,7 +29,7 @@ pub fn register_project(conn: &Connection, path: &Path) -> Result<Project> {
 pub fn register_project_as(conn: &Connection, path: &Path, label: Option<&str>) -> Result<Project> {
     let path = path
         .canonicalize()
-        .with_context(|| format!("resolving {}", path.display()))?;
+        .with_context(|| format!("there is no folder to open at {}", path.display()))?;
 
     let (kind, root) = if git::is_repository(&path) {
         (ProjectKind::Git, git::top_level(&path)?)
@@ -38,7 +38,14 @@ pub fn register_project_as(conn: &Connection, path: &Path, label: Option<&str>) 
     };
 
     let name = ProjectName(project_name_for(&root));
+    // Registering again says where the project is, not what goes with it.
+    let folders = crate::project::list_projects(conn)?
+        .into_iter()
+        .find(|known| known.name == name)
+        .map(|known| known.folders)
+        .unwrap_or_default();
     let project = Project {
+        folders,
         default_branch: match kind {
             ProjectKind::Git => git::default_branch(&root),
             ProjectKind::Plain => String::new(),
@@ -128,7 +135,7 @@ fn project_exists(conn: &Connection, name: &str) -> Result<bool> {
 /// Slugified so it is safe in paths, ids and shell arguments. A directory whose
 /// name slugifies to nothing — one written entirely in a non-ASCII script —
 /// falls back to a fixed word rather than producing an empty primary key.
-fn project_name_for(root: &Path) -> String {
+pub(crate) fn project_name_for(root: &Path) -> String {
     let raw = root
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -186,6 +193,16 @@ pub fn sync_worktrees(conn: &Connection, project: &Project) -> Result<SyncReport
     let known = list_worktrees(conn, &project.name)?;
     let mut report = SyncReport::default();
 
+    // What a workspace of another project has of this repository is part of
+    // that workspace, not one here.
+    let mut listed = Vec::new();
+    for worktree in live {
+        if !crate::repositories::holds(conn, &worktree.path)? {
+            listed.push(worktree);
+        }
+    }
+    let live = listed;
+
     for worktree in &live {
         // A worktree git has forgotten the directory for is not a workspace.
         if worktree.prunable {
@@ -215,8 +232,8 @@ pub fn sync_worktrees(conn: &Connection, project: &Project) -> Result<SyncReport
             }
             None => {
                 conn.execute(
-                    "INSERT INTO worktrees (project_name, name, branch, path, head) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO worktrees (project_name, name, branch, path, head, active_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
                     rusqlite::params![
                         project.name.0,
                         unique_name(&branch, &known),
@@ -236,7 +253,8 @@ pub fn sync_worktrees(conn: &Connection, project: &Project) -> Result<SyncReport
         .map(|worktree| &worktree.path)
         .collect();
     for worktree in &known {
-        if !live_paths.contains(&&worktree.path) {
+        // One whose folder a cleanup removed is there to be restored.
+        if worktree.cleaned_at.is_none() && !live_paths.contains(&&worktree.path) {
             conn.execute(
                 "DELETE FROM worktrees WHERE project_name = ?1 AND path = ?2",
                 rusqlite::params![project.name.0, worktree.path.to_string_lossy()],
@@ -538,6 +556,9 @@ mod tests {
             head: None,
             pinned: false,
             archived: false,
+            folder: None,
+            snoozed_until: None,
+            cleaned_at: None,
         }];
         // `fix-a` and `fix/a` slugify identically; the second must not collide
         // with the first on a unique key.

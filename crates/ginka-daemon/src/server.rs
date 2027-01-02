@@ -134,6 +134,10 @@ async fn poll_pull_requests(service: &Arc<Mutex<Service>>) {
             .unwrap_or_else(|e| e.into_inner())
             .pull_request_plan();
         for plan in plans {
+            // Asked each time: a remote is often added after the project was.
+            if !ginka_core::git::has_origin(&plan.root) {
+                continue;
+            }
             let listed = match ginka_core::git::pull_requests(&plan.root) {
                 Ok(listed) => listed,
                 Err(error) => {
@@ -226,7 +230,9 @@ impl Daemon {
         };
 
         let hub = Arc::new(Hub::new(EVENT_WINDOW));
-        let service = Service::open(paths.clone(), hub.clone())?.with_settings_drivers();
+        let service = Service::open(paths.clone(), hub.clone())?
+            .with_settings_drivers()
+            .with_model_discovery();
         let service = Arc::new(Mutex::new(service));
         // A connector that is written down is hosted, running or not: one
         // that is not running still answers `ginka slack status` with why
@@ -331,6 +337,12 @@ impl Daemon {
                 // spends the reader's API allowance.
                 let pulls_every = std::time::Duration::from_secs(120);
                 let mut next_pulls = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                // The rule counts in days, and looking takes a `git status`
+                // in each folder that is due. Not at once, so a folder is
+                // not gone before a window has even opened.
+                let cleanup_every = std::time::Duration::from_secs(3_600);
+                let mut next_cleanup =
+                    std::time::Instant::now() + std::time::Duration::from_secs(300);
                 loop {
                     let now = std::time::Instant::now();
                     let wake = next_sync
@@ -338,7 +350,8 @@ impl Daemon {
                         .min(next_cron)
                         .min(next_rates)
                         .min(next_scan)
-                        .min(next_pulls);
+                        .min(next_pulls)
+                        .min(next_cleanup);
                     if wake > now {
                         smol::Timer::at(wake).await;
                     }
@@ -352,6 +365,16 @@ impl Daemon {
                     if now >= next_scan {
                         next_scan = now + scan_every;
                         scan_vendor_logs(&service).await;
+                    }
+                    if now >= next_cleanup {
+                        next_cleanup = now + cleanup_every;
+                        // On its own: deleting a large folder takes as long
+                        // as the disk does, and the beats go on meanwhile.
+                        let service = service.clone();
+                        smol::unblock(move || {
+                            ginka_core::service::clean_up_shared(&service, chrono_now());
+                        })
+                        .detach();
                     }
                     if now >= next_pulls {
                         next_pulls = now + pulls_every;
@@ -380,6 +403,8 @@ impl Daemon {
                             }
                             if cron {
                                 service.resume_limited_queues(chrono_now());
+                                service.wake_due(chrono_now());
+                                service.archive_due(chrono_now());
                                 service.take_due_cron_now()
                             } else {
                                 Vec::new()
@@ -436,6 +461,20 @@ impl Daemon {
                 }
             }
         };
+
+        // A beat of its own: each watched pull request is several calls to
+        // `gh`, and a scheduled job should not wait behind them.
+        let watching_pulls = {
+            let service = self.service.clone();
+            async move {
+                loop {
+                    smol::Timer::after(std::time::Duration::from_secs(60)).await;
+                    let service = service.clone();
+                    smol::unblock(move || ginka_core::service::poll_watches_shared(&service)).await;
+                }
+            }
+        };
+        let watching = futures_util::future::join(watching, watching_pulls);
 
         futures_util::future::select(
             futures_util::future::select(Box::pin(accepting), Box::pin(watching)),

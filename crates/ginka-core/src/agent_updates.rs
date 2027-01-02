@@ -31,7 +31,35 @@ pub const PACKAGES: &[(&str, &str, &str)] = &[
         "opencode-ai",
         "npm install -g opencode-ai@latest",
     ),
+    (
+        "copilot",
+        "@github/copilot",
+        "npm install -g @github/copilot@latest",
+    ),
+    (
+        "grok",
+        "@xai-official/grok",
+        "npm install -g @xai-official/grok@latest",
+    ),
+    (
+        "kimi",
+        "@moonshot-ai/kimi-code",
+        "npm install -g @moonshot-ai/kimi-code@latest",
+    ),
+    (
+        "qwen",
+        "@qwen-code/qwen-code",
+        "npm install -g @qwen-code/qwen-code@latest",
+    ),
 ];
+
+/// The command that installs an agent, which is the one that updates it.
+pub fn install_command(agent: &str) -> Option<&'static str> {
+    PACKAGES
+        .iter()
+        .find(|(id, _, _)| *id == agent)
+        .map(|(_, _, command)| *command)
+}
 
 /// Where a package's latest published version is read.
 pub fn registry_url(package: &str) -> String {
@@ -70,6 +98,30 @@ pub fn newer(installed: &str, latest: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The same for the agents installed from the ACP registry, whose releases it
+/// names. `registry` is `None` when it could not be read.
+pub fn check_registry(
+    installed: &std::collections::BTreeMap<String, crate::settings::AcpAgentSettings>,
+    registry: Option<&crate::acp_registry::Registry>,
+) -> Vec<AgentUpdate> {
+    installed
+        .iter()
+        .map(|(id, agent)| {
+            let latest = registry
+                .and_then(|registry| registry.latest(id))
+                .map(str::to_string);
+            AgentUpdate {
+                agent: id.clone(),
+                installed: Some(agent.version.clone()),
+                // The registry's release is the one to have, whatever its name.
+                update_available: latest.as_ref().is_some_and(|out| *out != agent.version),
+                latest,
+                command: format!("ginka agents install {id}"),
+            }
+        })
+        .collect()
 }
 
 /// Check every installed agent Ginka knows a package for. `fetch` reads a
@@ -130,6 +182,8 @@ mod tests {
         assert_eq!(latest_from_registry("not json"), None);
 
         let agent = |id: &str, version: Option<&str>, installed: bool| AgentStatus {
+            takes_unlisted_models: false,
+            install: None,
             id: id.into(),
             display_name: id.into(),
             program: id.into(),

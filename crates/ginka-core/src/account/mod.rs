@@ -12,14 +12,17 @@
 //! reasons the per-agent settings do: a person edits it by hand, `doctor` has
 //! to read it when the daemon will not start, and nothing in it is indexed.
 
-use crate::driver::Registry;
+pub mod key;
+pub mod share;
+
+use crate::driver::{AgentDriver, Registry};
 use crate::paths::Paths;
 use crate::settings::{AccountSettings, DaemonSettings};
 use ginka_protocol::AccountId;
 use ginka_protocol::ids::slugify;
 use ginka_protocol::model::{Account, LoginCommand};
 use ginka_protocol::provider::ProviderKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What can go wrong adding, removing or naming an account.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +57,20 @@ pub enum AccountError {
     /// This build has no driver for the provider.
     #[error("this build has no driver for {0}")]
     NoDriver(ProviderKind),
+    /// The directory named for the account is not one it can use.
+    #[error("{0} is not an existing directory with an absolute path")]
+    BadHome(PathBuf),
+    /// Another account already is that directory.
+    #[error("{home} is already the directory of `{account}`")]
+    HomeTaken {
+        /// The directory that was asked for.
+        home: PathBuf,
+        /// The account that has it.
+        account: String,
+    },
+    /// The account cannot share conversations, or not as things stand.
+    #[error(transparent)]
+    Share(#[from] share::ShareError),
     /// The directory could not be created or removed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -65,6 +82,16 @@ pub enum AccountError {
 /// (`docs/roadmap.md` §4.1).
 pub fn home_dir(paths: &Paths, id: &AccountId) -> PathBuf {
     paths.accounts().join(&id.0)
+}
+
+/// The directory an account's CLI is pointed at: the one the user named, or
+/// Ginka's own for the id ([`home_dir`]).
+pub fn home(settings: &DaemonSettings, paths: &Paths, id: &AccountId) -> PathBuf {
+    settings
+        .accounts
+        .get(&id.0)
+        .and_then(|account| account.home.clone())
+        .unwrap_or_else(|| home_dir(paths, id))
 }
 
 /// Check that an id is a slug and not a provider's own.
@@ -167,7 +194,7 @@ pub fn env_layer(
     if let Some(variable) = home_variable {
         layer.push((
             variable.to_string(),
-            home_dir(paths, id).to_string_lossy().into_owned(),
+            home(settings, paths, id).to_string_lossy().into_owned(),
         ));
     }
     if let Some(account) = settings.accounts.get(&id.0) {
@@ -181,11 +208,90 @@ pub fn env_layer(
     layer
 }
 
+/// Everything a process started on an account needs: its links brought up to
+/// date when it shares conversations, then its environment.
+///
+/// `default_home` is the provider's default directory. The variable naming
+/// the vendor's databases goes after the home and before the account's own
+/// variables, which still have the last word.
+pub fn prepare(
+    settings: &DaemonSettings,
+    paths: &Paths,
+    id: &AccountId,
+    driver: &dyn AgentDriver,
+    default_home: Option<&Path>,
+) -> Result<Vec<(String, String)>, AccountError> {
+    let mut layer = env_layer(settings, paths, id, driver.home_variable());
+    let shared = settings
+        .accounts
+        .get(&id.0)
+        .is_some_and(|account| account.shared);
+    if shared
+        && let Some(shape) = driver.shared_state()
+        && let Some(default_home) = default_home
+    {
+        share::link(&shape, default_home, &home(settings, paths, id))?;
+        if let Some(variable) = shape.database_variable {
+            layer.insert(
+                1.min(layer.len()),
+                (
+                    variable.to_string(),
+                    default_home.to_string_lossy().into_owned(),
+                ),
+            );
+        }
+    }
+    Ok(layer)
+}
+
+/// The directories alone, without the account's own variables: for a command
+/// that is shown, or that needs no more than to find the login.
+pub fn without_own_variables(
+    settings: &DaemonSettings,
+    id: &AccountId,
+    mut layer: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let own = settings
+        .accounts
+        .get(&id.0)
+        .map_or(0, |account| account.env.len());
+    layer.truncate(layer.len().saturating_sub(own));
+    layer
+}
+
+/// Share an existing account's conversations with the provider's default
+/// login, moving over the ones it has ([`share::bring_together`]).
+pub fn share(
+    settings: &mut DaemonSettings,
+    paths: &Paths,
+    id: &AccountId,
+    driver: &dyn AgentDriver,
+    default_home: &Path,
+) -> Result<(), AccountError> {
+    if id.is_default() {
+        return Err(AccountError::IsDefault(id.0.clone()));
+    }
+    let home = home(settings, paths, id);
+    let account = settings
+        .accounts
+        .get_mut(&id.0)
+        .ok_or_else(|| AccountError::Unknown(id.0.clone()))?;
+    let shape = driver
+        .shared_state()
+        .ok_or_else(|| share::ShareError::Unsupported(driver.display_name().to_string()))?;
+    std::fs::create_dir_all(&home)?;
+    share::bring_together(&shape, default_home, &home)?;
+    account.shared = true;
+    Ok(())
+}
+
 /// Add an account: a directory for the provider's CLI to sign into.
 ///
-/// The directory is created empty and private (`0700`): what the vendor puts
-/// in it is a login. The settings are changed in memory; saving them is the
-/// caller's, so a directory is never created for a record that was not kept.
+/// Ginka's own directory is created empty and private (`0700`): what the
+/// vendor puts in it is a login. One the user named has to be there already
+/// and is left as it is. The settings are changed in memory; saving them is
+/// the caller's, so a directory is never created for a record that was not
+/// kept.
 pub fn add(
     settings: &mut DaemonSettings,
     paths: &Paths,
@@ -193,20 +299,40 @@ pub fn add(
     provider: ProviderKind,
     label: String,
     home_variable: Option<&str>,
+    named_home: Option<PathBuf>,
 ) -> Result<(), AccountError> {
     validate_id(&id)?;
     if home_variable.is_none() {
         return Err(AccountError::OneLoginOnly(provider));
     }
-    if settings.accounts.contains_key(&id.0) {
+    if settings.accounts.contains_key(&id.0) || settings.acp_agents.contains_key(&id.0) {
         return Err(AccountError::Exists(id.0));
     }
-    let home = home_dir(paths, &id);
-    std::fs::create_dir_all(&home)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    if let Some(named) = &named_home {
+        if !named.is_absolute() || !named.is_dir() {
+            return Err(AccountError::BadHome(named.clone()));
+        }
+        let taken = settings.accounts.keys().find(|other| {
+            let other = home(settings, paths, &AccountId((*other).clone()));
+            match (std::fs::canonicalize(other), std::fs::canonicalize(named)) {
+                (Ok(other), Ok(named)) => other == named,
+                _ => false,
+            }
+        });
+        if let Some(account) = taken {
+            return Err(AccountError::HomeTaken {
+                home: named.clone(),
+                account: account.clone(),
+            });
+        }
+    } else {
+        let home = home_dir(paths, &id);
+        std::fs::create_dir_all(&home)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     let label = label.trim();
     settings.accounts.insert(
@@ -219,6 +345,8 @@ pub fn add(
                 label.to_string()
             },
             env: Default::default(),
+            home: named_home,
+            shared: false,
         },
     );
     Ok(())
@@ -227,7 +355,9 @@ pub fn add(
 /// Forget an account.
 ///
 /// The directory holds the vendor's login, which is the thing a person least
-/// wants deleted by accident, so it stays unless `delete_home` says otherwise.
+/// wants deleted by accident, so it stays unless `delete_home` says otherwise —
+/// and always when it is one the user named, which was theirs before Ginka.
+/// Deleting a shared account's directory removes links, not conversations.
 pub fn remove(
     settings: &mut DaemonSettings,
     paths: &Paths,
@@ -237,16 +367,15 @@ pub fn remove(
     if id.is_default() {
         return Err(AccountError::IsDefault(id.0.clone()));
     }
-    let provider = settings
+    let account = settings
         .accounts
-        .get(&id.0)
-        .map(|account| account.provider.as_str().to_string())
+        .remove(&id.0)
         .ok_or_else(|| AccountError::Unknown(id.0.clone()))?;
-    settings.accounts.remove(&id.0);
+    let provider = account.provider.as_str().to_string();
     if settings.active_accounts.get(&provider) == Some(id) {
         settings.active_accounts.remove(&provider);
     }
-    if delete_home {
+    if delete_home && account.home.is_none() {
         let home = home_dir(paths, id);
         if home.exists() {
             std::fs::remove_dir_all(home)?;
@@ -259,7 +388,8 @@ pub fn remove(
 ///
 /// A default account's provider is its own id; anything else is looked up.
 pub fn provider_of(settings: &DaemonSettings, id: &AccountId) -> Result<String, AccountError> {
-    if id.is_default() {
+    // An agent from the ACP registry has the one login, called what it is.
+    if id.is_default() || settings.acp_agents.contains_key(&id.0) {
         return Ok(id.0.clone());
     }
     settings
@@ -290,6 +420,7 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
         };
         let active =
             resolve(settings, driver_id, None).unwrap_or_else(|_| AccountId(driver_id.to_string()));
+        let takes_api_key = driver.key_handover().is_some();
         let login = |env: Vec<(String, String)>| {
             driver.login_command().map(|command| LoginCommand {
                 program: command.program,
@@ -304,17 +435,19 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
             home: None,
             is_default: true,
             active: active.0 == driver_id,
+            shared: driver.shared_state().is_some(),
             env_keys: Vec::new(),
             signed_in: None,
             login: login(Vec::new()),
             identity: None,
+            takes_api_key,
         });
         for (id, account) in &settings.accounts {
             if account.provider != provider {
                 continue;
             }
             let id = AccountId(id.clone());
-            let home = home_dir(paths, &id);
+            let home = home(settings, paths, &id);
             let env = driver
                 .home_variable()
                 .map(|variable| vec![(variable.to_string(), home.to_string_lossy().into_owned())])
@@ -322,6 +455,7 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
             seen.insert(id.0.clone());
             accounts.push(Account {
                 active: active == id,
+                shared: account.shared,
                 id,
                 provider,
                 label: account.label.clone(),
@@ -331,6 +465,7 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
                 signed_in: None,
                 login: login(env),
                 identity: None,
+                takes_api_key,
             });
         }
     }
@@ -342,7 +477,8 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
         let id = AccountId(id.clone());
         accounts.push(Account {
             active: settings.active_accounts.get(account.provider.as_str()) == Some(&id),
-            home: Some(home_dir(paths, &id)),
+            home: Some(home(settings, paths, &id)),
+            shared: account.shared,
             id,
             provider: account.provider,
             label: account.label.clone(),
@@ -351,6 +487,7 @@ pub fn list(settings: &DaemonSettings, paths: &Paths, drivers: &Registry) -> Vec
             signed_in: None,
             login: None,
             identity: None,
+            takes_api_key: false,
         });
     }
     accounts
@@ -395,6 +532,7 @@ mod tests {
             ProviderKind::Codex,
             "  Work ".into(),
             Some("CODEX_HOME"),
+            None,
         )
         .unwrap();
         let home = home_dir(&paths, &AccountId("codex-work".into()));
@@ -422,6 +560,7 @@ mod tests {
             ProviderKind::Amp,
             "Two".into(),
             None,
+            None,
         );
         assert!(matches!(refused, Err(AccountError::OneLoginOnly(_))));
         assert!(settings.accounts.is_empty());
@@ -440,6 +579,7 @@ mod tests {
             ProviderKind::Claude,
             "Work".into(),
             Some("CLAUDE_CONFIG_DIR"),
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -449,7 +589,8 @@ mod tests {
                 id,
                 ProviderKind::Claude,
                 "Again".into(),
-                Some("CLAUDE_CONFIG_DIR")
+                Some("CLAUDE_CONFIG_DIR"),
+                None,
             ),
             Err(AccountError::Exists(_))
         ));
@@ -467,6 +608,7 @@ mod tests {
             ProviderKind::Claude,
             "Work".into(),
             Some("CLAUDE_CONFIG_DIR"),
+            None,
         )
         .unwrap();
         let home = home_dir(&paths, &id);
@@ -481,6 +623,8 @@ mod tests {
                 provider: ProviderKind::Claude,
                 label: "Work".into(),
                 env: Default::default(),
+                home: None,
+                shared: false,
             },
         );
         remove(&mut settings, &paths, &id, true).unwrap();
@@ -505,7 +649,7 @@ mod tests {
                 &settings,
                 &paths,
                 &AccountId("claude".into()),
-                Some("CLAUDE_CONFIG_DIR")
+                Some("CLAUDE_CONFIG_DIR"),
             )
             .is_empty()
         );
@@ -523,6 +667,7 @@ mod tests {
             ProviderKind::Claude,
             "Work".into(),
             Some("CLAUDE_CONFIG_DIR"),
+            None,
         )
         .unwrap();
         settings
@@ -559,6 +704,7 @@ mod tests {
             ProviderKind::Codex,
             "Work".into(),
             Some("CODEX_HOME"),
+            None,
         )
         .unwrap();
 
@@ -601,6 +747,7 @@ mod tests {
             ProviderKind::Codex,
             "Work".into(),
             Some("CODEX_HOME"),
+            None,
         )
         .unwrap();
 
@@ -626,6 +773,7 @@ mod tests {
             ProviderKind::Claude,
             "Work".into(),
             Some("CLAUDE_CONFIG_DIR"),
+            None,
         )
         .unwrap();
         select(&mut settings, &work).unwrap();
@@ -653,6 +801,7 @@ mod tests {
                 provider,
                 id.into(),
                 Some("X"),
+                None,
             )
             .unwrap();
         }
@@ -676,7 +825,12 @@ mod tests {
                 "codex",
                 "codex-work",
                 "gemini",
-                "opencode"
+                "opencode",
+                "copilot",
+                "grok",
+                "kimi",
+                "qwen",
+                "ginka"
             ]
         );
 
@@ -705,6 +859,8 @@ mod tests {
                 provider: ProviderKind::Gemini,
                 label: "Work".into(),
                 env: Default::default(),
+                home: None,
+                shared: false,
             },
         );
         let accounts = list(&settings, &paths, &Registry::with_defaults());

@@ -15,6 +15,20 @@ fn rank(state: CheckState) -> u8 {
     }
 }
 
+/// Why a pull request is no longer being watched, for the line that says so.
+pub fn watch_ended(why: ginka_protocol::model::WatchEnd) -> String {
+    use ginka_protocol::model::WatchEnd;
+    match why {
+        WatchEnd::Merged => rust_i18n::t!("checks.watch.merged"),
+        WatchEnd::Closed => rust_i18n::t!("checks.watch.closed"),
+        WatchEnd::Archived => rust_i18n::t!("checks.watch.archived"),
+        WatchEnd::Stopped => rust_i18n::t!("checks.watch.stopped"),
+        WatchEnd::OnlyComments => rust_i18n::t!("checks.watch.only_comments"),
+        WatchEnd::Unreadable => rust_i18n::t!("checks.watch.unreadable"),
+    }
+    .to_string()
+}
+
 /// The checks in the order they are listed: by [`rank`], then by name, so
 /// a refresh does not shuffle rows that did not change.
 pub fn ordered(checks: &[CheckRun]) -> Vec<CheckRun> {

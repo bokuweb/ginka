@@ -9,11 +9,13 @@
 //! N9.
 
 use anyhow::{Context, Result, bail};
+use ginka_protocol::AgentEvent;
+use ginka_protocol::model::SessionState;
 use ginka_protocol::provider::{AccessMode, ProviderKind, SessionOptions};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::driver::{AgentDriver, ParseState, SessionSpec};
+use crate::driver::{AgentDriver, DENY, ParseState, SessionSpec};
 use crate::git::Git;
 
 /// How long a model is given to write a subject line. Generous: a first
@@ -41,12 +43,21 @@ pub struct MessageModel {
 /// *not* what runs here.
 pub fn message_model(provider: ProviderKind, _session: &SessionOptions) -> MessageModel {
     let (model, effort) = match provider {
-        ProviderKind::Claude => (Some("haiku"), Some("low")),
-        ProviderKind::Codex => (None, Some("minimal")),
+        // The cheap model has no levels to choose from.
+        ProviderKind::Claude => (Some("haiku"), None),
+        // The lowest level every model Codex offers accepts.
+        ProviderKind::Codex => (None, Some("low")),
         ProviderKind::Gemini => (Some("flash"), None),
-        // No cheap tier we can name: take the CLI's default, at its lowest
-        // effort where it has one.
-        ProviderKind::Amp | ProviderKind::OpenCode | ProviderKind::Cursor => (None, Some("low")),
+        // No cheap tier we can name, and a level the model does not offer
+        // fails the turn: take the CLI's defaults.
+        ProviderKind::Amp
+        | ProviderKind::OpenCode
+        | ProviderKind::Cursor
+        | ProviderKind::Copilot
+        | ProviderKind::Grok
+        | ProviderKind::Kimi
+        | ProviderKind::Qwen
+        | ProviderKind::Ginka => (None, None),
     };
     MessageModel {
         model: model.map(str::to_string),
@@ -103,9 +114,14 @@ pub fn generate(
 }
 
 /// Ask `driver` one question on its cheap tier, read-only, and answer with
-/// what it said (§3.3 N9). Shared by commit messages and pull request
-/// details: both are a fixed classification over a diff already in the
-/// prompt, and both run off the service's lock.
+/// what it said (§3.3 N9). Shared by commit messages, pull request details
+/// and suggested prompts: each is a small task over what is already in the
+/// prompt, and each runs off the service's lock.
+///
+/// The turn is spoken as a session's is: opened with [`AgentDriver::begin`],
+/// the driver's replies written back as it reads, and the input closed once
+/// the turn ends. Anything the agent asks to do is refused, since there is
+/// no one to ask, and the vendor is told not to keep the conversation.
 pub fn ask_cheap(
     driver: &dyn AgentDriver,
     worktree: &Path,
@@ -114,14 +130,22 @@ pub fn ask_cheap(
 ) -> Result<String> {
     use std::io::{BufRead as _, Write as _};
 
-    let model = ProviderKind::parse(driver.id())
-        .map(|provider| message_model(provider, &SessionOptions::default()).model)
-        .unwrap_or_default();
-    let prompt = prompt.to_string();
-    let spec = SessionSpec::new(worktree, prompt.clone())
+    let choice = ProviderKind::parse(driver.id())
+        .map(|provider| message_model(provider, &SessionOptions::default()));
+    let (model, effort) = choice.map_or((None, None), |choice| {
+        (choice.model, choice.reasoning_effort)
+    });
+    let spec = SessionSpec::new(worktree, prompt)
         .with_model(model)
-        .with_access_mode(AccessMode::ReadOnly);
+        .with_reasoning_effort(effort)
+        .with_access_mode(AccessMode::ReadOnly)
+        .with_throwaway(true);
     let command = driver.start_command(&spec);
+    let mut state = ParseState::default();
+    let mut opening = driver.begin(&spec, None, &mut state);
+    if driver.supports_steer() {
+        opening.extend(driver.encode_user_message(prompt));
+    }
 
     let mut process = std::process::Command::new(&command.program);
     process.args(&command.args).current_dir(worktree);
@@ -129,26 +153,37 @@ pub fn ask_cheap(
     for (key, value) in command.env.iter().chain(env.iter()) {
         process.env(key, value);
     }
-    let streamed = driver.supports_steer();
+    // A group of its own, so that stopping it reaches what it started.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        process.process_group(0);
+    }
     let mut child = process
-        .stdin(if streamed {
-            std::process::Stdio::piped()
-        } else {
+        .stdin(if opening.is_empty() {
             std::process::Stdio::null()
+        } else {
+            std::process::Stdio::piped()
         })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .with_context(|| format!("starting {}", command.program))?;
 
-    // The prompt, then a closed input: the one message this turn gets.
-    if streamed
-        && let Some(mut stdin) = child.stdin.take()
-        && let Some(line) = driver.encode_user_message(&prompt)
-    {
-        let _ = writeln!(stdin, "{line}");
-        let _ = stdin.flush();
-        drop(stdin);
+    // Written on a thread of its own: an agent that does not read must not
+    // hold this one past the deadline.
+    let (say, to_say) = std::sync::mpsc::channel::<String>();
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            for line in to_say {
+                if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    for line in opening {
+        let _ = say.send(line);
     }
 
     let stdout = child.stdout.take().context("no stdout to read")?;
@@ -163,31 +198,61 @@ pub fn ask_cheap(
     });
 
     let deadline = std::time::Instant::now() + GENERATE_TIMEOUT;
-    let mut state = ParseState::default();
     let mut said = String::new();
-    loop {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            let _ = child.kill();
-            bail!(
-                "{} did not answer within {:?}",
-                driver.display_name(),
-                GENERATE_TIMEOUT
-            );
-        }
-        match lines.recv_timeout(deadline - now) {
-            Ok(line) => {
-                for event in driver.parse_line(&line, &mut state) {
-                    if let ginka_protocol::AgentEvent::TextDelta { text } = event {
-                        said.push_str(&text);
+    let mut failure = None;
+    let mut ended = false;
+    let mut late = false;
+    while !ended {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let line = match lines.recv_timeout(left) {
+            Ok(line) => line,
+            // The pipe closed: the agent has said all it will.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                late = true;
+                break;
+            }
+        };
+        for event in driver.parse_line(&line, &mut state) {
+            match event {
+                AgentEvent::TextDelta { text } => said.push_str(&text),
+                AgentEvent::AskUser { id, .. }
+                | AgentEvent::PlanProposal { id, .. }
+                | AgentEvent::Permission { id, .. } => {
+                    if let Some(answer) = driver.encode_response(&id, DENY) {
+                        let _ = say.send(answer);
                     }
                 }
+                AgentEvent::SessionResult {
+                    state: SessionState::Failed,
+                    summary,
+                } => {
+                    failure = Some(summary.unwrap_or_else(|| "the turn failed".to_string()));
+                    ended = true;
+                }
+                AgentEvent::TurnEnd { .. } | AgentEvent::SessionResult { .. } => ended = true,
+                _ => {}
             }
-            // The pipe closed: the agent has said all it will.
-            Err(_) => break,
+        }
+        for reply in state.outbox.drain(..) {
+            let _ = say.send(reply);
         }
     }
-    let _ = child.wait();
+    // Closes its input, which is how an agent that reads as it works is told
+    // that no more is coming.
+    drop(say);
+    finish(&mut child, if late { Duration::ZERO } else { EXIT_GRACE });
+
+    if late {
+        bail!(
+            "{} did not answer within {:?}",
+            driver.display_name(),
+            GENERATE_TIMEOUT
+        );
+    }
+    if let Some(failure) = failure {
+        bail!("{}: {failure}", driver.display_name());
+    }
     if said.trim().is_empty() {
         bail!(
             "{} said nothing this build could read ({} unrecognized lines)",
@@ -196,6 +261,27 @@ pub fn ask_cheap(
         );
     }
     Ok(said)
+}
+
+/// How long an agent that has answered is given to leave by itself.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Wait for `child` to exit, and stop it and what it started if it has not
+/// within `grace`.
+fn finish(child: &mut std::process::Child, grace: Duration) {
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if matches!(child.try_wait(), Ok(None)) {
+        crate::agent::stop_process_tree(child.id());
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// The prompt a commit subject is generated from.

@@ -81,11 +81,11 @@ fn main() {
         black_box(settled(&answer));
     });
     frames("link one answer's file locations", 2_000, || {
-        black_box(link_file_locations(&answer, worktree));
+        black_box(link_file_locations(&answer, worktree, &[]));
     });
     let mut kept = LinkedAnswers::default();
     frames("the same, kept between frames", 2_000, || {
-        black_box(kept.linked(0, &answer, worktree));
+        black_box(kept.linked(0, &answer, worktree, &[]));
     });
     frames("name the last prompt's position", 2_000, || {
         black_box(transcript.seq_for_block(blocks - 3));

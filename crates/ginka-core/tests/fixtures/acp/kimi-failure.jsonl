@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"sessionCapabilities":{"list":{},"resume":{},"close":{},"delete":{},"fork":{},"additionalDirectories":{}},"mcpCapabilities":{"http":true,"sse":true},"auth":{"logout":{}}},"agentInfo":{"name":"Kimi Code CLI","version":"2.9.1"}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session_9a322f39-be56-401e-8048-3cca7923a0ec"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_9a322f39-be56-401e-8048-3cca7923a0ec","update":{"sessionUpdate":"session_info_update","title":"please explode"}}}
+{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"the stub exploded","data":{"code":"provider.api_error"}}}

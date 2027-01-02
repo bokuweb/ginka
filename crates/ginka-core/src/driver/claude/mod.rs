@@ -7,6 +7,8 @@
 //! `stream-json` through the same `stream` module: one parser for one vendor.
 
 mod control;
+mod limits;
+mod models;
 mod stream;
 
 use anyhow::Result;
@@ -16,8 +18,13 @@ use serde_json::{Value, json};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
-use super::{AgentDriver, CommandSpec, ParseState, ProviderModel, SessionSpec};
+use super::{
+    AgentDriver, CommandSpec, ModelCatalogueProbe, ParseState, PlanUsageProbe, ProviderModel,
+    SessionSpec,
+};
+use crate::account::share::{SharedRest, SharedState};
 use crate::driver::{AgentProcess, AgentSession, DriverError, ProcessSessionSpec};
+use ginka_protocol::model::PlanUsage;
 
 pub use stream::ClaudeStream;
 
@@ -79,14 +86,36 @@ impl ClaudeDriver {
             args.push("--model".to_string());
             args.push(model.clone());
         }
+        if let Some(effort) = &spec.reasoning_effort {
+            args.push("--effort".to_string());
+            args.push(effort.clone());
+        }
         // The mode is the whole of what the agent may do without asking
         // (§3.3 N2) — passed always, because the vendor's own default is
         // not ours. What it would ask about is asked over the same pipes
         // (`control`) rather than refused, so the reader answers a card.
         args.push("--permission-mode".to_string());
-        args.push(permission_mode(spec.access_mode).to_string());
+        args.push(
+            // Given no tools there is nothing to ask about, and in `plan`
+            // the CLI runs Sonnet where Haiku was asked for.
+            match spec.throwaway {
+                true => "default",
+                false => permission_mode(spec.access_mode),
+            }
+            .to_string(),
+        );
         args.push("--permission-prompt-tool".to_string());
         args.push("stdio".to_string());
+        if spec.throwaway {
+            args.push("--no-session-persistence".to_string());
+            args.push("--tools".to_string());
+            args.push(String::new());
+            args.push("--strict-mcp-config".to_string());
+        }
+        for folder in &spec.folders {
+            args.push("--add-dir".to_string());
+            args.push(folder.display().to_string());
+        }
         if !spec.mcp_servers.is_empty() {
             // As a JSON string rather than a file: nothing is written into
             // the user's home for one session. The user's own servers still
@@ -107,6 +136,18 @@ impl ClaudeDriver {
         }
         args
     }
+
+    /// The CLI waiting for control requests, with no turn to run.
+    fn control_command(&self) -> CommandSpec {
+        CommandSpec::new(&self.program).args([
+            "--print",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ])
+    }
 }
 
 impl AgentDriver for ClaudeDriver {
@@ -114,18 +155,22 @@ impl AgentDriver for ClaudeDriver {
         "claude"
     }
 
+    fn takes_unlisted_models(&self) -> bool {
+        true
+    }
+
     fn display_name(&self) -> &'static str {
         "Claude Code"
     }
 
     fn models(&self) -> Vec<ProviderModel> {
-        // Aliases rather than dated ids: the CLI resolves them, so this list
-        // does not go stale every time a model ships. The labels carry no
-        // version for the same reason.
-        [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
-            .into_iter()
-            .map(|(id, label)| ProviderModel::new(id, label))
-            .collect()
+        // The fallback for a CLI that does not list its own (`models`).
+        models::with_opus_56(
+            [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                .into_iter()
+                .map(|(id, label)| ProviderModel::new(id, label))
+                .collect(),
+        )
     }
 
     fn apply_options(&self, _before: &SessionOptions, _after: &SessionOptions) -> OptionOutcome {
@@ -189,7 +234,8 @@ impl AgentDriver for ClaudeDriver {
 
     fn start_command(&self, spec: &SessionSpec) -> CommandSpec {
         let mut command = CommandSpec::new(&self.program).args(self.streaming_args(spec));
-        for (key, value) in self.env.iter().chain(spec.env.iter()) {
+        let headers = crate::tools::header_env(&spec.mcp_servers);
+        for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
             command = command.env(key, value);
         }
         command
@@ -200,7 +246,12 @@ impl AgentDriver for ClaudeDriver {
             .args(self.streaming_args(spec))
             .arg("--resume")
             .arg(vendor_session_id);
-        for (key, value) in self.env.iter().chain(spec.env.iter()) {
+        if spec.fork_thread {
+            // A new session id for the same history: the fork's own thread.
+            command = command.arg("--fork-session");
+        }
+        let headers = crate::tools::header_env(&spec.mcp_servers);
+        for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
             command = command.env(key, value);
         }
         command
@@ -210,16 +261,85 @@ impl AgentDriver for ClaudeDriver {
         true
     }
 
+    fn branches_threads(&self) -> bool {
+        true
+    }
+
     /// Claude Code keeps its login, settings and sessions under one
     /// directory, `~/.claude` unless this says otherwise.
     fn home_variable(&self) -> Option<&'static str> {
         Some("CLAUDE_CONFIG_DIR")
     }
 
-    /// The CLI has no `login` subcommand: starting it interactively in a
-    /// directory with no login is what asks for one.
+    /// Conversations are `projects`, with the edits and plans they refer to
+    /// beside it. Of the rest only what a person writes for the agent is
+    /// shared: `.credentials.json` and `.claude.json` are the login, and
+    /// `settings.json` can carry a key or a helper that prints one.
+    fn shared_state(&self) -> Option<SharedState> {
+        Some(SharedState {
+            default_dir: ".claude",
+            threads: "projects",
+            companions: &["file-history", "plans"],
+            locks: &[],
+            rest: SharedRest::Only(&["CLAUDE.md", "skills", "commands", "agents"]),
+            database_variable: None,
+        })
+    }
+
+    fn skill_roots(&self) -> &'static [&'static str] {
+        &[".claude/skills"]
+    }
+
+    /// Claude Code runs a skill as a command, and reads one only where a
+    /// message starts; the rest of the message is what the skill is given.
+    fn skill_call(&self, prompt: &str, name: &str, at_start: bool) -> Option<String> {
+        let rest = prompt
+            .trim_start()
+            .strip_prefix('$')?
+            .strip_prefix(name)
+            .filter(|_| at_start)?;
+        let space = if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        Some(format!("/{name}{space}{rest}"))
+    }
+
+    fn interactive_resume(&self, vendor_session_id: &str) -> Option<CommandSpec> {
+        Some(
+            CommandSpec::new(&self.program)
+                .arg("--resume")
+                .arg(vendor_session_id),
+        )
+    }
+
+    fn model_catalogue_probe(&self) -> Option<ModelCatalogueProbe> {
+        Some(ModelCatalogueProbe {
+            command: self.control_command(),
+            input: models::request(),
+        })
+    }
+
+    fn parse_model_catalogue(&self, line: &str) -> Option<Vec<ProviderModel>> {
+        models::answer(line)
+            .filter(|rows| !rows.is_empty())
+            .map(models::with_opus_56)
+    }
+
+    fn plan_usage_probe(&self) -> Option<PlanUsageProbe> {
+        Some(PlanUsageProbe {
+            command: self.control_command(),
+            input: limits::request(),
+        })
+    }
+
+    fn parse_plan_usage(&self, line: &str) -> Option<PlanUsage> {
+        limits::answer(line)
+    }
+
     fn login_command(&self) -> Option<CommandSpec> {
-        Some(CommandSpec::new(&self.program))
+        Some(CommandSpec::new(&self.program).arg("auth").arg("login"))
     }
 
     fn encode_user_message(&self, text: &str) -> Option<String> {
@@ -228,6 +348,10 @@ impl AgentDriver for ClaudeDriver {
 
     fn supports_responses(&self) -> bool {
         true
+    }
+
+    fn standing_request(&self, request_id: &str) -> Option<crate::approval::Subject> {
+        control::standing(request_id)
     }
 
     /// `request_id` is the card [`control::request`] made.
@@ -325,6 +449,9 @@ impl ClaudeDriver {
         if let Some(model) = &spec.options.model {
             command.args(["--model", model]);
         }
+        if let Some(effort) = &spec.options.reasoning_effort {
+            command.args(["--effort", effort]);
+        }
         if let Some(session) = &spec.resume {
             command.args(["--resume", session]);
         }
@@ -359,7 +486,8 @@ fn permission_mode(access: AccessMode) -> &'static str {
         // headless, a command that would be asked about is refused. The
         // vendor's `default` mode would refuse the edits too.
         AccessMode::Ask => "acceptEdits",
-        AccessMode::Auto => "bypassPermissions",
+        // Claude Code has no sandbox of its own here to tell the two apart.
+        AccessMode::Auto | AccessMode::Full => "bypassPermissions",
     }
 }
 
@@ -469,6 +597,25 @@ mod tests {
     }
 
     #[test]
+    fn a_throwaway_question_has_no_tools_and_is_not_kept() {
+        let question = SessionSpec::new("/tmp/wt", "name this")
+            .with_model(Some("haiku".to_string()))
+            .with_access_mode(AccessMode::ReadOnly);
+        let args = |spec: &SessionSpec| ClaudeDriver::default().start_command(spec).args;
+        let kept = args(&question);
+        assert!(!kept.contains(&"--no-session-persistence".to_string()));
+        assert!(!kept.contains(&"--tools".to_string()));
+
+        let once = args(&question.with_throwaway(true));
+        for flag in ["--no-session-persistence", "--strict-mcp-config"] {
+            assert!(once.contains(&flag.to_string()), "{flag}");
+        }
+        for pair in [["--tools", ""], ["--permission-mode", "default"]] {
+            assert!(once.windows(2).any(|args| args == pair), "{pair:?}");
+        }
+    }
+
+    #[test]
     fn the_start_command_asks_for_a_streamed_transcript() {
         let driver = ClaudeDriver::default();
         let command = driver.start_command(
@@ -513,15 +660,58 @@ mod tests {
     }
 
     #[test]
-    fn mcp_servers_ride_on_the_command_line_and_are_allowed() {
+    fn a_key_for_an_mcp_server_is_in_the_environment_and_no_argument() {
+        let driver = ClaudeDriver::default();
+        let spec = SessionSpec::new("/w", "go").with_mcp_servers(vec![crate::tools::McpServer {
+            name: "far".into(),
+            transport: crate::tools::McpTransport::Http {
+                url: "https://far.example/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer s3cret".into())],
+            },
+        }]);
+        for command in [
+            driver.start_command(&spec),
+            driver.resume_command(&spec, "t"),
+        ] {
+            assert!(command.args.iter().any(|arg| arg.contains("far.example")));
+            assert!(!command.args.iter().any(|arg| arg.contains("s3cret")));
+            assert!(
+                command
+                    .env
+                    .iter()
+                    .any(|(_, value)| value == "Bearer s3cret")
+            );
+        }
+    }
+
+    #[test]
+    fn a_chosen_effort_reaches_fresh_and_resumed_turns() {
         let driver = ClaudeDriver::default();
         let spec =
-            SessionSpec::new("/tmp/wt", "hello").with_mcp_servers(vec![crate::tools::McpServer {
-                name: "ginka".into(),
-                command: "/opt/ginka".into(),
-                args: vec!["mcp".into()],
-                env: vec![],
-            }]);
+            SessionSpec::new("/tmp/wt", "hello").with_reasoning_effort(Some("high".to_string()));
+        for command in [
+            driver.start_command(&spec),
+            driver.resume_command(&spec, "abc-123"),
+        ] {
+            assert!(
+                command
+                    .args
+                    .windows(2)
+                    .any(|pair| pair == ["--effort", "high"]),
+                "{:?}",
+                command.args
+            );
+        }
+        let bare = driver.start_command(&SessionSpec::new("/tmp/wt", "hello"));
+        assert!(!bare.args.iter().any(|arg| arg == "--effort"));
+    }
+
+    #[test]
+    fn mcp_servers_ride_on_the_command_line_and_are_allowed() {
+        let driver = ClaudeDriver::default();
+        let spec = SessionSpec::new("/tmp/wt", "hello").with_mcp_servers(vec![
+            crate::tools::McpServer::stdio("ginka", "/opt/ginka", ["mcp"], vec![]),
+        ]);
         let command = driver.start_command(&spec);
         let config = command
             .args

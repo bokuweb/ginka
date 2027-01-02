@@ -26,17 +26,32 @@ pub enum ProviderKind {
     Cursor,
     /// Google's Gemini CLI.
     Gemini,
+    /// GitHub's Copilot CLI.
+    Copilot,
+    /// xAI's Grok Build CLI.
+    Grok,
+    /// Moonshot's Kimi Code CLI.
+    Kimi,
+    /// Alibaba's Qwen Code CLI.
+    Qwen,
+    /// Ginka's own agent, which ships with it and runs on an API key.
+    Ginka,
 }
 
 impl ProviderKind {
     /// Every provider, in the order pickers and settings list them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 11] = [
         Self::Claude,
         Self::Codex,
         Self::Amp,
         Self::OpenCode,
         Self::Cursor,
         Self::Gemini,
+        Self::Copilot,
+        Self::Grok,
+        Self::Kimi,
+        Self::Qwen,
+        Self::Ginka,
     ];
 
     /// The stable lowercase id, as serialized and as a flag takes it.
@@ -48,6 +63,11 @@ impl ProviderKind {
             Self::OpenCode => "opencode",
             Self::Cursor => "cursor",
             Self::Gemini => "gemini",
+            Self::Copilot => "copilot",
+            Self::Grok => "grok",
+            Self::Kimi => "kimi",
+            Self::Qwen => "qwen",
+            Self::Ginka => "ginka",
         }
     }
 
@@ -71,11 +91,16 @@ impl std::fmt::Display for ProviderKind {
 pub enum AccessMode {
     /// Read and reason, but every write and command needs approval.
     ReadOnly,
-    /// Edit freely inside the worktree; commands are approved.
+    /// Edit and run freely inside the worktree where the agent has a sandbox
+    /// to hold it there; anything that would leave it is asked about.
     #[default]
     Ask,
-    /// Edit and run without approval.
+    /// Edit and run without approval, inside the agent's sandbox where it has
+    /// one.
     Auto,
+    /// No approval and no sandbox: anything the user could do on the machine.
+    /// A person picks it; an agent cannot start another one in it.
+    Full,
 }
 
 impl AccessMode {
@@ -85,17 +110,19 @@ impl AccessMode {
             Self::ReadOnly => "read-only",
             Self::Ask => "ask",
             Self::Auto => "auto",
+            Self::Full => "full",
         }
     }
 
     /// Whether this mode allows strictly less than `other`: read-only is
-    /// narrower than ask, which is narrower than auto. A turn may run
+    /// narrower than ask, then auto, then full. A turn may run
     /// narrower than its conversation; never wider (N2).
     pub fn is_narrower_than(self, other: Self) -> bool {
         let rank = |mode: Self| match mode {
             Self::ReadOnly => 0,
             Self::Ask => 1,
             Self::Auto => 2,
+            Self::Full => 3,
         };
         rank(self) < rank(other)
     }
@@ -107,13 +134,14 @@ impl AccessMode {
         match text.trim().to_ascii_lowercase().as_str() {
             "read-only" | "read_only" | "readonly" | "plan" => Some(Self::ReadOnly),
             "ask" | "default" | "edit" => Some(Self::Ask),
-            "auto" | "full" | "bypass" => Some(Self::Auto),
+            "auto" => Some(Self::Auto),
+            "full" | "full-access" | "full_access" | "bypass" => Some(Self::Full),
             _ => None,
         }
     }
 
     /// Every mode, in the order a picker lists them: least to most.
-    pub const ALL: [AccessMode; 3] = [Self::ReadOnly, Self::Ask, Self::Auto];
+    pub const ALL: [AccessMode; 4] = [Self::ReadOnly, Self::Ask, Self::Auto, Self::Full];
 }
 
 /// One selectable value inside a model — an effort level, a service tier.
@@ -151,6 +179,21 @@ pub struct ProviderModel {
     pub reasoning_efforts: Vec<ProviderOption>,
     /// Service tiers accepted by this model, in picker order.
     pub service_tiers: Vec<ProviderOption>,
+    /// Added by the user; the provider does not list it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added: bool,
+    /// One the user marked, to find it before the rest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
+}
+
+/// Whether `id` can name a model: something, without blanks, that no command
+/// line takes for an option.
+pub fn is_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && !id.starts_with('-')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 impl ProviderModel {
@@ -162,6 +205,8 @@ impl ProviderModel {
             is_default: false,
             reasoning_efforts: Vec::new(),
             service_tiers: Vec::new(),
+            added: false,
+            favorite: false,
         }
     }
 
@@ -236,7 +281,9 @@ impl SessionOptions {
     /// Model, effort and tier are the driver's call: most transports carry
     /// them on the next turn. Access mode is not — loosening or tightening
     /// what an agent that is *already running* may touch deserves a fresh
-    /// session even where the transport would happily accept the change.
+    /// process even where the transport would happily accept the change.
+    /// (Where every turn is a process of its own, the next turn is one:
+    /// [`crate::rpc::Request::SetSessionAccess`].)
     /// Neither is the account: the vendor's thread lives in the account's
     /// directory, and a resume cannot cross directories (`docs/accounts.md`
     /// §5).

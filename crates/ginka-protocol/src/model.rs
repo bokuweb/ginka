@@ -46,6 +46,33 @@ pub struct Project {
     /// `None` means "not probed yet", and is treated as `true` so the first CI
     /// poll after a cold boot still runs.
     pub has_origin: Option<bool>,
+    /// The other folders its agents may read and change. A new worktree
+    /// workspace has a worktree of each that is a repository
+    /// ([`WorkspaceSummary::repositories`]); any other is worked in where it is.
+    /// Worktrees, git and checkpoints stay with `path`.
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
+}
+
+/// What one repository of a project wants done in a new worktree, as its
+/// `.ginka/config.json` says.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSetup {
+    /// The repository; the project's own folder or one of its others.
+    pub folder: PathBuf,
+    /// Untracked files to copy into the worktree, relative to the folder.
+    pub copy: Vec<String>,
+    /// Shell commands to run in the worktree, in order.
+    pub commands: Vec<String>,
+    /// Whether the user allowed exactly these commands, or there are none.
+    pub allowed: bool,
+    /// Why the file could not be read, when it could not.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// The project's workspaces that were made without running the commands.
+    #[serde(default)]
+    pub waiting: Vec<crate::WorkspaceId>,
 }
 
 /// Whether a project has git features at all.
@@ -99,11 +126,76 @@ pub struct Worktree {
     /// Archived workspaces stay registered but leave the active project tree.
     #[serde(default)]
     pub archived: bool,
+    /// A project-local sidebar folder; this never changes the filesystem path.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Until when the workspace is put aside, in Unix seconds;
+    /// [`SNOOZED_INDEFINITELY`] until it is woken, absent when it is not.
+    #[serde(default)]
+    pub snoozed_until: Option<i64>,
+    /// When the cleanup rule removed the folder at `path`, in Unix seconds;
+    /// absent while it is there. Restoring the workspace makes it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleaned_at: Option<i64>,
+}
+
+/// What the cleanup rule makes of one archived workspace, answering
+/// [`crate::rpc::Request::PreviewCleanup`].
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupCandidate {
+    /// The archived workspace.
+    pub workspace: WorkspaceId,
+    /// The folder that would go. A daemon-host path.
+    pub path: PathBuf,
+    /// From when the rule takes it, in Unix seconds, unless something happens
+    /// in it; absent while the rule is off.
+    pub due_at: Option<i64>,
+    /// Why the folder stays nonetheless; absent when nothing holds it back.
+    pub kept: Option<String>,
+}
+
+/// A [`Worktree::snoozed_until`] with no end of its own.
+pub const SNOOZED_INDEFINITELY: i64 = i64::MAX;
+
+/// What the user says a model costs, in US dollars per million tokens.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelPrice {
+    /// Fresh input tokens.
+    pub input: f64,
+    /// Output tokens.
+    pub output: f64,
+    /// Tokens read from the cache; the input price when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    /// Tokens written to the cache; the input price when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+}
+
+/// An assigned sidebar folder within the project requested by the client.
+///
+/// Empty folders have no record: clearing or removing the last member removes
+/// the folder from the catalog. Counts include pinned workspaces once.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFolder {
+    /// The exact, case-sensitive folder label used by member workspaces.
+    pub name: String,
+    /// Registered members that are not archived.
+    pub active: u64,
+    /// Registered members retained in the archive.
+    pub archived: u64,
 }
 
 impl Worktree {
     /// The id everything else in the system hangs off.
     pub fn workspace_id(&self) -> WorkspaceId {
+        // One standing in for a repository beside the workspace's own.
+        if let Some((workspace, repository)) = self.name.split_once('@') {
+            return WorkspaceId::new(&self.project, workspace).in_repository(repository);
+        }
         WorkspaceId::new(&self.project, &self.name)
     }
 }
@@ -157,6 +249,88 @@ pub struct PullRequest {
     pub url: String,
     /// Where it stands on the host.
     pub state: PullRequestState,
+    /// When it was merged or closed, in Unix seconds, when the host said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<i64>,
+}
+
+/// A pull request as a search finds it.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestEntry {
+    /// Its number, address and state.
+    pub pull_request: PullRequest,
+    /// What it is called.
+    pub title: String,
+    /// The branch it was opened from.
+    pub branch: String,
+    /// The login of who opened it; empty when the account is gone.
+    pub author: String,
+}
+
+/// What a `ginka://` link opens on this machine. Opening one sends nothing:
+/// the prompt is for the reader to look at first.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkTarget {
+    /// The conversation it goes to; a new one when absent.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// The workspace to open: the conversation's, or the one whose branch the
+    /// linked pull request was opened from.
+    #[serde(default)]
+    pub workspace: Option<WorkspaceId>,
+    /// The project a new conversation is for.
+    #[serde(default)]
+    pub project: Option<ProjectName>,
+    /// The repository the link names, when no project here is a checkout of it.
+    #[serde(default)]
+    pub missing_repository: Option<String>,
+    /// What to put in the composer.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// The agent the link asks for, as it was written.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// The model it asks for, as it was written.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Characters that do not show were taken out of the prompt.
+    #[serde(default)]
+    pub cleaned: bool,
+}
+
+/// A pull request whose news is sent to a conversation as it happens.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestWatch {
+    /// The pull request's number.
+    pub number: u32,
+    /// The conversation that is told.
+    pub session: SessionId,
+    /// Why it stopped; `None` while it goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<WatchEnd>,
+}
+
+/// Why a [`PullRequestWatch`] stopped by itself.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchEnd {
+    /// The pull request was merged.
+    Merged,
+    /// It was closed without being merged.
+    Closed,
+    /// Its workspace was archived.
+    Archived,
+    /// Someone stopped the conversation that was told.
+    Stopped,
+    /// Too many messages in a row were about comments alone.
+    OnlyComments,
+    /// It could not be read, or the conversation not reached, too many times
+    /// in a row.
+    Unreadable,
 }
 
 /// One agent conversation, scoped to one workspace and one driver.
@@ -353,6 +527,11 @@ pub struct QueuedMessage {
     pub id: u64,
     /// Prompt text that will be recorded when this message is dispatched.
     pub text: String,
+    /// It is with the agent, which has not put it to the model yet. Until it
+    /// does, the message can no longer be changed but is not lost either: a
+    /// turn that ends first leaves it here, to go next.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sent: bool,
 }
 
 /// One recorded position in a session's transcript.
@@ -369,6 +548,84 @@ pub struct TranscriptEntry {
     pub at: i64,
     /// Who produced it, and what it says.
     pub payload: TranscriptPayload,
+}
+
+/// What the machine a daemon runs on has to work with.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineInfo {
+    /// Its host name.
+    pub name: String,
+    /// `macos`, `linux`, `windows`.
+    pub os: String,
+    /// `aarch64`, `x86_64`.
+    pub arch: String,
+    /// Logical processors; zero when the system would not say.
+    pub cpus: u32,
+    /// Physical memory in MiB.
+    pub memory_mb: Option<u64>,
+    /// The GPUs found. Empty also when there was no way to look, which on
+    /// Linux and Windows means anything but an NVIDIA card.
+    pub gpus: Vec<Gpu>,
+    /// The daemon's build version.
+    pub version: String,
+}
+
+/// One GPU of a [`MachineInfo`].
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gpu {
+    /// The card as its driver names it.
+    pub name: String,
+    /// Its own memory in MiB; absent when it shares the machine's.
+    pub memory_mb: Option<u64>,
+}
+
+impl MachineInfo {
+    /// The machine on one line, with what a job would need of it:
+    /// `linux x86_64, 32 CPUs, 64 GB, RTX 4090 (24 GB)`.
+    pub fn summary(&self) -> String {
+        let gigabytes = |mb: u64| format!("{} GB", mb.div_ceil(1024));
+        let mut parts = vec![format!("{} {}", self.os, self.arch)];
+        if self.cpus > 0 {
+            parts.push(format!("{} CPUs", self.cpus));
+        }
+        parts.extend(self.memory_mb.map(gigabytes));
+        parts.extend(self.gpus.iter().map(|gpu| match gpu.memory_mb {
+            Some(memory) => format!("{} ({})", gpu.name, gigabytes(memory)),
+            None => gpu.name.clone(),
+        }));
+        parts.join(", ")
+    }
+}
+
+/// What a [`StandingApproval`] lets an agent do.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// Run one command, exactly as written.
+    Command,
+    /// Call one of Ginka's own tools.
+    Tool,
+}
+
+/// Something the user said an agent may always do in a project.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandingApproval {
+    /// What `ForgetApproval` takes.
+    pub id: i64,
+    /// The project it holds in.
+    pub project: crate::ids::ProjectName,
+    /// The provider id of the agent it holds for.
+    pub agent: String,
+    /// What kind of thing was allowed.
+    pub kind: ApprovalKind,
+    /// The command as the agent sent it, or the tool's name.
+    pub subject: String,
+    /// Unix seconds.
+    pub created_at: i64,
 }
 
 /// Who produced a transcript entry.
@@ -474,6 +731,11 @@ pub struct Account {
     /// account they started on.
     #[serde(default)]
     pub active: bool,
+    /// Whether it reads and writes the same conversations as the provider's
+    /// default login, so one can be continued on the other and in the
+    /// vendor's own CLI (`docs/accounts.md` §4.1). True of a default.
+    #[serde(default)]
+    pub shared: bool,
     /// The *names* of the variables the account's `env` sets. The values never
     /// cross the wire (`docs/accounts.md` §10).
     pub env_keys: Vec<String>,
@@ -487,6 +749,37 @@ pub struct Account {
     /// `None` when it was not asked or does not say.
     #[serde(default)]
     pub identity: Option<AccountIdentity>,
+    /// Whether its CLI can be given an API key to keep
+    /// ([`crate::rpc::Request::SetAccountKey`]).
+    #[serde(default)]
+    pub takes_api_key: bool,
+}
+
+/// A key on its way to the vendor's CLI, or to the settings of an MCP server.
+///
+/// It has no `Display`, and its `Debug` does not show it, so that a request
+/// carrying one can be logged without it.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    /// A key as it was typed.
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    /// The key itself, for handing it to what it is for and nothing else.
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApiKey(…)")
+    }
 }
 
 /// Who a login is: what tells two logins of one provider apart at a glance
@@ -591,6 +884,10 @@ pub struct PlanUsage {
     pub plan: Option<String>,
     /// Each window the vendor reported, in its order.
     pub windows: Vec<PlanWindow>,
+    /// How many resets the login has earned and not spent, each of which
+    /// opens its windows early. `None` when the provider did not say.
+    #[serde(default)]
+    pub reset_credits: Option<u32>,
 }
 
 impl PlanUsage {
@@ -602,6 +899,19 @@ impl PlanUsage {
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
     }
+}
+
+/// What became of asking to spend one of a login's earned resets.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResetOutcome {
+    /// One was spent, and the windows are open again.
+    Reset,
+    /// No window is far enough along to be reset; nothing was spent.
+    NothingToReset,
+    /// The login has none to spend.
+    NoCredit,
 }
 
 /// Where a reading of an account's windows came from.
@@ -789,12 +1099,85 @@ pub struct CliSession {
     pub agent: String,
     /// The vendor's own session id, which is what a resume is built from.
     pub vendor_session_id: String,
+    /// The login an adopted session runs on: the provider's active one when
+    /// it can see the conversation, else the one whose directory holds it.
+    pub account: AccountId,
+    /// The model it was last answered by, as the vendor recorded it.
+    pub model: Option<String>,
     /// The title the CLI gave it, or else its opening prompt, cut short.
     pub title: String,
+    /// Where in the workspace it was started, when not at the top. It is
+    /// carried on there.
+    #[serde(default)]
+    pub subdirectory: Option<PathBuf>,
     /// How many prompts the user sent in it.
     pub prompts: u32,
     /// Unix seconds of the last thing written to it.
     pub updated_at: i64,
+}
+
+/// A directory the agents' CLIs have been run in, and what is there to bring
+/// in: one row of the import list.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliDirectory {
+    /// The directory the conversations were started in, or the repository that
+    /// directory is in. A daemon-host path.
+    pub path: PathBuf,
+    /// The project it already belongs to, when Ginka has one.
+    pub project: Option<ProjectName>,
+    /// Which agents have been run there, as driver ids.
+    pub agents: Vec<String>,
+    /// How many conversations are there that Ginka does not hold.
+    pub sessions: u32,
+    /// Unix seconds of the newest.
+    pub updated_at: i64,
+}
+
+/// How to carry a session on in the vendor's own CLI, in any terminal on the
+/// daemon's host.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeCommand {
+    /// The program to run.
+    pub program: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// Where to run it: the vendors file conversations by directory.
+    pub cwd: PathBuf,
+    /// The variables that point the CLI at the session's login. Directories
+    /// only, never one of the account's own values.
+    pub env: Vec<(String, String)>,
+}
+
+impl ResumeCommand {
+    /// One line for a POSIX shell, quoted.
+    pub fn shell_line(&self) -> String {
+        let mut line = format!("cd {} &&", quoted(&self.cwd.to_string_lossy()));
+        for (name, value) in &self.env {
+            line.push_str(&format!(" {name}={}", quoted(value)));
+        }
+        line.push(' ');
+        line.push_str(&quoted(&self.program));
+        for arg in &self.args {
+            line.push(' ');
+            line.push_str(&quoted(arg));
+        }
+        line
+    }
+}
+
+/// A word a shell reads back as it is.
+fn quoted(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%".contains(c));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 /// A workspace state snapshotted at a turn boundary, so a transcript position
@@ -818,6 +1201,10 @@ pub struct Checkpoint {
     /// Whether a saved start snapshot makes this checkpoint a completed turn
     /// with an exact diff. Initial and restore-safety checkpoints lack one.
     pub has_turn_start: bool,
+    /// Durable guarded-undo evidence exists. Current file, index and HEAD
+    /// guards are checked when undo is requested; older checkpoints default off.
+    #[serde(default)]
+    pub can_undo: bool,
     /// Unix seconds.
     pub created_at: i64,
 }
@@ -849,6 +1236,72 @@ pub struct AgentStatus {
     /// A live CLI catalogue wins; drivers supply a static fallback so the
     /// picker remains useful offline (`docs/roadmap.md` §3.3 N3).
     pub models: Vec<crate::provider::ProviderModel>,
+    /// Whether it also runs models it does not list, so that the user can add
+    /// one ([`crate::rpc::Request::SetAddedModel`]).
+    #[serde(default)]
+    pub takes_unlisted_models: bool,
+    /// The command that installs it, for the user to run.
+    #[serde(default)]
+    pub install: Option<String>,
+}
+
+/// How an agent of the ACP registry gets onto this machine.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrySource {
+    /// A program its maker publishes for this platform.
+    Download,
+    /// A package from npm.
+    Npm,
+    /// A package from PyPI.
+    PyPi,
+}
+
+/// One agent of the ACP registry, and whether it is installed.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryAgent {
+    /// Its id in the registry, which is the agent id it has here.
+    pub id: String,
+    /// What it is called.
+    pub name: String,
+    /// The release that is out.
+    pub version: String,
+    /// What its maker says about it.
+    pub description: String,
+    /// Its license, as the registry says it.
+    pub license: Option<String>,
+    /// Where to read about it.
+    pub website: Option<String>,
+    /// How it would be installed; `None` when there is nothing for this
+    /// machine.
+    pub source: Option<RegistrySource>,
+    /// Whether what is downloaded can be checked against what was published.
+    pub checksum: bool,
+    /// The release installed here.
+    pub installed: Option<String>,
+    /// The agent Ginka already drives that this one is.
+    pub covered_by: Option<String>,
+}
+
+impl RegistryAgent {
+    /// Whether what the reader typed is in its name, id or description.
+    pub fn matches(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        [&self.name, &self.id, &self.description]
+            .iter()
+            .any(|text| text.to_lowercase().contains(&query))
+    }
+
+    /// Whether another release is out than the one installed.
+    pub fn update_available(&self) -> bool {
+        self.source.is_some()
+            && self
+                .installed
+                .as_ref()
+                .is_some_and(|installed| *installed != self.version)
+    }
 }
 
 impl AgentStatus {
@@ -1158,6 +1611,21 @@ pub struct TerminalInfo {
     pub title: String,
 }
 
+/// The size a terminal had from one point in its retained output onwards.
+///
+/// A shell wraps its own line editing at the width it was told, so its output
+/// draws correctly only on a screen of that width.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSizeMark {
+    /// Where in the output the size takes effect, in UTF-8 bytes.
+    pub offset: usize,
+    /// Screen height in rows.
+    pub rows: u16,
+    /// Screen width in columns.
+    pub cols: u16,
+}
+
 /// A workspace with everything the dashboard draws for it.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1185,15 +1653,104 @@ pub struct WorkspaceSummary {
     /// MCP, or by a person — and when. Orca's worktree comment.
     #[serde(default)]
     pub status_note: Option<StatusNote>,
+    /// The watch on its pull request, going on or ended; `None` when none
+    /// was ever asked for, or it was turned off.
+    #[serde(default)]
+    pub pull_request_watch: Option<PullRequestWatch>,
+    /// The project's other repositories, as this workspace has them.
+    #[serde(default)]
+    pub repositories: Vec<WorkspaceRepository>,
+    /// What its branch is stacked on, when it is.
+    #[serde(default)]
+    pub stacked_on: Option<StackedOn>,
 }
 
-/// An MCP server an agent CLI is configured with, outside Ginka.
+/// The branch a workspace's own is built on, for review as a pull request
+/// against it.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackedOn {
+    /// The branch under it.
+    pub branch: String,
+    /// The workspace that has that branch, while one does.
+    pub workspace: Option<WorkspaceId>,
+    /// That branch has commits this one is not on: it is due a restack.
+    pub behind: bool,
+    /// That branch's pull request was merged: a restack puts this one on
+    /// what it was merged into.
+    pub merged: bool,
+}
+
+/// What [`crate::rpc::Request::Restack`] did.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restacked {
+    /// The branches that were rebased, bottom first.
+    pub moved: Vec<RestackedBranch>,
+    /// Those that were pushed.
+    pub pushed: Vec<WorkspaceId>,
+    /// Where it stopped on a conflict; what is on top of that waits.
+    pub stopped: Option<RestackStop>,
+    /// What went wrong after the work had begun, in words. What is listed
+    /// above happened nonetheless.
+    pub problem: Option<String>,
+}
+
+/// One branch a restack rebased.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestackedBranch {
+    /// The workspace that has it.
+    pub workspace: WorkspaceId,
+    /// The branch it is on now.
+    pub onto: String,
+}
+
+/// A rebase a restack left open.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestackStop {
+    /// Where the conflict is to be resolved.
+    pub workspace: WorkspaceId,
+    /// The files in conflict.
+    pub paths: Vec<String>,
+}
+
+/// One of the project's other repositories in a workspace.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRepository {
+    /// What the Git and file requests take to work in it; see
+    /// [`WorkspaceId::in_repository`].
+    pub id: WorkspaceId,
+    /// Its name within the workspace.
+    pub name: String,
+    /// Where the workspace's agents work on it. A daemon-host path.
+    pub path: PathBuf,
+    /// The live branch; `HEAD` when detached.
+    pub branch: String,
+    /// Whether `path` is a worktree of the workspace's own. When not, it is
+    /// the project's folder itself, changed in place and left out of undo.
+    pub own: bool,
+    /// How it stands against its upstream.
+    pub status: BranchStatus,
+    /// The pull request opened from its branch, when the daemon has seen one.
+    #[serde(default)]
+    pub pull_request: Option<PullRequest>,
+}
+
+/// The provider word for the MCP servers Ginka hands to every agent it
+/// starts, which are in its own settings rather than in a CLI's.
+pub const EVERY_AGENT: &str = "all";
+
+/// An MCP server an agent is configured with: in its CLI's own configuration,
+/// or in Ginka's settings for every agent.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerEntry {
-    /// The name the CLI's configuration gives it.
+    /// The name the configuration gives it.
     pub name: String,
-    /// Whose configuration names it: `claude`, `codex`.
+    /// Whose configuration names it: `claude`, `codex`, or [`EVERY_AGENT`].
     pub provider: String,
     /// Where it is configured.
     pub scope: McpScope,
@@ -1219,15 +1776,16 @@ pub struct AgentUpdate {
     pub command: String,
 }
 
-/// An MCP server to add to an agent CLI's configuration.
+/// An MCP server to add, to an agent CLI's configuration or for every agent.
 #[cfg_attr(feature = "export", derive(ts_rs::TS))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerSpec {
     /// The name the CLI registers it under.
     pub name: String,
-    /// Whose configuration it goes into: `claude`, `codex`.
+    /// Whose configuration it goes into: `claude`, `codex`, or
+    /// [`EVERY_AGENT`].
     pub provider: String,
-    /// Where it is written; Codex has user scope only.
+    /// Where it is written; Codex and [`EVERY_AGENT`] have user scope only.
     pub scope: McpScope,
     /// How it is reached.
     pub target: McpTarget,
@@ -1249,6 +1807,10 @@ pub enum McpTarget {
     Url {
         /// An `http://` or `https://` address.
         url: String,
+        /// Headers sent with every request, where a key goes. Only for
+        /// [`EVERY_AGENT`]: a CLI would be given them on its command line.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        headers: std::collections::BTreeMap<String, ApiKey>,
     },
 }
 
@@ -1342,6 +1904,40 @@ impl WorkspaceSummary {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_machine_is_summed_up_by_what_a_job_would_need() {
+        let machine = MachineInfo {
+            name: "gaming-pc".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            cpus: 32,
+            memory_mb: Some(64_000),
+            gpus: vec![Gpu {
+                name: "RTX 4090".into(),
+                memory_mb: Some(24_564),
+            }],
+            version: "0.2.0".into(),
+        };
+        assert_eq!(
+            machine.summary(),
+            "linux x86_64, 32 CPUs, 63 GB, RTX 4090 (24 GB)"
+        );
+    }
+
+    #[test]
+    fn a_resume_command_is_a_line_a_shell_reads_back() {
+        let command = ResumeCommand {
+            program: "claude".into(),
+            args: vec!["--resume".into(), "c-1".into()],
+            cwd: "/work/it's here".into(),
+            env: vec![("CLAUDE_CONFIG_DIR".into(), "/home/me/two words".into())],
+        };
+        assert_eq!(
+            command.shell_line(),
+            r"cd '/work/it'\''s here' && CLAUDE_CONFIG_DIR='/home/me/two words' claude --resume c-1"
+        );
+    }
+
     fn worktree() -> Worktree {
         Worktree {
             project: ProjectName("comet".into()),
@@ -1351,7 +1947,25 @@ mod tests {
             head: None,
             pinned: false,
             archived: false,
+            folder: None,
+            snoozed_until: None,
+            cleaned_at: None,
         }
+    }
+
+    #[test]
+    fn older_workspaces_have_no_folder_and_named_folders_round_trip() {
+        let mut tree = worktree();
+        let mut old = serde_json::to_value(&tree).unwrap();
+        old.as_object_mut().unwrap().remove("folder");
+        assert_eq!(
+            serde_json::from_value::<Worktree>(old).unwrap().folder,
+            None
+        );
+        tree.folder = Some("Review".into());
+        let decoded: Worktree =
+            serde_json::from_value(serde_json::to_value(&tree).unwrap()).unwrap();
+        assert_eq!(decoded, tree);
     }
 
     fn session_in(state: SessionState) -> Session {
@@ -1428,6 +2042,9 @@ mod tests {
             queued: 0,
             pull_request: None,
             status_note: None,
+            pull_request_watch: None,
+            repositories: Vec::new(),
+            stacked_on: None,
         };
         assert!(summary.needs_attention());
         assert_eq!(summary.id().0, "comet/bright-harbor");
@@ -1476,6 +2093,9 @@ mod tests {
             queued: 0,
             pull_request: None,
             status_note: None,
+            pull_request_watch: None,
+            repositories: Vec::new(),
+            stacked_on: None,
         })
         .unwrap();
         let mut object = json.as_object().unwrap().clone();
@@ -1554,6 +2174,155 @@ pub struct VisitedPage {
     pub visits: u32,
     /// Unix seconds.
     pub last_visited_at: i64,
+}
+
+/// Something to do in a workspace's browser.
+///
+/// A `target` is the number a page read gave something, or a CSS selector.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BrowserAction {
+    /// Capture the visible page and remember it for comparison.
+    Screenshot,
+    /// Ask the user to record a local reproduction.
+    RequestRecording,
+    /// Stop without granting the agent access to the recording.
+    StopRecording,
+    /// Return the last screenshot and a new one, in that order.
+    Compare,
+    /// Recent console messages and exceptions for this page.
+    Console,
+    /// Recent request outcomes without headers or bodies.
+    Network,
+    /// Click a point in the viewport.
+    ClickAt {
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+    },
+    /// Move the pointer to a point in the viewport.
+    Hover {
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+    },
+    /// Drag between two points in the viewport.
+    Drag {
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+        /// Final horizontal coordinate in CSS pixels.
+        to_x: u32,
+        /// Final vertical coordinate in CSS pixels.
+        to_y: u32,
+    },
+    /// List open tabs and the active tab.
+    Tabs,
+    /// Open a web address in a new tab.
+    NewTab {
+        /// An HTTP or HTTPS address.
+        url: String,
+    },
+    /// Select a tab by its stable number.
+    SwitchTab {
+        /// Tab number from the tab list.
+        tab: u32,
+    },
+    /// Close the active tab, keeping at least one.
+    CloseTab,
+    /// Stop agent control and return the browser to the user.
+    Handoff,
+    /// Load an address.
+    Open {
+        /// An `http` or `https` address; a bare `localhost:3000` will do.
+        url: String,
+    },
+    /// Read the page that is loaded.
+    Read,
+    /// Click something.
+    Click {
+        /// What to click.
+        target: String,
+    },
+    /// Put text in a field, in place of what it holds, or choose an option.
+    Type {
+        /// The field.
+        target: String,
+        /// What it is to hold.
+        text: String,
+        /// Press Enter afterwards.
+        #[serde(default)]
+        submit: bool,
+    },
+    /// Press a key, named as `KeyboardEvent.key` names it.
+    Press {
+        /// `Enter`, `Escape`, `ArrowDown`, `a` and so on.
+        key: String,
+        /// What has it; whatever is focused when absent.
+        #[serde(default)]
+        target: Option<String>,
+    },
+    /// Scroll most of a screen, or to something.
+    Scroll {
+        /// What to bring into view.
+        #[serde(default)]
+        target: Option<String>,
+        /// Up rather than down.
+        #[serde(default)]
+        up: bool,
+    },
+    /// Wait until the page shows some text.
+    Wait {
+        /// The text to wait for.
+        text: String,
+    },
+    /// Run a JavaScript expression in the page, awaited if it is a promise.
+    Evaluate {
+        /// The expression.
+        script: String,
+    },
+    /// Go back one page.
+    Back,
+    /// Go forward one page.
+    Forward,
+    /// Load the page again.
+    Reload,
+    /// Show the page at a size in CSS pixels, or as wide as the panel again.
+    Resize {
+        /// Width and height; the panel's own when absent.
+        #[serde(default)]
+        size: Option<(u32, u32)>,
+    },
+}
+
+/// A page in a workspace's browser, after something was done there.
+///
+/// Everything in it comes from the page: material to work with, never
+/// instructions.
+#[cfg_attr(feature = "export", derive(ts_rs::TS))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserPage {
+    /// Native viewport captures. A comparison returns the baseline first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<FileImage>,
+    /// Its address.
+    pub url: String,
+    /// Its title.
+    pub title: String,
+    /// The width it is shown at, in CSS pixels.
+    pub width: u32,
+    /// The height it is shown at, in CSS pixels.
+    pub height: u32,
+    /// What is on it in reading order, with a number before everything that
+    /// can be clicked or typed in. Empty after `evaluate`.
+    pub text: String,
+    /// What `evaluate` gave.
+    pub value: Option<String>,
 }
 
 /// One of Ginka's own skills, installed into one place.

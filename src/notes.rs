@@ -64,6 +64,21 @@ pub struct NotesView {
 }
 
 impl NotesView {
+    /// Put the fields' placeholders in the language the window is now in.
+    pub fn retranslate(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (field, key) in [
+            (&self.search, "notes.search"),
+            (&self.title, "notes.title"),
+            (&self.tags, "notes.tags"),
+        ] {
+            let text = rust_i18n::t!(key).to_string();
+            field.update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+        let text = rust_i18n::t!("notes.body").to_string();
+        self.body
+            .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+    }
+
     pub fn new(link: Arc<DaemonLink>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(rust_i18n::t!("notes.search").to_string())
@@ -454,7 +469,7 @@ impl NotesView {
                                     .ghost()
                                     .flex_shrink_0()
                                     .when(self.selected_tag.is_none(), |this| {
-                                        this.bg(tokens.colors().row_active())
+                                        this.bg(tokens.colors().sidebar_selection())
                                     })
                                     .child(if self.selected_tag.is_none() {
                                         format!("✓ {}", rust_i18n::t!("notes.filter.all_tags"))
@@ -471,7 +486,9 @@ impl NotesView {
                                 Button::new(SharedString::from(format!("note-tag:{tag}")))
                                     .ghost()
                                     .flex_shrink_0()
-                                    .when(selected, |this| this.bg(tokens.colors().row_active()))
+                                    .when(selected, |this| {
+                                        this.bg(tokens.colors().sidebar_selection())
+                                    })
                                     .child(if selected {
                                         format!("✓ {tag}")
                                     } else {
@@ -511,8 +528,10 @@ impl NotesView {
                             .gap_0p5()
                             .rounded(px(tokens.radius.row))
                             .cursor_pointer()
-                            .when(chosen, |this| this.bg(tokens.colors().row_active()))
-                            .hover(|this| this.bg(tokens.colors().row_hover()))
+                            .when(chosen, |this| this.bg(tokens.colors().sidebar_selection()))
+                            .when(!chosen, |this| {
+                                this.hover(|this| this.bg(tokens.colors().sidebar_hover()))
+                            })
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.open(Some(&picked), cx)),
                             )
@@ -617,20 +636,7 @@ impl NotesView {
         let preview = self.preview;
         let body_text = self.body.read(cx).value().to_string();
         let segment = |id: &'static str, label: String, on: bool| {
-            div()
-                .id(id)
-                .px_2()
-                .py_0p5()
-                .rounded(px(5.))
-                .text_size(px(11.5))
-                .cursor_pointer()
-                .when(on, |this| this.bg(tokens.colors().row_active()))
-                .text_color(if on {
-                    tokens.colors().text_primary
-                } else {
-                    tokens.colors().text_muted
-                })
-                .child(label)
+            ginka_ui::chrome::segment(id, label, on, cx)
         };
 
         v_flex()
@@ -646,11 +652,7 @@ impl NotesView {
                     .border_color(tokens.colors().border_subtle)
                     .child(div().flex_1())
                     .child(
-                        h_flex()
-                            .p_0p5()
-                            .gap_0p5()
-                            .rounded(px(tokens.radius.row))
-                            .bg(tokens.colors().bg_surface)
+                        ginka_ui::chrome::segmented(cx)
                             .child(
                                 segment(
                                     "note-edit",

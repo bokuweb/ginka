@@ -5,8 +5,8 @@
 //! manager, a nix profile, a checkout — the settings override is the way out,
 //! and it wins outright (`docs/roadmap.md` §3.3 N14).
 
-use super::{AgentDriver, CommandSpec};
-use ginka_protocol::model::{AgentStatus, PlanUsage};
+use super::{AgentDriver, CommandSpec, PlanUsageProbe};
+use ginka_protocol::model::{AgentStatus, PlanUsage, ResetOutcome};
 use ginka_protocol::provider::{ProviderKind, ProviderModel};
 use std::time::Duration;
 
@@ -51,7 +51,11 @@ pub fn resolve_binary_in(
         return Some(override_path.to_path_buf());
     }
 
-    let name = provider.as_str();
+    // `ginka` on PATH is the command line, not the agent.
+    let name = match provider {
+        ProviderKind::Ginka => super::acp::BUILT_IN,
+        provider => provider.as_str(),
+    };
     search_path
         .iter()
         .map(|directory| directory.join(name))
@@ -150,11 +154,19 @@ pub fn probe_driver(driver: &dyn AgentDriver) -> AgentStatus {
 /// The same, under an account's environment (`docs/accounts.md` §4): what
 /// the CLI says about itself when pointed at that login's directory.
 pub fn probe_driver_with_env(driver: &dyn AgentDriver, env: &[(String, String)]) -> AgentStatus {
-    let version_output = run(&driver.probe_command(), env);
-    let installed = version_output.is_some();
-    let version = version_output
-        .as_deref()
-        .and_then(|output| driver.parse_version(output));
+    let (installed, version) = match driver.release() {
+        Some(release) => (
+            is_executable(std::path::Path::new(driver.program())),
+            Some(release.to_string()),
+        ),
+        None => {
+            let output = run(&driver.probe_command(), env);
+            let version = output
+                .as_deref()
+                .and_then(|output| driver.parse_version(output));
+            (output.is_some(), version)
+        }
+    };
 
     // Only worth asking if the binary answered at all.
     let (authenticated, detail) = match (installed, driver.auth_command()) {
@@ -184,6 +196,8 @@ pub fn probe_driver_with_env(driver: &dyn AgentDriver, env: &[(String, String)])
         detail: detail
             .or_else(|| (!installed).then(|| format!("{} is not on PATH", driver.program()))),
         models,
+        takes_unlisted_models: driver.takes_unlisted_models(),
+        install: crate::agent_updates::install_command(driver.id()).map(str::to_string),
     }
 }
 
@@ -284,9 +298,32 @@ const PLAN_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 /// answered with nothing the driver could read — and none of those is a
 /// reading of zero.
 pub fn probe_plan_usage(driver: &dyn AgentDriver, env: &[(String, String)]) -> Option<PlanUsage> {
+    ask(&driver.plan_usage_probe()?, env, |line| {
+        driver.parse_plan_usage(line)
+    })
+}
+
+/// Spend one of the resets an account has earned. `None` when the provider
+/// has none to spend or did not answer, which leaves it unknown whether one
+/// was spent.
+pub fn spend_reset_credit(
+    driver: &dyn AgentDriver,
+    env: &[(String, String)],
+    attempt: &str,
+) -> Option<Result<ResetOutcome, String>> {
+    ask(&driver.reset_credit_probe(attempt)?, env, |line| {
+        driver.parse_reset_credit(line)
+    })
+}
+
+/// Run a probe until a line of what it prints is the answer.
+fn ask<T>(
+    probe: &PlanUsageProbe,
+    env: &[(String, String)],
+    read: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
     use std::io::{BufRead as _, Write as _};
 
-    let probe = driver.plan_usage_probe()?;
     let mut process = std::process::Command::new(&probe.command.program);
     process.args(&probe.command.args);
     crate::agent::sanitize(&mut process);
@@ -335,7 +372,7 @@ pub fn probe_plan_usage(driver: &dyn AgentDriver, env: &[(String, String)]) -> O
             break;
         }
         match lines.recv_timeout(deadline - now) {
-            Ok(line) => answer = driver.parse_plan_usage(&line),
+            Ok(line) => answer = read(&line),
             Err(_) => break,
         }
     }
@@ -398,13 +435,25 @@ fn with_timeout(mut process: std::process::Command) -> Option<std::process::Outp
 }
 
 /// Ask every agent in a registry, in the order it offers them.
+///
+/// Asked side by side: each answer is a few processes starting up, and the
+/// caller waits for the slowest agent rather than for the sum of them.
 pub fn probe_all(registry: &super::Registry) -> Vec<AgentStatus> {
-    registry
+    let drivers: Vec<_> = registry
         .ids()
         .into_iter()
         .filter_map(|id| registry.get(id))
-        .map(|driver| probe_driver(driver.as_ref()))
-        .collect()
+        .collect();
+    std::thread::scope(|scope| {
+        let probes: Vec<_> = drivers
+            .iter()
+            .map(|driver| scope.spawn(move || probe_driver(driver.as_ref())))
+            .collect();
+        probes
+            .into_iter()
+            .filter_map(|probe| probe.join().ok())
+            .collect()
+    })
 }
 
 #[cfg(test)]

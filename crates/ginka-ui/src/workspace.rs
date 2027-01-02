@@ -13,10 +13,10 @@ use ginka_protocol::model::{
 };
 use ginka_protocol::{ProjectName, SessionId, WorkspaceId};
 use gpui::SharedString;
-use gpui_component::Icon;
+use gpui_component::{Icon, IconName};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The sidebar's rows, under the project they belong to.
 ///
@@ -33,17 +33,6 @@ pub struct ProjectGroup {
     /// The rows, each with the index it had in the flat list — which is what
     /// selection is addressed by.
     pub rows: Vec<(usize, SessionRow)>,
-}
-
-impl ProjectGroup {
-    /// The most urgent thing happening in this project, for ordering.
-    fn rank(&self) -> u8 {
-        self.rows
-            .iter()
-            .map(|(_, row)| row.attention_rank())
-            .min()
-            .unwrap_or(u8::MAX)
-    }
 }
 
 /// A registered project, as the sidebar's headings and the composer's project
@@ -67,6 +56,10 @@ pub struct ProjectRow {
     pub default_branch: SharedString,
     /// Git repository or plain folder; a plain folder hides branch, pull-request and worktree controls.
     pub kind: ProjectKind,
+    /// A repository with no `origin`, which can be published to GitHub.
+    pub unpublished: bool,
+    /// The other folders its agents may read and change.
+    pub folders: Vec<PathBuf>,
 }
 
 impl ProjectRow {
@@ -82,45 +75,148 @@ impl ProjectRow {
             path: project.path.to_string_lossy().to_string().into(),
             default_branch: project.default_branch.clone().into(),
             kind: project.kind,
+            unpublished: project.kind == ProjectKind::Git && project.has_origin == Some(false),
+            folders: project.folders.clone(),
         }
     }
 }
 
-/// A complete add-project dialog submission.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectDraft {
-    /// Human-readable name shown in the project rail.
-    pub label: String,
-    /// Source folder registered with the daemon.
-    pub path: PathBuf,
-}
-
-/// Why the add-project dialog cannot be submitted yet.
+/// What kind of folder a row's agents work in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectDraftError {
-    /// The display name is empty after trimming whitespace.
-    MissingName,
-    /// No source folder has been chosen.
-    MissingSource,
+pub enum Checkout {
+    /// The repository's own folder, the one that was registered.
+    Project,
+    /// A worktree cut beside it.
+    Worktree,
+    /// A folder that is not a repository, which has no worktrees.
+    Plain,
 }
 
-/// Validate and normalize values from the add-project dialog.
-///
-/// The name is checked before the source so Return from the focused name field
-/// reports the field the user is currently editing.
-pub fn validate_project_draft(
-    name: &str,
-    path: Option<PathBuf>,
-) -> Result<ProjectDraft, ProjectDraftError> {
-    let label = name.trim();
-    if label.is_empty() {
-        return Err(ProjectDraftError::MissingName);
+impl Checkout {
+    /// Which one `row` is, given the project it hangs under.
+    ///
+    /// Without the project — its listing is a separate request and may not
+    /// have arrived — the row reads as a worktree, which most are.
+    pub fn of(row: &SessionRow, project: Option<&ProjectRow>) -> Self {
+        match project {
+            Some(project) if project.kind == ProjectKind::Plain => Self::Plain,
+            Some(project) if row.path == Path::new(project.path.as_ref()) => Self::Project,
+            _ => Self::Worktree,
+        }
     }
-    let path = path.ok_or(ProjectDraftError::MissingSource)?;
-    Ok(ProjectDraft {
-        label: label.to_string(),
-        path,
-    })
+
+    /// The mark it is drawn with.
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Worktree => Icon::empty().path(icon::WORKTREE),
+            Self::Project | Self::Plain => Icon::new(IconName::Folder),
+        }
+    }
+
+    /// What it is called, in the reader's language.
+    pub fn label(self) -> String {
+        match self {
+            Self::Project => rust_i18n::t!("sidebar.checkout.project"),
+            Self::Worktree => rust_i18n::t!("sidebar.checkout.worktree"),
+            Self::Plain => rust_i18n::t!("sidebar.checkout.plain"),
+        }
+        .to_string()
+    }
+}
+
+/// The branch a new worktree is cut on, from what was typed for it.
+///
+/// Spaces become hyphens, since a branch cannot hold one and a few words are
+/// what people type. Any other name git refuses is git's to explain. `None`
+/// when nothing was typed.
+pub fn branch_from_input(typed: &str) -> Option<String> {
+    let branch = typed.split_whitespace().collect::<Vec<_>>().join("-");
+    (!branch.is_empty()).then_some(branch)
+}
+
+/// The folders a project dialog has gathered, the project's own one first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectFolders {
+    paths: Vec<PathBuf>,
+}
+
+impl ProjectFolders {
+    /// Those of a project that exists, whose own folder is `main`.
+    pub fn of(main: PathBuf, others: Vec<PathBuf>) -> Self {
+        let mut folders = Self { paths: vec![main] };
+        folders.add(others);
+        folders
+    }
+
+    /// Every folder, the project's own one first.
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// The project's own folder: the one worktrees are cut from.
+    pub fn main(&self) -> Option<&PathBuf> {
+        self.paths.first()
+    }
+
+    /// Add what was picked, once each. The first ever added is the main one.
+    pub fn add(&mut self, picked: impl IntoIterator<Item = PathBuf>) {
+        for path in picked {
+            if !self.paths.contains(&path) {
+                self.paths.push(path);
+            }
+        }
+    }
+
+    /// Take out the one at `index`; the next takes the place of the main one.
+    pub fn remove(&mut self, index: usize) {
+        if index < self.paths.len() {
+            self.paths.remove(index);
+        }
+    }
+
+    /// Make the one at `index` the project's own.
+    pub fn make_main(&mut self, index: usize) {
+        if index < self.paths.len() {
+            let path = self.paths.remove(index);
+            self.paths.insert(0, path);
+        }
+    }
+
+    /// The folders beside the main one.
+    pub fn others(&self) -> &[PathBuf] {
+        self.paths.get(1..).unwrap_or_default()
+    }
+
+    /// What to add and what to take out to get here from `before`.
+    pub fn changes(&self, before: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let missing = |from: &[PathBuf], of: &[PathBuf]| {
+            of.iter()
+                .filter(|path| !from.contains(path))
+                .cloned()
+                .collect()
+        };
+        (
+            missing(before, self.others()),
+            missing(self.others(), before),
+        )
+    }
+}
+
+/// What a folder is called: its last component, or all of it for a root.
+pub fn folder_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().to_string(),
+    )
+}
+
+/// A path as a reader writes it, with `~` for their home directory.
+pub fn short_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(below) if below.as_os_str().is_empty() => "~".to_string(),
+        Some(below) => format!("~/{}", below.display()),
+        None => path.display().to_string(),
+    }
 }
 
 /// The sidebar's tree: every registered project, with the workspaces in it.
@@ -134,6 +230,9 @@ pub fn validate_project_draft(
 /// A row whose project is not in `projects` still gets a group of its own: the
 /// two lists come from two requests, and a workspace with nowhere to hang is
 /// better shown under a heading of its own name than dropped.
+///
+/// Projects keep the order the reader gave them, whatever their agents are
+/// doing: a heading is a place to return to, and only the rows inside it move.
 pub fn tree(projects: &[ProjectRow], rows: &[SessionRow]) -> Vec<ProjectGroup> {
     let mut groups: Vec<ProjectGroup> = projects
         .iter()
@@ -155,9 +254,18 @@ pub fn tree(projects: &[ProjectRow], rows: &[SessionRow]) -> Vec<ProjectGroup> {
         }
     }
 
-    // Stable, so projects the daemon ordered keep that order among equals.
-    groups.sort_by_key(ProjectGroup::rank);
     groups
+}
+
+/// The one or two letters a project's square carries: the initials of its
+/// first two words, or the first letter of a name that is one word.
+pub fn monogram(label: &str) -> String {
+    label
+        .split(|character: char| !character.is_alphanumeric())
+        .filter_map(|word| word.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
 }
 
 /// The workspace a new chat in `project` starts in.
@@ -227,7 +335,7 @@ pub fn relative_age(now: i64, then: i64) -> String {
 /// recognisable at 12px where text is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
-    /// Anthropic's Claude Code; also what an unknown driver id reads as.
+    /// Anthropic's Claude Code.
     Claude,
     /// OpenAI's Codex CLI.
     Codex,
@@ -235,21 +343,42 @@ pub enum Agent {
     Gemini,
     /// The OpenCode CLI.
     OpenCode,
+    /// GitHub's Copilot CLI.
+    Copilot,
+    /// xAI's Grok Build.
+    Grok,
+    /// Moonshot's Kimi Code.
+    Kimi,
+    /// Alibaba's Qwen Code.
+    Qwen,
+    /// Ginka's own.
+    Ginka,
+    /// Any other, by its driver id: one installed from the ACP registry, or
+    /// one this build does not know.
+    Other(&'static str),
 }
 
 impl Agent {
     /// The agent a driver id names.
-    ///
-    /// An id this build has no glyph for reads as Claude rather than as
-    /// nothing: a row with no mark is harder to scan than a row with the wrong
-    /// one, and the agent's name is on the row's detail anyway.
     pub fn from_id(id: &str) -> Self {
         match id {
+            "claude" => Self::Claude,
             "codex" => Self::Codex,
             "gemini" => Self::Gemini,
             "opencode" => Self::OpenCode,
-            _ => Self::Claude,
+            "copilot" => Self::Copilot,
+            "grok" => Self::Grok,
+            "kimi" => Self::Kimi,
+            "qwen" => Self::Qwen,
+            "ginka" => Self::Ginka,
+            other => Self::Other(ginka_protocol::ids::intern(other)),
         }
+    }
+
+    /// What to call the agent a driver id names: its product name, or the id
+    /// itself for one this build does not know.
+    pub fn name_of(id: &str) -> &'static str {
+        Self::from_id(id).label()
     }
 
     /// The driver id this agent is started with.
@@ -262,6 +391,12 @@ impl Agent {
             Self::Codex => "codex",
             Self::Gemini => "gemini",
             Self::OpenCode => "opencode",
+            Self::Copilot => "copilot",
+            Self::Grok => "grok",
+            Self::Kimi => "kimi",
+            Self::Qwen => "qwen",
+            Self::Ginka => "ginka",
+            Self::Other(id) => id,
         }
     }
 
@@ -272,6 +407,12 @@ impl Agent {
             Self::Codex => icon::AGENT_ORBIT,
             Self::Gemini => icon::AGENT_CUBE,
             Self::OpenCode => icon::AGENT_PROMPT,
+            Self::Copilot => icon::AGENT_COPILOT,
+            Self::Grok => icon::AGENT_GROK,
+            Self::Kimi => icon::AGENT_KIMI,
+            Self::Qwen => icon::AGENT_QWEN,
+            Self::Ginka => icon::GINKA_MARK,
+            Self::Other(_) => icon::AGENT_OTHER,
         })
     }
 
@@ -284,6 +425,12 @@ impl Agent {
             Self::Codex => icon::LOGO_CODEX,
             Self::Gemini => icon::LOGO_GEMINI,
             Self::OpenCode => icon::LOGO_OPENCODE,
+            Self::Copilot => icon::AGENT_COPILOT,
+            Self::Grok => icon::AGENT_GROK,
+            Self::Kimi => icon::AGENT_KIMI,
+            Self::Qwen => icon::AGENT_QWEN,
+            Self::Ginka => icon::GINKA_MARK,
+            Self::Other(_) => icon::AGENT_OTHER,
         })
     }
 
@@ -296,7 +443,13 @@ impl Agent {
             Self::Claude => Some(gpui::rgb(0xd97757).into()),
             Self::Codex => Some(gpui::rgb(0x6f7df7).into()),
             Self::Gemini => Some(gpui::rgb(0x4796e3).into()),
-            Self::OpenCode => None,
+            Self::OpenCode
+            | Self::Copilot
+            | Self::Grok
+            | Self::Kimi
+            | Self::Ginka
+            | Self::Other(_) => None,
+            Self::Qwen => Some(gpui::rgb(0x615ced).into()),
         }
     }
 
@@ -307,6 +460,12 @@ impl Agent {
             Self::Codex => "Codex",
             Self::Gemini => "Gemini",
             Self::OpenCode => "OpenCode",
+            Self::Copilot => "GitHub Copilot",
+            Self::Grok => "Grok",
+            Self::Kimi => "Kimi Code",
+            Self::Qwen => "Qwen Code",
+            Self::Ginka => "Ginka",
+            Self::Other(id) => id,
         }
     }
 }
@@ -366,6 +525,10 @@ pub struct SessionRow {
     pub reasoning_effort: Option<String>,
     /// Service tier used by later turns of that session.
     pub service_tier: Option<String>,
+    /// What the conversation's agent may do without asking, when that is the
+    /// user's to change here: `None` with no session, and for one whose chat
+    /// channel sets it.
+    pub access_mode: Option<ginka_protocol::AccessMode>,
     /// The login the session runs on, when there is a session. A follow-up
     /// stays on it (`docs/accounts.md` §5).
     pub account: Option<ginka_protocol::AccountId>,
@@ -383,14 +546,27 @@ pub struct SessionRow {
     pub age: SharedString,
     /// Whether the worktree is archived; archived rows are left out of the list and of next/previous stepping.
     pub archived: bool,
+    /// Whether a cleanup removed its folder; restoring the row makes it again.
+    pub cleaned: bool,
+    /// Project-local grouping that persists independently of the git branch.
+    pub folder: Option<String>,
     /// Kept at the top of its project's list, in a section of its own.
     pub pinned: bool,
+    /// Until when the row is put aside, in Unix seconds; see
+    /// [`ginka_protocol::model::Worktree::snoozed_until`].
+    pub snoozed_until: Option<i64>,
     /// Follow-ups waiting in the session's queue, shown beside the status.
     pub queued: u32,
     /// Whether semantic search is ready for agents started in this worktree.
     pub indexed: bool,
     /// The pull request opened from the branch, drawn as its state's mark.
     pub pull_request: Option<PullRequest>,
+    /// The watch on that pull request, going on or ended.
+    pub pull_request_watch: Option<ginka_protocol::PullRequestWatch>,
+    /// The project's other repositories, as the workspace has them.
+    pub repositories: Vec<ginka_protocol::model::WorkspaceRepository>,
+    /// The branch its own is stacked on, when it is.
+    pub stacked_on: Option<ginka_protocol::model::StackedOn>,
     /// The line of status last written on the workspace, drawn under the
     /// title in the row's quietest colour.
     pub status_note: Option<SharedString>,
@@ -400,6 +576,11 @@ pub struct SessionRow {
     /// When the latest session last changed, in Unix seconds — the clock
     /// [`crate::seen::Seen`] measures "since the reader looked" by.
     pub updated_at: Option<i64>,
+}
+
+/// The access mode of `session`, unless the chat channel it came from sets it.
+fn access_to_change(session: &Session) -> Option<ginka_protocol::AccessMode> {
+    session.origin.is_none().then_some(session.access_mode)
 }
 
 /// The mark a pull request in `state` is drawn with: the same shapes GitHub
@@ -430,6 +611,7 @@ impl SessionRow {
         self.model = session.model.clone();
         self.reasoning_effort = session.reasoning_effort.clone();
         self.service_tier = session.service_tier.clone();
+        self.access_mode = access_to_change(session);
         self.agent = Agent::from_id(&session.agent);
         self.state = AgentState::from_session(session.state);
         self.session_state = Some(session.state);
@@ -459,6 +641,7 @@ impl SessionRow {
             model: session.and_then(|session| session.model.clone()),
             reasoning_effort: session.and_then(|session| session.reasoning_effort.clone()),
             service_tier: session.and_then(|session| session.service_tier.clone()),
+            access_mode: session.and_then(access_to_change),
             agent: session
                 .map(|session| Agent::from_id(&session.agent))
                 .unwrap_or(Agent::Claude),
@@ -469,18 +652,26 @@ impl SessionRow {
             state: session
                 .map(|session| AgentState::from_session(session.state))
                 .unwrap_or(AgentState::Idle),
-            // A running agent shows what it is doing; the timestamp is for the
-            // rows that have nothing to say.
-            age: summary
-                .last_commit_at
+            // When the conversation last moved, which is what its reader
+            // remembers it by; a workspace nobody has talked in has only its
+            // last commit to go on.
+            age: session
+                .map(|session| session.updated_at)
+                .or(summary.last_commit_at)
                 .map(|then| relative_age(now, then))
                 .unwrap_or_default()
                 .into(),
             archived: summary.worktree.archived,
+            cleaned: summary.worktree.cleaned_at.is_some(),
+            folder: summary.worktree.folder.clone(),
             pinned: summary.worktree.pinned,
+            snoozed_until: summary.worktree.snoozed_until,
             queued: summary.queued,
             indexed: summary.indexed,
             pull_request: summary.pull_request.clone(),
+            pull_request_watch: summary.pull_request_watch.clone(),
+            repositories: summary.repositories.clone(),
+            stacked_on: summary.stacked_on.clone(),
             status_note: summary
                 .status_note
                 .as_ref()
@@ -566,6 +757,7 @@ impl SessionRow {
             model: None,
             reasoning_effort: None,
             service_tier: None,
+            access_mode: None,
             status: BranchStatus::default(),
             path: PathBuf::new(),
             origin: origin.into(),
@@ -573,10 +765,16 @@ impl SessionRow {
             state,
             age: age.into(),
             archived,
+            folder: None,
             pinned: false,
+            snoozed_until: None,
+            cleaned: false,
             queued: 0,
             indexed: false,
             pull_request: None,
+            pull_request_watch: None,
+            repositories: Vec::new(),
+            stacked_on: None,
             status_note: None,
             session_state: None,
             updated_at: None,
@@ -652,10 +850,21 @@ impl SessionRow {
         ]
     }
 
-    /// The order the session list uses: pinned rows first — the reader put
-    /// them there — and then the attention sort within each part.
-    pub fn list_rank(&self) -> (bool, u8) {
-        (!self.pinned, self.attention_rank())
+    /// The shared sidebar and keyboard order: pins, ungrouped rows, then named
+    /// folders in lexical order; attention sorts rows inside each section.
+    /// Equal rows preserve their input order. Pinned rows stay above folders.
+    pub fn compare_list(&self, other: &Self) -> std::cmp::Ordering {
+        self.pinned
+            .cmp(&other.pinned)
+            .reverse()
+            .then_with(|| {
+                if self.pinned {
+                    std::cmp::Ordering::Equal
+                } else {
+                    self.folder.cmp(&other.folder)
+                }
+            })
+            .then_with(|| self.attention_rank().cmp(&other.attention_rank()))
     }
 
     /// The attention sort's key: working first (0), then rows waiting on the
@@ -675,7 +884,7 @@ impl SessionRow {
 
 /// Whether a sidebar row fuzzy-matches visible conversation metadata.
 ///
-/// Search covers the title, model, provider, project and branch independently;
+/// Search covers title, model, provider, project, branch and folder independently;
 /// joining them first would let a query cross field boundaries that are not
 /// visible next to each other.
 pub fn session_matches(row: &SessionRow, query: &str) -> bool {
@@ -690,6 +899,7 @@ pub fn session_matches(row: &SessionRow, query: &str) -> bool {
         row.agent.label(),
         row.origin.as_ref(),
         row.branch.as_ref(),
+        row.folder.as_deref().unwrap_or_default(),
     ];
     fields.into_iter().any(|field| {
         let mut matcher = Matcher::new(Config::DEFAULT);
@@ -697,42 +907,6 @@ pub fn session_matches(row: &SessionRow, query: &str) -> bool {
         let haystack = nucleo_matcher::Utf32Str::new(field, &mut buffer);
         pattern.score(haystack, &mut matcher).is_some()
     })
-}
-
-/// The first nine visible active workspaces addressed by number shortcuts.
-///
-/// The order is exactly the selected project's session list: attention first,
-/// then the daemon's stable order among equal states. Archived rows and rows
-/// hidden by the current search do not acquire an invisible shortcut.
-pub fn session_shortcuts(
-    rows: &[SessionRow],
-    project: &ProjectName,
-    query: &str,
-) -> Vec<WorkspaceId> {
-    visible_sessions(rows, project, query)
-        .into_iter()
-        .take(9)
-        .collect()
-}
-
-/// Every session the list shows for `project` and `query`, in the list's
-/// order — what next/previous session steps through.
-pub fn visible_sessions(
-    rows: &[SessionRow],
-    project: &ProjectName,
-    query: &str,
-) -> Vec<WorkspaceId> {
-    let mut visible = rows
-        .iter()
-        .filter(|row| !row.archived)
-        .filter(|row| row.origin.as_ref() == project.0)
-        .filter(|row| session_matches(row, query))
-        .collect::<Vec<_>>();
-    visible.sort_by_key(|row| row.attention_rank());
-    visible
-        .into_iter()
-        .map(|row| row.workspace.clone())
-        .collect()
 }
 
 /// The conversation before or after `current` in the list's own order —
@@ -817,7 +991,7 @@ mod tests {
             .position(|row| row.state == AgentState::Idle)
             .expect("an idle sample");
         rows[quiet].pinned = true;
-        rows.sort_by_key(SessionRow::list_rank);
+        rows.sort_by(SessionRow::compare_list);
         assert!(rows[0].pinned);
         assert_eq!(
             rows[1].state,
@@ -859,6 +1033,7 @@ mod tests {
             number: 12,
             url: "https://github.com/o/r/pull/12".into(),
             state: PullRequestState::Merged,
+            closed_at: None,
         });
         let row = SessionRow::from_summary(&summary, 1_000_000);
         assert_eq!(row.pull_request_icon(), Some(icon::GIT_MERGE));
@@ -882,74 +1057,41 @@ mod tests {
     }
 
     #[test]
-    fn numbered_shortcuts_follow_the_visible_projects_attention_order() {
-        let mut rows = SessionRow::samples();
-        rows.truncate(5);
-        for row in &mut rows {
-            row.origin = "comet".into();
-            row.archived = false;
-        }
-        rows[0].state = AgentState::Idle;
-        rows[1].state = AgentState::Working;
-        rows[2].state = AgentState::NeedsAttention;
-        rows[3].origin = "nebula".into();
-        rows[4].archived = true;
+    fn a_project_dialog_keeps_one_main_folder_and_says_what_changed() {
+        let path = PathBuf::from;
+        let mut folders = ProjectFolders::default();
+        assert_eq!(folders.main(), None);
+        assert!(folders.others().is_empty());
+        folders.add([path("/w/api"), path("/w/web"), path("/w/api")]);
+        assert_eq!(folders.main(), Some(&path("/w/api")));
+        folders.make_main(1);
+        assert_eq!(folders.paths(), [path("/w/web"), path("/w/api")]);
+        folders.remove(0);
+        assert_eq!(folders.main(), Some(&path("/w/api")), "the next one is");
 
-        let shortcuts = session_shortcuts(&rows, &ProjectName("comet".into()), "");
+        let mut folders = ProjectFolders::of(path("/w/api"), vec![path("/w/web")]);
+        folders.add([path("/w/docs")]);
+        folders.remove(1);
         assert_eq!(
-            shortcuts,
-            vec![
-                rows[1].workspace.clone(),
-                rows[2].workspace.clone(),
-                rows[0].workspace.clone(),
-            ]
+            folders.changes(&[path("/w/web")]),
+            (vec![path("/w/docs")], vec![path("/w/web")])
         );
     }
 
     #[test]
-    fn numbered_shortcuts_respect_search_and_stop_at_nine() {
-        let sample = SessionRow::samples().remove(0);
-        let rows = (0..12)
-            .map(|index| {
-                let mut row = sample.clone();
-                row.workspace = WorkspaceId(format!("comet/task-{index}"));
-                row.title = format!("Task {index}").into();
-                row.origin = "comet".into();
-                row
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            session_shortcuts(&rows, &ProjectName("comet".into()), "").len(),
-            9
-        );
-        assert_eq!(
-            session_shortcuts(&rows, &ProjectName("comet".into()), "task 11"),
-            vec![WorkspaceId("comet/task-11".into())]
-        );
+    fn a_path_is_shown_from_the_readers_home() {
+        let home = std::path::Path::new("/home/ada");
+        let short = |path: &str| short_path(std::path::Path::new(path), Some(home));
+        assert_eq!(short("/home/ada/work/api"), "~/work/api");
+        assert_eq!(short("/home/ada"), "~");
+        assert_eq!(short("/home/adam"), "/home/adam");
+        assert_eq!(folder_name(std::path::Path::new("/w/My App")), "My App");
     }
 
     #[test]
-    fn a_project_draft_requires_a_name_and_source_folder() {
-        assert_eq!(
-            validate_project_draft("   ", Some(PathBuf::from("/tmp/comet"))),
-            Err(ProjectDraftError::MissingName)
-        );
-        assert_eq!(
-            validate_project_draft("Comet", None),
-            Err(ProjectDraftError::MissingSource)
-        );
-    }
-
-    #[test]
-    fn a_project_draft_trims_the_display_name_before_submission() {
-        assert_eq!(
-            validate_project_draft("  Comet  ", Some(PathBuf::from("/tmp/comet"))),
-            Ok(ProjectDraft {
-                label: "Comet".into(),
-                path: PathBuf::from("/tmp/comet"),
-            })
-        );
+    fn an_agent_this_build_does_not_know_keeps_its_own_name() {
+        assert_eq!(Agent::name_of("claude"), "Claude Code");
+        assert_eq!(Agent::name_of("cursor"), "cursor");
     }
 
     #[test]
@@ -962,6 +1104,7 @@ mod tests {
             sort_order: 0,
             kind: ProjectKind::Git,
             has_origin: Some(true),
+            folders: Vec::new(),
         };
         assert_eq!(ProjectRow::from_project(&project).label, "Comet");
 
@@ -1092,6 +1235,9 @@ mod tests {
                 head: None,
                 pinned: false,
                 archived: false,
+                folder: None,
+                snoozed_until: None,
+                cleaned_at: None,
             },
             status: BranchStatus::default(),
             session,
@@ -1099,6 +1245,9 @@ mod tests {
             indexed: false,
             queued: 0,
             pull_request: None,
+            pull_request_watch: None,
+            stacked_on: None,
+            repositories: Vec::new(),
             status_note: None,
         }
     }
@@ -1164,6 +1313,22 @@ mod tests {
     }
 
     #[test]
+    fn the_access_mode_reaches_the_row_unless_a_chat_channel_sets_it() {
+        let mut active = session("codex", SessionState::Idle);
+        active.access_mode = ginka_protocol::AccessMode::Full;
+        let row = SessionRow::from_summary(&summary(Some(active.clone())), 1_000_000);
+        assert_eq!(row.access_mode, Some(ginka_protocol::AccessMode::Full));
+
+        active.origin = Some(ginka_protocol::model::SessionOrigin {
+            connector: "slack".into(),
+            channel: "C1".into(),
+            thread: "1.0".into(),
+        });
+        let row = SessionRow::from_summary(&summary(Some(active)), 1_000_000);
+        assert_eq!(row.access_mode, None);
+    }
+
+    #[test]
     fn a_row_takes_its_glyph_and_status_from_the_session_running_in_it() {
         let row = SessionRow::from_summary(
             &summary(Some(session("codex", SessionState::Running))),
@@ -1195,13 +1360,17 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_this_build_has_no_glyph_for_still_marks_its_row() {
-        assert_eq!(Agent::from_id("amp"), Agent::Claude);
+    fn an_agent_this_build_does_not_know_is_still_itself() {
+        // What the row's agent is started with, so never another's id.
+        assert_eq!(Agent::from_id("junie").driver_id(), "junie");
+        assert_eq!(Agent::name_of("junie"), "junie");
         assert_eq!(Agent::from_id("codex"), Agent::Codex);
     }
 
     fn status(id: &str, installed: bool, authenticated: Option<bool>) -> AgentStatus {
         AgentStatus {
+            takes_unlisted_models: false,
+            install: None,
             id: id.into(),
             display_name: id.into(),
             program: id.into(),
@@ -1266,6 +1435,8 @@ mod tests {
             path: format!("/tmp/{name}").into(),
             default_branch: default_branch.into(),
             kind: ProjectKind::Git,
+            unpublished: false,
+            folders: Vec::new(),
         }
     }
 
@@ -1276,6 +1447,19 @@ mod tests {
         assert_eq!(groups.len(), 1, "the samples are all one project");
         let indices: Vec<usize> = groups[0].rows.iter().map(|(index, _)| *index).collect();
         assert_eq!(indices, (0..rows.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_projects_square_carries_its_initials() {
+        for (label, letters) in [
+            ("Paper Shop", "PS"),
+            ("ginka", "G"),
+            ("trail-app-next", "TA"),
+            ("銀河 計画", "銀計"),
+            ("  ", ""),
+        ] {
+            assert_eq!(monogram(label), letters);
+        }
     }
 
     #[test]
@@ -1300,7 +1484,7 @@ mod tests {
     }
 
     #[test]
-    fn a_project_with_an_agent_working_in_it_rises() {
+    fn a_project_keeps_its_place_while_an_agent_works_in_another() {
         let mut quiet = SessionRow::from_summary(&summary(None), 0);
         quiet.origin = "quiet".into();
         let mut busy =
@@ -1311,9 +1495,9 @@ mod tests {
             &[project_row("quiet", "main"), project_row("busy", "main")],
             &[quiet, busy],
         );
-        assert_eq!(groups[0].project, "busy");
+        assert_eq!(groups[0].project, "quiet");
         assert_eq!(
-            groups[0].rows[0].0, 1,
+            groups[1].rows[0].0, 1,
             "the row keeps the index selection is addressed by"
         );
     }
@@ -1356,6 +1540,8 @@ mod tests {
         let id = row.workspace.clone();
         let folder = ProjectRow {
             kind: ProjectKind::Plain,
+            unpublished: false,
+            folders: Vec::new(),
             ..project_row("notes", "")
         };
         assert_eq!(workspace_for_new_chat(&[row], &folder), Some(id));
@@ -1368,6 +1554,35 @@ mod tests {
             workspace_for_new_chat(&[], &project_row("comet", "main")),
             None
         );
+    }
+
+    #[test]
+    fn a_row_says_whether_it_is_a_worktree_or_the_project_s_own_folder() {
+        let mut project = project_row("comet", "main");
+        let mut row = SessionRow::from_summary(&summary(None), 0);
+        assert_eq!(Checkout::of(&row, Some(&project)), Checkout::Worktree);
+
+        // Whatever branch is checked out there: the folder decides, so a
+        // repository sitting on a feature branch is not taken for a worktree.
+        row.path = PathBuf::from("/tmp/comet");
+        assert_eq!(Checkout::of(&row, Some(&project)), Checkout::Project);
+
+        project.kind = ProjectKind::Plain;
+        assert_eq!(Checkout::of(&row, Some(&project)), Checkout::Plain);
+        assert_eq!(Checkout::of(&row, None), Checkout::Worktree);
+    }
+
+    #[test]
+    fn a_typed_worktree_name_becomes_a_branch() {
+        assert_eq!(
+            branch_from_input("  fix the login ").as_deref(),
+            Some("fix-the-login")
+        );
+        assert_eq!(
+            branch_from_input("feat/login").as_deref(),
+            Some("feat/login")
+        );
+        assert_eq!(branch_from_input("   "), None);
     }
 
     #[test]
@@ -1389,7 +1604,17 @@ mod tests {
     fn a_glyph_names_the_driver_it_came_from() {
         // The row is what the user starts an agent from, so the mapping has to
         // survive the round trip.
-        for agent in [Agent::Claude, Agent::Codex, Agent::Gemini, Agent::OpenCode] {
+        for agent in [
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Gemini,
+            Agent::OpenCode,
+            Agent::Copilot,
+            Agent::Grok,
+            Agent::Kimi,
+            Agent::Qwen,
+            Agent::Ginka,
+        ] {
             assert_eq!(Agent::from_id(agent.driver_id()), agent);
         }
     }

@@ -110,6 +110,74 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0025_cron_session_target",
         include_str!("../../../db/migrations/0025_cron_session_target.sql"),
     ),
+    (
+        "0026_fork_thread",
+        include_str!("../../../db/migrations/0026_fork_thread.sql"),
+    ),
+    (
+        "0027_workspace_folder",
+        include_str!("../../../db/migrations/0027_workspace_folder.sql"),
+    ),
+    (
+        "0028_turn_undo",
+        include_str!("../../../db/migrations/0028_turn_undo.sql"),
+    ),
+    (
+        "0029_session_subdirectory",
+        include_str!("../../../db/migrations/0029_session_subdirectory.sql"),
+    ),
+    (
+        "0030_reset_credits",
+        include_str!("../../../db/migrations/0030_reset_credits.sql"),
+    ),
+    (
+        "0031_workspace_snooze",
+        include_str!("../../../db/migrations/0031_workspace_snooze.sql"),
+    ),
+    (
+        "0032_prompt_stash",
+        include_str!("../../../db/migrations/0032_prompt_stash.sql"),
+    ),
+    (
+        "0033_goal_turns",
+        include_str!("../../../db/migrations/0033_goal_turns.sql"),
+    ),
+    (
+        "0034_standing_approvals",
+        include_str!("../../../db/migrations/0034_standing_approvals.sql"),
+    ),
+    (
+        "0035_automatic_archive",
+        include_str!("../../../db/migrations/0035_automatic_archive.sql"),
+    ),
+    (
+        "0036_agent_models",
+        include_str!("../../../db/migrations/0036_agent_models.sql"),
+    ),
+    (
+        "0037_cleanup",
+        include_str!("../../../db/migrations/0037_cleanup.sql"),
+    ),
+    (
+        "0038_pull_request_watches",
+        include_str!("../../../db/migrations/0038_pull_request_watches.sql"),
+    ),
+    (
+        "0039_project_folders",
+        include_str!("../../../db/migrations/0039_project_folders.sql"),
+    ),
+    (
+        "0040_workspace_repositories",
+        include_str!("../../../db/migrations/0040_workspace_repositories.sql"),
+    ),
+    (
+        "0041_trusted_setups",
+        include_str!("../../../db/migrations/0041_trusted_setups.sql"),
+    ),
+    (
+        "0042_workspace_stacks",
+        include_str!("../../../db/migrations/0042_workspace_stacks.sql"),
+    ),
 ];
 
 /// Open the database, applying any migrations the file has not seen.
@@ -240,6 +308,47 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len());
+    }
+
+    #[test]
+    fn existing_workspaces_gain_no_folder_without_losing_identity_or_state() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure(&conn).unwrap();
+        let before_folders = MIGRATIONS
+            .iter()
+            .position(|(name, _)| *name == "0027_workspace_folder")
+            .expect("the workspace folder migration is registered");
+        for (_, sql) in &MIGRATIONS[..before_folders] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", before_folders)
+            .unwrap();
+        conn.execute(
+            "INSERT INTO projects (name, path, default_branch)
+             VALUES ('comet', '/tmp/comet', 'main')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO worktrees (project_name, name, branch, path, pinned, archived)
+             VALUES ('comet', 'topic', 'renamed', '/tmp/topic', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let row = crate::project::find_worktree(
+            &conn,
+            &ginka_protocol::WorkspaceId("comet/topic".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.name, "topic");
+        assert_eq!(row.branch, "renamed");
+        assert_eq!(row.path, std::path::PathBuf::from("/tmp/topic"));
+        assert!(row.pinned && row.archived);
+        assert!(row.folder.is_none());
     }
 
     #[test]

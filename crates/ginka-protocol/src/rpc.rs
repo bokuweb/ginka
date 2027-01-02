@@ -8,10 +8,10 @@
 use crate::ids::{AccountId, CheckpointId, ProjectName, SessionId, TerminalId, WorkspaceId};
 use crate::model::{
     Account, AgentStatus, Attachment, BranchInfo, ChangeSource, Changes, Checkpoint,
-    ConnectorState, ContentMatch, DiffSide, FileContent, FileEntry, GitCommit, Note, PlanSnapshot,
-    Project, ReviewComment, Session, SessionMatch, SessionOrigin, Skill, SlashCommand,
-    TerminalInfo, TranscriptEntry, UsageRow, WorkspaceContentMatch, WorkspaceFileMatch,
-    WorkspaceSummary,
+    CleanupCandidate, ConnectorState, ContentMatch, DiffSide, FileContent, FileEntry, GitCommit,
+    MachineInfo, Note, PlanSnapshot, Project, ReviewComment, Session, SessionMatch, SessionOrigin,
+    Skill, SlashCommand, TerminalInfo, TerminalSizeMark, TranscriptEntry, UsageRow,
+    WorkspaceContentMatch, WorkspaceFileMatch, WorkspaceFolder, WorkspaceSummary,
 };
 use crate::provider::{AccessMode, ProviderKind};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,32 @@ pub enum Request {
         #[serde(default)]
         label: Option<String>,
     },
+    /// Clone a repository with git and register it. Answers with the project
+    /// once the clone is done.
+    CloneProject {
+        /// What `git clone` takes, or `owner/name` for one on GitHub.
+        url: String,
+        /// The directory to make for it, on the daemon's host; one named after
+        /// the repository in Ginka's own directory when absent.
+        #[serde(default)]
+        into: Option<PathBuf>,
+        /// Optional reader-facing name, as for [`Request::AddProject`].
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// Make a GitHub repository for a project that has no `origin`, and push
+    /// its current branch there, with `gh`. Answers with its address.
+    PublishProject {
+        /// The project to publish.
+        project: ProjectName,
+        /// `name`, or `owner/name` for an organisation's; the project folder's
+        /// name when absent.
+        #[serde(default)]
+        repository: Option<String>,
+        /// Whether anyone can read it. Private unless asked.
+        #[serde(default)]
+        public: bool,
+    },
     /// Forget a project. The worktrees on disk are left alone: the daemon
     /// registered them, it did not create the user's code.
     RemoveProject {
@@ -48,6 +74,52 @@ pub enum Request {
         project: ProjectName,
         /// The new label; blank clears it.
         label: String,
+    },
+    /// Change which other folders a project's agents may read and change,
+    /// from their next turn. Nothing in the folders is touched. Answers with
+    /// the project; with neither list, as it is.
+    EditProjectFolders {
+        /// The project.
+        project: ProjectName,
+        /// Folders to add. Daemon-host paths.
+        #[serde(default)]
+        add: Vec<PathBuf>,
+        /// Folders to take out again.
+        #[serde(default)]
+        remove: Vec<PathBuf>,
+    },
+    /// What each of a project's repositories wants done in a new worktree.
+    ProjectSetup {
+        /// The project.
+        project: ProjectName,
+    },
+    /// Let a repository's setup commands run, now in the workspaces that wait
+    /// for them and from here on in every new worktree. Refused when the file
+    /// no longer says `commands`, which are what the user was shown.
+    AllowSetup {
+        /// The project.
+        project: ProjectName,
+        /// Which of its repositories, as [`Request::ProjectSetup`] names it.
+        folder: PathBuf,
+        /// The commands the user was shown.
+        commands: Vec<String>,
+    },
+    /// Write a repository's `.ginka/config.json`, and let its commands run as
+    /// [`Request::AllowSetup`] does.
+    SaveSetup {
+        /// The project.
+        project: ProjectName,
+        /// Which of its repositories, as [`Request::ProjectSetup`] names it.
+        folder: PathBuf,
+        /// Untracked files to copy into a new worktree.
+        copy: Vec<String>,
+        /// Shell commands to run in it, in order.
+        commands: Vec<String>,
+    },
+    /// Leave a workspace as it is, without the setup it waits for.
+    SkipSetup {
+        /// The workspace.
+        workspace: WorkspaceId,
     },
     /// Put a project at `index` in the rail's order; an index past the end
     /// is the end.
@@ -63,6 +135,18 @@ pub enum Request {
         /// Only this project's workspaces, when set.
         project: Option<ProjectName>,
     },
+    /// Assigned sidebar folders and member counts in one registered project.
+    /// This reads persisted metadata without polling git or changing state.
+    ListWorkspaceFolders {
+        /// The project whose catalog to read, including archived-only folders.
+        project: ProjectName,
+    },
+    /// What the cleanup rule would do with each archived workspace whose
+    /// folder is there. Reads git in each; removes nothing.
+    PreviewCleanup {
+        /// Only this project's workspaces, when set.
+        project: Option<ProjectName>,
+    },
     /// Create a worktree on `branch`, cutting it from `base` when the branch
     /// does not exist yet.
     CreateWorkspace {
@@ -72,6 +156,40 @@ pub enum Request {
         branch: String,
         /// What a new branch is cut from; the project's default branch when absent.
         base: Option<String>,
+    },
+    /// Create a worktree whose new branch is cut from another workspace's and
+    /// stacked on it: its diff and pull request are against that branch, and
+    /// [`Request::Restack`] keeps it there. Answers with the workspace.
+    /// Uncommitted work is not part of the branch, so it does not come along.
+    StackWorkspace {
+        /// The workspace to build on.
+        on: WorkspaceId,
+        /// The branch to cut; also names the worktree.
+        branch: String,
+    },
+    /// Say that a workspace's branch is stacked on that of another of its
+    /// project, or, with none, that it no longer is. Changes no branch.
+    SetStackedOn {
+        /// The workspace on top.
+        workspace: WorkspaceId,
+        /// The one under it.
+        on: Option<WorkspaceId>,
+    },
+    /// Rebase the branches of a workspace's stack, bottom first, each onto
+    /// the one under it — or, where that one's pull request was merged, onto
+    /// what it was merged into. Takes in the workspace, what it is on and
+    /// what is on it. Refused, with nothing changed, while an agent works in
+    /// one of them or one that has to move has uncommitted work. Answers with
+    /// [`Response::Restacked`].
+    Restack {
+        /// Any workspace of the stack.
+        workspace: WorkspaceId,
+        /// Push the branches `origin` already has, replacing their history
+        /// there unless it has commits this clone never had, and point their
+        /// pull requests at the branch each is on now. The branch at the bottom
+        /// is stacked on nothing, and is left alone.
+        #[serde(default)]
+        push: bool,
     },
     /// Make somewhere to work with no project at all.
     ///
@@ -90,12 +208,104 @@ pub enum Request {
         /// Remove it even with uncommitted work, which is then lost.
         force: bool,
     },
+    /// Assign a project-local sidebar folder without moving files.
+    SetWorkspaceFolder {
+        /// The immutable workspace id to organize.
+        workspace: WorkspaceId,
+        /// A trimmed name of at most 80 characters; blank or `None` clears it.
+        folder: Option<String>,
+    },
+    /// Assign a sidebar folder to a batch, committing all targets or none.
+    SetWorkspaceFolders {
+        /// Every target must belong to this registered project.
+        project: ProjectName,
+        /// Between 1 and 256 immutable ids; duplicates are updated once.
+        workspaces: Vec<WorkspaceId>,
+        /// Same name rules as `SetWorkspaceFolder`; blank or `None` clears it.
+        folder: Option<String>,
+    },
+    /// Put a workspace aside until a time, or wake it. Its agent goes on
+    /// working; a question, a failure or a message wakes it early.
+    SnoozeWorkspace {
+        /// The workspace to put aside or wake.
+        workspace: WorkspaceId,
+        /// Unix seconds still to come, or
+        /// [`crate::model::SNOOZED_INDEFINITELY`]; absent wakes it.
+        until: Option<i64>,
+    },
+    /// Put a prompt aside, to be taken back in any conversation.
+    StashPrompt {
+        /// The prompt as it would have been sent, attachments named in it.
+        text: String,
+    },
+    /// Take back the prompt put aside last. Answered with
+    /// [`Response::Draft`], empty when nothing is put aside.
+    TakeStashedPrompt,
+    /// List what agents may always do without asking.
+    ListApprovals {
+        /// Only this project's.
+        #[serde(default)]
+        project: Option<ProjectName>,
+    },
+    /// Take back something an agent may always do. It asks again next time.
+    ForgetApproval {
+        /// The approval's id.
+        id: i64,
+    },
+    /// Say what a model costs, or whose usage it counts as, for the turns
+    /// its vendor does not price. With neither, forget what was said.
+    SetModelPrice {
+        /// The model, as usage reports name it.
+        model: String,
+        /// Its price.
+        #[serde(default)]
+        price: Option<crate::model::ModelPrice>,
+        /// The model it is counted and priced as.
+        #[serde(default)]
+        same_as: Option<String>,
+    },
+    /// Add a model an agent takes but does not list, or forget one added.
+    SetAddedModel {
+        /// The agent, by driver id.
+        agent: String,
+        /// The model, as the agent's own `--model` would take it.
+        model: String,
+        /// Whether to add it rather than forget it.
+        added: bool,
+    },
+    /// Mark a model an agent offers as a favorite, or take the mark away.
+    SetFavoriteModel {
+        /// The agent, by driver id.
+        agent: String,
+        /// The model's id.
+        model: String,
+        /// Whether to mark it rather than unmark it.
+        favorite: bool,
+    },
     /// Pin or unpin a workspace.
     PinWorkspace {
         /// The workspace to pin or unpin.
         workspace: WorkspaceId,
         /// `true` pins it, `false` unpins it.
         pinned: bool,
+    },
+    /// Pin or unpin a project-local batch, committing all targets or none.
+    PinWorkspaces {
+        /// Every target must belong to this registered project.
+        project: ProjectName,
+        /// Between 1 and 256 immutable ids; duplicates are updated once.
+        workspaces: Vec<WorkspaceId>,
+        /// Set every target to this state, including already matching rows.
+        pinned: bool,
+    },
+    /// Archive or restore a project-local batch, committing all targets or none.
+    ArchiveWorkspaces {
+        /// Every target must belong to this registered project.
+        project: ProjectName,
+        /// Between 1 and 256 immutable ids; duplicates are updated once.
+        workspaces: Vec<WorkspaceId>,
+        /// Set every target to this state, including already matching rows.
+        archived: bool,
     },
     /// Archive or restore a workspace without deleting its worktree or history.
     ArchiveWorkspace {
@@ -126,18 +336,51 @@ pub enum Request {
     /// does not phone home. Answers `Ack`; the result arrives as
     /// `DaemonEvent::AgentUpdatesChecked`. Nothing is installed.
     CheckAgentUpdates,
+    /// The agents of the public ACP registry, and which are installed. Reads
+    /// the registry, so only when asked.
+    ListRegistryAgents,
+    /// Install an agent of the ACP registry into Ginka's own directory, or
+    /// bring it to the release that is out. Answers once it has been started
+    /// and has answered.
+    InstallRegistryAgent {
+        /// Its id in the registry.
+        id: String,
+    },
+    /// Take an installed registry agent out again. Its conversations stay
+    /// readable, and go on once it is installed again.
+    RemoveRegistryAgent {
+        /// Its id in the registry.
+        id: String,
+    },
+    /// Sign in to an installed registry agent, in a terminal in a
+    /// workspace's dock.
+    LoginRegistryAgent {
+        /// Its id in the registry.
+        id: String,
+        /// The workspace whose dock gets the terminal.
+        workspace: WorkspaceId,
+        /// The terminal's height.
+        rows: u16,
+        /// The terminal's width.
+        cols: u16,
+    },
     /// Which agents this machine has, and whether they are usable.
     ///
     /// Probing runs each vendor's CLI, so this is a request rather than
     /// something a client can work out for itself.
     ListAgents,
+    /// What the daemon's machine has to work with: platform, processors,
+    /// memory and GPUs. How a client with several daemons to ask picks the one
+    /// a job belongs on (`docs/hosts.md`).
+    Machine,
     /// Every login of every provider, the defaults first, with what the last
     /// probe said about each (`docs/accounts.md` §8).
     Accounts,
     /// Add a login: a directory for the provider's CLI to sign into.
     ///
-    /// The directory is created empty; the vendor fills it through
-    /// [`Request::LoginAccount`]. Ginka never holds the credential.
+    /// The vendor signs in through [`Request::LoginAccount`]. Ginka never
+    /// holds the credential. Unless `isolated`, the login shares the
+    /// provider's conversations, so any thread can be continued on it.
     AddAccount {
         /// A slug, immutable once created, unique across providers.
         id: AccountId,
@@ -145,6 +388,21 @@ pub enum Request {
         provider: ProviderKind,
         /// What the chip says.
         label: String,
+        /// A directory that already holds a login, such as the one a shell
+        /// alias points the CLI at. Ginka's own directory for the id when
+        /// absent. A daemon-host path, absolute.
+        #[serde(default)]
+        home: Option<PathBuf>,
+        /// Keep this login's conversations to itself.
+        #[serde(default)]
+        isolated: bool,
+    },
+    /// Make an isolated login share the provider's conversations. What it
+    /// has so far is moved into the shared store, where it still sees it;
+    /// refused, with nothing moved, if the two disagree about a file.
+    ShareAccount {
+        /// The account to share.
+        id: AccountId,
     },
     /// Forget a login. The directory holds the vendor's sign-in, which is the
     /// thing a person least wants deleted by accident, so it stays unless
@@ -173,10 +431,30 @@ pub enum Request {
         /// Terminal width in character cells.
         cols: u16,
     },
+    /// Give an API key to the account's CLI, which keeps it where it keeps its
+    /// own sign-in. Ginka passes it on and stores it nowhere. Offered by
+    /// accounts with [`crate::model::Account::takes_api_key`].
+    SetAccountKey {
+        /// The account that is to run on the key.
+        id: AccountId,
+        /// The key.
+        key: crate::model::ApiKey,
+        /// Go ahead although the account is signed in, which the key takes
+        /// the place of.
+        #[serde(default)]
+        replace: bool,
+    },
     /// Ask the provider how much of an account's rate-limit windows is left,
     /// without running a turn. Answers with the reading, and pushes it.
     RefreshPlanUsage {
         /// The account to read.
+        account: AccountId,
+    },
+    /// Spend one of the resets a login has earned, which opens its windows
+    /// early. It cannot be taken back, so a client asks the person first.
+    /// Answers with [`Response::ResetCredit`].
+    SpendResetCredit {
+        /// The account whose reset to spend.
         account: AccountId,
     },
     /// Sessions, newest first. `workspace` limits it; `origin` limits it to
@@ -188,6 +466,15 @@ pub enum Request {
         /// Only the session still answering this chat thread, when set.
         #[serde(default)]
         origin: Option<SessionOrigin>,
+    },
+    /// Sessions in any workspace with `query` in their title, the last active
+    /// first: what a prompt can cite. An empty query is every title.
+    FindSessions {
+        /// Text to look for in the title.
+        query: String,
+        /// Maximum sessions; 20 when absent.
+        #[serde(default)]
+        limit: Option<u32>,
     },
     /// Start an agent in a workspace and send it `prompt`.
     StartSession {
@@ -229,6 +516,19 @@ pub enum Request {
         reasoning_effort: Option<String>,
         /// Provider service tier; `None` selects the model's default.
         service_tier: Option<String>,
+    },
+    /// Change what a conversation's agent may do without asking, from its next
+    /// turn on. Answered with [`Response::Session`].
+    ///
+    /// A turn that is running keeps the mode it was started with. Only a
+    /// person asks for this: it is not offered over MCP, so an agent cannot
+    /// widen its own conversation. Refused for a conversation that came from a
+    /// chat platform, whose channel sets the mode.
+    SetSessionAccess {
+        /// The conversation to change.
+        session: SessionId,
+        /// The mode its later turns run under.
+        access_mode: AccessMode,
     },
     /// Ask the same question in several worktrees at once.
     ///
@@ -392,6 +692,42 @@ pub enum Request {
         #[serde(default)]
         account: Option<AccountId>,
     },
+    /// Carry a conversation on, in place, on another login or agent.
+    ///
+    /// Between logins that share conversations the vendor's own thread is
+    /// continued, with everything the agent remembers of it. Otherwise the
+    /// next turn starts a thread of its own and is handed a digest of the
+    /// transcript. Refused while the agent is working. A queue that a usage
+    /// limit was holding is let go. Answers with the session as it now is.
+    SwitchSession {
+        /// The conversation to carry on.
+        session: SessionId,
+        /// Login to continue on. The provider's active one when only the
+        /// agent is named.
+        #[serde(default)]
+        account: Option<AccountId>,
+        /// Driver id to continue on. The login's own provider when absent.
+        #[serde(default)]
+        agent: Option<String>,
+        /// Model for later turns; kept when absent and the agent is the same.
+        #[serde(default)]
+        model: Option<String>,
+    },
+    /// Carry a conversation on, in place, in another workspace — of its own
+    /// project or of another.
+    ///
+    /// The conversation moves, not its files: what the agent changed stays in
+    /// the workspace it was changed in, with the checkpoints of it. The
+    /// vendor's thread is about those files, so the next turn starts one of
+    /// its own, handed a digest that says where the earlier work is. Refused
+    /// while the agent is working, and for a conversation that is answering a
+    /// chat thread. Answers with the session as it now is.
+    MoveSession {
+        /// The conversation to move.
+        session: SessionId,
+        /// Where its later turns run.
+        workspace: WorkspaceId,
+    },
     /// Edit a prompt already sent and run the conversation again from it —
     /// MonoCode's edit-and-resend.
     ///
@@ -420,9 +756,9 @@ pub enum Request {
     },
     /// Bring one of those conversations in: a new session in `workspace`
     /// holding the vendor's id, so its next turn resumes that same thread,
-    /// with the conversation's recent turns as its transcript. On the
-    /// provider's system login, which is where the CLI keeps it. Answers
-    /// with the new session.
+    /// with the conversation's recent turns as its transcript, on the login
+    /// [`crate::model::CliSession::account`] names. Answers with the new
+    /// session.
     AdoptCliSession {
         /// The workspace the new session runs in.
         workspace: WorkspaceId,
@@ -430,6 +766,45 @@ pub enum Request {
         agent: String,
         /// The vendor's session id, from [`Response::CliSessions`].
         vendor_session_id: String,
+    },
+    /// Every directory on this host the agents' CLIs have been run in, newest
+    /// first, with how many conversations are there to bring in. Answers with
+    /// [`Response::CliDirectories`].
+    CliDirectories,
+    /// Bring in the conversations the CLIs keep for a project, each into the
+    /// workspace it was started in, leaving out the ones already held.
+    /// Answers with [`Response::CliImported`].
+    ImportCliSessions {
+        /// The project whose workspaces' directories are looked in.
+        project: ProjectName,
+        /// Only conversations written to in the last this many days; 30 when
+        /// absent, and everything when 0.
+        #[serde(default)]
+        days: Option<u32>,
+    },
+    /// Read what the vendor's own CLI has added to a session's thread since
+    /// Ginka last wrote to it, into the transcript. Sending a message does
+    /// this first by itself. Answers with [`Response::CliSynced`].
+    SyncCliSession {
+        /// The session whose thread may have been continued elsewhere.
+        session: SessionId,
+    },
+    /// How to carry a session on in the vendor's own CLI. Answers with
+    /// [`Response::ResumeCommand`].
+    ResumeCommand {
+        /// The session to resume there.
+        session: SessionId,
+    },
+    /// Carry a session on in the vendor's own CLI, in a terminal in its
+    /// workspace's dock. Refused while the agent is working. Answers with
+    /// [`Response::Terminal`].
+    OpenSessionInCli {
+        /// The session to resume there.
+        session: SessionId,
+        /// Terminal height in character cells.
+        rows: u16,
+        /// Terminal width in character cells.
+        cols: u16,
     },
     /// Find transcript entries containing `query`.
     SearchSessions {
@@ -497,6 +872,11 @@ pub enum Request {
         /// Fold into the last commit instead of making a new one.
         #[serde(default)]
         amend: bool,
+        /// Commit complete worktree contents of these literal file paths,
+        /// preserving other staged entries. Empty retains `all`/index scope;
+        /// a selection requires `all` and cannot be combined with `amend`.
+        #[serde(default)]
+        paths: Vec<String>,
     },
     /// Merge a workspace's branch into another — fan-out's "merge the
     /// winner". `into` defaults to the branch the project's own checkout is
@@ -772,12 +1152,29 @@ pub enum Request {
     GenerateCommitMessage {
         /// The workspace whose changes are described.
         workspace: WorkspaceId,
+        /// Caller-generated id echoed in the result to distinguish concurrent
+        /// generation in the same workspace. Legacy callers may omit it.
+        #[serde(default)]
+        generation_id: Option<String>,
         /// Driver id to write it with.
         #[serde(default)]
         agent: Option<String>,
         /// Describe only what is staged.
         #[serde(default)]
         staged: bool,
+        /// Describe complete contents of selected files instead. Empty uses
+        /// `staged`; a nonempty selection cannot also request staged scope.
+        #[serde(default)]
+        paths: Vec<String>,
+    },
+    /// Ask the conversation's agent, on a cheap model, what the user might say
+    /// next in it. Answers `Ack` at once; the suggestion arrives as
+    /// `DaemonEvent::PromptSuggested`. Refused while the agent is working.
+    /// One already made for where the conversation stands is given again
+    /// without asking a model.
+    SuggestPrompt {
+        /// The conversation.
+        session: SessionId,
     },
     /// Have an agent write a pull request's title and description from the
     /// branch's commits and its diff against the project's default branch,
@@ -820,6 +1217,14 @@ pub enum Request {
         /// Scan only this project's roots, not every registered project's.
         #[serde(default)]
         project: Option<ProjectName>,
+        /// Scan what an agent in this workspace finds: its worktree's roots
+        /// and the user's. Wins over `project`.
+        #[serde(default)]
+        workspace: Option<WorkspaceId>,
+        /// Only the enabled ones a prompt can call with `$name` that match
+        /// this, best first.
+        #[serde(default)]
+        query: Option<String>,
     },
     /// Enable or disable every copy of a skill, by renaming its `SKILL.md`.
     /// Nothing is deleted; `project` narrows the search the same way.
@@ -862,6 +1267,10 @@ pub enum Request {
     Usage {
         /// How many days back to count; 30 when absent.
         days: Option<u32>,
+        /// Count only these models, as the rows by model name them; all of
+        /// them when empty.
+        #[serde(default)]
+        models: Vec<String>,
     },
 
     /// A changed image as it was and as it is under `source` (Orca's image
@@ -879,7 +1288,8 @@ pub enum Request {
         #[serde(default)]
         old_path: Option<String>,
     },
-    /// The MCP servers the agent CLIs are configured with outside Ginka —
+    /// The MCP servers Ginka hands to every agent, and those the agent CLIs
+    /// are configured with outside Ginka —
     /// the user's, and with `workspace` that repository's and that
     /// project's own (MonoCode's Settings → MCP). Read-only.
     ListMcpServers {
@@ -888,7 +1298,8 @@ pub enum Request {
         workspace: Option<WorkspaceId>,
     },
     /// Add an MCP server to an agent CLI's own configuration, through that
-    /// CLI (`claude mcp add`, `codex mcp add`). A project or local scope
+    /// CLI (`claude mcp add`, `codex mcp add`), or to Ginka's settings for
+    /// every agent ([`crate::model::EVERY_AGENT`]). A project or local scope
     /// needs `workspace`, whose project it is written for. Not offered over
     /// MCP: an agent must not be able to install itself a server.
     AddMcpServer {
@@ -899,13 +1310,14 @@ pub enum Request {
         spec: crate::model::McpServerSpec,
     },
     /// Remove an MCP server from an agent CLI's configuration, through that
-    /// CLI. `scope` narrows where; `workspace` is needed for a project or
+    /// CLI, or from Ginka's settings. `scope` narrows where; `workspace` is needed for a project or
     /// local one.
     RemoveMcpServer {
         /// The workspace whose project a project or local scope refers to.
         #[serde(default)]
         workspace: Option<WorkspaceId>,
-        /// Whose configuration to change: `claude`, `codex`.
+        /// Whose configuration to change: `claude`, `codex`, or
+        /// [`crate::model::EVERY_AGENT`].
         provider: String,
         /// The server's configured name.
         name: String,
@@ -920,6 +1332,63 @@ pub enum Request {
     PullRequestChecks {
         /// The workspace whose branch's pull request to read.
         workspace: WorkspaceId,
+    },
+    /// What a `ginka://` link opens here. Opens and sends nothing itself.
+    OpenLink {
+        /// The whole link.
+        link: String,
+    },
+    /// Write a `ginka://` link: to a conversation, or to a prompt for a new
+    /// one. Answers `Link`.
+    MakeLink {
+        /// Link to this conversation.
+        #[serde(default)]
+        session: Option<SessionId>,
+        /// What to put in the composer, for the reader to send.
+        #[serde(default)]
+        prompt: Option<String>,
+        /// Name this workspace's repository in it. Wins over `project`.
+        #[serde(default)]
+        workspace: Option<WorkspaceId>,
+        /// Name this project's repository in it.
+        #[serde(default)]
+        project: Option<ProjectName>,
+        /// Ask for this agent.
+        #[serde(default)]
+        agent: Option<String>,
+        /// Ask for this model.
+        #[serde(default)]
+        model: Option<String>,
+    },
+    /// Find a repository's pull requests by number, title, branch or author,
+    /// read with `gh`: what `#` offers in the composer. Names a workspace, or
+    /// a project when there is none yet.
+    FindPullRequests {
+        /// The workspace whose repository to look in. Wins over `project`.
+        #[serde(default)]
+        workspace: Option<WorkspaceId>,
+        /// The project whose repository to look in.
+        #[serde(default)]
+        project: Option<ProjectName>,
+        /// What to look for; empty for the newest.
+        #[serde(default)]
+        query: String,
+        /// At most this many; 20 when absent.
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Watch the pull request open from a workspace's branch: failed and
+    /// passed checks, reviews, comments by people who can push, and conflicts
+    /// are sent to a conversation as they happen, while it is idle. Ends by
+    /// itself ([`crate::model::WatchEnd`]).
+    WatchPullRequest {
+        /// The workspace whose branch's pull request to watch.
+        workspace: WorkspaceId,
+        /// `false` stops watching.
+        watch: bool,
+        /// The conversation to tell; the workspace's latest when absent.
+        #[serde(default)]
+        session: Option<SessionId>,
     },
     /// Hand the failing checks of the workspace's pull request to an agent
     /// to fix — Orca's "Fix broken checks". Routed like `ResolveConflicts`;
@@ -1031,6 +1500,13 @@ pub enum Request {
     /// Put the worktree back to a checkpoint's state.
     RestoreCheckpoint {
         /// The checkpoint whose tree is restored.
+        checkpoint: CheckpointId,
+    },
+
+    /// Undo a completed turn while preserving its initial working files and
+    /// staging. Refuses later edits, changed HEAD and active overlapping agents.
+    UndoTurn {
+        /// The completed turn's checkpoint; older snapshots may lack evidence.
         checkpoint: CheckpointId,
     },
 
@@ -1209,7 +1685,7 @@ pub enum Request {
     },
 
     /// The daemon's settings (`settings.json`) as JSON, with every
-    /// environment value replaced by `[set]`: the names are the reader's to
+    /// environment and header value replaced by `[set]`: the names are the reader's to
     /// see, the values — keys and tokens — are not the wire's to carry.
     DaemonSettings,
     /// Change one top-level setting to a JSON value, checked against the
@@ -1255,8 +1731,31 @@ pub enum Request {
         /// Maximum pages; 8 when absent, at most 50.
         limit: Option<u32>,
     },
+    /// Do something in a workspace's browser and answer with the page. The
+    /// browser is in the app's window, which asks the user the first time.
+    UseBrowser {
+        /// The workspace whose browser to use.
+        workspace: WorkspaceId,
+        /// What to do there.
+        action: crate::model::BrowserAction,
+    },
+    /// A window will carry out an ask it was told of in `BrowserAsked`.
+    /// Refused when another window has it, or nobody waits for it any more.
+    TakeBrowserAsk {
+        /// The ask's id.
+        ask: String,
+    },
+    /// What came of an ask a window took.
+    AnswerBrowserAsk {
+        /// The ask's id.
+        ask: String,
+        /// The page; absent when it could not be done.
+        page: Option<crate::model::BrowserPage>,
+        /// Why it could not be done.
+        error: Option<String>,
+    },
     /// Put the skills that teach an agent to drive Ginka — `ginka-start`,
-    /// `ginka-chat`, `ginka-terminal`, `ginka-loop` — into Claude Code's and
+    /// `ginka-chat`, `ginka-terminal`, `ginka-browser`, `ginka-loop` — into Claude Code's and
     /// Codex's skills directories on the daemon's host. A different file
     /// already there is left alone unless `force`.
     InstallBundledSkills {
@@ -1336,15 +1835,40 @@ pub enum Response {
         /// Every registered project, in sidebar order.
         projects: Vec<Project>,
     },
-    /// Answers [`Request::AddProject`].
+    /// Answers [`Request::AddProject`] and [`Request::EditProjectFolders`].
     Project {
         /// The project as registered.
         project: Project,
+    },
+    /// Answers [`Request::ListRegistryAgents`].
+    RegistryAgents {
+        /// By name. Only the installed ones when the registry is out of reach.
+        agents: Vec<crate::model::RegistryAgent>,
+        /// Why the registry could not be read.
+        error: Option<String>,
+    },
+    /// Answers [`Request::ProjectSetup`], [`Request::AllowSetup`] and
+    /// [`Request::SaveSetup`], the project's own repository first.
+    ProjectSetup {
+        /// One for each repository.
+        setups: Vec<crate::model::FolderSetup>,
     },
     /// Answers [`Request::ListWorkspaces`].
     Workspaces {
         /// Every matching workspace, reconciled against git.
         workspaces: Vec<WorkspaceSummary>,
+    },
+    /// Answers [`Request::ListWorkspaceFolders`], ordered by exact label.
+    WorkspaceFolders {
+        /// Nonempty folders, each with active and archived member counts.
+        folders: Vec<WorkspaceFolder>,
+    },
+    /// Answers [`Request::PreviewCleanup`].
+    Cleanup {
+        /// After how many days the rule takes a folder; 0 is never.
+        days: u32,
+        /// The archived workspaces, by project.
+        workspaces: Vec<CleanupCandidate>,
     },
     /// A workspace that was just created, by [`Request::CreateWorkspace`] or
     /// [`Request::CreateScratchWorkspace`].
@@ -1356,6 +1880,11 @@ pub enum Response {
     Agents {
         /// One row per known driver, whether installed or not.
         agents: Vec<AgentStatus>,
+    },
+    /// Answers [`Request::Machine`].
+    Machine {
+        /// The machine the daemon runs on.
+        machine: MachineInfo,
     },
     /// Answers [`Request::Accounts`].
     Accounts {
@@ -1373,7 +1902,14 @@ pub enum Response {
         /// The reading; `None` when the provider could not be asked.
         snapshot: Option<PlanSnapshot>,
     },
-    /// Answers [`Request::ListSessions`].
+    /// Answers [`Request::SpendResetCredit`].
+    ResetCredit {
+        /// What the provider did.
+        outcome: crate::model::ResetOutcome,
+        /// The windows afterwards, when they could be read.
+        snapshot: Option<PlanSnapshot>,
+    },
+    /// Answers [`Request::ListSessions`] and [`Request::FindSessions`].
     Sessions {
         /// Matching sessions, newest first.
         sessions: Vec<Session>,
@@ -1432,6 +1968,26 @@ pub enum Response {
         /// One row per server, provider and scope.
         servers: Vec<crate::model::McpServerEntry>,
     },
+    /// Answers [`Request::PublishProject`].
+    Published {
+        /// Where the new repository is read.
+        url: String,
+    },
+    /// Answers [`Request::OpenLink`].
+    LinkTarget {
+        /// What it opens.
+        target: crate::model::LinkTarget,
+    },
+    /// Answers [`Request::MakeLink`].
+    Link {
+        /// The link.
+        link: String,
+    },
+    /// Answers [`Request::FindPullRequests`].
+    PullRequests {
+        /// Best match first.
+        found: Vec<crate::model::PullRequestEntry>,
+    },
     /// A pull request's checks, in the order `gh` lists them.
     Checks {
         /// One row per check.
@@ -1484,6 +2040,11 @@ pub enum Response {
         /// The image; `None` when the reference is missing, unsafe, oversized or not an image.
         image: Option<crate::model::FileImage>,
     },
+    /// Answers [`Request::ListApprovals`].
+    Approvals {
+        /// By project, oldest first.
+        approvals: Vec<crate::model::StandingApproval>,
+    },
     /// Answers [`Request::ComposerDraft`].
     Draft {
         /// The saved draft; empty when there is none.
@@ -1528,6 +2089,10 @@ pub enum Response {
     TerminalHistory {
         /// The retained output, escapes and all, oldest first.
         data: String,
+        /// The sizes it was written at, by ascending offset into `data`. The
+        /// first is at 0; empty when the sizes were not recorded.
+        #[serde(default)]
+        sizes: Vec<TerminalSizeMark>,
     },
     /// Answers [`Request::Usage`].
     Usage {
@@ -1541,9 +2106,14 @@ pub enum Response {
         /// when there is none, and nothing was estimated.
         #[serde(default)]
         rates_fetched_at: Option<i64>,
-        /// What each model cost, including agents run outside Ginka.
+        /// What each model cost, including agents run outside Ginka. Every
+        /// model, also when only some were asked for: these are the choices.
         #[serde(default)]
         by_model: Vec<UsageRow>,
+        /// The models asked for that there are rows of; the other reports
+        /// count these alone. Empty when all were asked for.
+        #[serde(default)]
+        models: Vec<String>,
         /// What each project cost, including agents run in its folders
         /// outside Ginka.
         #[serde(default)]
@@ -1576,6 +2146,33 @@ pub enum Response {
         /// Newest first, without the ones Ginka's sessions already hold.
         sessions: Vec<crate::model::CliSession>,
     },
+    /// Answers [`Request::CliDirectories`].
+    CliDirectories {
+        /// Newest first.
+        directories: Vec<crate::model::CliDirectory>,
+    },
+    /// What [`Request::ImportCliSessions`] did.
+    CliImported {
+        /// The sessions made, newest conversation first.
+        sessions: Vec<Session>,
+        /// Conversations that could not be read.
+        failed: u32,
+    },
+    /// What [`Request::SyncCliSession`] found.
+    CliSynced {
+        /// Transcript entries added; 0 when nothing happened elsewhere.
+        added: u32,
+    },
+    /// Answers [`Request::ResumeCommand`].
+    ResumeCommand {
+        /// What to run, where, and with which directories.
+        command: crate::model::ResumeCommand,
+    },
+    /// What [`Request::Restack`] did.
+    Restacked {
+        /// The branches it moved and pushed, and where it stopped.
+        outcome: crate::model::Restacked,
+    },
     /// What [`Request::Sync`] did.
     Synced {
         /// Commits came in from the remote.
@@ -1595,7 +2192,7 @@ pub enum Response {
     },
     /// The daemon's settings, secrets left out.
     DaemonSettings {
-        /// The settings file as JSON text, every environment value replaced by `[set]`.
+        /// The settings file as JSON text, every environment and header value replaced by `[set]`.
         json: String,
     },
     /// Runtime provider choices, including disabled providers.
@@ -1604,6 +2201,11 @@ pub enum Response {
         providers: Vec<ProviderSetting>,
     },
     /// Pages the address bar can offer.
+    BrowserPage {
+        /// The page as it is now.
+        page: crate::model::BrowserPage,
+    },
+    /// Answer to `BrowserSuggestions`.
     BrowserSuggestions {
         /// Most frecent first.
         pages: Vec<crate::model::VisitedPage>,
@@ -1655,6 +2257,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn commit_message_generation_ids_roundtrip_and_default_for_legacy_callers() {
+        let request = Request::GenerateCommitMessage {
+            workspace: WorkspaceId("comet/harbor".into()),
+            generation_id: Some("caller-id".into()),
+            agent: None,
+            staged: false,
+            paths: Vec::new(),
+        };
+        let mut wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Request>(wire.clone()).unwrap(),
+            request
+        );
+        wire.as_object_mut().unwrap().remove("generation_id");
+        assert!(matches!(
+            serde_json::from_value::<Request>(wire).unwrap(),
+            Request::GenerateCommitMessage {
+                generation_id: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn commit_file_selections_roundtrip_and_legacy_requests_keep_their_scope() {
+        for request in [
+            Request::Commit {
+                workspace: WorkspaceId("comet/harbor".into()),
+                message: "Selected files".into(),
+                all: true,
+                amend: false,
+                paths: vec!["[new].txt".into()],
+            },
+            Request::GenerateCommitMessage {
+                workspace: WorkspaceId("comet/harbor".into()),
+                generation_id: None,
+                agent: None,
+                staged: false,
+                paths: vec!["[new].txt".into()],
+            },
+        ] {
+            let mut wire = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                serde_json::from_value::<Request>(wire.clone()).unwrap(),
+                request
+            );
+            wire.as_object_mut().unwrap().remove("paths");
+            match serde_json::from_value::<Request>(wire).unwrap() {
+                Request::Commit { paths, .. } | Request::GenerateCommitMessage { paths, .. } => {
+                    assert!(paths.is_empty());
+                }
+                other => panic!("expected a commit request, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn optional_fields_may_be_omitted_by_a_client_that_does_not_care() {
         // The CLI writes these by hand in its tests and an MCP caller writes
         // them from a schema; neither should have to send explicit nulls.
@@ -1690,6 +2349,22 @@ mod tests {
             Request::ForkSession {
                 agent: None,
                 account: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_account_added_by_an_older_client_shares_and_lives_in_ginkas_directory() {
+        let request: Request = serde_json::from_str(
+            r#"{"method":"add_account","id":"claude-work","provider":"claude","label":"Work"}"#,
+        )
+        .expect("an account with neither option");
+        assert!(matches!(
+            request,
+            Request::AddAccount {
+                home: None,
+                isolated: false,
                 ..
             }
         ));
@@ -1760,6 +2435,24 @@ mod tests {
             Request::CliSessions {
                 workspace: WorkspaceId("comet/harbor".into()),
             },
+            Request::SwitchSession {
+                session: SessionId("s-1".into()),
+                account: Some(AccountId("claude-work".into())),
+                agent: None,
+                model: None,
+            },
+            Request::MoveSession {
+                session: SessionId("s-1".into()),
+                workspace: WorkspaceId("orbit/main".into()),
+            },
+            Request::CliDirectories,
+            Request::ImportCliSessions {
+                project: ProjectName("comet".into()),
+                days: Some(0),
+            },
+            Request::SyncCliSession {
+                session: SessionId("s-1".into()),
+            },
             Request::AdoptCliSession {
                 workspace: WorkspaceId("comet/harbor".into()),
                 agent: "claude".into(),
@@ -1774,6 +2467,9 @@ mod tests {
                 path: "src/main.rs".into(),
                 header: "@@ -1 +1 @@".into(),
                 staged: true,
+            },
+            Request::ListWorkspaceFolders {
+                project: ProjectName("comet".into()),
             },
             Request::SelectAccount {
                 id: AccountId("codex-work".into()),

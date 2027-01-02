@@ -120,6 +120,25 @@ fn extension_of(name: &str) -> Option<String> {
     usable.then(|| extension.to_ascii_lowercase())
 }
 
+/// The attachments whose paths are in `text`, as [`expand_references`] put
+/// them there, each once.
+pub fn mentioned(text: &str, root: &Path) -> Vec<PathBuf> {
+    let prefix = format!("{}/", root.display());
+    let mut found = Vec::new();
+    for (start, _) in text.match_indices(&prefix) {
+        let name: String = text[start + prefix.len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.')
+            .collect();
+        // A sentence can end right after it.
+        let path = root.join(name.trim_end_matches('.'));
+        if path.is_file() && !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    found
+}
+
 /// Replace every attachment reference in `text` with the file's path on the
 /// daemon's host.
 ///

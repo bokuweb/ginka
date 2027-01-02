@@ -20,10 +20,10 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use ginka_protocol::TerminalId;
-use ginka_protocol::model::TerminalInfo;
+use ginka_protocol::model::{TerminalInfo, TerminalSizeMark};
 use gpui::Keystroke;
 use std::ops::Range;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// A workspace file location recognized in one terminal row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,7 @@ impl TerminalFileLink {
 /// Absolute paths are accepted only beneath `worktree`; relative paths may
 /// not contain a parent component. The conservative filename check avoids
 /// turning ordinary shell words and URLs into misleading links.
-pub fn file_links(line: &str, worktree: &Path) -> Vec<TerminalFileLink> {
+pub fn file_links(line: &str, worktree: &Path, others: &[PathBuf]) -> Vec<TerminalFileLink> {
     let characters = line.chars().collect::<Vec<_>>();
     let mut links = Vec::new();
     let mut cursor = 0;
@@ -90,7 +90,7 @@ pub fn file_links(line: &str, worktree: &Path) -> Vec<TerminalFileLink> {
         }
 
         let candidate = characters[start..end].iter().collect::<String>();
-        if let Some((path, line, column)) = parse_file_location(&candidate, worktree) {
+        if let Some((path, line, column)) = parse_file_location(&candidate, worktree, others) {
             links.push(TerminalFileLink {
                 columns: start..end,
                 path,
@@ -105,6 +105,7 @@ pub fn file_links(line: &str, worktree: &Path) -> Vec<TerminalFileLink> {
 fn parse_file_location(
     candidate: &str,
     worktree: &Path,
+    others: &[PathBuf],
 ) -> Option<(String, Option<u32>, Option<u32>)> {
     if candidate.contains("://") {
         return None;
@@ -125,10 +126,17 @@ fn parse_file_location(
     }
 
     let raw_path = Path::new(raw_path);
-    let relative = if raw_path.is_absolute() {
-        raw_path.strip_prefix(worktree).ok()?
+    // A file of another repository keeps its whole path, which says whose.
+    let (root, relative) = if raw_path.is_absolute() {
+        match raw_path.strip_prefix(worktree) {
+            Ok(relative) => (None, relative),
+            Err(_) => others.iter().find_map(|root| {
+                let relative = raw_path.strip_prefix(root).ok()?;
+                Some((Some(root), relative))
+            })?,
+        }
     } else {
-        raw_path
+        (None, raw_path)
     };
     let mut parts = Vec::new();
     for component in relative.components() {
@@ -145,7 +153,12 @@ fn parse_file_location(
     if parts.len() == 1 && line.is_none() && !standalone_filename(filename) {
         return None;
     }
-    Some((parts.join("/"), line, column))
+    let path = parts.join("/");
+    let path = match root {
+        Some(root) => root.join(path).to_string_lossy().into_owned(),
+        None => path,
+    };
+    Some((path, line, column))
 }
 
 fn standalone_filename(filename: &str) -> bool {
@@ -333,6 +346,14 @@ pub struct TerminalScreen {
 /// Largest OSC 52 write passed on, in bytes of decoded text: a yank, not a
 /// program trying to stuff the clipboard.
 pub const MAX_OSC52_BYTES: usize = 1 << 20;
+
+/// Most rows or columns a replayed history is drawn at. Wider than any window,
+/// and small enough that a pty opened at a nonsense size costs no memory here.
+const MAX_REPLAY_CELLS: u16 = 1000;
+
+/// Fewest columns a replayed history is drawn at: the emulator cannot rewrap a
+/// double-width character into a narrower screen.
+const MIN_REPLAY_COLS: u16 = 2;
 
 /// Keeps the last clipboard write a program asked for (Orca's OSC 52). Only
 /// the clipboard proper — `c` — and only within [`MAX_OSC52_BYTES`]; the
@@ -615,9 +636,29 @@ impl TerminalScreen {
     /// terminal. It is history: a clipboard write in it already happened
     /// once, and doing it again would overwrite whatever the reader copied
     /// since. A write still waiting from live output is kept.
-    pub fn feed_replay(&mut self, data: &str) {
+    ///
+    /// Each part is drawn at the size `sizes` says it was written at, because
+    /// a shell wraps its own line editing at that width and returns to draw
+    /// over the margin; on another width the same bytes overwrite text. The
+    /// screen then goes back to the size it had, which rewraps without loss.
+    /// Output before the first mark is drawn at the present size.
+    pub fn feed_replay(&mut self, data: &str, sizes: &[TerminalSizeMark]) {
         let waiting = self.take_clipboard();
-        self.feed(data);
+        let (rows, cols) = (self.rows, self.cols);
+        let mut drawn = 0;
+        for mark in sizes {
+            // A mark that does not fit the text costs its size, never text.
+            if let Some(part) = data.get(drawn..mark.offset) {
+                self.feed(part);
+                drawn = mark.offset;
+            }
+            self.resize(
+                mark.rows.min(MAX_REPLAY_CELLS),
+                mark.cols.clamp(MIN_REPLAY_COLS, MAX_REPLAY_CELLS),
+            );
+        }
+        self.feed(&data[drawn..]);
+        self.resize(rows, cols);
         *self.clipboard.lock().unwrap_or_else(|e| e.into_inner()) = waiting;
     }
 
@@ -1044,14 +1085,23 @@ impl TerminalTabs {
     }
 
     /// [`TerminalScreen::feed_replay`] for the terminal with this id.
-    pub fn feed_replay(&mut self, id: &TerminalId, data: &str) -> bool {
+    pub fn feed_replay(&mut self, id: &TerminalId, data: &str, sizes: &[TerminalSizeMark]) -> bool {
         match self.tabs.iter_mut().find(|tab| &tab.id == id) {
             Some(tab) => {
-                tab.screen.feed_replay(data);
+                tab.screen.feed_replay(data, sizes);
                 true
             }
             None => false,
         }
+    }
+
+    /// The size a shell should be told after its history was replayed here:
+    /// this screen's, unless `sizes` says the shell has it already.
+    pub fn size_to_tell(&self, id: &TerminalId, sizes: &[TerminalSizeMark]) -> Option<(u16, u16)> {
+        let screen = &self.tabs.iter().find(|tab| &tab.id == id)?.screen;
+        let present = (screen.rows(), screen.cols());
+        let told = sizes.last().map(|mark| (mark.rows, mark.cols));
+        (told != Some(present)).then_some(present)
     }
 
     /// [`TerminalScreen::take_clipboard`] for the terminal with this id.
@@ -1110,22 +1160,45 @@ impl TerminalTabs {
     }
 }
 
-/// The rows and columns a terminal area of this size holds, at the given
-/// cell size, less the chrome above the grid, split between two panes when
-/// `split`. Never less than a usable minimum.
-pub fn grid_for_area(
-    width: f32,
-    height: f32,
-    cell_width: f32,
-    line_height: f32,
-    chrome: f32,
-    split: bool,
-) -> (u16, u16) {
-    let rows = ((height - chrome) / line_height).floor().max(4.) as u16;
-    let mut cols = (width / cell_width).floor().max(20.) as u16;
-    if split {
-        cols = (cols / 2).max(1);
+/// Input waiting to be sent, with what follows on in the same terminal joined
+/// into one write. Nothing changes places, so typing faster than the daemon
+/// answers costs fewer requests rather than a growing delay.
+pub fn join_input(waiting: Vec<(TerminalId, String)>) -> Vec<(TerminalId, String)> {
+    let mut joined: Vec<(TerminalId, String)> = Vec::new();
+    for (terminal, data) in waiting {
+        match joined.last_mut() {
+            Some((last, text)) if *last == terminal => text.push_str(&data),
+            _ => joined.push((terminal, data)),
+        }
     }
+    joined
+}
+
+/// The measures a terminal is laid out with, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridMetrics {
+    /// The advance of one character cell.
+    pub cell_width: f32,
+    /// The height of one line.
+    pub line_height: f32,
+    /// What stands above the grid: the tab strip.
+    pub chrome: f32,
+    /// The space a pane keeps at its left and right edges together.
+    pub inset: f32,
+}
+
+/// The rows and columns a terminal area of this size holds, less the chrome
+/// above the grid and each pane's own edges, split between two panes when
+/// `split`. Never less than a usable minimum.
+pub fn grid_for_area(width: f32, height: f32, metrics: GridMetrics, split: bool) -> (u16, u16) {
+    let rows = ((height - metrics.chrome) / metrics.line_height)
+        .floor()
+        .max(4.) as u16;
+    let pane = if split { width / 2. } else { width };
+    let least = if split { 10. } else { 20. };
+    let cols = ((pane - metrics.inset) / metrics.cell_width)
+        .floor()
+        .max(least) as u16;
     (rows, cols)
 }
 
@@ -1139,6 +1212,7 @@ mod tests {
         let links = file_links(
             "error at crates/ginka-core/src/git.rs:124:9",
             Path::new("/work/ginka"),
+            &[],
         );
 
         assert_eq!(links.len(), 1);
@@ -1167,6 +1241,7 @@ mod tests {
         let links = file_links(
             "/work/ginka/src/main.rs:12 failed",
             Path::new("/work/ginka"),
+            &[],
         );
 
         assert_eq!(links[0].path, "src/main.rs");
@@ -1177,14 +1252,20 @@ mod tests {
     #[test]
     fn terminal_locations_never_escape_the_workspace() {
         let root = Path::new("/work/ginka");
-        assert!(file_links("../secret.txt:1", root).is_empty());
-        assert!(file_links("/work/elsewhere/secret.txt:1", root).is_empty());
-        assert!(file_links("https://example.test/main.rs:1", root).is_empty());
+        assert!(file_links("../secret.txt:1", root, &[]).is_empty());
+        assert!(file_links("/work/elsewhere/secret.txt:1", root, &[]).is_empty());
+        // Another repository of the workspace is not elsewhere.
+        let others = [PathBuf::from("/work/api")];
+        let links = file_links("/work/api/src/lib.rs:3 /work/apis/a.rs:1", root, &others);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].path, "/work/api/src/lib.rs");
+        assert!(file_links("/work/api/../secret.txt:1", root, &others).is_empty());
+        assert!(file_links("https://example.test/main.rs:1", root, &[]).is_empty());
     }
 
     #[test]
     fn punctuation_around_a_terminal_location_is_not_part_of_its_path() {
-        let links = file_links("failed (./src/main.rs:7:2),", Path::new("/work/ginka"));
+        let links = file_links("failed (./src/main.rs:7:2),", Path::new("/work/ginka"), &[]);
 
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].path, "src/main.rs");
@@ -1357,7 +1438,7 @@ mod tests {
     fn replayed_output_and_oversized_writes_never_reach_the_clipboard() {
         let mut screen = TerminalScreen::new(5, 40);
         // A window reattaching is shown history, not asked to redo it.
-        screen.feed_replay("\x1b]52;c;aGVsbG8=\x07");
+        screen.feed_replay("\x1b]52;c;aGVsbG8=\x07", &[]);
         assert_eq!(screen.take_clipboard(), None);
 
         use base64::Engine as _;
@@ -1373,6 +1454,111 @@ mod tests {
         // The primary selection is not the clipboard; only `c` is honoured.
         screen.feed("\x1b]52;p;aGVsbG8=\x07");
         assert_eq!(screen.take_clipboard(), None);
+    }
+
+    /// Where a size takes effect in a replayed history.
+    fn size_mark(offset: usize, rows: u16, cols: u16) -> TerminalSizeMark {
+        TerminalSizeMark { offset, rows, cols }
+    }
+
+    /// Every cell in order, scrollback first, rows run together and blanks
+    /// kept: what survived, wherever it wraps now.
+    fn unwrapped(screen: &TerminalScreen) -> String {
+        let grid = screen.term.grid();
+        (grid.topmost_line().0..=grid.bottommost_line().0)
+            .flat_map(|line| (0..grid.columns()).map(move |column| (line, column)))
+            .map(|(line, column)| grid[Point::new(Line(line), Column(column))].c)
+            .collect()
+    }
+
+    // What bash printed for `echo ls --color=always done` on a pty 30 columns
+    // wide: readline wraps the line itself, writing a space past the margin
+    // and returning to draw over it.
+    const AT_30: &str = "\x1b[?2004h~/worktrees/paper-shop$ echo l \rs --color=always done\r\n\
+        \x1b[?2004l\rls --color=always done\r\n\x1b[?2004h~/worktrees/paper-shop$ ";
+    // The same shell after the pty became 50 wide, redrawing its prompt.
+    const AT_50: &str = "\r\x1b[K\r~/worktrees/paper-shop$ echo one two three four fi \r\
+        ve six seven eight\r\n\x1b[?2004l\rone two three four five six seven eight\r\n";
+
+    #[test]
+    fn history_replayed_at_another_width_keeps_every_character() {
+        for cols in [20, 24, 30, 47, 80] {
+            let mut screen = TerminalScreen::new(24, cols);
+            screen.feed_replay(AT_30, &[size_mark(0, 12, 30)]);
+            assert_eq!((screen.rows(), screen.cols()), (24, cols));
+            let text = unwrapped(&screen);
+            assert!(
+                text.contains("~/worktrees/paper-shop$ echo ls --color=always done"),
+                "at {cols} columns: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_part_of_a_history_is_replayed_at_its_own_size() {
+        let history = format!("{AT_30}{AT_50}");
+        let sizes = [size_mark(0, 12, 30), size_mark(AT_30.len(), 12, 50)];
+        for cols in [20, 30, 40, 50, 120] {
+            let mut screen = TerminalScreen::new(24, cols);
+            screen.feed_replay(&history, &sizes);
+            let text = unwrapped(&screen);
+            for line in [
+                "~/worktrees/paper-shop$ echo ls --color=always done",
+                "~/worktrees/paper-shop$ echo one two three four five six seven eight",
+            ] {
+                assert!(text.contains(line), "at {cols} columns: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_history_without_usable_sizes_is_still_drawn() {
+        // Kept by something that did not record them: the present size is all
+        // there is to go on.
+        let mut screen = TerminalScreen::new(5, 40);
+        screen.feed_replay("old words", &[]);
+        assert_eq!(screen.text(), "old words");
+
+        // Marks that do not fit the text must not lose any of it.
+        let mut screen = TerminalScreen::new(5, 40);
+        screen.feed_replay("あいう", &[size_mark(1, 5, 30), size_mark(99, 5, 20)]);
+        assert_eq!(screen.text().replace(' ', ""), "あいう");
+
+        // Too narrow for a double-width character, which must not hang.
+        let mut screen = TerminalScreen::new(5, 40);
+        screen.feed_replay("あいう", &[size_mark(0, 5, 40), size_mark(9, 5, 1)]);
+        assert!(
+            unwrapped(&screen).replace(' ', "").contains("あいう"),
+            "nothing lost"
+        );
+
+        // A size nobody has a screen for is not allocated.
+        let mut screen = TerminalScreen::new(5, 40);
+        screen.feed_replay("big", &[size_mark(0, u16::MAX, u16::MAX)]);
+        assert_eq!(screen.text(), "big");
+        assert_eq!((screen.rows(), screen.cols()), (5, 40));
+    }
+
+    #[test]
+    fn a_reattached_shell_is_told_the_size_it_is_now_shown_at() {
+        // The adopted screen already has the present size, so nothing else
+        // would notice that the shell still wraps at the old one.
+        let mut terminals = TerminalTabs::default();
+        terminals.adopt(&[info("one", "shell 1")], 12, 40);
+        let id = TerminalId("one".into());
+        assert_eq!(
+            terminals.size_to_tell(&id, &[size_mark(0, 12, 40), size_mark(9, 12, 30)]),
+            Some((12, 40))
+        );
+        assert_eq!(
+            terminals.size_to_tell(&id, &[size_mark(0, 12, 30), size_mark(9, 12, 40)]),
+            None
+        );
+        assert_eq!(terminals.size_to_tell(&id, &[]), Some((12, 40)));
+        assert_eq!(
+            terminals.size_to_tell(&TerminalId("gone".into()), &[]),
+            None
+        );
     }
 
     #[test]
@@ -1853,10 +2039,33 @@ mod tests {
     #[test]
     fn a_terminal_area_is_divided_into_whole_cells() {
         // 800 x 400 at 8 x 20, with 40 of chrome: 18 rows of 100 columns.
-        assert_eq!(grid_for_area(800., 400., 8., 20., 40., false), (18, 100));
-        // Two panes share the width.
-        assert_eq!(grid_for_area(800., 400., 8., 20., 40., true), (18, 50));
+        let metrics = GridMetrics {
+            cell_width: 8.,
+            line_height: 20.,
+            chrome: 40.,
+            inset: 16.,
+        };
+        assert_eq!(grid_for_area(816., 400., metrics, false), (18, 100));
+        // A column that does not fit whole would be drawn past the edge.
+        assert_eq!(grid_for_area(815., 400., metrics, false), (18, 99));
+        // Two panes share the width, and each keeps its own edges.
+        assert_eq!(grid_for_area(816., 400., metrics, true), (18, 49));
         // A panel too small for a shell still gets one that can be read.
-        assert_eq!(grid_for_area(10., 10., 8., 20., 40., false), (4, 20));
+        assert_eq!(grid_for_area(10., 10., metrics, false), (4, 20));
+    }
+
+    #[test]
+    fn waiting_input_is_joined_without_changing_places() {
+        let typed = |terminal: &str, data: &str| (TerminalId(terminal.into()), data.to_string());
+        assert_eq!(
+            join_input(vec![
+                typed("a", "l"),
+                typed("a", "s"),
+                typed("b", "x"),
+                typed("a", "\r"),
+            ]),
+            [typed("a", "ls"), typed("b", "x"), typed("a", "\r")]
+        );
+        assert!(join_input(Vec::new()).is_empty());
     }
 }

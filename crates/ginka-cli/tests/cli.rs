@@ -19,6 +19,10 @@ const CLI: &str = env!("CARGO_BIN_EXE_ginka-cli");
 struct Home {
     dir: tempfile::TempDir,
     work: tempfile::TempDir,
+    /// The `ssh` its commands are given, when it has other machines.
+    ssh: Option<PathBuf>,
+    /// Where the ACP registry is, when a test has one.
+    registry: Option<String>,
 }
 
 impl Home {
@@ -26,7 +30,72 @@ impl Home {
         Self {
             dir: tempfile::tempdir().unwrap(),
             work: tempfile::tempdir().unwrap(),
+            ssh: None,
+            registry: None,
         }
+    }
+
+    /// A machine from which `far` is reached by `ssh pc`; any other
+    /// destination is switched off.
+    ///
+    /// The stand-in does what sshd does with a command, which is to hand it to
+    /// a shell on the other side, where everything about the machine differs:
+    /// its home, and so its daemon.
+    fn linked_to(far: &Home) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let mut home = Self::new();
+        let ssh = home.work.path().join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\n\
+                 while [ \"$1\" != -- ]; do shift; done\n\
+                 [ \"$2\" = pc ] || {{ echo \"ssh: connect to host $2: No route to host\" >&2; exit 255; }}\n\
+                 echo 'Welcome to pc'\n\
+                 unset GINKA_SSH GINKA_SESSION\n\
+                 GINKA_HOME='{}' HOME='{}' exec sh -c \"$3\"\n",
+                far.root().display(),
+                far.dir.path().display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        home.ssh = Some(ssh);
+        home
+    }
+
+    /// The CLI with this machine's environment.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(CLI);
+        command
+            .args(args)
+            .env("GINKA_HOME", self.root())
+            // The agents' CLIs keep their state under the home directory,
+            // and a login added here is linked to it.
+            .env("HOME", self.dir.path())
+            .env_remove("CLAUDE_CONFIG_DIR");
+        if let Some(ssh) = &self.ssh {
+            command.env("GINKA_SSH", ssh);
+        }
+        if let Some(registry) = &self.registry {
+            command.env("GINKA_ACP_REGISTRY", registry);
+        }
+        command
+    }
+
+    /// Call one MCP tool and return what the agent is shown, and whether it
+    /// was told the call failed.
+    fn tool(&self, name: &str, arguments: serde_json::Value) -> (String, bool) {
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        });
+        let replies = self.mcp(&[&call.to_string()]);
+        let result = &replies[0]["result"];
+        (
+            result["content"][0]["text"].as_str().unwrap().to_string(),
+            result["isError"] == true,
+        )
     }
 
     fn root(&self) -> PathBuf {
@@ -34,11 +103,7 @@ impl Home {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(CLI)
-            .args(args)
-            .env("GINKA_HOME", self.root())
-            .output()
-            .expect("the CLI runs")
+        self.command(args).output().expect("the CLI runs")
     }
 
     /// Run and return stdout, asserting the command succeeded.
@@ -55,9 +120,8 @@ impl Home {
     /// Drive the MCP bridge with a line-delimited conversation, and read the
     /// replies back.
     fn mcp(&self, messages: &[&str]) -> Vec<serde_json::Value> {
-        let mut child = Command::new(CLI)
-            .arg("mcp")
-            .env("GINKA_HOME", self.root())
+        let mut child = self
+            .command(&["mcp"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -344,6 +408,66 @@ fn a_workspace_can_be_archived_and_restored_without_removing_it() {
 }
 
 #[test]
+fn workspace_folders_persist_across_daemon_restarts_and_can_be_cleared() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    home.ok(&["workspace", "new", "comet", "later"]);
+    home.ok(&["workspace", "folder", "comet/later", "  Review  "]);
+    let invalid = home.run(&["workspace", "folder", "comet/later", "bad\nname"]);
+    assert!(!invalid.status.success());
+    let catalog: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "workspace", "folders", "comet"])).unwrap();
+    assert_eq!(
+        catalog["folders"],
+        serde_json::json!([{"name": "Review", "active": 1, "archived": 0}])
+    );
+    assert!(
+        !home
+            .run(&["workspace", "folders", "missing"])
+            .status
+            .success()
+    );
+    home.ok(&["workspace", "archive", "comet/later"]);
+    home.ok(&["daemon", "stop"]);
+    let listed: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "workspace", "list"])).unwrap();
+    let workspace = listed["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["worktree"]["name"] == "later")
+        .unwrap();
+    assert_eq!(workspace["worktree"]["folder"], "Review");
+    assert_eq!(workspace["worktree"]["archived"], true);
+    let catalog: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "workspace", "folders", "comet"])).unwrap();
+    assert_eq!(
+        catalog["folders"],
+        serde_json::json!([{"name": "Review", "active": 0, "archived": 1}])
+    );
+    assert!(
+        home.ok(&["workspace", "folders", "comet"])
+            .contains("Review")
+    );
+    home.ok(&["workspace", "archive", "comet/later", "--restore"]);
+    home.ok(&["workspace", "folder", "comet/later"]);
+    let listed: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "workspace", "list"])).unwrap();
+    let workspace = listed["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["worktree"]["name"] == "later")
+        .unwrap();
+    assert!(workspace["worktree"]["folder"].is_null());
+    assert_eq!(workspace["worktree"]["archived"], false);
+    let catalog: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "workspace", "folders", "comet"])).unwrap();
+    assert_eq!(catalog["folders"], serde_json::json!([]));
+}
+
+#[test]
 fn json_output_is_the_protocols_own_shape_so_an_agent_can_read_it() {
     let home = Home::new();
     let repository = home.repository("comet");
@@ -569,6 +693,71 @@ fn committing_nothing_says_what_git_said() {
 }
 
 #[test]
+fn cli_and_mcp_commit_selected_files_without_consuming_other_staging() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    home.ok(&["workspace", "new", "comet", "selected"]);
+    let worktree = home.root().join("worktrees/comet/selected");
+    std::fs::write(worktree.join("README.md"), "staged\n").unwrap();
+    git(&worktree, &["add", "README.md"]);
+    std::fs::write(worktree.join("README.md"), "later\n").unwrap();
+    std::fs::write(worktree.join("[new].txt"), "selected\n").unwrap();
+    std::fs::write(worktree.join("second.txt"), "second\n").unwrap();
+    std::fs::write(worktree.join("mcp.txt"), "mcp\n").unwrap();
+    home.ok(&[
+        "commit",
+        "comet/selected",
+        "Selected files",
+        "--path",
+        "[new].txt",
+        "--path",
+        "second.txt",
+    ]);
+    let read_git = |args: &[&str]| {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&worktree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    assert_eq!(read_git(&["diff", "--cached", "--name-only"]), "README.md");
+    assert_eq!(read_git(&["show", "HEAD:[new].txt"]), "selected");
+    assert_eq!(read_git(&["show", "HEAD:second.txt"]), "second");
+    assert_eq!(read_git(&["show", ":README.md"]), "staged");
+    assert_eq!(read_git(&["show", "HEAD:README.md"]), "hello");
+    let replies = home.mcp(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ginka_commit","arguments":{"workspace":"comet/selected","message":"MCP selection","paths":["mcp.txt"]}}}"#,
+    ]);
+    assert_ne!(replies[1]["result"]["isError"], true, "{replies:?}");
+    assert_eq!(read_git(&["show", "HEAD:mcp.txt"]), "mcp");
+    assert_eq!(read_git(&["show", ":README.md"]), "staged");
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("README.md")).unwrap(),
+        "later\n"
+    );
+}
+
+#[test]
+fn selected_cli_commits_reject_flags_with_incompatible_scope() {
+    let home = Home::new();
+    for flag in ["--staged", "--amend", "--fix-with-agent"] {
+        let output = home.run(&["commit", "comet/w", "Selected", "--path", "a.txt", flag]);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("cannot be used with"), "{error}");
+    }
+}
+
+#[test]
 fn a_workspaces_files_are_searchable_by_any_part_of_their_path() {
     // What `@` in the composer reaches for.
     let home = Home::new();
@@ -710,6 +899,23 @@ fn an_agent_can_drive_ginka_over_mcp() {
 }
 
 #[test]
+fn mcp_commit_message_generation_returns_the_failure_instead_of_an_ack() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    home.ok(&["workspace", "new", "comet", "harbor"]);
+    let replies = home.mcp(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ginka_generate_commit_message","arguments":{"workspace":"comet/harbor","paths":["README.md"]}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ginka_workspaces","arguments":{}}}"#,
+    ]);
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["result"]["isError"], true, "{replies:?}");
+    let error = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(error.contains("nothing to describe"), "{error}");
+    assert_ne!(replies[1]["result"]["isError"], true, "{replies:?}");
+}
+
+#[test]
 fn a_workspace_is_merged_into_the_branch_the_project_is_on() {
     let home = Home::new();
     let repository = home.repository("comet");
@@ -821,6 +1027,61 @@ fn a_one_time_job_can_be_added_with_at_but_not_two_schedules() {
 }
 
 #[test]
+fn a_relative_path_is_read_from_where_the_command_runs() {
+    let home = Home::new();
+    // The daemon is started from elsewhere, and so has another `.`.
+    home.ok(&["daemon", "start"]);
+    let repository = home.repository("comet");
+    for args in [
+        &["project", "add", "."][..],
+        &["project", "clone", ".", "../copy"],
+    ] {
+        let output = Command::new(CLI)
+            .args(args)
+            .current_dir(&repository)
+            .env("GINKA_HOME", home.root())
+            .env("HOME", home.dir.path())
+            .output()
+            .expect("the CLI runs");
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let listed = home.ok(&["project", "list"]);
+    assert!(
+        listed.contains("comet") && listed.contains("copy"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn a_project_is_cloned_into_the_directory_named_or_the_current_one() {
+    let home = Home::new();
+    let source = home.repository("comet");
+    let into = source.with_file_name("copy");
+    home.ok(&[
+        "project",
+        "clone",
+        source.to_str().unwrap(),
+        into.to_str().unwrap(),
+        "--label",
+        "The copy",
+    ]);
+    assert!(into.join(".git").exists());
+    assert!(home.ok(&["project", "list"]).contains("The copy"));
+    // Again: what is there is not cloned over.
+    let again = home.run(&[
+        "project",
+        "clone",
+        source.to_str().unwrap(),
+        into.to_str().unwrap(),
+    ]);
+    assert!(!again.status.success());
+}
+
+#[test]
 fn a_project_can_be_labelled_and_moved() {
     let home = Home::new();
     for name in ["comet", "aurora"] {
@@ -913,6 +1174,105 @@ fn listed_commands(args: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// The public ACP registry, standing in: one agent, whose download is the
+/// scripted one beside the CLI.
+fn acp_registry(version: &'static str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let system = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let registry = serde_json::json!({"version": "1.0.0", "agents": [
+        {"id": "parrot", "name": "Parrot", "version": version, "description": "Says it again.",
+         "distribution": {"binary": {format!("{system}-{}", std::env::consts::ARCH): {
+            "archive": format!("{address}/parrot"), "cmd": "./parrot", "args": ["acp"],
+            "env": {"GINKA_FAKE_AGENT_FORGETS": "1"}}}}},
+        {"id": "gemini", "name": "Gemini CLI", "version": "9.9.9", "description": "",
+         "distribution": {"npx": {"package": "@google/gemini-cli"}}},
+    ]})
+    .to_string();
+    let agent = std::fs::read(Path::new(CLI).with_file_name("ginka-fake-agent")).unwrap();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+            let asked = lines.next().unwrap().unwrap();
+            while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+            let body = if asked.contains("/parrot") {
+                &agent[..]
+            } else {
+                registry.as_bytes()
+            };
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+    format!("{address}/registry.json")
+}
+
+#[test]
+fn an_agent_from_the_acp_registry_is_installed_used_and_removed() {
+    let mut home = Home::new();
+    home.registry = Some(acp_registry("1.0.0"));
+    let listed = home.ok(&["agents", "registry"]);
+    assert!(
+        listed.contains("Parrot") && listed.contains("Gemini"),
+        "{listed}"
+    );
+    assert!(
+        !home
+            .ok(&["agents", "registry", "parrot"])
+            .contains("Gemini")
+    );
+    assert!(!home.run(&["agents", "install", "gemini"]).status.success());
+    assert!(!home.run(&["agents", "login", "parrot"]).status.success());
+
+    home.ok(&["agents", "install", "parrot"]);
+    let agents: serde_json::Value = serde_json::from_str(&home.ok(&["agents", "--json"])).unwrap();
+    let agents = agents["agents"].as_array().or(agents.as_array()).unwrap();
+    let parrot = agents.iter().find(|agent| agent["id"] == "parrot").unwrap();
+    assert_eq!(parrot["version"], "1.0.0");
+    assert_eq!(parrot["installed"], true);
+    home.ok(&["agents", "login", "parrot"]);
+
+    // A conversation with it, which it does not remember by itself.
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    home.ok(&["workspace", "new", "comet", "fix"]);
+    home.ok(&[
+        "session",
+        "start",
+        "comet/fix",
+        "first words",
+        "--agent",
+        "parrot",
+    ]);
+    let sessions: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "session", "list"])).unwrap();
+    let id = sessions["sessions"][0]["id"].as_str().unwrap().to_string();
+    home.ok(&["session", "wait", &id]);
+    home.ok(&["session", "send", &id, "second words"]);
+    home.ok(&["session", "wait", &id]);
+    let shown = home.ok(&["session", "log", &id]);
+    let second = shown.rsplit("[acp:").next().unwrap();
+    assert!(
+        second.contains("first words") && second.contains("second words"),
+        "it was told what was said before: {shown}"
+    );
+
+    home.ok(&["agents", "remove", "parrot"]);
+    assert!(!home.root().join("acp/parrot").exists());
+    assert!(!home.ok(&["agents"]).contains("parrot"));
+    assert!(home.ok(&["session", "log", &id]).contains("first words"));
+}
+
 #[test]
 fn every_command_is_in_the_cli_reference() {
     // docs/cli.md is what a reader is sent to; a command added without it is
@@ -988,5 +1348,497 @@ fn a_refused_commit_is_handed_to_the_agent_with_fix_with_agent() {
     assert!(
         home.ok(&["session", "list"]).contains("comet/refused"),
         "a conversation was started in the workspace"
+    );
+}
+
+#[test]
+fn batch_pins_are_atomic_and_survive_restart_with_archived_targets() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    for branch in ["pin-a", "pin-b"] {
+        home.ok(&["workspace", "new", "comet", branch]);
+    }
+    home.ok(&["workspace", "pin", "comet/pin-b"]);
+    home.ok(&["workspace", "archive", "comet/pin-b"]);
+    let read = || -> serde_json::Value {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&home.ok(&["--json", "workspace", "list", "comet"])).unwrap();
+        // Pinning deliberately changes display order; compare rows by identity.
+        value["workspaces"].as_array_mut().unwrap().sort_by(|a, b| {
+            a["worktree"]["name"]
+                .as_str()
+                .cmp(&b["worktree"]["name"].as_str())
+        });
+        value
+    };
+    let before = read();
+    assert!(
+        !home
+            .run(&[
+                "workspace",
+                "pin-many",
+                "comet",
+                "comet/pin-a",
+                "comet/missing"
+            ])
+            .status
+            .success()
+    );
+    assert_eq!(read(), before);
+    for pinned in [true, false] {
+        let mut args = vec![
+            "workspace",
+            "pin-many",
+            "comet",
+            "comet/pin-a",
+            "comet/pin-b",
+            "comet/pin-a",
+        ];
+        if !pinned {
+            args.push("--off");
+        }
+        home.ok(&args);
+        home.ok(&["daemon", "stop"]);
+        let mut expected = before.clone();
+        for row in expected["workspaces"].as_array_mut().unwrap() {
+            if ["pin-a", "pin-b"]
+                .iter()
+                .any(|name| row["worktree"]["name"] == *name)
+            {
+                row["worktree"]["pinned"] = pinned.into();
+            }
+        }
+        assert_eq!(read(), expected);
+    }
+    assert!(
+        !home
+            .run(&["workspace", "pin-many", "comet"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn batch_archives_are_atomic_and_survive_restart_with_mixed_targets() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    for branch in ["archive-a", "archive-b"] {
+        home.ok(&["workspace", "new", "comet", branch]);
+    }
+    home.ok(&["workspace", "pin", "comet/archive-b"]);
+    home.ok(&["workspace", "archive", "comet/archive-b"]);
+    let read = || -> serde_json::Value {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&home.ok(&["--json", "workspace", "list", "comet"])).unwrap();
+        // Archiving deliberately changes display order; compare rows by identity.
+        value["workspaces"].as_array_mut().unwrap().sort_by(|a, b| {
+            a["worktree"]["name"]
+                .as_str()
+                .cmp(&b["worktree"]["name"].as_str())
+        });
+        value
+    };
+    let before = read();
+    assert!(
+        !home
+            .run(&[
+                "workspace",
+                "archive-many",
+                "comet",
+                "comet/archive-a",
+                "comet/missing"
+            ])
+            .status
+            .success()
+    );
+    assert_eq!(read(), before);
+    for archived in [true, false] {
+        let mut args = vec![
+            "workspace",
+            "archive-many",
+            "comet",
+            "comet/archive-a",
+            "comet/archive-b",
+            "comet/archive-a",
+        ];
+        if !archived {
+            args.push("--restore");
+        }
+        home.ok(&args);
+        home.ok(&["daemon", "stop"]);
+        let mut expected = before.clone();
+        for row in expected["workspaces"].as_array_mut().unwrap() {
+            if ["archive-a", "archive-b"]
+                .iter()
+                .any(|name| row["worktree"]["name"] == *name)
+            {
+                row["worktree"]["archived"] = archived.into();
+            }
+        }
+        assert_eq!(read(), expected);
+    }
+    assert!(
+        !home
+            .run(&["workspace", "archive-many", "comet"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn batch_folders_are_atomic_and_persist_for_active_and_archived_workspaces() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    for branch in ["batch-a", "batch-b"] {
+        home.ok(&["workspace", "new", "comet", branch]);
+    }
+    let rejected = home.run(&[
+        "workspace",
+        "folder-many",
+        "comet",
+        "comet/batch-a",
+        "comet/missing",
+        "--name",
+        "Review",
+    ]);
+    assert!(!rejected.status.success());
+    let catalog: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "workspace", "folders", "comet"])).unwrap();
+    assert_eq!(catalog["folders"], serde_json::json!([]));
+    home.ok(&["workspace", "archive", "comet/batch-b"]);
+    home.ok(&[
+        "workspace",
+        "folder-many",
+        "comet",
+        "comet/batch-a",
+        "comet/batch-b",
+        "--name",
+        "  Review  ",
+    ]);
+    home.ok(&["daemon", "stop"]);
+    let catalog: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "workspace", "folders", "comet"])).unwrap();
+    assert_eq!(
+        catalog["folders"],
+        serde_json::json!([{"name": "Review", "active": 1, "archived": 1}])
+    );
+    home.ok(&[
+        "workspace",
+        "folder-many",
+        "comet",
+        "comet/batch-a",
+        "comet/batch-b",
+    ]);
+    let catalog: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "workspace", "folders", "comet"])).unwrap();
+    assert_eq!(catalog["folders"], serde_json::json!([]));
+    assert!(
+        !home
+            .run(&["workspace", "folder-many", "comet"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn conversations_from_the_agents_own_cli_are_listed_imported_and_resumable() {
+    let home = Home::new();
+    let folder = home.work.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    let store = home
+        .dir
+        .path()
+        .join(".claude/projects")
+        .join(ginka_core::cli_sessions::claude_project_dir(&folder));
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join("c-1.jsonl"),
+        serde_json::json!({"type": "user", "sessionId": "c-1", "cwd": folder,
+            "timestamp": "2026-09-26T01:00:00Z",
+            "message": {"role": "user", "content": "Tidy the notes"}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let listed = home.ok(&["import"]);
+    assert!(listed.contains(&folder.display().to_string()), "{listed}");
+    assert!(listed.contains("claude"), "{listed}");
+
+    let imported = home.ok(&["--json", "import", "--all", "--days", "0"]);
+    assert!(imported.contains(r#""imported":1"#), "{imported}");
+    let sessions: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "session", "list"])).unwrap();
+    let session = &sessions["sessions"][0];
+    assert_eq!(session["title"], "Tidy the notes");
+    let id = session["id"].as_str().unwrap();
+
+    // A login added here sees the same conversation, and carries it on.
+    home.ok(&["account", "add", "claude-work", "--provider", "claude"]);
+    home.ok(&["session", "switch", id, "--account", "claude-work"]);
+    let line = home.ok(&["session", "resume", id]);
+    assert!(line.contains("claude --resume c-1"), "{line}");
+    assert!(line.contains("CLAUDE_CONFIG_DIR="), "{line}");
+    assert!(
+        home.root()
+            .join("accounts/claude-work/projects")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_some()
+    );
+}
+
+#[test]
+fn another_machines_daemon_is_used_as_if_it_were_here() {
+    let pc = Home::new();
+    let repository = pc.repository("comet");
+    let desk = Home::linked_to(&pc);
+
+    // Adding it starts the daemon there and says what the machine has.
+    let added = desk.ok(&["host", "add", "gaming", "pc", "--ginka", CLI]);
+    assert!(added.contains("CPUs"), "{added}");
+    assert!(desk.ok(&["host", "list"]).contains("gaming\tpc"));
+
+    let path = repository.to_str().unwrap();
+    desk.ok(&["--host", "gaming", "project", "add", path]);
+    desk.ok(&["--host", "gaming", "workspace", "new", "comet", "harbor"]);
+    assert!(pc.ok(&["workspace", "list"]).contains("comet/harbor"));
+    assert!(
+        !desk.ok(&["workspace", "list"]).contains("harbor"),
+        "this machine's own daemon has nothing to do with it"
+    );
+
+    // "." is this directory, which means nothing there.
+    let bare = desk.run(&["--host", "gaming", "project", "add"]);
+    assert!(!bare.status.success());
+
+    // Nor does a folder beside a project's, or one to clone into. With none
+    // named, the clone goes where that machine keeps its own.
+    for command in [
+        &[
+            "--host", "gaming", "project", "folders", "comet", "--add", "x",
+        ][..],
+        &["--host", "gaming", "project", "clone", path, "x"],
+    ] {
+        assert!(!desk.run(command).status.success(), "{command:?}");
+    }
+    let beside = pc.repository("orbit");
+    desk.ok(&[
+        "--host",
+        "gaming",
+        "project",
+        "clone",
+        beside.to_str().unwrap(),
+    ]);
+    let listed = pc.ok(&["project", "list"]);
+    assert!(
+        listed.contains("orbit") && listed.contains("repositories"),
+        "{listed}"
+    );
+
+    // What is done in the terminal is done in a terminal there.
+    let report = desk.ok(&["--host", "gaming", "doctor"]);
+    assert!(
+        report.contains(&pc.root().display().to_string()),
+        "{report}"
+    );
+
+    desk.ok(&["host", "remove", "gaming"]);
+    assert!(!desk.run(&["--host", "gaming", "status"]).status.success());
+}
+
+#[test]
+fn a_machine_that_is_off_is_registered_and_says_what_ssh_said() {
+    let pc = Home::new();
+    let desk = Home::linked_to(&pc);
+    let added = desk.ok(&["host", "add", "asleep"]);
+    assert!(added.contains("No route to host"), "{added}");
+    assert!(desk.ok(&["host", "list"]).contains("asleep"));
+    assert!(!desk.run(&["host", "check", "asleep"]).status.success());
+    // One that could be read as an option to ssh never becomes a destination.
+    assert!(
+        !desk
+            .run(&["host", "add", "x", "--", "-oProxyCommand=touch /tmp/x"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn an_agent_hands_work_to_another_machine_by_way_of_git() {
+    let pc = Home::new();
+    let desk = Home::linked_to(&pc);
+    // One repository, cloned on both machines, as in life.
+    let here = desk.repository("comet");
+    let hub = desk.work.path().join("hub.git");
+    git(
+        &here,
+        &[
+            "clone",
+            "--bare",
+            here.to_str().unwrap(),
+            hub.to_str().unwrap(),
+        ],
+    );
+    git(&here, &["remote", "add", "origin", hub.to_str().unwrap()]);
+    let there = pc.work.path().join("comet");
+    git(
+        &here,
+        &["clone", hub.to_str().unwrap(), there.to_str().unwrap()],
+    );
+    desk.ok(&["host", "add", "gaming", "pc", "--ginka", CLI]);
+    desk.ok(&["host", "add", "asleep"]);
+    desk.ok(&[
+        "host",
+        "add",
+        "private",
+        "pc",
+        "--ginka",
+        CLI,
+        "--no-agents",
+    ]);
+    pc.ok(&["project", "add", there.to_str().unwrap()]);
+    // Never a real agent in a test: this one exits at once.
+    pc.ok(&["settings", "provider", "claude", "--program", "/bin/false"]);
+
+    let listed = desk.mcp(&[
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    ]);
+    let told = listed[0].to_string();
+    assert!(
+        told.contains("gaming") && !told.contains("private"),
+        "{told}"
+    );
+    assert!(!listed[1].to_string().contains("private"));
+
+    // The one that is off does not keep the other from answering.
+    let (hosts, failed) = desk.tool("ginka_hosts", serde_json::json!({}));
+    assert!(!failed && hosts.contains("gaming") && hosts.contains("No route"));
+    assert!(!hosts.contains("private"), "{hosts}");
+
+    // Work pushed after the other clone was made.
+    git(&here, &["switch", "-c", "kernel"]);
+    std::fs::write(here.join("train.py"), "print('cuda')").unwrap();
+    git(&here, &["add", "."]);
+    git(&here, &["commit", "-m", "training"]);
+    git(&here, &["push", "origin", "kernel"]);
+
+    let (made, failed) = desk.tool(
+        "ginka_workspace_create",
+        serde_json::json!({
+            "host": "gaming", "project": "comet",
+            "branch": "kernel-gpu", "base": "origin/kernel",
+        }),
+    );
+    assert!(!failed, "{made}");
+    let (read, failed) = desk.tool(
+        "ginka_read_file",
+        serde_json::json!({
+            "host": "gaming", "workspace": "comet/kernel-gpu", "path": "train.py",
+        }),
+    );
+    assert!(!failed && read.contains("cuda"), "{read}");
+
+    let (started, failed) = desk.tool(
+        "ginka_session_start",
+        serde_json::json!({
+            "host": "gaming", "workspace": "comet/kernel-gpu",
+            "agent": "claude", "prompt": "train it",
+        }),
+    );
+    assert!(!failed, "{started}");
+    let sessions: serde_json::Value =
+        serde_json::from_str(&pc.ok(&["--json", "session", "list"])).unwrap();
+    let session = sessions["sessions"][0]["id"].as_str().unwrap();
+    let (waited, failed) = desk.tool(
+        "ginka_session_wait",
+        serde_json::json!({"host": "gaming", "session": session, "timeout_seconds": 30}),
+    );
+    assert!(!failed, "{waited}");
+    let waited: serde_json::Value = serde_json::from_str(&waited).unwrap();
+    assert_eq!(waited["done"], true);
+
+    // A machine kept from agents stays so, and nothing meant for elsewhere
+    // happens here instead.
+    for (tool, host) in [
+        ("ginka_projects", "private"),
+        ("ginka_projects", "nowhere"),
+        ("ginka_restore", "gaming"),
+    ] {
+        let (said, failed) = desk.tool(tool, serde_json::json!({"host": host}));
+        assert!(failed, "{tool} on {host}: {said}");
+    }
+}
+
+#[test]
+fn a_session_can_be_waited_for_from_a_script() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    home.ok(&["workspace", "new", "comet", "harbor"]);
+    home.ok(&["settings", "provider", "claude", "--program", "/bin/false"]);
+    home.ok(&[
+        "session",
+        "start",
+        "comet/harbor",
+        "hello",
+        "--agent",
+        "claude",
+    ]);
+    let sessions: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "session", "list"])).unwrap();
+    let session = sessions["sessions"][0]["id"].as_str().unwrap();
+    let waited: serde_json::Value =
+        serde_json::from_str(&home.ok(&["--json", "session", "wait", session, "--timeout", "30"]))
+            .unwrap();
+    assert_eq!(waited["done"], true, "{waited}");
+    assert!(!home.run(&["session", "wait", "nobody"]).status.success());
+}
+
+#[test]
+fn a_stack_is_built_restacked_and_taken_apart_from_the_cli() {
+    let home = Home::new();
+    let repository = home.repository("comet");
+    home.ok(&["project", "add", repository.to_str().unwrap()]);
+    home.ok(&["workspace", "new", "comet", "bottom"]);
+    home.ok(&["stack", "new", "comet/bottom", "top"]);
+    assert!(
+        home.ok(&["stack", "restack", "comet/top"])
+            .contains("in order already")
+    );
+
+    let listed: serde_json::Value =
+        serde_json::from_str(&home.ok(&["workspace", "list", "--json"])).unwrap();
+    let rows = listed["workspaces"]
+        .as_array()
+        .or(listed.as_array())
+        .unwrap();
+    let of = |name: &str| {
+        rows.iter()
+            .find(|row| row["worktree"]["name"] == name)
+            .unwrap()
+    };
+    assert_eq!(of("top")["stacked_on"]["branch"], "bottom");
+    let bottom = of("bottom")["worktree"]["path"].as_str().unwrap();
+    std::fs::write(std::path::Path::new(bottom).join("new.txt"), "new").unwrap();
+    home.ok(&["commit", "comet/bottom", "More below"]);
+    assert!(
+        home.ok(&["workspace", "list"])
+            .contains("Stacked on bottom, which has moved on")
+    );
+    let said = home.ok(&["stack", "restack", "comet/bottom"]);
+    assert!(said.contains("comet/top is now on bottom"), "{said}");
+
+    home.ok(&["stack", "unset", "comet/top"]);
+    assert!(
+        !home
+            .run(&["stack", "restack", "comet/top"])
+            .status
+            .success()
     );
 }

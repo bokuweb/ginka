@@ -16,20 +16,33 @@ use crate::checkpoint;
 use crate::connector::{self, ConnectorControl};
 use crate::driver::{AgentDriver, Registry, SessionSpec};
 use crate::registry;
+use crate::repositories::{self, Repository};
+use crate::setup_trust;
+use crate::stack;
 use crate::{Paths, git, project, session};
 use anyhow::{Context as _, Result};
 use ginka_protocol::event::{AgentEvent, DaemonEvent};
 use ginka_protocol::ids::slugify;
 use ginka_protocol::model::TranscriptPayload;
 use ginka_protocol::model::{
-    AgentStatus, ChangeSource, Changes, Project, ProjectKind, Session, SessionOrigin, SessionState,
-    WorkspaceSummary, Worktree,
+    AgentStatus, ChangeSource, Changes, Checkpoint, EVERY_AGENT, Project, ProjectKind, Session,
+    SessionOrigin, SessionState, WorkspaceRepository, WorkspaceSummary, Worktree,
 };
 use ginka_protocol::provider::{AccessMode, OptionOutcome, ProviderKind, SessionOptions};
 use ginka_protocol::rpc::{ProviderSetting, Request, Response};
 use ginka_protocol::{CheckpointId, ProjectName, RpcError, SessionId, WorkspaceId};
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+mod cleanup;
+mod pr_watch;
+pub use cleanup::clean_up_shared;
+pub use pr_watch::{WatchPlan, poll_watches_shared};
+
+/// The last prompt's position when a next one was asked for, and the answer once
+/// there is one, which may be that nothing follows.
+type Suggestion = (u64, Option<Option<String>>);
 
 /// Where the service announces things that happened.
 ///
@@ -63,45 +76,10 @@ enum Step {
     Away(Box<dyn FnOnce() -> Finish + Send>),
 }
 
-/// Check out `branch` from `base` as a new worktree at `path`, with the
-/// ignored files the repository asks every worktree to start with. Returns
-/// the path as git records it, which on macOS differs from the one asked for
-/// (/var against /private/var).
-fn check_out(
-    project: &std::path::Path,
-    path: &std::path::Path,
-    branch: &str,
-    base: &str,
-) -> Result<std::path::PathBuf> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    git::add_worktree(project, path, branch, base)?;
-    // `.worktreeinclude`, best-effort: a missing `.env` should not cost the
-    // reader the worktree itself.
-    match crate::worktree_include::copy_included(project, path) {
-        Ok(copied) if !copied.is_empty() => {
-            tracing::info!(count = copied.len(), "copied .worktreeinclude files");
-        }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "could not copy .worktreeinclude files"),
-    }
-    // …and the heavy ignored directories it shares rather than copies
-    // (`.worktreeshare`), on the same terms.
-    match crate::worktree_include::link_shared(project, path) {
-        Ok(linked) if !linked.is_empty() => {
-            tracing::info!(?linked, "linked .worktreeshare directories");
-        }
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "could not link .worktreeshare directories"),
-    }
-    Ok(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
-}
-
-/// Search a project's worktrees for paths and lines matching `query`, up
+/// Search the checkouts of a project for paths and lines matching `query`, up
 /// to `limit` of each across all of them, in the order given.
 fn search_worktrees(
-    worktrees: &[Worktree],
+    checkouts: &[(WorkspaceId, std::path::PathBuf)],
     query: &str,
     limit: Option<u32>,
 ) -> Result<(
@@ -115,13 +93,12 @@ fn search_worktrees(
     let mut remaining_matches = limit;
     let mut files = Vec::new();
     let mut matches = Vec::new();
-    for worktree in worktrees {
+    for (workspace, path) in checkouts {
         if remaining_files == 0 && remaining_matches == 0 {
             break;
         }
-        let workspace = worktree.workspace_id();
         if remaining_files > 0 {
-            let paths = crate::files::list(&worktree.path)?;
+            let paths = crate::files::list(path)?;
             let found = crate::files::search(&paths, query, remaining_files);
             remaining_files = remaining_files.saturating_sub(found.len());
             files.extend(
@@ -133,7 +110,7 @@ fn search_worktrees(
                     }),
             );
         }
-        let found = crate::files::search_content(&worktree.path, query, remaining_matches)?;
+        let found = crate::files::search_content(path, query, remaining_matches)?;
         remaining_matches = remaining_matches.saturating_sub(found.len());
         matches.extend(
             found
@@ -207,6 +184,13 @@ pub struct Service {
     /// The shells running in this daemon. Owned here rather than by a window,
     /// so a build started in one keeps running when the window closes.
     terminals: crate::terminal::Terminals,
+    /// Sessions being carried on in the vendor's own CLI, in one of those
+    /// terminals. That process has the thread until it exits.
+    in_cli: Arc<Mutex<std::collections::HashSet<SessionId>>>,
+    /// The suggested next prompt of each conversation that was asked for one
+    /// (`suggestion`), with the last prompt's position when it was asked for; `None` while it
+    /// is being written. Not stored: one lost to a restart is asked for again.
+    suggestions: Arc<Mutex<HashMap<SessionId, Suggestion>>>,
     /// What each workspace's git status was the last time it was polled.
     ///
     /// Kept so the poller can push only what changed: a client redrawing its
@@ -218,17 +202,27 @@ pub struct Service {
     /// Filled by the daemon's poller from `gh`, never by a listing: the
     /// sidebar must not wait on the network to draw.
     pull_requests: std::collections::HashMap<WorkspaceId, ginka_protocol::model::PullRequest>,
+    /// The pull requests read lately for the composer's `#`.
+    pull_request_lists: Arc<crate::pull_requests::Lists>,
     /// What each recent turn added, for line attribution — read once per
     /// turn, since its snapshots never change.
     turn_lines: crate::attribution::TurnLinesCache,
     /// Workspaces whose worktree is being deleted or rewound off the lock,
     /// and which; closed to every other request until that is done.
     busy: std::collections::HashMap<WorkspaceId, &'static str>,
+    /// The registry agents being installed, each by one request at a time.
+    installing: std::collections::HashSet<String>,
     /// The last probe of the agent CLIs, and when it was taken.
     ///
     /// Probing runs two subprocesses per agent, and the sidebar asks on every
     /// tick; an installed CLI does not come and go between them.
     agents: Option<(std::time::Instant, Vec<AgentStatus>)>,
+    /// What this machine has, once somebody has asked.
+    machine: Option<ginka_protocol::model::MachineInfo>,
+    /// Agents asked for their models since the daemon started, whatever came
+    /// of it, so one that is signed out is not started again and again.
+    /// `None` keeps the service from asking any.
+    asked_for_models: Option<std::collections::HashSet<String>>,
     /// The daemon's settings as loaded at start and changed by requests
     /// since. The accounts live here (`docs/accounts.md` §3), so a change is
     /// written back to the file.
@@ -248,6 +242,8 @@ pub struct Service {
     /// The home whose skills directories are read and written, when a test
     /// says; otherwise the daemon user's.
     skills_home: Option<std::path::PathBuf>,
+    /// What was asked of the browsers and not answered yet.
+    browser_calls: crate::browser_calls::BrowserCalls,
     /// Set when a sign-in terminal closed: whatever the vendor said before,
     /// the next `Accounts` asks again.
     accounts_stale: Arc<std::sync::atomic::AtomicBool>,
@@ -294,7 +290,7 @@ impl Service {
         let rates = crate::usage::RateTable::load(&paths.rates_cache())
             .ok()
             .flatten();
-        Self {
+        let service = Self {
             cli,
             sessions: Supervisor::new(
                 conn.clone(),
@@ -306,25 +302,34 @@ impl Service {
             .with_resume_after_limit(settings.resume_after_limit),
             paths,
             terminals: crate::terminal::Terminals::new(events.clone()),
+            in_cli: Arc::default(),
+            suggestions: Arc::default(),
             conn,
             events,
             drivers: Arc::new(Registry::with_defaults()),
             statuses: std::collections::HashMap::new(),
             pull_requests: std::collections::HashMap::new(),
+            pull_request_lists: Arc::default(),
             turn_lines: Default::default(),
             busy: Default::default(),
             agents: None,
+            machine: None,
+            asked_for_models: None,
+            installing: Default::default(),
             settings,
             accounts: None,
             rates,
             drivers_follow_settings: false,
             vendor_logs: None,
             skills_home: None,
+            browser_calls: Default::default(),
             accounts_stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             connectors: Vec::new(),
             cli_roots: None,
             cli_index: crate::cli_sessions::Index::default(),
-        }
+        };
+        service.resume_cleanups();
+        service
     }
 
     /// Let a hosted connector be asked about and tested through the
@@ -354,6 +359,13 @@ impl Service {
     pub fn with_settings_drivers(mut self) -> Self {
         self.drivers = Arc::new(Registry::from_settings(&self.settings));
         self.drivers_follow_settings = true;
+        self
+    }
+
+    /// Ask agents whose models are not known yet, in the background, when
+    /// the list of agents is read ([`crate::agent_models`]).
+    pub fn with_model_discovery(mut self) -> Self {
+        self.asked_for_models = Some(Default::default());
         self
     }
 
@@ -404,8 +416,11 @@ impl Service {
             roots.push((codex.join("sessions"), Format::Codex));
         }
         for (id, account) in &self.settings.accounts {
-            let home =
-                crate::account::home_dir(&self.paths, &ginka_protocol::AccountId(id.clone()));
+            let home = crate::account::home(
+                &self.settings,
+                &self.paths,
+                &ginka_protocol::AccountId(id.clone()),
+            );
             match account.provider {
                 ginka_protocol::ProviderKind::Claude => {
                     roots.push((home.join("projects"), Format::Claude))
@@ -416,6 +431,13 @@ impl Service {
                 _ => {}
             }
         }
+        // Logins that share their conversations have one store between them,
+        // and reading it twice would count every turn twice.
+        let mut seen = std::collections::HashSet::new();
+        roots.retain(|(root, _)| match std::fs::canonicalize(root) {
+            Ok(root) => seen.insert(root),
+            Err(_) => true,
+        });
         roots
     }
 
@@ -565,6 +587,10 @@ impl Service {
             Err(error) => tracing::warn!(%error, "could not sweep old usage"),
             _ => {}
         }
+        // Releases an update left because a turn was running them.
+        for (id, agent) in &settings.acp_agents {
+            crate::acp_registry::prune(&paths.acp_agents(), id, Some(agent));
+        }
         Ok(Self::new(paths, conn, events))
     }
 
@@ -596,7 +622,49 @@ impl Service {
     /// hand back the waiting to be done with the service unlocked
     /// ([`handle_shared`]) and what to do with its outcome afterwards.
     fn begin(&mut self, request: Request) -> Step {
+        // What a cleanup removed is checked out again before anything that
+        // brings the workspace back.
+        let cleaned = match &request {
+            Request::ArchiveWorkspace {
+                workspace,
+                archived: false,
+            } => match self.to_restore(std::slice::from_ref(workspace)) {
+                Ok(cleaned) => cleaned,
+                Err(error) => return Step::Done(Err(error)),
+            },
+            // A batch with a stranger in it is refused whole, below.
+            Request::ArchiveWorkspaces {
+                project,
+                workspaces,
+                archived: false,
+            } if workspaces
+                .iter()
+                .all(|id| id.parts().is_some_and(|(name, _)| name == *project)) =>
+            {
+                match self.to_restore(workspaces) {
+                    Ok(cleaned) => cleaned,
+                    Err(error) => return Step::Done(Err(error)),
+                }
+            }
+            Request::SendMessage { session, .. } | Request::QueueMessage { session, .. } => {
+                self.cleaned_behind(session)
+            }
+            _ => Vec::new(),
+        };
+        if !cleaned.is_empty() {
+            return self.restore_then(
+                cleaned.clone(),
+                Box::new(move |service: &mut Service| {
+                    for worktree in &cleaned {
+                        project::set_archived(&service.conn(), &worktree.workspace_id(), false)
+                            .map_err(failed)?;
+                    }
+                    service.handle(request)
+                }),
+            );
+        }
         match request {
+            Request::PreviewCleanup { project } => self.preview_cleanup(project.as_ref()),
             Request::Push {
                 workspace,
                 force_with_lease,
@@ -623,10 +691,17 @@ impl Service {
                 message,
                 all,
                 amend,
+                paths,
             } => self.away_in(
                 &workspace,
                 move |path| {
-                    if amend {
+                    if !paths.is_empty() {
+                        anyhow::ensure!(
+                            all && !amend,
+                            "selected files cannot be combined with staged-only or amend"
+                        );
+                        git::commit_selected(path, &message, &paths)
+                    } else if amend {
                         git::amend(path, &message, all)
                     } else {
                         anyhow::ensure!(!message.trim().is_empty(), "a commit needs a message");
@@ -646,18 +721,19 @@ impl Service {
                 into,
                 message,
             } => {
-                let planned = self.worktree(&workspace).and_then(|worktree| {
-                    let project = self.project(&worktree.project)?;
-                    Ok((worktree, project))
+                let planned = self.checkout_of(&workspace).and_then(|worktree| {
+                    let root = self.root_of(&worktree)?;
+                    let base = self.default_branch_of(&worktree)?;
+                    Ok((worktree, root, base))
                 });
-                let (worktree, project) = match planned {
+                let (worktree, root, default_branch) = match planned {
                     Ok(planned) => planned,
                     Err(error) => return Step::Done(Err(error)),
                 };
                 let into = into
                     .filter(|branch| !branch.trim().is_empty())
-                    .or_else(|| git::current_branch(&project.path))
-                    .unwrap_or_else(|| project.default_branch.clone());
+                    .or_else(|| git::current_branch(&root))
+                    .unwrap_or(default_branch);
                 if into == worktree.branch {
                     return Step::Done(Err(RpcError::failed(format!(
                         "{into} is this workspace's own branch; choose another to merge into"
@@ -675,7 +751,7 @@ impl Service {
                                 )?;
                             git::commit(&worktree.path, &message, true)?;
                         }
-                        git::merge_into(&project.path, &worktree.branch, &into)
+                        git::merge_into(&root, &worktree.branch, &into)
                     })();
                     Box::new(move |service: &mut Service| {
                         let outcome = merged.map_err(failed)?;
@@ -683,6 +759,29 @@ impl Service {
                             project: worktree.project.clone(),
                         });
                         Ok(Response::Merged { outcome })
+                    })
+                }))
+            }
+            Request::SetAccountKey { id, key, replace } => self.set_account_key(&id, &key, replace),
+            // The window does it, and a user may be asked first.
+            Request::UseBrowser { workspace, action } => {
+                if let Err(error) = self.worktree(&workspace) {
+                    return Step::Done(Err(error));
+                }
+                let call = self.browser_calls.open();
+                self.events.emit(DaemonEvent::BrowserAsked {
+                    ask: call.id.clone(),
+                    workspace,
+                    action,
+                });
+                Step::Away(Box::new(move || {
+                    let page = call.wait(
+                        crate::browser_calls::TAKE_WITHIN,
+                        crate::browser_calls::ANSWER_WITHIN,
+                    );
+                    Box::new(move |_: &mut Service| {
+                        page.map(|page| Response::BrowserPage { page })
+                            .map_err(RpcError::failed)
                     })
                 }))
             }
@@ -726,18 +825,12 @@ impl Service {
                 query,
                 limit,
             } => {
-                let planned = self
-                    .project(&project)
-                    .and_then(|_| project::list_worktrees(&self.conn(), &project).map_err(failed));
-                let worktrees: Vec<Worktree> = match planned {
-                    Ok(worktrees) => worktrees
-                        .into_iter()
-                        .filter(|worktree| !worktree.archived)
-                        .collect(),
+                let checkouts = match self.checkouts_of(&project) {
+                    Ok(checkouts) => checkouts,
                     Err(error) => return Step::Done(Err(error)),
                 };
                 Step::Away(Box::new(move || {
-                    let found = search_worktrees(&worktrees, &query, limit);
+                    let found = search_worktrees(&checkouts, &query, limit);
                     Box::new(move |_: &mut Service| {
                         let (files, matches) = found.map_err(failed)?;
                         Ok(Response::WorkspaceMatches { files, matches })
@@ -757,9 +850,14 @@ impl Service {
                     let mut worktrees = Vec::new();
                     for project in &projects {
                         registry::sync_worktrees(&self.conn(), project).map_err(failed)?;
-                        worktrees.extend(
-                            project::list_worktrees(&self.conn(), &project.name).map_err(failed)?,
-                        );
+                        let listed =
+                            project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
+                        for worktree in listed {
+                            let others = repositories::list(&self.conn(), project, &worktree)
+                                .map_err(failed)?;
+                            let layer = stack::of(&self.conn(), &worktree).map_err(failed)?;
+                            worktrees.push((worktree, others, layer));
+                        }
                     }
                     Ok(worktrees)
                 })();
@@ -768,10 +866,13 @@ impl Service {
                     Err(error) => return Step::Done(Err(error)),
                 };
                 Step::Away(Box::new(move || {
+                    // Folders worked in where they are, which every workspace
+                    // shares, are read once.
+                    let mut shared = HashMap::new();
                     let read: Vec<(Worktree, GitState)> = worktrees
                         .into_iter()
-                        .map(|worktree| {
-                            let state = GitState::read(&worktree.path);
+                        .map(|(worktree, others, layer)| {
+                            let state = GitState::read(&worktree, others, layer, &mut shared);
                             (worktree, state)
                         })
                         .collect();
@@ -816,7 +917,6 @@ impl Service {
                         project.name
                     ))));
                 }
-                let base = base.unwrap_or_else(|| project.default_branch.clone());
                 // Worktrees live under Ginka's own directory rather than beside
                 // the user's checkout, so the app never litters the repository
                 // it was pointed at.
@@ -825,11 +925,29 @@ impl Service {
                     .worktrees()
                     .join(&project.name.0)
                     .join(slugify(&branch));
+                match self.reclaim(&project, &path, &branch) {
+                    Ok(None) => {}
+                    Ok(Some(worktree)) => {
+                        let id = worktree.workspace_id();
+                        return self.restore_then(
+                            vec![worktree],
+                            Box::new(move |service: &mut Service| {
+                                project::set_archived(&service.conn(), &id, false)
+                                    .map_err(failed)?;
+                                Ok(Response::Workspace {
+                                    workspace: service.summarize(service.worktree(&id)?),
+                                })
+                            }),
+                        );
+                    }
+                    Err(error) => return Step::Done(Err(error)),
+                }
                 Step::Away(Box::new(move || {
-                    let checked_out = check_out(&project.path, &path, &branch, &base);
+                    let checked_out =
+                        repositories::check_out_all(&project, &path, &branch, base.as_deref());
                     Box::new(move |service: &mut Service| {
-                        let path = checked_out.map_err(failed)?;
-                        service.adopt_worktree(&project, &path, &branch)
+                        let made = checked_out.map_err(failed_because)?;
+                        service.adopt_worktree(&project, &made, &branch)
                     })
                 }))
             }
@@ -870,18 +988,44 @@ impl Service {
             // workspace is closed to every other request meanwhile, so no
             // agent is started in a directory halfway through its deletion.
             Request::RemoveWorkspace { workspace, force } => {
+                // Its folder is gone already; what is left is to forget it.
+                if let Some(worktree) = self.cleaned(std::slice::from_ref(&workspace)).pop() {
+                    return Step::Done(
+                        project::forget_worktree(&self.conn(), &workspace)
+                            .map_err(failed)
+                            .map(|()| {
+                                self.events.emit(DaemonEvent::WorkspacesChanged {
+                                    project: worktree.project,
+                                });
+                                Response::Ack
+                            }),
+                    );
+                }
                 let planned = self.worktree(&workspace).and_then(|worktree| {
                     self.refuse_while_running(|running| *running == workspace)?;
                     let project = self.project(&worktree.project)?;
-                    Ok((worktree, project))
+                    let others = repositories::own(&self.conn(), &worktree).map_err(failed)?;
+                    Ok((worktree, project, others))
                 });
-                let (worktree, project) = match planned {
+                let (worktree, project, others) = match planned {
                     Ok(planned) => planned,
                     Err(error) => return Step::Done(Err(error)),
                 };
                 self.busy.insert(workspace.clone(), "being removed");
                 Step::Away(Box::new(move || {
-                    let removed = git::remove_worktree(&project.path, &worktree.path, force);
+                    // Nothing goes while any of it would be refused. Its own
+                    // worktree first: a workspace without the others would
+                    // have its agents work in the project's folders.
+                    let removed = (|| {
+                        if !force && let Some(reason) = repositories::unsaved(&others)? {
+                            anyhow::bail!("{reason}; remove it with force to lose them");
+                        }
+                        git::remove_worktree(&project.path, &worktree.path, force)
+                    })();
+                    let left = match &removed {
+                        Ok(()) => repositories::remove(&others, force),
+                        Err(_) => Ok(()),
+                    };
                     Box::new(move |service: &mut Service| {
                         service.busy.remove(&workspace);
                         removed.map_err(failed)?;
@@ -889,10 +1033,15 @@ impl Service {
                         service.events.emit(DaemonEvent::WorkspacesChanged {
                             project: project.name,
                         });
+                        left.map_err(failed_because)?;
                         Ok(Response::Ack)
                     })
                 }))
             }
+            Request::UndoTurn { checkpoint } => match self.plan_undo(&checkpoint) {
+                Ok(plan) => plan,
+                Err(error) => Step::Done(Err(error)),
+            },
             Request::RestoreCheckpoint { checkpoint } => match self.plan_restore(&checkpoint) {
                 Ok(plan) => plan,
                 Err(error) => Step::Done(Err(error)),
@@ -918,36 +1067,186 @@ impl Service {
                     })
                 })
             }
-            Request::CreatePullRequest { workspace, draft } => self.away_in(
-                &workspace,
-                move |path| git::create_pull_request(path, draft),
-                move |service, worktree, url| {
-                    // Known at once rather than on the poller's next beat: the
-                    // reader just asked for it and is looking at the row.
-                    if let Some(number) = git::pull_request_number(&url) {
-                        let state = if draft {
-                            ginka_protocol::model::PullRequestState::Draft
-                        } else {
-                            ginka_protocol::model::PullRequestState::Open
-                        };
-                        let pull_request = ginka_protocol::model::PullRequest {
-                            number,
-                            url: url.clone(),
-                            state,
-                        };
-                        service.note_pull_request(worktree.workspace_id(), Some(pull_request));
-                    }
-                    // The push moved the branch's upstream, which the sidebar shows.
-                    service.events.emit(DaemonEvent::WorkspacesChanged {
-                        project: worktree.project.clone(),
-                    });
-                    Ok(Response::PullRequest { url })
-                },
-            ),
+            Request::StackWorkspace { on, branch } => match self.stack_workspace(&on, branch) {
+                Ok(step) => step,
+                Err(error) => Step::Done(Err(error)),
+            },
+            Request::Restack { workspace, push } => match self.restack(&workspace, push) {
+                Ok(step) => step,
+                Err(error) => Step::Done(Err(error)),
+            },
+            Request::CreatePullRequest { workspace, draft } => {
+                let base = match self.pull_request_base(&workspace) {
+                    Ok(base) => base,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                self.away_in(
+                    &workspace,
+                    move |path| git::create_pull_request_with(path, draft, None, base.as_deref()),
+                    move |service, worktree, url| {
+                        // Known at once rather than on the poller's next beat: the
+                        // reader just asked for it and is looking at the row.
+                        if let Some(number) = git::pull_request_number(&url) {
+                            let state = if draft {
+                                ginka_protocol::model::PullRequestState::Draft
+                            } else {
+                                ginka_protocol::model::PullRequestState::Open
+                            };
+                            let pull_request = ginka_protocol::model::PullRequest {
+                                number,
+                                url: url.clone(),
+                                state,
+                                closed_at: None,
+                            };
+                            service.note_pull_request(worktree.workspace_id(), Some(pull_request));
+                        }
+                        // The push moved the branch's upstream, which the sidebar shows.
+                        service.events.emit(DaemonEvent::WorkspacesChanged {
+                            project: worktree.project.clone(),
+                        });
+                        Ok(Response::PullRequest { url })
+                    },
+                )
+            }
             Request::PullRequestChecks { workspace } => {
                 self.away_in(&workspace, crate::checks::read, |_, _, checks| {
                     Ok(Response::Checks { checks })
                 })
+            }
+            Request::OpenLink { link } => match self.open_link(&link) {
+                Ok(step) => step,
+                Err(error) => Step::Done(Err(error)),
+            },
+            Request::FindPullRequests {
+                workspace,
+                project,
+                query,
+                limit,
+            } => {
+                let (checkout, own) = match (&workspace, &project) {
+                    (Some(workspace), _) => match self.checkout_of(workspace) {
+                        Ok(worktree) => (
+                            worktree.path,
+                            self.pull_requests.get(workspace).map(|own| own.number),
+                        ),
+                        Err(error) => return Step::Done(Err(error)),
+                    },
+                    (None, Some(project)) => match self.project(project) {
+                        Ok(project) => (project.path, None),
+                        Err(error) => return Step::Done(Err(error)),
+                    },
+                    (None, None) => {
+                        return Step::Done(Err(RpcError::failed(
+                            "name the workspace or the project whose pull requests to find",
+                        )));
+                    }
+                };
+                let lists = self.pull_request_lists.clone();
+                let limit = limit.unwrap_or(20).clamp(1, 100) as usize;
+                Step::Away(Box::new(move || {
+                    let found = lists.find(&checkout, &query, own, limit);
+                    Box::new(move |_| {
+                        Ok(Response::PullRequests {
+                            found: found.map_err(failed)?,
+                        })
+                    })
+                }))
+            }
+            Request::WatchPullRequest {
+                workspace,
+                watch: true,
+                ..
+            } if workspace.repository().is_some() => Step::Done(Err(RpcError::failed(
+                "only the pull request of the workspace's own repository can be watched",
+            ))),
+            Request::WatchPullRequest {
+                workspace,
+                watch: true,
+                session,
+            } => self.away_in(
+                &workspace,
+                crate::pr_watch::open_from,
+                move |service, worktree, (number, url)| {
+                    service.watch_pull_request(&worktree.workspace_id(), session, number, &url)
+                },
+            ),
+            Request::WatchPullRequest {
+                workspace,
+                watch: false,
+                ..
+            } => Step::Done(self.unwatch_pull_request(&workspace)),
+            // A clone takes as long as the repository is large.
+            Request::CloneProject { url, into, label } => {
+                let taken: Vec<String> = match self.projects() {
+                    Ok(projects) => projects.into_iter().map(|known| known.name.0).collect(),
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                let planned = crate::clone::plan(&url, into, &self.paths.repositories(), &taken);
+                let (url, into) = match planned {
+                    Ok(planned) => planned,
+                    Err(error) => return Step::Done(Err(failed(error))),
+                };
+                Step::Away(Box::new(move || {
+                    let cloned = crate::clone::clone(&url, &into);
+                    Box::new(move |service: &mut Service| {
+                        cloned.map_err(failed)?;
+                        service.add_project(&into, label.as_deref())
+                    })
+                }))
+            }
+            Request::ListRegistryAgents => Step::Away(Box::new(move || {
+                let fetched = crate::acp_registry::Registry::fetch();
+                Box::new(move |service: &mut Service| {
+                    let (registry, error) = match fetched {
+                        Ok(registry) => (registry, None),
+                        Err(error) => (Default::default(), Some(format!("{error:#}"))),
+                    };
+                    Ok(Response::RegistryAgents {
+                        agents: registry.listing(&service.settings.acp_agents),
+                        error,
+                    })
+                })
+            })),
+            Request::InstallRegistryAgent { id } => {
+                if !self.installing.insert(id.clone()) {
+                    return Step::Done(Err(RpcError::failed(format!(
+                        "{id} is already being installed"
+                    ))));
+                }
+                let root = self.paths.acp_agents();
+                Step::Away(Box::new(move || {
+                    let installed = crate::acp_registry::Registry::fetch()
+                        .and_then(|registry| crate::acp_registry::install(&registry, &id, &root));
+                    Box::new(move |service: &mut Service| {
+                        service.installing.remove(&id);
+                        let agent = installed.map_err(failed_because)?;
+                        service.registry_agent_installed(id, agent)
+                    })
+                }))
+            }
+            Request::PublishProject {
+                project,
+                repository,
+                public,
+            } => {
+                let project = match self.project(&project) {
+                    Ok(project) => project,
+                    Err(error) => return Step::Done(Err(error)),
+                };
+                Step::Away(Box::new(move || {
+                    let published =
+                        crate::clone::publish(&project.path, repository.as_deref(), public);
+                    Box::new(move |service: &mut Service| {
+                        let url = published.map_err(failed)?;
+                        project::set_has_origin(&service.conn(), &project.name, true)
+                            .map_err(failed)?;
+                        service.events.emit(DaemonEvent::ProjectsChanged);
+                        service.events.emit(DaemonEvent::WorkspacesChanged {
+                            project: project.name,
+                        });
+                        Ok(Response::Published { url })
+                    })
+                }))
             }
             Request::FixFailingChecks { workspace, agent } => self.away_in(
                 &workspace,
@@ -959,14 +1258,16 @@ impl Service {
                             "no check on {workspace}'s pull request has failed"
                         )));
                     };
-                    service.hand_to_agent(workspace, agent, prompt)
+                    let prompt = in_checkout(&worktree, prompt);
+                    service.hand_to_agent(workspace.workspace(), agent, prompt)
                 },
             ),
             other => Step::Done(self.answer(other)),
         }
     }
 
-    /// Plan network work on a workspace's worktree: the worktree is resolved
+    /// Plan network work on a workspace's worktree, or on one of its other
+    /// repositories: the worktree is resolved
     /// now, under the lock; `work` runs on its path without it; `finish`
     /// takes the lock back to record what came of it. A failed `work` is the
     /// request's error and `finish` does not run.
@@ -976,7 +1277,7 @@ impl Service {
         work: impl FnOnce(&std::path::Path) -> Result<T> + Send + 'static,
         finish: impl FnOnce(&mut Service, Worktree, T) -> Result<Response, RpcError> + Send + 'static,
     ) -> Step {
-        let worktree = match self.worktree(workspace) {
+        let worktree = match self.checkout_of(workspace) {
             Ok(worktree) => worktree,
             Err(error) => return Step::Done(Err(error)),
         };
@@ -989,6 +1290,89 @@ impl Service {
         }))
     }
 
+    /// Find what a link opens here. Which project is a checkout of the
+    /// repository it names is asked of git, without the lock.
+    fn open_link(&self, link: &str) -> Result<Step, RpcError> {
+        let link = crate::links::parse(link).map_err(failed)?;
+        let mut target = ginka_protocol::model::LinkTarget {
+            prompt: link.prompt,
+            agent: link.agent,
+            model: link.model,
+            cleaned: link.cleaned,
+            ..Default::default()
+        };
+        if let Some(id) = link.session {
+            let session = crate::session::find_by_prefix(&self.conn(), &id)
+                .map_err(failed)?
+                .ok_or_else(|| {
+                    RpcError::not_found("the linked conversation is not on this machine")
+                })?;
+            target.workspace = Some(session.workspace);
+            target.session = Some(session.id);
+            return Ok(Step::Done(Ok(Response::LinkTarget { target })));
+        }
+        let Some(repository) = link.repository else {
+            return Ok(Step::Done(Ok(Response::LinkTarget { target })));
+        };
+        if let Some(number) = link.pull_request {
+            target.workspace = self
+                .pull_requests
+                .iter()
+                .find(|(_, open)| {
+                    crate::links::pull_request(&open.url)
+                        .is_some_and(|(at, of)| of == number && at.is(&repository))
+                })
+                .map(|(workspace, _)| workspace.clone());
+            if target.workspace.is_some() {
+                return Ok(Step::Done(Ok(Response::LinkTarget { target })));
+            }
+        }
+        let projects: Vec<(ProjectName, std::path::PathBuf)> = self
+            .projects()?
+            .into_iter()
+            .map(|project| (project.name, project.path))
+            .collect();
+        Ok(Step::Away(Box::new(move || {
+            let found = projects.into_iter().find(|(_, path)| {
+                git::remote_addresses(path)
+                    .iter()
+                    .filter_map(|address| crate::links::Repository::of_address(address))
+                    .any(|known| known.is(&repository))
+            });
+            target.project = found.map(|(name, _)| name);
+            if target.project.is_none() {
+                target.missing_repository = Some(repository.to_string());
+            }
+            if let Some(number) = link.pull_request {
+                // `#12` means this one only in its own repository.
+                let named = match &target.project {
+                    Some(_) => format!("#{number}"),
+                    None => format!("{repository}#{number}"),
+                };
+                target.prompt = Some(match target.prompt.take() {
+                    Some(prompt) => format!("{named} {prompt}"),
+                    None => format!("{named} "),
+                });
+            }
+            Box::new(move |_| Ok(Response::LinkTarget { target }))
+        })))
+    }
+
+    /// Register a folder and adopt the worktrees it has.
+    fn add_project(
+        &mut self,
+        path: &std::path::Path,
+        label: Option<&str>,
+    ) -> Result<Response, RpcError> {
+        let project = registry::register_project_as(&self.conn(), path, label).map_err(failed)?;
+        registry::sync_worktrees(&self.conn(), &project).map_err(failed)?;
+        self.events.emit(DaemonEvent::ProjectsChanged);
+        self.events.emit(DaemonEvent::WorkspacesChanged {
+            project: project.name.clone(),
+        });
+        Ok(Response::Project { project })
+    }
+
     /// Answer a request that needs nothing from the network, start to end
     /// under the lock.
     fn answer(&mut self, request: Request) -> Result<Response, RpcError> {
@@ -997,28 +1381,48 @@ impl Service {
             // Waiting on a remote or the project's hooks: [`Service::begin`]
             // splits these.
             Request::Commit { .. }
+            | Request::UseBrowser { .. }
+            | Request::SetAccountKey { .. }
             | Request::MergeWorkspace { .. }
             | Request::Push { .. }
             | Request::Pull { .. }
             | Request::Sync { .. }
             | Request::CreatePullRequest { .. }
             | Request::PullRequestChecks { .. }
+            | Request::FindPullRequests { .. }
+            | Request::OpenLink { .. }
             | Request::FixFailingChecks { .. }
+            | Request::WatchPullRequest { .. }
+            | Request::CloneProject { .. }
+            | Request::PublishProject { .. }
+            | Request::ListRegistryAgents
+            | Request::InstallRegistryAgent { .. }
             | Request::CreateWorkspace { .. }
+            | Request::StackWorkspace { .. }
+            | Request::Restack { .. }
             | Request::FanOut { .. }
             | Request::CheckoutBranch { .. }
             | Request::RemoveWorkspace { .. }
             | Request::RestoreCheckpoint { .. }
+            | Request::UndoTurn { .. }
             | Request::ListWorkspaces { .. }
             | Request::WorkspaceChanges { .. }
             | Request::WorkspaceHistory { .. }
             | Request::WorkspaceFiles { .. }
             | Request::SearchContent { .. }
-            | Request::SearchProject { .. } => self.handle(request),
+            | Request::SearchProject { .. }
+            | Request::PreviewCleanup { .. } => self.handle(request),
 
             Request::ListProjects => Ok(Response::Projects {
                 projects: self.projects()?,
             }),
+            Request::ListWorkspaceFolders { project } => {
+                self.project(&project)?;
+                Ok(Response::WorkspaceFolders {
+                    folders: project::list_workspace_folders(&self.conn(), &project)
+                        .map_err(failed)?,
+                })
+            }
             Request::SetProjectLabel { project, label } => {
                 let label = label.trim();
                 let label = (!label.is_empty()).then_some(label);
@@ -1028,6 +1432,64 @@ impl Service {
                 self.events.emit(DaemonEvent::ProjectsChanged);
                 Ok(Response::Ack)
             }
+            Request::EditProjectFolders {
+                project,
+                add,
+                remove,
+            } => {
+                let mut project = self.project(&project)?;
+                let folders = project::edited_folders(&project, &add, &remove)
+                    .map_err(|error| RpcError::failed(format!("{error:#}")))?;
+                if folders != project.folders {
+                    project::set_project_folders(&self.conn(), &project.name, &folders)
+                        .map_err(failed)?;
+                    project.folders = folders;
+                    self.events.emit(DaemonEvent::ProjectsChanged);
+                }
+                Ok(Response::Project { project })
+            }
+            Request::ProjectSetup { project } => self.project_setup(&project),
+            Request::AllowSetup {
+                project,
+                folder,
+                commands,
+            } => {
+                self.setup_folder(&project, &folder)?;
+                let setup = crate::setup::read(&folder)
+                    .map_err(|error| RpcError::failed(format!("{error:#}")))?;
+                if setup.commands != commands {
+                    return Err(RpcError::failed(
+                        "the setup has changed since it was shown; look at it again",
+                    ));
+                }
+                self.allow_setup(&folder, &commands)?;
+                self.project_setup(&project)
+            }
+            Request::SaveSetup {
+                project,
+                folder,
+                copy,
+                commands,
+            } => {
+                self.setup_folder(&project, &folder)?;
+                let setup = crate::setup::Setup {
+                    copy: filled(copy),
+                    commands: filled(commands),
+                };
+                crate::setup::write(&folder, &setup)
+                    .map_err(|error| RpcError::failed(format!("{error:#}")))?;
+                self.allow_setup(&folder, &setup.commands)?;
+                self.project_setup(&project)
+            }
+            Request::SkipSetup { workspace } => {
+                let worktree = self.worktree(&workspace)?;
+                setup_trust::skip(&self.conn(), &worktree.project, &worktree.name)
+                    .map_err(failed)?;
+                self.events.emit(DaemonEvent::WorkspacesChanged {
+                    project: worktree.project,
+                });
+                Ok(Response::Ack)
+            }
             Request::MoveProject { project, index } => {
                 if !project::move_to(&self.conn(), &project, index as usize).map_err(failed)? {
                     return Err(RpcError::not_found(format!("no project named {project}")));
@@ -1035,16 +1497,7 @@ impl Service {
                 self.events.emit(DaemonEvent::ProjectsChanged);
                 Ok(Response::Ack)
             }
-            Request::AddProject { path, label } => {
-                let project = registry::register_project_as(&self.conn(), &path, label.as_deref())
-                    .map_err(failed)?;
-                registry::sync_worktrees(&self.conn(), &project).map_err(failed)?;
-                self.events.emit(DaemonEvent::ProjectsChanged);
-                self.events.emit(DaemonEvent::WorkspacesChanged {
-                    project: project.name.clone(),
-                });
-                Ok(Response::Project { project })
-            }
+            Request::AddProject { path, label } => self.add_project(&path, label.as_deref()),
             Request::RemoveProject { project } => {
                 self.refuse_while_running(|workspace| {
                     workspace.parts().is_some_and(|(owner, _)| owner == project)
@@ -1079,6 +1532,208 @@ impl Service {
                 Ok(Response::Workspace {
                     workspace: self.summarize(worktree),
                 })
+            }
+            Request::SetWorkspaceFolder { workspace, folder } => {
+                if !project::set_folder(&self.conn(), &workspace, folder.as_deref())
+                    .map_err(failed)?
+                {
+                    return Err(RpcError::not_found(format!(
+                        "no workspace named {workspace}"
+                    )));
+                }
+                if let Some((project, _)) = workspace.parts() {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+                Ok(Response::Ack)
+            }
+            Request::SetWorkspaceFolders {
+                project,
+                workspaces,
+                folder,
+            } => {
+                project::set_folders(&self.conn(), &project, &workspaces, folder.as_deref())
+                    .map_err(failed)?;
+                self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                Ok(Response::Ack)
+            }
+            Request::PinWorkspaces {
+                project,
+                workspaces,
+                pinned,
+            } => {
+                project::set_pins(&self.conn(), &project, &workspaces, pinned).map_err(failed)?;
+                self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                Ok(Response::Ack)
+            }
+            Request::ArchiveWorkspaces {
+                project,
+                workspaces,
+                archived,
+            } => {
+                project::set_archives(&self.conn(), &project, &workspaces, archived)
+                    .map_err(failed)?;
+                self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                Ok(Response::Ack)
+            }
+            Request::SnoozeWorkspace { workspace, until } => {
+                if until.is_some_and(|until| until <= now()) {
+                    return Err(RpcError::failed(
+                        "a workspace is put aside until a time to come",
+                    ));
+                }
+                if !project::set_snooze(&self.conn(), &workspace, until).map_err(failed)? {
+                    return Err(RpcError::not_found(format!(
+                        "no workspace named {workspace}"
+                    )));
+                }
+                if let Some((project, _)) = workspace.parts() {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+                Ok(Response::Ack)
+            }
+            Request::StashPrompt { text } => {
+                if text.trim().is_empty() {
+                    return Err(RpcError::failed("there is no prompt to put aside"));
+                }
+                session::stash(&self.conn(), &text, now()).map_err(failed)?;
+                Ok(Response::Ack)
+            }
+            Request::ListApprovals { project } => Ok(Response::Approvals {
+                approvals: crate::approval::list(&self.conn(), project.as_ref()).map_err(failed)?,
+            }),
+            Request::ForgetApproval { id } => {
+                if !crate::approval::forget(&self.conn(), id).map_err(failed)? {
+                    return Err(RpcError::not_found(format!("no approval with id {id}")));
+                }
+                Ok(Response::Ack)
+            }
+            Request::TakeStashedPrompt => Ok(Response::Draft {
+                text: session::take_stashed(&self.conn())
+                    .map_err(failed)?
+                    .unwrap_or_default(),
+            }),
+            Request::SetModelPrice {
+                model,
+                price,
+                same_as,
+            } => {
+                let model = model.trim().to_string();
+                let same_as = same_as.map(|other| other.trim().to_string());
+                if model.is_empty() {
+                    return Err(RpcError::failed("name a model"));
+                }
+                if price.is_some() && same_as.is_some() {
+                    return Err(RpcError::failed(
+                        "a model counted as another takes its price from it",
+                    ));
+                }
+                if let Some(price) = &price {
+                    let given = [
+                        Some(price.input),
+                        Some(price.output),
+                        price.cache_read,
+                        price.cache_write,
+                    ];
+                    if given
+                        .into_iter()
+                        .flatten()
+                        .any(|cost| !cost.is_finite() || cost < 0.0)
+                    {
+                        return Err(RpcError::failed("a price is zero or more dollars"));
+                    }
+                }
+                if same_as
+                    .as_ref()
+                    .is_some_and(|other| other.is_empty() || *other == model)
+                {
+                    return Err(RpcError::failed("name another model to count it as"));
+                }
+                let mut settings = self.settings.clone();
+                settings.model_prices.remove(&model);
+                settings.model_aliases.remove(&model);
+                if let Some(price) = price {
+                    settings.model_prices.insert(model, price);
+                } else if let Some(other) = same_as {
+                    settings.model_aliases.insert(model, other);
+                }
+                crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+                self.take_settings(settings);
+                Ok(Response::Ack)
+            }
+            Request::SetAddedModel {
+                agent,
+                model,
+                added,
+            } => {
+                let model = model.trim().to_string();
+                let mut settings = self.settings.clone();
+                let of_agent = settings.added_models.entry(agent.clone()).or_default();
+                if !added {
+                    if !of_agent.remove(&model) {
+                        return Err(RpcError::not_found(format!(
+                            "no model {model} was added for {agent}"
+                        )));
+                    }
+                } else {
+                    let driver = self.driver(&agent)?;
+                    if !driver.takes_unlisted_models() {
+                        return Err(RpcError::failed(format!(
+                            "{} runs only the models it lists; add {model} in its own \
+                             configuration",
+                            driver.display_name()
+                        )));
+                    }
+                    if !ginka_protocol::provider::is_model_id(&model) {
+                        return Err(RpcError::failed(
+                            "a model id has no blanks and does not begin with a dash",
+                        ));
+                    }
+                    let listed = self.agents().into_iter().any(|status| {
+                        status.id == agent
+                            && status.models.iter().any(|m| m.id == model && !m.added)
+                    });
+                    if listed {
+                        return Err(RpcError::failed(format!("{agent} lists {model} already")));
+                    }
+                    of_agent.insert(model);
+                }
+                settings.added_models.retain(|_, models| !models.is_empty());
+                crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+                // Not `take_settings`: nothing an agent was probed for changed.
+                self.settings = settings;
+                self.events.emit(DaemonEvent::AgentsChanged);
+                Ok(Response::Ack)
+            }
+            Request::SetFavoriteModel {
+                agent,
+                model,
+                favorite,
+            } => {
+                let mut settings = self.settings.clone();
+                let of_agent = settings.favorite_models.entry(agent.clone()).or_default();
+                if favorite {
+                    let listed = self.agents().into_iter().any(|status| {
+                        status.id == agent && status.models.iter().any(|m| m.id == model)
+                    });
+                    if !listed {
+                        return Err(RpcError::not_found(format!(
+                            "{agent} does not offer a model {model}"
+                        )));
+                    }
+                    of_agent.insert(model);
+                } else if !of_agent.remove(&model) {
+                    return Err(RpcError::not_found(format!(
+                        "{model} is not a favorite of {agent}"
+                    )));
+                }
+                settings
+                    .favorite_models
+                    .retain(|_, models| !models.is_empty());
+                crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+                // Nothing an agent was probed for changed.
+                self.settings = settings;
+                self.events.emit(DaemonEvent::AgentsChanged);
+                Ok(Response::Ack)
             }
             Request::PinWorkspace { workspace, pinned } => {
                 if !project::set_pinned(&self.conn(), &workspace, pinned).map_err(failed)? {
@@ -1133,11 +1788,12 @@ impl Service {
 
             Request::CheckAgentUpdates => {
                 let agents = self.agents();
+                let from_registry = self.settings.acp_agents.clone();
                 let events = self.events.clone();
                 // The registry is the network: never under the service's
                 // lock, and a slow answer only delays its own event.
                 std::thread::spawn(move || {
-                    let updates = crate::agent_updates::check(&agents, |url| {
+                    let mut updates = crate::agent_updates::check(&agents, |url| {
                         Ok(ureq::get(url)
                             .call()?
                             .body_mut()
@@ -1145,12 +1801,74 @@ impl Service {
                             .limit(256 * 1024)
                             .read_to_string()?)
                     });
+                    if !from_registry.is_empty() {
+                        let registry = crate::acp_registry::Registry::fetch()
+                            .inspect_err(|error| tracing::warn!("{error:#}"))
+                            .ok();
+                        updates.extend(crate::agent_updates::check_registry(
+                            &from_registry,
+                            registry.as_ref(),
+                        ));
+                    }
                     events.emit(DaemonEvent::AgentUpdatesChecked { updates });
                 });
                 Ok(Response::Ack)
             }
+            Request::RemoveRegistryAgent { id } => self.remove_registry_agent(&id),
+            Request::LoginRegistryAgent {
+                id,
+                workspace,
+                rows,
+                cols,
+            } => self.login_registry_agent(&id, &workspace, rows, cols),
+            Request::MakeLink {
+                session,
+                prompt,
+                workspace,
+                project,
+                agent,
+                model,
+            } => {
+                if let Some(session) = &session {
+                    self.session(session)?;
+                }
+                let checkout = match (&workspace, &project) {
+                    (Some(workspace), _) => Some(self.checkout_of(workspace)?.path),
+                    (None, Some(project)) => Some(self.project(project)?.path),
+                    (None, None) => None,
+                };
+                let repository = checkout
+                    .map(|path| {
+                        git::remote_addresses(&path)
+                            .iter()
+                            .find_map(|address| crate::links::Repository::of_address(address))
+                            .ok_or_else(|| {
+                                RpcError::failed(
+                                    "the repository has no remote that others could open",
+                                )
+                            })
+                    })
+                    .transpose()?;
+                let link = crate::links::write(&crate::links::Link {
+                    session: session.map(|session| session.0),
+                    prompt,
+                    repository,
+                    agent,
+                    model,
+                    ..Default::default()
+                })
+                .map_err(failed)?;
+                Ok(Response::Link { link })
+            }
             Request::ListAgents => Ok(Response::Agents {
                 agents: self.agents(),
+            }),
+            Request::Machine => Ok(Response::Machine {
+                // Nothing in it changes while the daemon runs.
+                machine: self
+                    .machine
+                    .get_or_insert_with(crate::machine::probe)
+                    .clone(),
             }),
             Request::Accounts => Ok(Response::Accounts {
                 accounts: self.accounts(),
@@ -1159,19 +1877,36 @@ impl Service {
                 id,
                 provider,
                 label,
+                home,
+                isolated,
             } => {
                 let driver = self.drivers.get(provider.as_str()).ok_or_else(|| {
                     account_error(crate::account::AccountError::NoDriver(provider))
                 })?;
+                let mut settings = self.settings.clone();
                 crate::account::add(
-                    &mut self.settings,
+                    &mut settings,
                     &self.paths,
                     id.clone(),
                     provider,
                     label,
                     driver.home_variable(),
+                    home,
                 )
                 .map_err(account_error)?;
+                let shares = !isolated && driver.shared_state().is_some();
+                if shares && let Some(default_home) = self.default_home(driver.as_ref()) {
+                    settings.accounts.get_mut(&id.0).expect("just added").shared = true;
+                    crate::account::prepare(
+                        &settings,
+                        &self.paths,
+                        &id,
+                        driver.as_ref(),
+                        Some(&default_home),
+                    )
+                    .map_err(account_error)?;
+                }
+                self.settings = settings;
                 self.save_settings()?;
                 self.accounts = None;
                 self.events.emit(DaemonEvent::AccountsChanged);
@@ -1185,6 +1920,19 @@ impl Service {
                 Ok(Response::Account { account })
             }
             Request::RemoveAccount { id, delete_home } => {
+                // Only with a directory Ginka made, which is the only kind
+                // that goes too.
+                let made_here = self
+                    .settings
+                    .accounts
+                    .get(&id.0)
+                    .is_some_and(|account| account.home.is_none());
+                if delete_home && made_here {
+                    let (driver, env) = self.account_env(&id)?;
+                    if let Some(command) = driver.logout_command() {
+                        crate::account::key::sign_out(&command, &env).map_err(RpcError::failed)?;
+                    }
+                }
                 crate::account::remove(&mut self.settings, &self.paths, &id, delete_home)
                     .map_err(account_error)?;
                 self.save_settings()?;
@@ -1192,6 +1940,43 @@ impl Service {
                 self.events.emit(DaemonEvent::AccountsChanged);
                 Ok(Response::Ack)
             }
+            Request::ShareAccount { id } => {
+                let provider =
+                    crate::account::provider_of(&self.settings, &id).map_err(account_error)?;
+                let driver = self.driver(&provider)?;
+                // A turn in progress is writing to the files about to move.
+                let busy = session::list(&self.conn(), None)
+                    .map_err(failed)?
+                    .into_iter()
+                    .any(|session| session.account == id && self.sessions.is_running(&session.id));
+                if busy {
+                    return Err(RpcError::failed(format!(
+                        "an agent is working on {id}; share it once the turn ends"
+                    )));
+                }
+                let default_home = self.default_home(driver.as_ref()).ok_or_else(|| {
+                    RpcError::failed("this user has no home directory to share from")
+                })?;
+                crate::account::share(
+                    &mut self.settings,
+                    &self.paths,
+                    &id,
+                    driver.as_ref(),
+                    &default_home,
+                )
+                .map_err(account_error)?;
+                self.save_settings()?;
+                self.accounts = None;
+                self.events.emit(DaemonEvent::AccountsChanged);
+                Ok(Response::Ack)
+            }
+            Request::SwitchSession {
+                session,
+                account,
+                agent,
+                model,
+            } => self.switch_session(&session, account, agent.as_deref(), model),
+            Request::MoveSession { session, workspace } => self.move_session(&session, &workspace),
             Request::SelectAccount { id } => {
                 crate::account::select(&mut self.settings, &id).map_err(account_error)?;
                 self.save_settings()?;
@@ -1206,6 +1991,7 @@ impl Service {
                 cols,
             } => self.login_account(&id, &workspace, rows, cols),
             Request::RefreshPlanUsage { account } => self.refresh_plan_usage(&account),
+            Request::SpendResetCredit { account } => self.spend_reset_credit(&account),
             Request::ListSessions { workspace, origin } => Ok(Response::Sessions {
                 sessions: match origin {
                     Some(origin) => session::find_by_origin(&self.conn(), &origin)
@@ -1247,6 +2033,10 @@ impl Service {
                 reasoning_effort,
                 service_tier,
             } => self.update_session_options(&session, model, reasoning_effort, service_tier),
+            Request::SetSessionAccess {
+                session,
+                access_mode,
+            } => self.set_session_access(&session, access_mode),
             Request::CloseSessionOrigin { session } => {
                 self.session(&session)?;
                 if !session::close_origin(&self.conn(), &session).map_err(failed)? {
@@ -1256,7 +2046,12 @@ impl Service {
                 }
                 Ok(Response::Ack)
             }
-            Request::SendMessage { session, text } => self.send_message(&session, text),
+            Request::SendMessage { session, text } => {
+                let workspace = self.session(&session)?.workspace;
+                let sent = self.send_message(&session, text)?;
+                self.wake_workspace(&workspace);
+                Ok(sent)
+            }
             Request::QueuedMessages { session } => {
                 self.session(&session)?;
                 Ok(Response::QueuedMessages {
@@ -1267,7 +2062,8 @@ impl Service {
                 })
             }
             Request::QueueMessage { session, text } => {
-                self.session(&session)?;
+                let workspace = self.session(&session)?.workspace;
+                self.wake_workspace(&workspace);
                 if self.sessions.would_wait(&session) {
                     let text = self.expand_attachments(&text);
                     self.sessions.enqueue(&session, text).map_err(failed)?;
@@ -1354,6 +2150,7 @@ impl Service {
                 if !session::remove(&self.conn(), &session).map_err(failed)? {
                     return Err(RpcError::not_found(format!("no session with id {session}")));
                 }
+                self.forget_suggestion(&session);
                 self.events.emit(DaemonEvent::SessionStateChanged {
                     session,
                     state: SessionState::Cancelled,
@@ -1372,26 +2169,41 @@ impl Service {
             } => self.fork_session(&session, after, agent.as_deref(), model, account, false),
             Request::EditPrompt { session, seq, text } => self.edit_prompt(&session, seq, text),
             Request::CliSessions { workspace } => {
-                let worktree = self.worktree(&workspace)?;
-                let known = session::vendor_ids(&self.conn()).map_err(failed)?;
-                let roots = self.cli_roots();
+                let found = self.cli_sessions(&workspace, crate::cli_sessions::LIST_LIMIT)?;
                 Ok(Response::CliSessions {
-                    sessions: crate::cli_sessions::list(
-                        &mut self.cli_index,
-                        &roots,
-                        &worktree.path,
-                        &known,
-                    )
-                    .into_iter()
-                    .map(|found| found.session)
-                    .collect(),
+                    sessions: found.into_iter().map(|found| found.session).collect(),
                 })
             }
+            Request::CliDirectories => self.cli_directories(),
+            Request::ImportCliSessions { project, days } => {
+                self.import_cli_sessions(&project, days)
+            }
+            Request::SyncCliSession { session } => {
+                let stored = self.session(&session)?;
+                if self.sessions.is_running(&session) {
+                    return Ok(Response::CliSynced { added: 0 });
+                }
+                Ok(Response::CliSynced {
+                    added: self.catch_up(&stored)?,
+                })
+            }
+            Request::ResumeCommand { session } => Ok(Response::ResumeCommand {
+                command: self.resume_command(&session)?,
+            }),
+            Request::OpenSessionInCli {
+                session,
+                rows,
+                cols,
+            } => self.open_in_cli(&session, rows, cols),
             Request::AdoptCliSession {
                 workspace,
                 agent,
                 vendor_session_id,
             } => self.adopt_cli_session(&workspace, &agent, &vendor_session_id),
+            Request::FindSessions { query, limit } => Ok(Response::Sessions {
+                sessions: session::find_by_title(&self.conn(), &query, limit.unwrap_or(20))
+                    .map_err(failed)?,
+            }),
             Request::SearchSessions {
                 workspace,
                 query,
@@ -1408,6 +2220,7 @@ impl Service {
             Request::CancelSession { session } => {
                 self.session(&session)?;
                 self.sessions.cancel(&session);
+                self.end_watches_of(&session);
                 Ok(Response::Ack)
             }
             Request::SessionTranscriptTail {
@@ -1443,7 +2256,7 @@ impl Service {
                 path,
                 staged,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 if staged {
                     git::stage(&worktree.path, &path).map_err(failed)?;
                 } else {
@@ -1457,7 +2270,7 @@ impl Service {
                 header,
                 staged,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 git::stage_hunk(&worktree.path, &path, &header, staged).map_err(failed)?;
                 Ok(Response::Ack)
             }
@@ -1466,7 +2279,7 @@ impl Service {
                 path,
                 header,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 git::revert_hunk(&worktree.path, &path, &header).map_err(failed)?;
                 self.events.emit(DaemonEvent::WorkspacesChanged {
                     project: worktree.project.clone(),
@@ -1474,7 +2287,7 @@ impl Service {
                 Ok(Response::Ack)
             }
             Request::RevertFile { workspace, path } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 git::revert_file(&worktree.path, &path).map_err(failed)?;
                 // The file is back to what it was, so the sidebar's count of
                 // what is uncommitted is stale.
@@ -1574,7 +2387,7 @@ impl Service {
             }
             Request::DaemonSettings => {
                 let mut value = serde_json::to_value(&self.settings).map_err(failed)?;
-                redact_env(&mut value);
+                redact_secrets(&mut value);
                 Ok(Response::DaemonSettings {
                     json: serde_json::to_string_pretty(&value).map_err(failed)?,
                 })
@@ -1661,6 +2474,23 @@ impl Service {
                     now(),
                 )
                 .map_err(failed)?;
+                Ok(Response::Ack)
+            }
+            Request::TakeBrowserAsk { ask } => {
+                if self.browser_calls.take(&ask) {
+                    Ok(Response::Ack)
+                } else {
+                    Err(RpcError::failed("that ask is taken or over"))
+                }
+            }
+            Request::AnswerBrowserAsk { ask, page, error } => {
+                // An asker who gave up is not the window's problem.
+                self.browser_calls.answer(
+                    &ask,
+                    page.ok_or_else(|| {
+                        error.unwrap_or_else(|| "the browser could not do that".into())
+                    }),
+                );
                 Ok(Response::Ack)
             }
             Request::BrowserSuggestions {
@@ -1871,24 +2701,47 @@ impl Service {
             }
             Request::GenerateCommitMessage {
                 workspace,
+                generation_id,
                 agent,
                 staged,
-            } => self.generate_commit_message(workspace, agent.as_deref(), staged),
+                paths,
+            } => self.generate_commit_message(
+                workspace,
+                generation_id,
+                agent.as_deref(),
+                staged,
+                paths,
+            ),
+            Request::SuggestPrompt { session } => self.suggest_prompt(session),
             Request::CreateGeneratedPullRequest {
                 workspace,
                 draft,
                 agent,
             } => self.create_generated_pull_request(workspace, agent.as_deref(), draft),
+            Request::SetStackedOn { workspace, on } => self.set_stacked_on(&workspace, on.as_ref()),
             Request::ListBranches { workspace } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 Ok(Response::Branches {
                     branches: git::list_branches(&worktree.path).map_err(failed)?,
                 })
             }
-            Request::ListSkills { project } => {
-                let catalog = self.skills(project.as_ref())?;
+            Request::ListSkills {
+                project,
+                workspace,
+                query,
+            } => {
+                let catalog = match &workspace {
+                    Some(workspace) => {
+                        let worktree = self.worktree(workspace)?;
+                        crate::skills::discover(&self.skill_roots(&worktree)).map_err(failed)?
+                    }
+                    None => self.skills(project.as_ref())?,
+                };
                 Ok(Response::Skills {
-                    skills: catalog.skills,
+                    skills: match &query {
+                        Some(query) => crate::skill_calls::callable(&catalog.skills, query),
+                        None => catalog.skills,
+                    },
                     truncated: catalog.truncated,
                 })
             }
@@ -1929,12 +2782,13 @@ impl Service {
                 session::set_draft(&self.conn(), &workspace, &text, now()).map_err(failed)?;
                 Ok(Response::Ack)
             }
-            Request::Usage { days } => {
+            Request::Usage { days, models } => {
                 let days = days.unwrap_or(30);
                 // Read before the connection is held: it asks the database too.
                 let folders = self.project_folders();
+                let rates = self.rates_with_own();
                 let conn = self.conn();
-                let report = crate::usage::report(&conn, days, self.rates.as_ref(), &folders)
+                let report = crate::usage::report(&conn, days, rates.as_ref(), &folders, &models)
                     .map_err(failed)?;
                 Ok(Response::Usage {
                     by_day: report.by_day,
@@ -1943,6 +2797,7 @@ impl Service {
                     plans: crate::usage::plans(&conn).map_err(failed)?,
                     rates_fetched_at: self.rates.as_ref().map(|rates| rates.fetched_at),
                     by_model: report.by_model,
+                    models: report.models,
                     by_project: report.by_project,
                 })
             }
@@ -1954,7 +2809,7 @@ impl Service {
                 side,
                 text,
             } => {
-                self.worktree(&workspace)?;
+                self.checkout_of(&workspace)?;
                 if text.trim().is_empty() {
                     return Err(RpcError::failed(
                         "a comment with nothing in it says nothing",
@@ -1983,15 +2838,15 @@ impl Service {
                 Ok(Response::Ack)
             }
             Request::ResolveConflicts { workspace, agent } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 let conflicts = crate::conflicts::read(&worktree.path).map_err(failed)?;
                 if conflicts.paths.is_empty() {
                     return Err(RpcError::failed(format!(
                         "nothing is conflicted in {workspace}"
                     )));
                 }
-                let prompt = crate::conflicts::prompt(&conflicts);
-                self.hand_to_agent(workspace, agent, prompt)
+                let prompt = in_checkout(&worktree, crate::conflicts::prompt(&conflicts));
+                self.hand_to_agent(workspace.workspace(), agent, prompt)
             }
             Request::ImageDiff {
                 workspace,
@@ -1999,7 +2854,7 @@ impl Service {
                 path,
                 old_path,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 let old_path = old_path.as_deref();
                 // Sources that name a checkpoint or a base are resolved to
                 // commits here, where the database and the project are.
@@ -2032,11 +2887,8 @@ impl Service {
                         between(&stored.commit, None)?
                     }
                     ChangeSource::Branch { base } => {
-                        let base = match base {
-                            Some(base) => base.clone(),
-                            None => self.project(&worktree.project)?.default_branch,
-                        };
-                        let fork = git::fork_point(&worktree.path, &base).map_err(failed)?;
+                        let base = self.base_of(&worktree, base.as_deref())?;
+                        let fork = base.fork(&worktree.path).map_err(failed)?;
                         between(&fork, None)?
                     }
                     other => crate::image_diff::sides(&worktree.path, other, &path, old_path)
@@ -2051,10 +2903,15 @@ impl Service {
                 };
                 let home = dirs::home_dir()
                     .ok_or_else(|| RpcError::failed("there is no home directory to read"))?;
-                Ok(Response::McpServers {
-                    servers: crate::mcp_inventory::discover(&home, project.as_deref()),
-                })
+                let mut servers = crate::mcp_inventory::for_every_agent(&self.settings.tools);
+                servers.extend(crate::mcp_inventory::discover(&home, project.as_deref()));
+                Ok(Response::McpServers { servers })
             }
+            Request::AddMcpServer { spec, .. } if spec.provider == EVERY_AGENT => {
+                self.change_tools(|tools| crate::mcp_inventory::add_for_every_agent(tools, &spec))
+            }
+            Request::RemoveMcpServer { provider, name, .. } if provider == EVERY_AGENT => self
+                .change_tools(|tools| crate::mcp_inventory::remove_for_every_agent(tools, &name)),
             Request::AddMcpServer { workspace, spec } => {
                 let args = crate::mcp_inventory::add_args(&spec).map_err(RpcError::failed)?;
                 self.run_vendor_mcp(&spec.provider, workspace.as_ref(), spec.scope, &args)?;
@@ -2082,20 +2939,22 @@ impl Service {
                 output,
                 agent,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 if output.trim().is_empty() {
                     return Err(RpcError::failed("there is no failure to hand over"));
                 }
                 let staged = crate::commit_failure::staged_paths(&worktree.path).map_err(failed)?;
                 let prompt = crate::commit_failure::prompt(&message, &output, &staged);
-                self.hand_to_agent(workspace, agent, prompt)
+                let prompt = in_checkout(&worktree, prompt);
+                self.hand_to_agent(workspace.workspace(), agent, prompt)
             }
             Request::SendReviewComments { workspace, session } => {
                 let comments = crate::comments::list(&self.conn(), &workspace).map_err(failed)?;
                 if comments.is_empty() {
                     return Err(RpcError::failed("there are no comments to send"));
                 }
-                let message = crate::comments::compose(&comments);
+                let worktree = self.checkout_of(&workspace)?;
+                let message = in_checkout(&worktree, crate::comments::compose(&comments));
                 self.send_message(&session, message)?;
                 // Cleared only once the agent has them: a batch that vanished
                 // into a failed send would be a review done twice.
@@ -2103,7 +2962,7 @@ impl Service {
                 Ok(Response::Ack)
             }
             Request::ListCheckpoints { workspace } => {
-                self.worktree(&workspace)?;
+                self.checkout_of(&workspace)?;
                 Ok(Response::Checkpoints {
                     checkpoints: checkpoint::list(&self.conn(), &workspace).map_err(failed)?,
                 })
@@ -2154,7 +3013,7 @@ impl Service {
                 Ok(Response::Terminal { terminal })
             }
             Request::ReadFile { workspace, path } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 Ok(Response::FileContent {
                     file: crate::files::read(&worktree.path, &path).map_err(failed)?,
                 })
@@ -2164,7 +3023,7 @@ impl Service {
                 path,
                 line,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 crate::external_editor::open(&worktree.path, &path, line).map_err(failed)?;
                 Ok(Response::Ack)
             }
@@ -2174,7 +3033,7 @@ impl Service {
                 text,
                 expected_revision,
             } => {
-                let worktree = self.worktree(&workspace)?;
+                let worktree = self.checkout_of(&workspace)?;
                 Ok(Response::FileContent {
                     file: crate::files::write(&worktree.path, &path, &text, &expected_revision)
                         .map_err(failed)?,
@@ -2183,15 +3042,19 @@ impl Service {
             Request::WorkspaceTerminals { workspace } => Ok(Response::Terminals {
                 terminals: self.terminals.list(&workspace),
             }),
-            Request::TerminalHistory { terminal } => Ok(Response::TerminalHistory {
+            Request::TerminalHistory { terminal } => {
                 // A terminal that has closed is one the client is asking about
                 // because it has not heard yet, which is a `not found` rather
                 // than a failure.
-                data: self
+                let history = self
                     .terminals
                     .history(&terminal)
-                    .map_err(|error| RpcError::not_found(error.to_string()))?,
-            }),
+                    .map_err(|error| RpcError::not_found(error.to_string()))?;
+                Ok(Response::TerminalHistory {
+                    data: history.data,
+                    sizes: history.sizes,
+                })
+            }
             Request::WriteTerminal { terminal, data } => {
                 self.terminals.write(&terminal, &data).map_err(failed)?;
                 Ok(Response::Ack)
@@ -2285,10 +3148,82 @@ impl Service {
             let probed = crate::driver::probe::probe_all(&self.drivers);
             self.agents = Some((std::time::Instant::now(), probed));
         }
-        self.agents
+        let mut agents = self
+            .agents
             .as_ref()
             .map(|(_, agents)| agents.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut unknown = Vec::new();
+        for status in &mut agents {
+            let Some(driver) = self.drivers.get(&status.id).filter(|d| d.learns_models()) else {
+                continue;
+            };
+            match crate::agent_models::known(&self.conn(), &status.id) {
+                Ok(Some(models)) => status.models = models,
+                Ok(None) if status.installed => unknown.push(driver),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "could not read an agent's models"),
+            }
+        }
+        if let Some(asked) = &mut self.asked_for_models {
+            unknown.retain(|driver| asked.insert(driver.id().to_string()));
+            self.ask_for_models(unknown);
+        }
+        for status in &mut agents {
+            if let Some(added) = self.settings.added_models.get(&status.id) {
+                // An agent that tells its models' levels as it goes will tell
+                // these too; of the others, what the default takes is likely.
+                let learns = self
+                    .drivers
+                    .get(&status.id)
+                    .is_some_and(|driver| driver.learns_models());
+                crate::agent_models::add(&mut status.models, added, !learns);
+            }
+            if let Some(favorites) = self.settings.favorite_models.get(&status.id) {
+                for model in &mut status.models {
+                    model.favorite = favorites.contains(&model.id);
+                }
+            }
+        }
+        agents
+    }
+
+    /// Whether the user added `model` to what `agent` offers.
+    fn is_added_model(&self, agent: &str, model: Option<&str>) -> bool {
+        let added = self.settings.added_models.get(agent);
+        added
+            .zip(model)
+            .is_some_and(|(added, model)| added.contains(model))
+    }
+
+    /// Ask each of these agents for its models, one after another, away from
+    /// the requests being served. Clients hear of what is learned.
+    fn ask_for_models(&self, drivers: Vec<Arc<dyn crate::driver::AgentDriver>>) {
+        if drivers.is_empty() {
+            return;
+        }
+        // A folder of Ginka's own: an agent may read the one it is opened in.
+        let cwd = self.paths.root().join("agent-models");
+        let (conn, events) = (self.conn.clone(), self.events.clone());
+        std::thread::spawn(move || {
+            if let Err(error) = std::fs::create_dir_all(&cwd) {
+                tracing::warn!(%error, "could not make a folder to ask agents in");
+                return;
+            }
+            for driver in drivers {
+                let Some(seen) = crate::agent_models::ask(driver.as_ref(), &cwd) else {
+                    continue;
+                };
+                let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let learned = crate::agent_models::learn(&conn, driver.id(), seen);
+                drop(conn);
+                match learned {
+                    Ok(true) => events.emit(DaemonEvent::AgentsChanged),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, "could not keep an agent's models"),
+                }
+            }
+        });
     }
 
     /// Every account, with what the vendor last said about each being signed
@@ -2308,12 +3243,18 @@ impl Service {
                 let Some(driver) = self.drivers.get(account.provider.as_str()) else {
                     continue;
                 };
-                let env = crate::account::env_layer(
-                    &self.settings,
-                    &self.paths,
-                    &account.id,
-                    driver.home_variable(),
-                );
+                // An account whose links cannot be made is still listed; what
+                // is wrong is said when something is started on it.
+                let env = self
+                    .account_layer(driver.as_ref(), &account.id)
+                    .unwrap_or_else(|_| {
+                        crate::account::env_layer(
+                            &self.settings,
+                            &self.paths,
+                            &account.id,
+                            driver.home_variable(),
+                        )
+                    });
                 if let Some((signed_in, identity)) =
                     crate::driver::probe::probe_login(driver.as_ref(), &env)
                 {
@@ -2335,9 +3276,280 @@ impl Service {
         let provider =
             crate::account::provider_of(&self.settings, account).map_err(account_error)?;
         let driver = self.driver(&provider)?;
-        let env =
-            crate::account::env_layer(&self.settings, &self.paths, account, driver.home_variable());
+        let env = self.account_layer(driver.as_ref(), account)?;
         Ok((driver, env))
+    }
+
+    /// The environment of a process started on an account, with the links of
+    /// a shared one brought up to date first ([`crate::account::prepare`]).
+    fn account_layer(
+        &self,
+        driver: &dyn crate::driver::AgentDriver,
+        account: &ginka_protocol::AccountId,
+    ) -> Result<Vec<(String, String)>, RpcError> {
+        crate::account::prepare(
+            &self.settings,
+            &self.paths,
+            account,
+            driver,
+            self.default_home(driver).as_deref(),
+        )
+        .map_err(account_error)
+    }
+
+    /// The directory a provider's default login is in, for a provider whose
+    /// logins can share: the one its settings name, else the vendor's own.
+    fn default_home(&self, driver: &dyn crate::driver::AgentDriver) -> Option<std::path::PathBuf> {
+        let shape = driver.shared_state()?;
+        // Ginka's own agent is kept with Ginka's own state, wherever that is.
+        let ours = (driver.id() == ginka_protocol::ProviderKind::Ginka.as_str())
+            .then(|| self.paths.root().join("agent"));
+        let configured = driver.home_variable().and_then(|variable| {
+            self.settings
+                .agents
+                .get(driver.id())
+                .and_then(|agent| agent.env.get(variable))
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+        configured
+            .or(ours)
+            .or_else(|| self.cli_roots().of(driver.id()).cloned())
+            .or_else(|| dirs::home_dir().map(|home| home.join(shape.default_dir)))
+    }
+
+    /// The directory an account's conversations are kept under.
+    fn account_home(
+        &self,
+        driver: &dyn crate::driver::AgentDriver,
+        account: &ginka_protocol::AccountId,
+    ) -> Option<std::path::PathBuf> {
+        if account.is_default() {
+            self.default_home(driver)
+        } else {
+            Some(crate::account::home(&self.settings, &self.paths, account))
+        }
+    }
+
+    /// Whether a thread begun on one login can be resumed on the other: they
+    /// are the same login, or keep their conversations in the same place.
+    fn shares_threads(
+        &self,
+        driver: &dyn crate::driver::AgentDriver,
+        one: &ginka_protocol::AccountId,
+        other: &ginka_protocol::AccountId,
+    ) -> bool {
+        if one == other {
+            return true;
+        }
+        let Some(shape) = driver.shared_state() else {
+            return false;
+        };
+        let store = |account| {
+            // Resolved after the links are made, so an account added to the
+            // settings by hand counts from the first time it is asked about.
+            self.account_layer(driver, account).ok()?;
+            crate::account::share::thread_store(&shape, &self.account_home(driver, account)?)
+        };
+        let one = store(one);
+        one.is_some() && one == store(other)
+    }
+
+    /// Every place the vendors' CLIs keep conversations, each once, with the
+    /// login one found there should be resumed on: the provider's active
+    /// login where it sees the same conversations, else the first that does.
+    fn cli_stores(&self) -> Vec<crate::cli_sessions::Store> {
+        let mut stores = Vec::new();
+        for id in self.drivers.ids() {
+            let Some(driver) = self.drivers.get(id) else {
+                continue;
+            };
+            let Some(shape) = driver.shared_state() else {
+                continue;
+            };
+            let default = ginka_protocol::AccountId(id.to_string());
+            let active =
+                crate::account::resolve(&self.settings, id, None).unwrap_or(default.clone());
+            let named = self
+                .settings
+                .accounts
+                .iter()
+                .filter(|(_, account)| account.provider.as_str() == id)
+                .map(|(name, _)| ginka_protocol::AccountId(name.clone()));
+            let mut seen = std::collections::HashSet::new();
+            for account in [active, default].into_iter().chain(named) {
+                let Some(home) = self.account_home(driver.as_ref(), &account) else {
+                    continue;
+                };
+                // Nothing has been written where there is no directory yet.
+                let Some(store) = crate::account::share::thread_store(&shape, &home) else {
+                    continue;
+                };
+                if seen.insert(store) {
+                    stores.push(crate::cli_sessions::Store {
+                        agent: id.to_string(),
+                        account,
+                        home,
+                    });
+                }
+            }
+        }
+        stores
+    }
+
+    /// Pass an API key on to an account's CLI, which is started for it and
+    /// keeps it. Both the question whether it is signed in and the handing
+    /// over wait for the CLI, so they are done with the service unlocked.
+    fn set_account_key(
+        &mut self,
+        id: &ginka_protocol::AccountId,
+        key: &ginka_protocol::model::ApiKey,
+        replace: bool,
+    ) -> Step {
+        let prepared = (|| {
+            let key = crate::account::key::checked(key).map_err(RpcError::failed)?;
+            let (driver, env) = self.account_env(id)?;
+            let handover = driver.key_handover().ok_or_else(|| {
+                RpcError::failed(format!(
+                    "{} takes no API key from another program; sign in with the CLI itself",
+                    driver.display_name()
+                ))
+            })?;
+            // The directories alone, as for a sign-in.
+            let env = crate::account::without_own_variables(&self.settings, id, env);
+            Ok((key, driver, handover, env))
+        })();
+        let (key, driver, handover, env) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return Step::Done(Err(error)),
+        };
+        let id = id.clone();
+        Step::Away(Box::new(move || {
+            let signed_in = !replace
+                && crate::driver::probe::probe_signed_in(driver.as_ref(), &env) == Some(true);
+            let taken = if signed_in {
+                Err(format!(
+                    "{id} is signed in already, and the key would take the place of that sign-in; say `replace` to go ahead"
+                ))
+            } else {
+                crate::account::key::hand_over(&handover, &env, &key)
+            };
+            Box::new(move |service: &mut Service| {
+                taken.map_err(RpcError::failed)?;
+                service.accounts = None;
+                service.agents = None;
+                service.events.emit(DaemonEvent::AccountsChanged);
+                service.events.emit(DaemonEvent::AgentsChanged);
+                Ok(Response::Ack)
+            })
+        }))
+    }
+
+    /// Keep what installing a registry agent came to, and run it from now on.
+    fn registry_agent_installed(
+        &mut self,
+        id: String,
+        agent: crate::settings::AcpAgentSettings,
+    ) -> Result<Response, RpcError> {
+        let mut settings = self.settings.clone();
+        settings.acp_agents.insert(id.clone(), agent.clone());
+        self.keep_registry_agents(settings)?;
+        // Asked anew: another release may have other models.
+        if let Some(asked) = &mut self.asked_for_models {
+            asked.remove(&id);
+        }
+        // A turn goes on with the release it began with, whose files go the
+        // next time the daemon starts.
+        if !self.is_agent_working(&id)? {
+            crate::acp_registry::prune(&self.paths.acp_agents(), &id, Some(&agent));
+        }
+        Ok(Response::Ack)
+    }
+
+    /// Forget an agent installed from the ACP registry, and delete it.
+    fn remove_registry_agent(&mut self, id: &str) -> Result<Response, RpcError> {
+        let mut settings = self.settings.clone();
+        if settings.acp_agents.remove(id).is_none() {
+            return Err(RpcError::not_found(format!(
+                "{id} is not installed from the ACP registry"
+            )));
+        }
+        if self.installing.contains(id) {
+            return Err(RpcError::failed(format!("{id} is being installed")));
+        }
+        if self.is_agent_working(id)? {
+            return Err(RpcError::failed(format!(
+                "{id} is working in a conversation; stop it first"
+            )));
+        }
+        self.keep_registry_agents(settings)?;
+        crate::acp_registry::prune(&self.paths.acp_agents(), id, None);
+        Ok(Response::Ack)
+    }
+
+    /// Save these settings, run with them, and say the agents changed.
+    fn keep_registry_agents(
+        &mut self,
+        settings: crate::settings::DaemonSettings,
+    ) -> Result<(), RpcError> {
+        crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+        self.take_settings(settings);
+        self.events.emit(DaemonEvent::AgentsChanged);
+        Ok(())
+    }
+
+    /// Whether a turn of this agent is running.
+    fn is_agent_working(&self, agent: &str) -> Result<bool, RpcError> {
+        let sessions = session::list(&self.conn(), None).map_err(failed)?;
+        Ok(sessions
+            .iter()
+            .any(|session| session.agent == *agent && self.sessions.is_running(&session.id)))
+    }
+
+    /// Sign in to a registry agent, in a terminal in the workspace's dock.
+    /// The agent says how when it is asked, so what runs there is the `ginka`
+    /// command, which asks it.
+    fn login_registry_agent(
+        &mut self,
+        id: &str,
+        workspace: &WorkspaceId,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Response, RpcError> {
+        let worktree = self.worktree(workspace)?;
+        let agent = self.settings.acp_agents.get(id).ok_or_else(|| {
+            RpcError::not_found(format!("{id} is not installed from the ACP registry"))
+        })?;
+        let cli = self
+            .cli
+            .as_ref()
+            .ok_or_else(|| RpcError::failed("the ginka command was not found beside the daemon"))?;
+        let events = self.events.clone();
+        let terminal = self
+            .terminals
+            .open_command(
+                workspace,
+                &worktree.path,
+                crate::terminal::TerminalCommand {
+                    program: cli.to_string_lossy().into_owned(),
+                    args: vec![
+                        "agents".into(),
+                        "login".into(),
+                        id.to_string(),
+                        "--hold".into(),
+                    ],
+                    env: vec![(
+                        "GINKA_HOME".into(),
+                        self.paths.root().to_string_lossy().into_owned(),
+                    )],
+                    title: format!("sign in: {}", agent.name),
+                    on_exit: Some(Box::new(move || events.emit(DaemonEvent::AgentsChanged))),
+                },
+                rows,
+                cols,
+            )
+            .map_err(failed)?;
+        Ok(Response::Terminal { terminal })
     }
 
     /// Run the vendor's own sign-in for an account, in a terminal in the
@@ -2354,27 +3566,16 @@ impl Service {
         cols: u16,
     ) -> Result<Response, RpcError> {
         let worktree = self.worktree(workspace)?;
-        let (driver, _) = self.account_env(id)?;
+        let (driver, env) = self.account_env(id)?;
         let command = driver.login_command().ok_or_else(|| {
             RpcError::failed(format!(
                 "{} has no sign-in command; sign in with the CLI itself",
                 driver.display_name()
             ))
         })?;
-        // The directory and nothing else: a login does not need the account's
-        // own variables, and one of those may be a key.
-        let env = driver
-            .home_variable()
-            .filter(|_| !id.is_default())
-            .map(|variable| {
-                vec![(
-                    variable.to_string(),
-                    crate::account::home_dir(&self.paths, id)
-                        .to_string_lossy()
-                        .into_owned(),
-                )]
-            })
-            .unwrap_or_default();
+        // The directories and nothing else: a login does not need the
+        // account's own variables, and one of those may be a key.
+        let env = crate::account::without_own_variables(&self.settings, id, env);
         let label = self
             .settings
             .accounts
@@ -2431,6 +3632,49 @@ impl Service {
         })
     }
 
+    /// Spend one of an account's earned resets, and read its windows again.
+    fn spend_reset_credit(
+        &mut self,
+        account: &ginka_protocol::AccountId,
+    ) -> Result<Response, RpcError> {
+        let (driver, env) = self.account_env(account)?;
+        let attempt = uuid::Uuid::new_v4().to_string();
+        if driver.reset_credit_probe(&attempt).is_none() {
+            return Err(RpcError::failed(format!(
+                "{} has no resets to spend",
+                driver.display_name()
+            )));
+        }
+        let outcome = crate::driver::probe::spend_reset_credit(driver.as_ref(), &env, &attempt)
+            .ok_or_else(|| {
+                RpcError::failed(
+                    "the provider did not answer, so a reset may or may not have been spent; \
+                     refresh the login to see",
+                )
+            })?
+            .map_err(RpcError::failed)?;
+        // The reset stands whether or not the reading after it arrives.
+        let snapshot = match self.refresh_plan_usage(account) {
+            Ok(Response::PlanUsage { snapshot }) => snapshot,
+            _ => None,
+        };
+        Ok(Response::ResetCredit { outcome, snapshot })
+    }
+
+    /// Change what agents are handed, from the settings as the file has them:
+    /// it may have been edited since it was last looked at.
+    fn change_tools(
+        &mut self,
+        change: impl FnOnce(&mut crate::tools::ToolSettings) -> Result<(), String>,
+    ) -> Result<Response, RpcError> {
+        self.reload_settings_if_changed();
+        let mut settings = self.settings.clone();
+        change(&mut settings.tools).map_err(RpcError::failed)?;
+        crate::settings::save(&self.paths.daemon_settings(), &settings).map_err(failed)?;
+        self.take_settings(settings);
+        Ok(Response::Ack)
+    }
+
     /// Write the settings back, so a change made through a request survives
     /// the daemon.
     fn save_settings(&self) -> Result<(), RpcError> {
@@ -2452,6 +3696,7 @@ impl Service {
         origin: Option<SessionOrigin>,
     ) -> Result<Response, RpcError> {
         use crate::conversation_commands::Command;
+        self.wake_workspace(&workspace);
         // `/plan` on a new conversation: the conversation keeps the mode it
         // was asked for, and only this first turn runs read-only.
         let mut first_turn = None;
@@ -2471,15 +3716,23 @@ impl Service {
                     "/side and /btw need an existing conversation",
                 ));
             }
-            Some(Command::ClearGoal) => {
-                return Err(RpcError::failed("/goal done needs an existing goal"));
+            Some(Command::Fork(_)) => {
+                return Err(RpcError::failed("/fork needs an existing conversation"));
+            }
+            Some(Command::Clear(_)) => {
+                return Err(RpcError::failed("/clear needs an existing conversation"));
+            }
+            Some(Command::ClearGoal | Command::PauseGoal | Command::ResumeGoal) => {
+                return Err(RpcError::failed(
+                    "/goal done, pause and resume need an existing goal",
+                ));
             }
             Some(Command::Goal(_)) => return Err(RpcError::failed("/goal needs an objective")),
             None => None,
         };
         let prompt = goal.clone().unwrap_or(prompt);
         let preamble = match (&goal, first_turn) {
-            (Some(objective), _) => Some(goal_preamble(objective)),
+            (Some(objective), _) => Some(crate::conversation_commands::goal_preamble(objective)),
             (None, Some(_)) => Some(crate::conversation_commands::PLAN_INSTRUCTION.to_string()),
             (None, None) => None,
         };
@@ -2551,8 +3804,7 @@ impl Service {
         };
         session::insert(&self.conn(), &session).map_err(failed)?;
         if let Some(objective) = goal {
-            crate::conversation_commands::set_goal(&self.conn(), &session.id, Some(&objective))
-                .map_err(failed)?;
+            self.start_goal(&session.id, &objective)?;
         }
         self.events.emit(DaemonEvent::SessionStarted {
             session: Box::new(session.clone()),
@@ -2561,30 +3813,61 @@ impl Service {
         // The agent reads files, not URIs: an attachment the user mentioned
         // reaches it as a path on this host (§3.3 N6). The transcript keeps
         // the reference, so the window can still draw the attachment.
+        // A narrower first turn (`/plan`) never widens what was asked.
+        let narrower = first_turn.filter(|mode| mode.is_narrower_than(access_mode));
         let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&prompt))
+            .with_attachments(self.paths.attachments())
             .with_preamble(preamble)
+            .with_skills(self.skill_calls(&worktree, &session))
+            .with_model_added(self.is_added_model(agent, model.as_deref()))
             .with_model(model)
             .with_reasoning_effort(reasoning_effort)
             .with_service_tier(service_tier)
-            // A narrower first turn (`/plan`) never widens what was asked.
-            .with_access_mode(
-                first_turn
-                    .filter(|mode| mode.is_narrower_than(access_mode))
-                    .unwrap_or(access_mode),
-            )
+            .with_access_mode(narrower.unwrap_or(access_mode))
+            .with_narrowed(narrower.is_some())
+            .with_folders(self.folders_of(&worktree)?)
             .with_mcp_servers(self.mcp_servers(&worktree.path, &session.id));
-        for (key, value) in crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &account,
-            driver.home_variable(),
-        ) {
+        for (key, value) in self.account_layer(driver.as_ref(), &account)? {
             spec = spec.with_env(key, value);
         }
         self.sessions
             .start(session.id.clone(), driver, spec)
             .map_err(failed)?;
         Ok(Response::Session { session })
+    }
+
+    /// Run a conversation's later turns under another access mode.
+    ///
+    /// Every turn is a process launched with its mode, so the vendor's thread
+    /// is kept: the next process is simply started with the new one.
+    fn set_session_access(
+        &mut self,
+        id: &SessionId,
+        access_mode: AccessMode,
+    ) -> Result<Response, RpcError> {
+        let mut stored = self.session(id)?;
+        if stored.access_mode == access_mode {
+            return Ok(Response::Session { session: stored });
+        }
+        // Whoever can write in the channel drives this agent, so its mode is
+        // the binding's (`docs/connectors.md`) for as long as it lives.
+        if stored.origin.is_some() {
+            return Err(RpcError::failed(format!(
+                "session {id} came from a chat platform, whose channel sets its access mode"
+            )));
+        }
+        let updated_at = now();
+        if !session::update_access_mode(&self.conn(), id, access_mode, updated_at)
+            .map_err(failed)?
+        {
+            return Err(RpcError::not_found(format!("session {id}")));
+        }
+        stored.access_mode = access_mode;
+        stored.updated_at = updated_at;
+        self.events.emit(DaemonEvent::SessionOptionsChanged {
+            session: Box::new(stored.clone()),
+        });
+        Ok(Response::Session { session: stored })
     }
 
     /// Apply provider options to later turns without losing the vendor thread
@@ -2698,6 +3981,7 @@ impl Service {
                     .map_err(failed)?;
             }
             session::copy_transcript(&tx, &original.id, &replacement.id, None).map_err(failed)?;
+            session::copy_subdirectory(&tx, &original.id, &replacement.id).map_err(failed)?;
             let carried = session::transcript(&tx, &replacement.id, None, None).map_err(failed)?;
             let digest =
                 crate::handoff::digest(&carried, &original.agent, crate::handoff::DEFAULT_BUDGET);
@@ -2717,10 +4001,11 @@ impl Service {
 
     /// Copy a conversation up to a point, to carry on from there.
     ///
-    /// On the same agent and login the copy inherits the vendor's thread and
-    /// continuing it continues the same conversation. Onto another agent or
-    /// another login it cannot — the thread lives in the other vendor's store,
-    /// in the other account's directory — so the copy is handed a digest of
+    /// On the same agent, and a login that sees the same conversations, the
+    /// copy inherits the vendor's thread and continuing it continues the same
+    /// conversation. Onto another agent or an isolated login it cannot — the
+    /// thread lives in the other vendor's store, or in the other account's
+    /// directory — so the copy is handed a digest of
     /// the record instead, on its first turn (`crate::handoff`). The record
     /// is the daemon's own, in one shape whatever wrote it, which is what
     /// makes the move possible at all.
@@ -2749,7 +4034,19 @@ impl Service {
         };
         // A fresh thread is a move in all but name: the vendor's thread holds
         // what is being replaced, so the digest stands in for it.
-        let moved = !same_agent || account != original.account || fresh_thread;
+        let moved = !same_agent
+            || !self.shares_threads(driver.as_ref(), &account, &original.account)
+            || fresh_thread;
+        // The vendor's thread remembers everything said in it, so a fork from
+        // an earlier point cannot keep it; nor can one on an agent that
+        // cannot branch a thread, or the two would write into one. Those
+        // start a thread of their own and are handed the record.
+        let last = session::transcript(&self.conn(), id, None, None)
+            .map_err(failed)?
+            .last()
+            .map(|entry| entry.seq);
+        let truncated = after.is_some_and(|after| last.is_some_and(|last| after < last));
+        let own_thread = moved || truncated || !driver.branches_threads();
         let keeps_model_options = same_agent
             && model
                 .as_ref()
@@ -2793,7 +4090,7 @@ impl Service {
             summary: (moved && !fresh_thread).then(|| format!("moved from {}", original.agent)),
             // Inherited only where continuing it would continue the same
             // conversation; elsewhere the digest stands in for it.
-            vendor_session_id: (!moved)
+            vendor_session_id: (!own_thread)
                 .then_some(original.vendor_session_id.clone())
                 .flatten(),
             created_at: now,
@@ -2803,13 +4100,18 @@ impl Service {
             let conn = self.conn();
             session::insert(&conn, &fork).map_err(failed)?;
             session::copy_transcript(&conn, id, &fork.id, after).map_err(failed)?;
+            session::copy_subdirectory(&conn, id, &fork.id).map_err(failed)?;
+            if fork.vendor_session_id.is_some() {
+                // Shares the original's thread until its first turn branches it.
+                session::set_fork_thread(&conn, &fork.id, true).map_err(failed)?;
+            }
             if let Some(objective) =
                 crate::conversation_commands::goal(&conn, id).map_err(failed)?
             {
                 crate::conversation_commands::set_goal(&conn, &fork.id, Some(&objective))
                     .map_err(failed)?;
             }
-            if moved {
+            if own_thread {
                 let carried = session::transcript(&conn, &fork.id, None, None).map_err(failed)?;
                 let digest = crate::handoff::digest(
                     &carried,
@@ -2834,6 +4136,48 @@ impl Service {
             .unwrap_or_else(crate::cli_sessions::Roots::from_env)
     }
 
+    /// The conversations the CLIs keep for a workspace's directory that no
+    /// session holds, newest first.
+    fn cli_sessions(
+        &mut self,
+        workspace: &WorkspaceId,
+        limit: usize,
+    ) -> Result<Vec<crate::cli_sessions::Found>, RpcError> {
+        let worktree = self.worktree(workspace)?;
+        let known = session::vendor_ids(&self.conn()).map_err(failed)?;
+        let stores = self.cli_stores();
+        Ok(crate::cli_sessions::list(
+            &mut self.cli_index,
+            &stores,
+            &worktree.path,
+            &known,
+            limit,
+        ))
+    }
+
+    /// Where on this host the CLIs have been run, and for which of it there
+    /// is a project already.
+    fn cli_directories(&mut self) -> Result<Response, RpcError> {
+        let known = session::vendor_ids(&self.conn()).map_err(failed)?;
+        let stores = self.cli_stores();
+        let mut owners = std::collections::HashMap::new();
+        for project in self.projects()? {
+            for worktree in project::list_worktrees(&self.conn(), &project.name).map_err(failed)? {
+                owners.insert(worktree.path, project.name.clone());
+            }
+        }
+        let mut directories = crate::cli_sessions::directories(
+            &mut self.cli_index,
+            &stores,
+            &known,
+            &owners.keys().cloned().collect(),
+        );
+        for directory in &mut directories {
+            directory.project = owners.get(&directory.path).cloned();
+        }
+        Ok(Response::CliDirectories { directories })
+    }
+
     /// Make a session of a conversation an agent's CLI started here.
     fn adopt_cli_session(
         &mut self,
@@ -2842,7 +4186,7 @@ impl Service {
         vendor_id: &str,
     ) -> Result<Response, RpcError> {
         let worktree = self.worktree(workspace)?;
-        let driver = self.driver(agent)?;
+        self.driver(agent)?;
         if session::vendor_ids(&self.conn())
             .map_err(failed)?
             .contains(vendor_id)
@@ -2851,10 +4195,10 @@ impl Service {
                 "a session already holds {agent} conversation {vendor_id}"
             )));
         }
-        let roots = self.cli_roots();
+        let stores = self.cli_stores();
         let found = crate::cli_sessions::find(
             &mut self.cli_index,
-            &roots,
+            &stores,
             &worktree.path,
             agent,
             vendor_id,
@@ -2865,37 +4209,7 @@ impl Service {
                 worktree.path.display()
             ))
         })?;
-        let imported = crate::cli_sessions::transcript(&found).map_err(failed)?;
-        let now = now();
-        let adopted = Session {
-            id: SessionId(uuid::Uuid::new_v4().simple().to_string()),
-            workspace: workspace.clone(),
-            agent: driver.id().to_string(),
-            // The CLI wrote it under the system login, and only that login
-            // can resume it.
-            account: ginka_protocol::AccountId(driver.id().to_string()),
-            model: None,
-            reasoning_effort: None,
-            service_tier: None,
-            access_mode: AccessMode::default(),
-            origin: None,
-            state: SessionState::Idle,
-            title: Some(found.session.title.clone()).filter(|title| !title.is_empty()),
-            summary: Some(format!("resumed from the {} CLI", driver.id())),
-            vendor_session_id: Some(found.session.vendor_session_id.clone()),
-            created_at: now,
-            updated_at: now,
-        };
-        {
-            let conn = self.conn();
-            session::insert(&conn, &adopted).map_err(failed)?;
-            for (at, payload) in &imported {
-                // An entry the vendor did not date is placed now.
-                let at = if *at > 0 { *at } else { now };
-                session::append(&conn, &adopted.id, payload, at).map_err(failed)?;
-            }
-            session::touch(&conn, &adopted.id, now).map_err(failed)?;
-        }
+        let adopted = self.hold(workspace, &found, now())?;
         self.events.emit(DaemonEvent::SessionStarted {
             session: Box::new(adopted.clone()),
         });
@@ -2903,6 +4217,485 @@ impl Service {
             self.events.emit(DaemonEvent::WorkspacesChanged { project });
         }
         Ok(Response::Session { session: adopted })
+    }
+
+    /// Bring in every conversation the CLIs keep for a project's workspaces.
+    ///
+    /// Each keeps the time it was last written to, so a hundred old threads
+    /// do not push what the user is working on off the top of the list.
+    fn import_cli_sessions(
+        &mut self,
+        name: &ProjectName,
+        days: Option<u32>,
+    ) -> Result<Response, RpcError> {
+        self.project(name)?;
+        let since = match days.unwrap_or(30) {
+            0 => 0,
+            days => now() - i64::from(days) * 24 * 60 * 60,
+        };
+        let mut worktrees = project::list_worktrees(&self.conn(), name).map_err(failed)?;
+        worktrees.retain(|worktree| worktree.cleaned_at.is_none());
+        let mut found = Vec::new();
+        for worktree in worktrees {
+            let workspace = worktree.workspace_id();
+            found.extend(
+                self.cli_sessions(&workspace, crate::cli_sessions::IMPORT_LIMIT)?
+                    .into_iter()
+                    .filter(|found| found.session.updated_at >= since)
+                    .filter(|found| self.drivers.get(&found.session.agent).is_some())
+                    .map(|found| (workspace.clone(), found)),
+            );
+        }
+        found.sort_by_key(|(_, found)| std::cmp::Reverse(found.session.updated_at));
+        found.truncate(crate::cli_sessions::IMPORT_LIMIT);
+        let mut sessions = Vec::new();
+        let mut unread = 0;
+        for (workspace, found) in found {
+            match self.hold(&workspace, &found, found.session.updated_at) {
+                Ok(session) => sessions.push(session),
+                Err(error) => {
+                    tracing::warn!(%error, id = %found.session.vendor_session_id,
+                        "could not import a conversation");
+                    unread += 1;
+                }
+            }
+        }
+        // One announcement: each of these is old news, not something started.
+        self.events.emit(DaemonEvent::WorkspacesChanged {
+            project: name.clone(),
+        });
+        Ok(Response::CliImported {
+            sessions,
+            failed: unread,
+        })
+    }
+
+    /// Store a session that holds a conversation found on disk.
+    fn hold(
+        &self,
+        workspace: &WorkspaceId,
+        found: &crate::cli_sessions::Found,
+        at: i64,
+    ) -> Result<Session, RpcError> {
+        let imported = crate::cli_sessions::transcript(found).map_err(failed)?;
+        let held = Session {
+            id: SessionId(uuid::Uuid::new_v4().simple().to_string()),
+            workspace: workspace.clone(),
+            agent: found.session.agent.clone(),
+            account: found.session.account.clone(),
+            // Carried on with the model it was having the conversation with.
+            model: found.session.model.clone(),
+            reasoning_effort: None,
+            service_tier: None,
+            access_mode: AccessMode::default(),
+            origin: None,
+            state: SessionState::Idle,
+            title: Some(found.session.title.clone()).filter(|title| !title.is_empty()),
+            summary: Some(format!("resumed from the {} CLI", found.session.agent)),
+            vendor_session_id: Some(found.session.vendor_session_id.clone()),
+            created_at: at,
+            updated_at: at,
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(failed)?;
+        session::insert(&tx, &held).map_err(failed)?;
+        if let Some(below) = &found.session.subdirectory {
+            session::set_subdirectory(&tx, &held.id, below).map_err(failed)?;
+        }
+        for (said, payload) in &imported {
+            // An entry the vendor did not date is placed with the session.
+            let said = if *said > 0 { *said } else { at };
+            session::append(&tx, &held.id, payload, said).map_err(failed)?;
+        }
+        session::touch(&tx, &held.id, at).map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        Ok(held)
+    }
+
+    /// Put in the transcript what the vendor's own CLI has added to a
+    /// session's thread since the transcript was last written to. Answers how
+    /// many entries that was.
+    ///
+    /// The caller has made sure the agent is not working: its own turn is in
+    /// the same file.
+    fn catch_up(&self, stored: &Session) -> Result<u32, RpcError> {
+        let Some(vendor_id) = &stored.vendor_session_id else {
+            return Ok(0);
+        };
+        let (last, turns) = {
+            let conn = self.conn();
+            // A fork that has not taken its first turn still names the
+            // original's thread, where someone else is being talked to.
+            if session::fork_thread(&conn, &stored.id).map_err(failed)? {
+                return Ok(0);
+            }
+            let Some(last) = session::last_entry_at(&conn, &stored.id).map_err(failed)? else {
+                return Ok(0);
+            };
+            let turns = session::turns_completed(&conn, &stored.id).map_err(failed)?;
+            (last, turns)
+        };
+        let driver = self.driver(&stored.agent)?;
+        if driver.shared_state().is_none() {
+            return Ok(0);
+        }
+        let Some(path) = self
+            .account_home(driver.as_ref(), &stored.account)
+            .and_then(|home| crate::cli_sessions::locate(&stored.agent, &home, vendor_id))
+        else {
+            return Ok(0);
+        };
+        let said =
+            crate::cli_sessions::since(&stored.agent, &path, last, turns + 1).map_err(failed)?;
+        for (at, payload) in &said {
+            let seq = session::append(&self.conn(), &stored.id, payload, *at).map_err(failed)?;
+            self.events.emit(DaemonEvent::SessionEvent {
+                session: stored.id.clone(),
+                entry: ginka_protocol::model::TranscriptEntry {
+                    seq,
+                    at: *at,
+                    payload: payload.clone(),
+                },
+            });
+        }
+        Ok(u32::try_from(said.len()).unwrap_or(u32::MAX))
+    }
+
+    /// Where a session's agent runs: the directory its conversation was begun
+    /// in, or the top of the worktree — also when that directory is not in
+    /// what is checked out, since either CLI finds the thread by its id.
+    fn session_dir(
+        &self,
+        id: &SessionId,
+        worktree: &std::path::Path,
+    ) -> Result<std::path::PathBuf, RpcError> {
+        Ok(session::subdirectory(&self.conn(), id)
+            .map_err(failed)?
+            .map(|below| worktree.join(below))
+            .filter(|place| place.is_dir())
+            .unwrap_or_else(|| worktree.to_path_buf()))
+    }
+
+    /// The other folders an agent in `worktree` is let into: the workspace's
+    /// own worktree of each, or the folder itself. One that is gone, or on a
+    /// disk that is not mounted, is left out rather than failing the turn.
+    fn folders_of(&self, worktree: &Worktree) -> Result<Vec<std::path::PathBuf>, RpcError> {
+        let project = self.project(&worktree.project)?;
+        let mut folders =
+            repositories::folders(&self.conn(), &project, worktree).map_err(failed)?;
+        folders.retain(|folder| {
+            let there = folder.is_dir();
+            if !there {
+                tracing::warn!(folder = %folder.display(), "a project's folder is not there");
+            }
+            there
+        });
+        Ok(folders)
+    }
+
+    /// What a person would type to carry a session on in the vendor's CLI.
+    fn resume_command(
+        &self,
+        id: &SessionId,
+    ) -> Result<ginka_protocol::model::ResumeCommand, RpcError> {
+        let stored = self.session(id)?;
+        let worktree = self.worktree(&stored.workspace)?;
+        let driver = self.driver(&stored.agent)?;
+        let unstarted = session::fork_thread(&self.conn(), id).map_err(failed)?;
+        let vendor_id = stored
+            .vendor_session_id
+            .as_deref()
+            .filter(|_| !unstarted)
+            .ok_or_else(|| {
+                RpcError::failed(
+                    "the conversation has no thread of its own yet; send a message first",
+                )
+            })?;
+        let command = driver.interactive_resume(vendor_id).ok_or_else(|| {
+            RpcError::failed(format!(
+                "{} cannot pick up a conversation in its own CLI",
+                driver.display_name()
+            ))
+        })?;
+        let layer = self.account_layer(driver.as_ref(), &stored.account)?;
+        let mut env = crate::account::without_own_variables(&self.settings, &stored.account, layer);
+        // The default login's directory is only worth saying when Ginka was
+        // told to use another than the vendor's.
+        if stored.account.is_default()
+            && let Some(variable) = driver.home_variable()
+            && let Some(home) = self
+                .settings
+                .agents
+                .get(driver.id())
+                .and_then(|agent| agent.env.get(variable))
+        {
+            env.push((variable.to_string(), home.clone()));
+        }
+        Ok(ginka_protocol::model::ResumeCommand {
+            program: command.program,
+            args: command.args,
+            cwd: self.session_dir(id, &worktree.path)?,
+            env,
+        })
+    }
+
+    /// Refuse while the vendor's own CLI has the session's thread open in one
+    /// of our terminals: two processes writing one thread is two conversations.
+    fn refuse_while_in_cli(&self, id: &SessionId) -> Result<(), RpcError> {
+        let open = self
+            .in_cli
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(id);
+        if open {
+            return Err(RpcError::failed(
+                "the session is open in the agent's own CLI, in a terminal; close that to go on here",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Carry a session on in the vendor's own CLI, in the workspace's dock.
+    fn open_in_cli(&mut self, id: &SessionId, rows: u16, cols: u16) -> Result<Response, RpcError> {
+        let stored = self.session(id)?;
+        if self.sessions.is_running(id) {
+            return Err(RpcError::failed(
+                "the session is still working; two agents cannot write to one thread",
+            ));
+        }
+        self.refuse_while_in_cli(id)?;
+        let command = self.resume_command(id)?;
+        // Here the process is Ginka's to start, so it gets everything a turn
+        // would: the provider's variables and the account's own.
+        let driver = self.driver(&stored.agent)?;
+        let mut env: Vec<(String, String)> = self
+            .settings
+            .agents
+            .get(driver.id())
+            .map(|agent| {
+                agent
+                    .env
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        env.extend(self.account_layer(driver.as_ref(), &stored.account)?);
+        let events = self.events.clone();
+        let left = id.clone();
+        let title = stored
+            .title
+            .clone()
+            .unwrap_or_else(|| driver.display_name().to_string());
+        let in_cli = self.in_cli.clone();
+        let lock = |set: &Mutex<std::collections::HashSet<SessionId>>, open: bool| {
+            let mut set = set
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if open {
+                set.insert(id.clone());
+            } else {
+                set.remove(id);
+            }
+        };
+        // Before it starts, because it may be gone before the next line runs.
+        lock(&self.in_cli, true);
+        let terminal = self
+            .terminals
+            .open_command(
+                &stored.workspace,
+                &command.cwd,
+                crate::terminal::TerminalCommand {
+                    program: command.program,
+                    args: command.args,
+                    env,
+                    title: format!("{}: {title}", driver.id()),
+                    on_exit: Some(Box::new(move || {
+                        in_cli
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&left);
+                        events.emit(DaemonEvent::CliSessionClosed { session: left });
+                    })),
+                },
+                rows,
+                cols,
+            )
+            .inspect_err(|_| lock(&self.in_cli, false))
+            .map_err(failed)?;
+        Ok(Response::Terminal { terminal })
+    }
+
+    /// Carry a conversation on, in place, on another login or agent.
+    ///
+    /// Only ever at someone's request (`docs/accounts.md` §7): a login that
+    /// has run out does not hand its work to the next one by itself.
+    fn switch_session(
+        &mut self,
+        id: &SessionId,
+        account: Option<ginka_protocol::AccountId>,
+        agent: Option<&str>,
+        model: Option<String>,
+    ) -> Result<Response, RpcError> {
+        let original = self.session(id)?;
+        if self.sessions.is_running(id) {
+            return Err(RpcError::failed(
+                "the session is still working; switch it once the turn ends",
+            ));
+        }
+        self.refuse_while_in_cli(id)?;
+        let agent = match (agent, &account) {
+            (Some(agent), _) => agent.to_string(),
+            (None, Some(account)) => {
+                crate::account::provider_of(&self.settings, account).map_err(account_error)?
+            }
+            (None, None) => original.agent.clone(),
+        };
+        let driver = self.driver(&agent)?;
+        let same_agent = driver.id() == original.agent;
+        let account = match account {
+            None if same_agent => original.account.clone(),
+            account => crate::account::resolve(&self.settings, driver.id(), account.as_ref())
+                .map_err(account_error)?,
+        };
+        let new_model = model.is_some() && model != original.model;
+        let mut switched = Session {
+            agent: driver.id().to_string(),
+            account,
+            model: match model {
+                Some(model) => Some(model),
+                // A model id is the vendor's; it does not carry across.
+                None if same_agent => original.model.clone(),
+                None => None,
+            },
+            updated_at: now(),
+            ..original.clone()
+        };
+        if !same_agent || new_model {
+            switched.reasoning_effort = None;
+            switched.service_tier = None;
+        }
+        let options = |session: &Session| SessionOptions {
+            model: session.model.clone(),
+            reasoning_effort: session.reasoning_effort.clone(),
+            service_tier: session.service_tier.clone(),
+            access_mode: session.access_mode,
+            account: None,
+        };
+        let (before, after) = (options(&original), options(&switched));
+        let keeps_thread = same_agent
+            && self.shares_threads(driver.as_ref(), &switched.account, &original.account)
+            && (before == after || driver.apply_options(&before, &after).absorbed());
+        // What was said to the old thread elsewhere belongs in the digest.
+        if !keeps_thread && let Err(error) = self.catch_up(&original) {
+            tracing::warn!(%error, session = %id, "could not read what the CLI added");
+        }
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction().map_err(failed)?;
+            if !session::switch(&tx, &switched).map_err(failed)? {
+                return Err(RpcError::not_found(format!("session {id}")));
+            }
+            // Without a thread there is nothing to lose, and the digest it
+            // may already be owed still stands.
+            if !keeps_thread && original.vendor_session_id.is_some() {
+                let entries = session::transcript(&tx, id, None, None).map_err(failed)?;
+                let digest = crate::handoff::digest(
+                    &entries,
+                    &original.agent,
+                    crate::handoff::DEFAULT_BUDGET,
+                );
+                session::drop_vendor_thread(&tx, id).map_err(failed)?;
+                if !digest.is_empty() {
+                    session::set_handoff(&tx, id, &digest).map_err(failed)?;
+                }
+                switched.vendor_session_id = None;
+            }
+            tx.commit().map_err(failed)?;
+        }
+        self.events.emit(DaemonEvent::SessionOptionsChanged {
+            session: Box::new(switched.clone()),
+        });
+        // The limit that was holding the queue was the other login's.
+        if switched.account != original.account
+            && self.sessions.queue_resume_at(id).is_some()
+            && self.sessions.set_queue_paused(id, false)
+        {
+            self.dispatch_front(id)?;
+        }
+        Ok(Response::Session {
+            session: self.session(id)?,
+        })
+    }
+
+    /// Carry a conversation on, in place, in another workspace.
+    fn move_session(
+        &mut self,
+        id: &SessionId,
+        workspace: &WorkspaceId,
+    ) -> Result<Response, RpcError> {
+        let original = self.session(id)?;
+        if original.workspace == *workspace {
+            return Ok(Response::Session { session: original });
+        }
+        if self.sessions.is_running(id) {
+            return Err(RpcError::failed(
+                "the session is still working; move it once the turn ends",
+            ));
+        }
+        self.refuse_while_in_cli(id)?;
+        // Whoever writes in the thread was let into that workspace, not into
+        // whichever this is.
+        if original.origin.is_some() {
+            return Err(RpcError::failed(
+                "the session is answering a chat thread; fork it, or close its origin first",
+            ));
+        }
+        let target = self.worktree(workspace)?;
+        if target.archived {
+            return Err(RpcError::failed(format!(
+                "{workspace} is archived; restore it first"
+            )));
+        }
+        // Where the work was done, even when that folder is gone by now.
+        let from = project::find_worktree(&self.conn(), &original.workspace)
+            .map_err(failed)?
+            .map(|worktree| worktree.path)
+            .unwrap_or_else(|| original.workspace.0.clone().into());
+        if let Err(error) = self.catch_up(&original) {
+            tracing::warn!(%error, session = %id, "could not read what the CLI added");
+        }
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction().map_err(failed)?;
+            session::relocate(&tx, id, workspace, now()).map_err(failed)?;
+            // One whose context was cleared has nothing to be told.
+            let remembers = original.vendor_session_id.is_some()
+                || session::handoff(&tx, id).map_err(failed)?.is_some();
+            if remembers {
+                let digest = crate::handoff::relocated(
+                    &session::transcript(&tx, id, None, None).map_err(failed)?,
+                    &original.agent,
+                    &from,
+                    crate::handoff::DEFAULT_BUDGET,
+                );
+                session::drop_vendor_thread(&tx, id).map_err(failed)?;
+                session::set_handoff(&tx, id, &digest).map_err(failed)?;
+            }
+            tx.commit().map_err(failed)?;
+        }
+        // The pull request is of the branch left behind.
+        self.end_watches_of(id);
+        self.sessions.arrived(
+            id,
+            &target.path,
+            &format!("before: moved from {}", original.workspace),
+        );
+        let moved = self.session(id)?;
+        self.events.emit(DaemonEvent::SessionOptionsChanged {
+            session: Box::new(moved.clone()),
+        });
+        Ok(Response::Session { session: moved })
     }
 
     /// Edit a sent prompt and run the conversation again from it.
@@ -2977,11 +4770,52 @@ impl Service {
                 conversation::set_goal(&self.conn(), id, None).map_err(failed)?;
                 return Ok(Response::Ack);
             }
+            Some(Command::PauseGoal | Command::ResumeGoal) => {
+                if conversation::goal(&self.conn(), id)
+                    .map_err(failed)?
+                    .is_none()
+                {
+                    return Err(RpcError::failed("there is no goal; set one with /goal"));
+                }
+                let resume = command == Some(Command::ResumeGoal);
+                let turns = if resume { conversation::GOAL_TURNS } else { 0 };
+                conversation::set_goal_turns(&self.conn(), id, turns).map_err(failed)?;
+                // A turn that is running carries it on by itself when it ends.
+                if resume && !self.sessions.is_running(id) {
+                    let text = "Continue toward the goal.".to_string();
+                    return self.send_plain_message(id, text, stored);
+                }
+                return Ok(Response::Ack);
+            }
+            Some(Command::Clear(rest)) => {
+                if self.sessions.is_running(id) {
+                    return Err(RpcError::failed(
+                        "the session is still working; clear it once the turn ends",
+                    ));
+                }
+                self.refuse_while_in_cli(id)?;
+                // What was said to the old thread in the vendor's own CLI can
+                // only be read while it is still this session's.
+                if let Err(error) = self.catch_up(&stored) {
+                    tracing::warn!(%error, session = %id, "could not read what the CLI added");
+                }
+                session::clear_context(&self.conn(), id).map_err(failed)?;
+                if rest.is_empty() {
+                    return Ok(Response::Ack);
+                }
+                let fresh = self.session(id)?;
+                return self.send_plain_message(id, rest.to_owned(), fresh);
+            }
             Some(Command::Goal(objective)) => {
                 if objective.is_empty() {
-                    return Err(RpcError::failed("/goal needs an objective"));
+                    return Err(RpcError::failed(
+                        match conversation::goal(&self.conn(), id).map_err(failed)? {
+                            Some(goal) => format!("the goal is: {goal}"),
+                            None => "/goal needs an objective".to_string(),
+                        },
+                    ));
                 }
-                conversation::set_goal(&self.conn(), id, Some(objective)).map_err(failed)?;
+                self.start_goal(id, objective)?;
                 return self.send_plain_message(id, objective.to_owned(), stored);
             }
             Some(Command::Plan(request)) => {
@@ -2997,6 +4831,24 @@ impl Service {
                     Some(AccessMode::ReadOnly),
                     Some(conversation::PLAN_INSTRUCTION),
                 );
+            }
+            // Claude Code's /fork: the whole conversation, carried on in a
+            // new one; what follows the command is the branch's first
+            // message, and the original hears none of it.
+            Some(Command::Fork(rest)) => {
+                let rest = rest.to_string();
+                let forked = match self.fork_session(id, None, None, None, None, false)? {
+                    Response::Session { session } => session,
+                    other => {
+                        return Err(RpcError::failed(format!(
+                            "unexpected fork answer: {other:?}"
+                        )));
+                    }
+                };
+                if !rest.is_empty() {
+                    self.send_message(&forked.id, rest)?;
+                }
+                return Ok(Response::Session { session: forked });
             }
             Some(Command::Side(question) | Command::Btw(question)) => {
                 let is_btw = matches!(command, Some(Command::Btw(_)));
@@ -3034,6 +4886,7 @@ impl Service {
                     let conn = self.conn();
                     session::insert(&conn, &side).map_err(failed)?;
                     session::set_handoff(&conn, &side.id, &preamble).map_err(failed)?;
+                    session::copy_subdirectory(&conn, id, &side.id).map_err(failed)?;
                     conversation::link_side(&conn, &side.id, id, "side").map_err(failed)?;
                     self.events.emit(DaemonEvent::SessionStarted {
                         session: Box::new(side.clone()),
@@ -3096,8 +4949,17 @@ impl Service {
         instruction: Option<&str>,
     ) -> Result<Response, RpcError> {
         use crate::conversation_commands as conversation;
+        self.refuse_while_in_cli(id)?;
         let worktree = self.worktree(&stored.workspace)?;
         let driver = self.driver(&stored.agent)?;
+        // The thread may have gone on in the vendor's own CLI. What was said
+        // there is put in the transcript before what is said now; the agent
+        // remembers it either way, so not being able to read it stops nothing.
+        if !self.sessions.is_running(id)
+            && let Err(error) = self.catch_up(&stored)
+        {
+            tracing::warn!(%error, session = %id, "could not read what the CLI added");
+        }
         // What a conversation moved from another agent still owes it: the
         // digest rides in front of the first prompt, once, and only while
         // the agent has no thread of its own to have read it in.
@@ -3106,7 +4968,7 @@ impl Service {
             Some(_) => None,
         };
         if let Some(objective) = conversation::goal(&self.conn(), id).map_err(failed)? {
-            let instruction = goal_preamble(&objective);
+            let instruction = conversation::goal_preamble(&objective);
             preamble = Some(match preamble {
                 Some(prior) => format!("{prior}\n\n{instruction}"),
                 None => instruction,
@@ -3118,28 +4980,31 @@ impl Service {
                 None => instruction.to_string(),
             });
         }
-        let mode = match mode {
-            Some(narrower) if narrower.is_narrower_than(stored.access_mode) => narrower,
-            _ => stored.access_mode,
-        };
-        let mut spec = SessionSpec::new(&worktree.path, self.expand_attachments(&text))
+        let narrower = mode.filter(|mode| mode.is_narrower_than(stored.access_mode));
+        let place = self.session_dir(id, &worktree.path)?;
+        let mut spec = SessionSpec::new(place, self.expand_attachments(&text))
+            .with_attachments(self.paths.attachments())
             .with_model(stored.model.clone())
+            .with_model_added(self.is_added_model(&stored.agent, stored.model.as_deref()))
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
-            // The mode the conversation was started in, or a narrower one
-            // for this turn: a resume that widened it would be the change N2
-            // reserves for a new session.
-            .with_access_mode(mode)
+            // The conversation's mode, or a narrower one for this turn: only
+            // the user widens it, by changing the conversation's.
+            .with_access_mode(narrower.unwrap_or(stored.access_mode))
+            .with_narrowed(narrower.is_some())
             .with_preamble(preamble)
-            .with_mcp_servers(self.mcp_servers(&worktree.path, id));
+            .with_skills(self.skill_calls(&worktree, &stored))
+            .with_folders(self.folders_of(&worktree)?)
+            .with_mcp_servers(self.mcp_servers(&worktree.path, id))
+            // A fork's first turn branches the thread it shares with the
+            // original instead of continuing it.
+            .with_fork_thread(
+                stored.vendor_session_id.is_some()
+                    && session::fork_thread(&self.conn(), id).map_err(failed)?,
+            );
         // The same login the conversation started on: the vendor's thread
         // lives in its directory (`docs/accounts.md` §5).
-        for (key, value) in crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &stored.account,
-            driver.home_variable(),
-        ) {
+        for (key, value) in self.account_layer(driver.as_ref(), &stored.account)? {
             spec = spec.with_env(key, value);
         }
         if stored.vendor_session_id.is_none()
@@ -3293,6 +5158,14 @@ impl Service {
         self.send_message(to, framed_message(&sender, text))
     }
 
+    /// Set a goal that starts its own turns until it is met.
+    fn start_goal(&self, session: &SessionId, objective: &str) -> Result<(), RpcError> {
+        use crate::conversation_commands as conversation;
+        let conn = self.conn();
+        conversation::set_goal(&conn, session, Some(objective)).map_err(failed)?;
+        conversation::set_goal_turns(&conn, session, conversation::GOAL_TURNS).map_err(failed)
+    }
+
     /// Send the front of an idle session's queue, the way a follow-up is sent.
     fn dispatch_front(&mut self, session: &SessionId) -> Result<(), RpcError> {
         if let Some(message) = self.sessions.take_front(session) {
@@ -3321,18 +5194,15 @@ impl Service {
         let vendor_session_id = stored.vendor_session_id.as_deref().expect("checked above");
         let worktree = self.worktree(&stored.workspace)?;
         let driver = self.driver(&stored.agent)?;
-        let mut spec = SessionSpec::new(&worktree.path, "")
+        let mut spec = SessionSpec::new(self.session_dir(id, &worktree.path)?, "")
             .with_model(stored.model.clone())
+            .with_model_added(self.is_added_model(&stored.agent, stored.model.as_deref()))
             .with_reasoning_effort(stored.reasoning_effort.clone())
             .with_service_tier(stored.service_tier.clone())
             .with_access_mode(stored.access_mode)
+            .with_folders(self.folders_of(&worktree)?)
             .with_mcp_servers(self.mcp_servers(&worktree.path, id));
-        for (key, value) in crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &stored.account,
-            driver.home_variable(),
-        ) {
+        for (key, value) in self.account_layer(driver.as_ref(), &stored.account)? {
             spec = spec.with_env(key, value);
         }
         self.sessions
@@ -3350,7 +5220,124 @@ impl Service {
         )
     }
 
-    /// Put a workspace back to the state a checkpoint captured.
+    /// Reserve every overlapping workspace while a guarded undo runs off the
+    /// service lock. An alias or nested workspace cannot start a writer meanwhile.
+    fn plan_undo(&mut self, id: &CheckpointId) -> Result<Step, RpcError> {
+        let (worktree, parts) = self.parts_of(id)?;
+        let mut evidence = Vec::new();
+        for (index, (part, path)) in parts.iter().enumerate() {
+            match checkpoint::undo_state(&self.conn(), &part.id).map_err(failed)? {
+                Some(state) => evidence.push((path.clone(), state)),
+                None if index == 0 => {
+                    return Err(RpcError::failed(
+                        "this checkpoint has no supported turn undo evidence",
+                    ));
+                }
+                // It was taken with the rest only because the turn left this
+                // repository as it was ([`checkpoint::capture_all`]).
+                None => {}
+            }
+        }
+        let own = worktree.workspace_id();
+        let mut affected = vec![own.clone()];
+        for project in self.projects()? {
+            // Drop the database guard before looking up each workspace again.
+            let worktrees = project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
+            for other in worktrees {
+                if other.cleaned_at.is_some() {
+                    continue;
+                }
+                // An agent can also be at work here from a project that has
+                // this folder among its own.
+                let folders =
+                    repositories::folders(&self.conn(), &project, &other).map_err(failed)?;
+                let reaches = |root: &std::path::PathBuf| {
+                    parts
+                        .iter()
+                        .any(|(_, path)| checkpoint::undo::paths_overlap(path, root))
+                };
+                if reaches(&other.path) || folders.iter().any(reaches) {
+                    let workspace = other.workspace_id();
+                    self.worktree(&workspace)?;
+                    if !affected.contains(&workspace) {
+                        affected.push(workspace);
+                    }
+                }
+            }
+        }
+        self.refuse_while_running(|workspace| affected.contains(workspace))?;
+        for workspace in &affected {
+            self.busy.insert(workspace.clone(), "being undone");
+        }
+        let whole = parts[0].0.id.clone();
+        Ok(Step::Away(Box::new(move || {
+            // Every repository is asked before any is changed.
+            let checked = evidence.iter().try_for_each(|(path, state)| {
+                checkpoint::Checkpoints::new(path)
+                    .check_undo(state)
+                    .with_context(|| format!("in {}", path.display()))
+            });
+            let kept = match checked {
+                Ok(()) => keep_parts(&parts, "before undoing"),
+                Err(error) => (Vec::new(), Err(error)),
+            };
+            let undone = kept.1.and_then(|()| {
+                each_repository(&evidence, |path, state| {
+                    checkpoint::Checkpoints::new(path).undo_turn(state)
+                })
+            });
+            let kept = kept.0;
+            Box::new(move |service: &mut Service| {
+                for workspace in affected {
+                    service.busy.remove(&workspace);
+                }
+                store_parts(&service.conn(), &kept).map_err(failed)?;
+                undone.map_err(failed_because)?;
+                checkpoint::forget_undo(&service.conn(), &whole).map_err(failed)?;
+                service.events.emit(DaemonEvent::WorkspacesChanged {
+                    project: worktree.project.clone(),
+                });
+                Ok(Response::Ack)
+            })
+        })))
+    }
+
+    /// The checkpoint `id` belongs to, one part for each repository the
+    /// workspace has a worktree of, and where each of them is. The first is
+    /// the workspace's own.
+    #[allow(clippy::type_complexity)]
+    fn parts_of(
+        &self,
+        id: &CheckpointId,
+    ) -> Result<(Worktree, Vec<(Checkpoint, std::path::PathBuf)>), RpcError> {
+        let parts = checkpoint::together(&self.conn(), id).map_err(failed)?;
+        let first = parts
+            .first()
+            .ok_or_else(|| RpcError::not_found(format!("no checkpoint with id {}", id.0)))?;
+        let worktree = self.worktree(&first.workspace)?;
+        let own = repositories::own(&self.conn(), &worktree).map_err(failed)?;
+        let parts = parts
+            .into_iter()
+            .map(|part| {
+                let path = match part.workspace.repository() {
+                    None => worktree.path.clone(),
+                    Some(name) => own
+                        .iter()
+                        .find(|known| known.name == name)
+                        .filter(|known| repositories::is_checked_out(&known.path))
+                        .map(|known| known.path.clone())
+                        .ok_or_else(|| {
+                            RpcError::failed(format!("{} is not there any more", part.workspace))
+                        })?,
+                };
+                Ok((part, path))
+            })
+            .collect::<Result<_, RpcError>>()?;
+        Ok((worktree, parts))
+    }
+
+    /// Put a workspace back to the state a checkpoint captured, in every
+    /// repository it has a worktree of.
     ///
     /// Restoring is destructive — files written since are removed — so the
     /// state being replaced is snapshotted first. A rewind must never be the
@@ -3361,37 +5348,332 @@ impl Service {
     /// restored" to every other request meanwhile, and the snapshot is stored
     /// afterwards — even if the rewind then failed.
     fn plan_restore(&mut self, id: &CheckpointId) -> Result<Step, RpcError> {
-        let checkpoint = checkpoint::get(&self.conn(), id)
-            .map_err(failed)?
-            .ok_or_else(|| RpcError::not_found(format!("no checkpoint with id {}", id.0)))?;
-        let worktree = self.worktree(&checkpoint.workspace)?;
-        self.busy
-            .insert(checkpoint.workspace.clone(), "being restored");
+        let (worktree, parts) = self.parts_of(id)?;
+        let workspace = worktree.workspace_id();
+        self.busy.insert(workspace.clone(), "being restored");
         Ok(Step::Away(Box::new(move || {
-            let kept = checkpoint::snapshot(
-                &worktree.path,
-                checkpoint::TurnRef {
-                    workspace: &checkpoint.workspace,
-                    session: &checkpoint.session,
-                    turn: checkpoint.turn,
-                },
-                &format!("before restoring: {}", checkpoint.label),
-                now(),
-            );
+            let (kept, all_kept) = keep_parts(&parts, "before restoring");
             // Nothing is rewound unless what it replaces was kept.
-            let restored = match &kept {
-                Ok(_) => git::restore_snapshot(&worktree.path, &checkpoint.commit),
-                Err(_) => Ok(()),
-            };
+            let restored = all_kept.and_then(|()| {
+                let commits: Vec<_> = parts
+                    .into_iter()
+                    .map(|(part, path)| (path, part.commit))
+                    .collect();
+                each_repository(&commits, |path, commit| git::restore_snapshot(path, commit))
+            });
             Box::new(move |service: &mut Service| {
-                service.busy.remove(&checkpoint.workspace);
-                let kept = kept.map_err(failed)?;
-                checkpoint::insert(&service.conn(), &kept).map_err(failed)?;
-                restored.map_err(failed)?;
+                service.busy.remove(&workspace);
+                store_parts(&service.conn(), &kept).map_err(failed)?;
+                restored.map_err(failed_because)?;
                 service.events.emit(DaemonEvent::WorkspacesChanged {
                     project: worktree.project.clone(),
                 });
                 Ok(Response::Ack)
+            })
+        })))
+    }
+
+    /// Ask what the user might say next in `id`, on a thread of its own, and
+    /// push it when it lands.
+    fn suggest_prompt(&mut self, id: SessionId) -> Result<Response, RpcError> {
+        let session = self.session(&id)?;
+        if matches!(
+            session.state,
+            SessionState::Starting | SessionState::Running | SessionState::AwaitingInput
+        ) {
+            return Err(RpcError::failed("the agent is still working"));
+        }
+        let entries =
+            session::transcript_tail(&self.conn(), &id, None, crate::suggestion::MAX_ENTRIES)
+                .map_err(failed)?;
+        let at = session::last_prompt_at(&self.conn(), &id).map_err(failed)?;
+        {
+            let mut known = self.suggestions.lock().unwrap_or_else(|e| e.into_inner());
+            match known.get(&id) {
+                // Being asked already: that answer goes to everyone.
+                Some((seq, None)) if *seq == at => return Ok(Response::Ack),
+                Some((seq, Some(text))) if *seq == at => {
+                    self.events.emit(DaemonEvent::PromptSuggested {
+                        session: id,
+                        text: text.clone(),
+                        error: None,
+                    });
+                    return Ok(Response::Ack);
+                }
+                _ => {}
+            }
+            known.insert(id.clone(), (at, None));
+        }
+        let asked = (|| {
+            let driver = self.driver(&session.agent)?;
+            let env = self.account_layer(driver.as_ref(), &session.account)?;
+            let worktree = self.worktree(&session.workspace)?;
+            Ok((driver, env, worktree))
+        })();
+        let (driver, env, worktree) = match asked {
+            Ok(asked) => asked,
+            Err(error) => {
+                self.forget_suggestion(&id);
+                return Err(error);
+            }
+        };
+        let events = self.events.clone();
+        let known = self.suggestions.clone();
+        let conn = self.conn.clone();
+        std::thread::spawn(move || {
+            let outcome =
+                crate::suggestion::generate(driver.as_ref(), &worktree.path, &env, &entries);
+            // What was said since makes it a suggestion for an older moment.
+            let now = session::last_prompt_at(&conn.lock().unwrap_or_else(|e| e.into_inner()), &id)
+                .unwrap_or(0);
+            let (text, error) = match outcome {
+                Ok(text) => (text.filter(|_| now == at), None),
+                Err(error) => (None, Some(format!("{error:#}"))),
+            };
+            {
+                let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+                // Not where a later question has taken the place.
+                if known.get(&id).is_some_and(|(seq, _)| *seq == at) {
+                    if error.is_some() || now != at {
+                        known.remove(&id);
+                    } else {
+                        known.insert(id.clone(), (at, Some(text.clone())));
+                    }
+                }
+            }
+            events.emit(DaemonEvent::PromptSuggested {
+                session: id,
+                text,
+                error,
+            });
+        });
+        Ok(Response::Ack)
+    }
+
+    /// Let go of the suggestion made for `id`, or of its place.
+    fn forget_suggestion(&self, id: &SessionId) {
+        self.suggestions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    /// The workspace of `project` that has `branch` checked out.
+    fn holder_of(&self, project: &ProjectName, branch: &str) -> Option<WorkspaceId> {
+        project::list_worktrees(&self.conn(), project)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|worktree| worktree.branch == branch)
+            .map(|worktree| worktree.workspace_id())
+    }
+
+    /// Whether the workspace's pull request was merged, when last read.
+    fn is_merged(&self, workspace: &WorkspaceId) -> bool {
+        self.pull_requests
+            .get(workspace)
+            .is_some_and(|known| known.state == ginka_protocol::model::PullRequestState::Merged)
+    }
+
+    /// What a branch's own work is told from: the branch asked for, else the
+    /// one it is stacked on, else the default branch.
+    fn base_of(&self, worktree: &Worktree, asked: Option<&str>) -> Result<Base, RpcError> {
+        if let Some(asked) = asked {
+            return Ok(Base::Branch(asked.to_string()));
+        }
+        if let Some(layer) = stack::of(&self.conn(), worktree).map_err(failed)? {
+            return Ok(Base::Layer(layer));
+        }
+        Ok(Base::Branch(self.default_branch_of(worktree)?))
+    }
+
+    /// The branch a pull request of this one is to be against when that is
+    /// not the default: what it is stacked on, which the host has to have.
+    fn pull_request_base(&self, workspace: &WorkspaceId) -> Result<Option<String>, RpcError> {
+        let worktree = self.checkout_of(workspace)?;
+        let Some(layer) = stack::of(&self.conn(), &worktree).map_err(failed)? else {
+            return Ok(None);
+        };
+        let parent = layer.parent;
+        if self
+            .holder_of(&worktree.project, &parent)
+            .is_some_and(|holder| self.is_merged(&holder))
+        {
+            return Err(RpcError::failed(format!(
+                "{parent}, which {workspace} is stacked on, was merged; restack it first"
+            )));
+        }
+        if !git::is_published(&worktree.path, &parent) {
+            return Err(RpcError::failed(format!(
+                "{parent}, which {workspace} is stacked on, was never pushed; open its pull \
+                 request first"
+            )));
+        }
+        Ok(Some(parent))
+    }
+
+    /// Cut a worktree from another workspace's branch and stack it there.
+    fn stack_workspace(&mut self, on: &WorkspaceId, branch: String) -> Result<Step, RpcError> {
+        let under = self.worktree(on)?;
+        if under.branch == "HEAD" {
+            return Err(RpcError::failed(format!(
+                "{on} is on no branch to build on"
+            )));
+        }
+        if under.branch == branch {
+            return Err(RpcError::failed(format!("{on} has {branch} already")));
+        }
+        let making = self.begin(Request::CreateWorkspace {
+            project: under.project.clone(),
+            branch,
+            base: Some(under.branch.clone()),
+        });
+        let on = on.clone();
+        let stacked = move |service: &mut Service, made: Result<Response, RpcError>| {
+            let Response::Workspace { workspace } = made? else {
+                return Err(RpcError::failed("no workspace was made"));
+            };
+            let id = workspace.id();
+            // Work cut from the default branch is not a stack.
+            if under.branch != service.default_branch_of(&under)? {
+                service.set_stacked_on(&id, Some(&on))?;
+            }
+            Ok(Response::Workspace {
+                workspace: service.summarize(service.worktree(&id)?),
+            })
+        };
+        Ok(match making {
+            Step::Done(made) => Step::Done(stacked(self, made)),
+            Step::Away(work) => Step::Away(Box::new(move || {
+                let finish = work();
+                Box::new(move |service: &mut Service| {
+                    let made = finish(service);
+                    stacked(service, made)
+                })
+            })),
+        })
+    }
+
+    /// Record what a workspace is stacked on, or that it is on nothing.
+    fn set_stacked_on(
+        &mut self,
+        workspace: &WorkspaceId,
+        on: Option<&WorkspaceId>,
+    ) -> Result<Response, RpcError> {
+        let worktree = self.worktree(workspace)?;
+        match on {
+            None => {
+                stack::forget(&self.conn(), &worktree.project, &worktree.name).map_err(failed)?
+            }
+            Some(on) => {
+                let under = self.worktree(on)?;
+                if under.project != worktree.project {
+                    return Err(RpcError::failed(format!(
+                        "{on} and {workspace} are not of one project"
+                    )));
+                }
+                if under.branch == "HEAD" || worktree.branch == "HEAD" {
+                    return Err(RpcError::failed("only a branch can be in a stack"));
+                }
+                let default = self.default_branch_of(&worktree)?;
+                if under.branch == default || worktree.branch == default {
+                    return Err(RpcError::failed(format!(
+                        "{default} is the default branch, which every stack is on"
+                    )));
+                }
+                let layers = self.layers_of(&worktree.project)?;
+                let mut below = Some(under.branch.clone());
+                let mut steps = 0;
+                while let Some(branch) = below {
+                    if branch == worktree.branch || steps > layers.len() {
+                        return Err(RpcError::failed(format!(
+                            "{on} is itself stacked on {workspace}"
+                        )));
+                    }
+                    steps += 1;
+                    below = layers
+                        .iter()
+                        .find(|(_, layer)| layer.branch == branch)
+                        .map(|(_, layer)| layer.parent.clone());
+                }
+                let parent_commit =
+                    git::fork_point(&worktree.path, &under.branch).map_err(failed)?;
+                let layer = stack::Layer {
+                    workspace: worktree.name.clone(),
+                    branch: worktree.branch.clone(),
+                    parent: under.branch,
+                    parent_commit,
+                };
+                stack::record(&self.conn(), &worktree.project, &layer).map_err(failed)?;
+            }
+        }
+        self.events.emit(DaemonEvent::WorkspacesChanged {
+            project: worktree.project,
+        });
+        Ok(Response::Ack)
+    }
+
+    /// The stacked workspaces of a project.
+    fn layers_of(&self, project: &ProjectName) -> Result<Vec<(Worktree, stack::Layer)>, RpcError> {
+        let conn = self.conn();
+        let worktrees = project::list_worktrees(&conn, project).map_err(failed)?;
+        stack::layers(&conn, worktrees).map_err(failed)
+    }
+
+    /// Put a workspace's stack back in order ([`stack::restack`]), with its
+    /// worktrees reserved meanwhile.
+    fn restack(&mut self, workspace: &WorkspaceId, push: bool) -> Result<Step, RpcError> {
+        let worktree = self.worktree(workspace)?;
+        let layers = self.layers_of(&worktree.project)?;
+        // Its record knows the branch a rebase in it has detached from.
+        let branch = layers
+            .iter()
+            .find(|(known, _)| known.name == worktree.name)
+            .map_or(&worktree.branch, |(_, layer)| &layer.branch);
+        let members = stack::around(&layers, branch);
+        if members.is_empty() {
+            return Err(RpcError::failed(format!("{workspace} is not in a stack")));
+        }
+        let reserved: Vec<WorkspaceId> = members
+            .iter()
+            .map(|(worktree, _)| worktree.workspace_id())
+            .collect();
+        for id in &reserved {
+            if let Some(doing) = self.busy.get(id) {
+                return Err(RpcError::failed(format!("{id} is {doing}")));
+            }
+        }
+        self.refuse_while_running(|workspace| reserved.contains(workspace))?;
+        for id in &reserved {
+            self.busy.insert(id.clone(), "being restacked");
+        }
+        let project = self.project(&worktree.project)?;
+        Ok(Step::Away(Box::new(move || {
+            let host = git::has_origin(&project.path).then(|| stack::GitHub(project.path.clone()));
+            let outcome = stack::restack(
+                &project.path,
+                &project.default_branch,
+                &members,
+                host.as_ref().map(|host| host as &dyn stack::Host),
+                push,
+            );
+            Box::new(move |service: &mut Service| {
+                for id in &reserved {
+                    service.busy.remove(id);
+                }
+                let outcome = outcome.map_err(failed_because)?;
+                for (workspace, layer) in &outcome.records {
+                    match layer {
+                        Some(layer) => stack::record(&service.conn(), &project.name, layer),
+                        None => stack::forget(&service.conn(), &project.name, workspace),
+                    }
+                    .map_err(failed)?;
+                }
+                service.events.emit(DaemonEvent::WorkspacesChanged {
+                    project: project.name.clone(),
+                });
+                Ok(Response::Restacked {
+                    outcome: outcome.restacked,
+                })
             })
         })))
     }
@@ -3405,9 +5687,11 @@ impl Service {
         agent: Option<&str>,
         draft: bool,
     ) -> Result<Response, RpcError> {
-        let worktree = self.worktree(&workspace)?;
-        let base = self.project(&worktree.project)?.default_branch;
-        let latest = session::latest_for_workspace(&self.conn(), &workspace).map_err(failed)?;
+        let worktree = self.checkout_of(&workspace)?;
+        let against = self.pull_request_base(&workspace)?;
+        let base = self.base_of(&worktree, None)?;
+        let latest =
+            session::latest_for_workspace(&self.conn(), &workspace.workspace()).map_err(failed)?;
         let agent = agent
             .map(str::to_string)
             .or_else(|| latest.as_ref().map(|session| session.agent.clone()))
@@ -3419,21 +5703,27 @@ impl Service {
                 crate::account::resolve(&self.settings, driver.id(), None).map_err(account_error)?
             }
         };
-        let env = crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &account,
-            driver.home_variable(),
-        );
+        let env = self.account_layer(driver.as_ref(), &account)?;
         let events = self.events.clone();
         let project = worktree.project.clone();
         std::thread::spawn(move || {
-            let outcome = crate::pr_details::generate(driver.as_ref(), &worktree.path, &env, &base)
+            let outcome = base
+                .fork(&worktree.path)
+                .and_then(|fork| {
+                    crate::pr_details::generate(
+                        driver.as_ref(),
+                        &worktree.path,
+                        &env,
+                        &fork,
+                        base.branch(),
+                    )
+                })
                 .and_then(|details| {
                     git::create_pull_request_with(
                         &worktree.path,
                         draft,
                         Some((&details.title, &details.body)),
+                        against.as_deref(),
                     )
                 });
             let (url, error) = match outcome {
@@ -3464,11 +5754,19 @@ impl Service {
     fn generate_commit_message(
         &mut self,
         workspace: WorkspaceId,
+        generation_id: Option<String>,
         agent: Option<&str>,
         staged: bool,
+        paths: Vec<String>,
     ) -> Result<Response, RpcError> {
-        let worktree = self.worktree(&workspace)?;
-        let latest = session::latest_for_workspace(&self.conn(), &workspace).map_err(failed)?;
+        if staged && !paths.is_empty() {
+            return Err(RpcError::failed(
+                "selected files cannot be combined with staged-only",
+            ));
+        }
+        let worktree = self.checkout_of(&workspace)?;
+        let latest =
+            session::latest_for_workspace(&self.conn(), &workspace.workspace()).map_err(failed)?;
         let agent = agent
             .map(str::to_string)
             .or_else(|| latest.as_ref().map(|session| session.agent.clone()))
@@ -3480,29 +5778,70 @@ impl Service {
                 crate::account::resolve(&self.settings, driver.id(), None).map_err(account_error)?
             }
         };
-        let env = crate::account::env_layer(
-            &self.settings,
-            &self.paths,
-            &account,
-            driver.home_variable(),
-        );
+        let env = self.account_layer(driver.as_ref(), &account)?;
         let events = self.events.clone();
         std::thread::spawn(move || {
-            let outcome =
-                crate::commit::describe(&worktree.path, staged).and_then(|(files, diff)| {
-                    crate::commit::generate(driver.as_ref(), &worktree.path, &env, &files, &diff)
-                });
+            let outcome = (if paths.is_empty() {
+                crate::commit::describe(&worktree.path, staged)
+            } else {
+                git::describe_selected(&worktree.path, &paths)
+            })
+            .and_then(|(files, diff)| {
+                crate::commit::generate(driver.as_ref(), &worktree.path, &env, &files, &diff)
+            });
             let (message, error) = match outcome {
                 Ok(message) => (Some(message.to_git_message()), None),
                 Err(error) => (None, Some(format!("{error:#}"))),
             };
             events.emit(DaemonEvent::CommitMessageGenerated {
                 workspace,
+                generation_id,
                 message,
                 error,
             });
         });
         Ok(Response::Ack)
+    }
+
+    /// Where an agent in `worktree` finds skills.
+    fn skill_roots(&self, worktree: &Worktree) -> Vec<crate::skills::SkillRoot> {
+        crate::skills::default_roots(
+            self.home().as_deref(),
+            &[(worktree.project.0.clone(), worktree.path.clone())],
+        )
+    }
+
+    /// The skills a prompt to `session` in `worktree` can call, and the
+    /// repositories and conversations it can name.
+    fn skill_calls(
+        &self,
+        worktree: &Worktree,
+        session: &Session,
+    ) -> crate::skill_calls::SkillCalls {
+        let account = &session.account;
+        // On its own, so the connection is let go of before it is next asked.
+        let database = self.conn().path().map(std::path::PathBuf::from);
+        let citations = database
+            .filter(|path| !path.as_os_str().is_empty() && session.origin.is_none())
+            .map(|database| crate::citations::Citations {
+                database,
+                session: session.id.clone(),
+            });
+        crate::skill_calls::SkillCalls {
+            roots: self.skill_roots(worktree),
+            login_home: (!account.is_default())
+                .then(|| crate::account::home(&self.settings, &self.paths, account)),
+            citations,
+            repositories: self
+                .repositories_of(worktree)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not read the repositories a prompt may name");
+                    Vec::new()
+                })
+                .into_iter()
+                .map(|known| (known.name, known.path))
+                .collect(),
+        }
     }
 
     /// The skill library: the user's roots and every project's, or one
@@ -3533,14 +5872,15 @@ impl Service {
     }
 
     /// Resolve a session, or say it is not there.
-    /// Record a worktree [`check_out`] made, set it up as the project asks,
-    /// and answer with its summary.
+    /// Record the worktrees [`repositories::check_out_all`] made, set each up
+    /// as its repository asks, and answer with the workspace's summary.
     fn adopt_worktree(
         &mut self,
         project: &Project,
-        path: &std::path::Path,
+        made: &repositories::CheckedOut,
         branch: &str,
     ) -> Result<Response, RpcError> {
+        let path = made.path.as_path();
         registry::sync_worktrees(&self.conn(), project).map_err(failed)?;
         self.events.emit(DaemonEvent::WorkspacesChanged {
             project: project.name.clone(),
@@ -3555,7 +5895,11 @@ impl Service {
                     path.display()
                 ))
             })?;
-        self.set_up(&project.path, &worktree.path, &worktree.workspace_id());
+        repositories::record(&self.conn(), &worktree, &made.repositories).map_err(failed)?;
+        self.set_up(&project.path, &worktree.path, &worktree)?;
+        for repository in &made.repositories {
+            self.set_up(&repository.folder, &repository.path, &worktree)?;
+        }
         Ok(Response::Workspace {
             workspace: self.summarize(worktree),
         })
@@ -3573,7 +5917,7 @@ impl Service {
         if context_lines > 25 {
             return Err(RpcError::failed("diff context exceeds 25 lines"));
         }
-        let worktree = self.worktree(&workspace)?;
+        let worktree = self.checkout_of(&workspace)?;
         let checkpoint_in_workspace = |checkpoint: &CheckpointId| {
             checkpoint::get(&self.conn(), checkpoint)
                 .map_err(failed)?
@@ -3603,10 +5947,9 @@ impl Service {
                     }
                 }
             }
-            ChangeSource::Branch { base } => DiffPlan::ForkOf(match base {
-                Some(base) => base.clone(),
-                None => self.project(&worktree.project)?.default_branch,
-            }),
+            ChangeSource::Branch { base } => {
+                DiffPlan::ForkOf(self.base_of(&worktree, base.as_deref())?)
+            }
             other => DiffPlan::Worktree(other.clone()),
         };
         // Orca's line attribution, for diffs of the worktree: the turns whose
@@ -3866,6 +6209,76 @@ impl Service {
         due.then(|| self.paths.rates_cache())
     }
 
+    /// The public rate table with the user's own prices over it; `None` when
+    /// there is neither.
+    fn rates_with_own(&self) -> Option<crate::usage::RateTable> {
+        let (prices, aliases) = (&self.settings.model_prices, &self.settings.model_aliases);
+        if prices.is_empty() && aliases.is_empty() {
+            return self.rates.clone();
+        }
+        let table = self
+            .rates
+            .clone()
+            .unwrap_or_else(|| crate::usage::RateTable::empty(0));
+        Some(table.with_own(prices, aliases))
+    }
+
+    /// Bring back the workspaces whose snooze has run out.
+    pub fn wake_due(&self, now: i64) {
+        let woken = project::wake_due(&self.conn(), now);
+        match woken {
+            Ok(projects) => {
+                for project in projects {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not wake snoozed workspaces"),
+        }
+    }
+
+    /// Archive the workspaces the user's rules say are done with.
+    pub fn archive_due(&self, now: i64) {
+        use ginka_protocol::model::PullRequestState;
+        let days = i64::from(self.settings.archive_idle_days);
+        let idle_since = (days > 0).then(|| now - days * 24 * 60 * 60);
+        let closed = if self.settings.archive_closed_pull_requests {
+            self.pull_requests
+                .iter()
+                .filter(|(_, found)| {
+                    matches!(
+                        found.state,
+                        PullRequestState::Merged | PullRequestState::Closed
+                    )
+                })
+                .filter_map(|(workspace, found)| Some((workspace.clone(), found.closed_at?)))
+                .collect()
+        } else {
+            Default::default()
+        };
+        match project::archive_due(&self.conn(), now, idle_since, &closed) {
+            Ok(archived) => {
+                let projects: std::collections::BTreeSet<_> = archived
+                    .iter()
+                    .inspect(|workspace| tracing::info!(%workspace, "archived by rule"))
+                    .filter_map(|workspace| Some(workspace.parts()?.0))
+                    .collect();
+                for project in projects {
+                    self.events.emit(DaemonEvent::WorkspacesChanged { project });
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not archive by rule"),
+        }
+    }
+
+    /// A message into a workspace put aside, or archived by a rule, brings it
+    /// back.
+    fn wake_workspace(&self, workspace: &WorkspaceId) {
+        let woken = project::wake(&self.conn(), workspace);
+        if let (Ok(true), Some((project, _))) = (woken, workspace.parts()) {
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
+        }
+    }
+
     /// Use this rate table from now on.
     pub fn set_rates(&mut self, rates: Option<crate::usage::RateTable>) {
         if rates.is_some() {
@@ -4066,9 +6479,99 @@ impl Service {
         if let Some(doing) = self.busy.get(workspace) {
             return Err(RpcError::failed(format!("{workspace} is {doing}")));
         }
-        project::find_worktree(&self.conn(), workspace)
+        let worktree = project::find_worktree(&self.conn(), workspace)
             .map_err(failed)?
-            .ok_or_else(|| RpcError::not_found(format!("no workspace named {workspace}")))
+            .ok_or_else(|| RpcError::not_found(format!("no workspace named {workspace}")))?;
+        if worktree.cleaned_at.is_some() {
+            return Err(RpcError::failed(format!(
+                "the folder of {workspace} was cleaned up after it was archived; restore the \
+                 workspace to work in it"
+            )));
+        }
+        Ok(worktree)
+    }
+
+    /// What a Git or file request works in: a workspace's worktree, or, with
+    /// an id of [`WorkspaceId::in_repository`], that repository as the
+    /// workspace has it, standing in for a worktree. Anything about a
+    /// conversation resolves with [`Service::worktree`], which knows no such
+    /// id.
+    fn checkout_of(&self, workspace: &WorkspaceId) -> Result<Worktree, RpcError> {
+        let Some(name) = workspace.repository() else {
+            return self.worktree(workspace);
+        };
+        let worktree = self.worktree(&workspace.workspace())?;
+        let repository = self
+            .repositories_of(&worktree)?
+            .into_iter()
+            .find(|known| known.name == name)
+            .ok_or_else(|| RpcError::not_found(format!("no repository named {workspace}")))?;
+        if !repositories::is_checked_out(&repository.path) {
+            return Err(RpcError::failed(format!(
+                "{} is not there any more",
+                repository.path.display()
+            )));
+        }
+        Ok(Worktree {
+            name: format!("{}@{name}", worktree.name),
+            branch: git::current_branch(&repository.path).unwrap_or_else(|| "HEAD".into()),
+            head: git::head_commit(&repository.path),
+            path: repository.path,
+            ..worktree
+        })
+    }
+
+    /// A workspace's repositories beside its project's own.
+    fn repositories_of(&self, worktree: &Worktree) -> Result<Vec<Repository>, RpcError> {
+        let project = self.project(&worktree.project)?;
+        repositories::list(&self.conn(), &project, worktree).map_err(failed)
+    }
+
+    /// Every checkout of the project's active workspaces, each repository's
+    /// included. A folder several of them work in where it is comes once.
+    fn checkouts_of(
+        &self,
+        project: &ProjectName,
+    ) -> Result<Vec<(WorkspaceId, std::path::PathBuf)>, RpcError> {
+        let project = self.project(project)?;
+        let worktrees = project::list_worktrees(&self.conn(), &project.name).map_err(failed)?;
+        let mut found: Vec<(WorkspaceId, std::path::PathBuf)> = Vec::new();
+        for worktree in worktrees.into_iter().filter(|worktree| !worktree.archived) {
+            let id = worktree.workspace_id();
+            let others = repositories::list(&self.conn(), &project, &worktree).map_err(failed)?;
+            found.push((id.clone(), worktree.path));
+            for other in others {
+                if repositories::is_checked_out(&other.path)
+                    && !found.iter().any(|(_, path)| *path == other.path)
+                {
+                    found.push((id.in_repository(&other.name), other.path));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The checkout that what [`Service::checkout_of`] answered is a worktree
+    /// of, which is where its branch is merged.
+    fn root_of(&self, worktree: &Worktree) -> Result<std::path::PathBuf, RpcError> {
+        let id = worktree.workspace_id();
+        let Some(name) = id.repository() else {
+            return Ok(self.project(&worktree.project)?.path);
+        };
+        let workspace = self.worktree(&id.workspace())?;
+        self.repositories_of(&workspace)?
+            .into_iter()
+            .find(|known| known.name == name)
+            .map(|known| known.folder)
+            .ok_or_else(|| RpcError::not_found(format!("no repository named {id}")))
+    }
+
+    /// The branch work in that checkout is compared with and merged into.
+    fn default_branch_of(&self, worktree: &Worktree) -> Result<String, RpcError> {
+        if worktree.workspace_id().repository().is_none() {
+            return Ok(self.project(&worktree.project)?.default_branch);
+        }
+        Ok(git::default_branch(&self.root_of(worktree)?))
     }
 
     /// The workspace whose worktree holds `path` — the innermost one, since
@@ -4082,14 +6585,19 @@ impl Service {
         let mut best: Option<(usize, WorkspaceId)> = None;
         for project in project::list_projects(&conn).map_err(failed)? {
             for worktree in project::list_worktrees(&conn, &project.name).map_err(failed)? {
-                let root = std::fs::canonicalize(&worktree.path).unwrap_or(worktree.path.clone());
-                let inside = path.starts_with(&worktree.path)
-                    || canonical
-                        .as_ref()
-                        .is_some_and(|path| path.starts_with(&root));
-                let depth = root.components().count();
-                if inside && best.as_ref().is_none_or(|(deepest, _)| depth > *deepest) {
-                    best = Some((depth, worktree.workspace_id()));
+                let id = worktree.workspace_id();
+                let own = repositories::own(&conn, &worktree).map_err(failed)?;
+                let roots = std::iter::once(worktree.path).chain(own.into_iter().map(|o| o.path));
+                for given in roots {
+                    let root = std::fs::canonicalize(&given).unwrap_or(given.clone());
+                    let inside = path.starts_with(&given)
+                        || canonical
+                            .as_ref()
+                            .is_some_and(|path| path.starts_with(&root));
+                    let depth = root.components().count();
+                    if inside && best.as_ref().is_none_or(|(deepest, _)| depth > *deepest) {
+                        best = Some((depth, id.clone()));
+                    }
                 }
             }
         }
@@ -4105,7 +6613,9 @@ impl Service {
     /// has been deleted under us reports a default status rather than failing
     /// the whole listing.
     fn summarize(&self, worktree: Worktree) -> WorkspaceSummary {
-        let state = GitState::read(&worktree.path);
+        let others = self.repositories_of(&worktree).unwrap_or_default();
+        let layer = stack::of(&self.conn(), &worktree).unwrap_or_default();
+        let state = GitState::read(&worktree, others, layer, &mut HashMap::new());
         self.summarize_with(worktree, state)
     }
 
@@ -4116,6 +6626,8 @@ impl Service {
             status,
             last_commit_at,
             indexed,
+            repositories,
+            stacked_on,
         } = state;
         let session = session::latest_for_workspace(&self.conn(), &worktree.workspace_id())
             .unwrap_or_default();
@@ -4124,7 +6636,26 @@ impl Service {
             .map(|session| self.sessions.queued_count(&session.id))
             .unwrap_or(0);
         let id = worktree.workspace_id();
+        // Bound first: a guard in the literal below is held to its end, and
+        // a second one there would wait on it forever.
+        let (status_note, pull_request_watch) = {
+            let conn = self.conn();
+            (
+                project::status_note(&conn, &id).unwrap_or_default(),
+                crate::pr_watch::shown(&conn, &id).unwrap_or_default(),
+            )
+        };
+        let stacked_on = stacked_on.map(|(branch, behind)| {
+            let workspace = self.holder_of(&worktree.project, &branch);
+            ginka_protocol::model::StackedOn {
+                merged: workspace.as_ref().is_some_and(|id| self.is_merged(id)),
+                workspace,
+                branch,
+                behind,
+            }
+        });
         WorkspaceSummary {
+            stacked_on,
             indexed,
             worktree,
             status,
@@ -4132,7 +6663,124 @@ impl Service {
             last_commit_at,
             queued,
             pull_request: self.pull_requests.get(&id).cloned(),
-            status_note: project::status_note(&self.conn(), &id).unwrap_or_default(),
+            status_note,
+            pull_request_watch,
+            repositories: repositories
+                .into_iter()
+                .map(|(repository, branch, status)| {
+                    let id = id.in_repository(&repository.name);
+                    WorkspaceRepository {
+                        pull_request: self.pull_requests.get(&id).cloned(),
+                        id,
+                        name: repository.name,
+                        path: repository.path,
+                        branch,
+                        own: repository.own,
+                        status,
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Say which repository a prompt is about, when it is not the one the agent
+/// runs in: the paths in it are relative to that one.
+fn in_checkout(worktree: &Worktree, prompt: String) -> String {
+    match worktree.workspace_id().repository() {
+        None => prompt,
+        Some(_) => format!(
+            "This is about the repository at {}; the paths below are relative to it.\n\n{prompt}",
+            worktree.path.display()
+        ),
+    }
+}
+
+/// Snapshot every part of a checkpoint as it is now, before it is changed.
+/// What was taken comes back also when one could not be.
+fn keep_parts(
+    parts: &[(Checkpoint, std::path::PathBuf)],
+    why: &str,
+) -> (Vec<Checkpoint>, Result<()>) {
+    let (mut kept, at) = (Vec::new(), now());
+    for (part, path) in parts {
+        let taken = checkpoint::snapshot(
+            path,
+            checkpoint::TurnRef {
+                workspace: &part.workspace,
+                session: &part.session,
+                turn: part.turn,
+            },
+            &format!("{why}: {}", part.label),
+            at,
+        );
+        match taken {
+            Ok(taken) => kept.push(taken),
+            Err(error) => return (kept, Err(error)),
+        }
+    }
+    (kept, Ok(()))
+}
+
+/// Store what [`keep_parts`] took, as one checkpoint.
+fn store_parts(conn: &Connection, kept: &[Checkpoint]) -> Result<()> {
+    for part in kept {
+        checkpoint::insert(conn, part)?;
+        if part.id != kept[0].id {
+            checkpoint::join(conn, part, &kept[0])?;
+        }
+    }
+    Ok(())
+}
+
+/// Do something in one repository after the other, and say which were done
+/// already when one fails.
+fn each_repository<T>(
+    places: &[(std::path::PathBuf, T)],
+    act: impl Fn(&std::path::Path, &T) -> Result<()>,
+) -> Result<()> {
+    for (index, (path, what)) in places.iter().enumerate() {
+        act(path, what).with_context(|| {
+            let done: Vec<_> = places[..index]
+                .iter()
+                .map(|(path, _)| path.display().to_string())
+                .collect();
+            if done.is_empty() {
+                format!("in {}", path.display())
+            } else {
+                format!(
+                    "stopped at {}, after {}; a checkpoint holds what was there",
+                    path.display(),
+                    done.join(", ")
+                )
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// What a branch's own work is told from.
+enum Base {
+    /// Where it left this branch.
+    Branch(String),
+    /// Where its stack was under it.
+    Layer(stack::Layer),
+}
+
+impl Base {
+    /// The branch's name.
+    fn branch(&self) -> &str {
+        match self {
+            Self::Branch(branch) => branch,
+            Self::Layer(layer) => &layer.parent,
+        }
+    }
+
+    /// The commit the work in `path` starts from.
+    fn fork(&self, path: &std::path::Path) -> Result<String> {
+        match self {
+            Self::Branch(branch) => git::fork_point(path, branch),
+            Self::Layer(layer) => stack::start(path, layer, None),
         }
     }
 }
@@ -4144,7 +6792,7 @@ enum DiffPlan {
     /// Two snapshots: a turn's start and end.
     Between(String, String),
     /// The worktree against where it forked from this branch.
-    ForkOf(String),
+    ForkOf(Base),
     /// The worktree's own staged, unstaged or uncommitted changes.
     Worktree(ChangeSource),
 }
@@ -4191,7 +6839,8 @@ impl ChangesPlan {
             DiffPlan::Between(start, end) => {
                 git::changes_between_with_context(path, start, end, self.context_lines)
             }
-            DiffPlan::ForkOf(base) => git::fork_point(path, base)
+            DiffPlan::ForkOf(base) => base
+                .fork(path)
                 .and_then(|fork| git::changes_since_with_context(path, &fork, self.context_lines)),
             DiffPlan::Worktree(source) => {
                 git::changes_with_context(path, source, self.context_lines)
@@ -4264,14 +6913,57 @@ struct GitState {
     status: ginka_protocol::model::BranchStatus,
     last_commit_at: Option<i64>,
     indexed: bool,
+    /// The other repositories, each with its live branch and status.
+    repositories: Vec<(Repository, String, ginka_protocol::model::BranchStatus)>,
+    /// The branch this one is stacked on, and whether that has moved on.
+    stacked_on: Option<(String, bool)>,
 }
 
 impl GitState {
-    fn read(worktree: &std::path::Path) -> Self {
+    /// `shared` keeps what was read of folders several workspaces work in.
+    fn read(
+        worktree: &Worktree,
+        others: Vec<Repository>,
+        layer: Option<stack::Layer>,
+        shared: &mut HashMap<std::path::PathBuf, (String, ginka_protocol::model::BranchStatus)>,
+    ) -> Self {
+        if worktree.cleaned_at.is_some() {
+            return Self {
+                status: Default::default(),
+                last_commit_at: None,
+                indexed: false,
+                repositories: Vec::new(),
+                stacked_on: layer.map(|layer| (layer.parent, false)),
+            };
+        }
+        let look = |path: &std::path::Path| {
+            let branch = git::current_branch(path).unwrap_or_else(|| "HEAD".into());
+            (branch, git::branch_status(path).unwrap_or_default())
+        };
+        let repositories = others
+            .into_iter()
+            .map(|repository| {
+                let (branch, status) = if repository.own {
+                    look(&repository.path)
+                } else {
+                    shared
+                        .entry(repository.path.clone())
+                        .or_insert_with_key(|path| look(path))
+                        .clone()
+                };
+                (repository, branch, status)
+            })
+            .collect();
+        let worktree = worktree.path.as_path();
         Self {
             status: git::branch_status(worktree).unwrap_or_default(),
             last_commit_at: git::last_commit_time(worktree),
             indexed: crate::tools::is_indexed(worktree),
+            repositories,
+            stacked_on: layer.map(|layer| {
+                let behind = stack::is_behind(worktree, &layer);
+                (layer.parent, behind)
+            }),
         }
     }
 }
@@ -4384,7 +7076,6 @@ impl Service {
                 project.name
             ))));
         }
-        let base = base.unwrap_or_else(|| project.default_branch.clone());
         let planned: Vec<(String, std::path::PathBuf, ginka_protocol::rpc::Attempt)> = attempts
             .into_iter()
             .enumerate()
@@ -4398,13 +7089,27 @@ impl Service {
                 (branch, path, attempt)
             })
             .collect();
+        for (branch, path, _) in &planned {
+            match self.reclaim(&project, path, branch) {
+                Ok(None) => {}
+                Ok(Some(worktree)) => {
+                    return Step::Done(Err(RpcError::failed(format!(
+                        "{branch} belongs to {}, whose folder was cleaned up; choose another \
+                         name",
+                        worktree.workspace_id()
+                    ))));
+                }
+                Err(error) => return Step::Done(Err(error)),
+            }
+        }
         Step::Away(Box::new(move || {
             // The checkouts, without the service held; the sessions after,
             // with it.
             let checked_out: Vec<_> = planned
                 .into_iter()
                 .map(|(branch, path, attempt)| {
-                    let outcome = check_out(&project.path, &path, &branch, &base);
+                    let outcome =
+                        repositories::check_out_all(&project, &path, &branch, base.as_deref());
                     (branch, outcome, attempt)
                 })
                 .collect();
@@ -4413,11 +7118,13 @@ impl Service {
                 let mut failed = Vec::new();
                 for (branch, outcome, attempt) in checked_out {
                     let workspace =
-                        match outcome.map_err(|error| error.to_string()).and_then(|path| {
-                            service
-                                .adopt_worktree(&project, &path, &branch)
-                                .map_err(|error| error.message)
-                        }) {
+                        match outcome
+                            .map_err(|error| format!("{error:#}"))
+                            .and_then(|made| {
+                                service
+                                    .adopt_worktree(&project, &made, &branch)
+                                    .map_err(|error| error.message)
+                            }) {
                             Ok(Response::Workspace { workspace }) => workspace,
                             Ok(other) => {
                                 failed.push(format!("{branch}: unexpected answer {other:?}"));
@@ -4511,7 +7218,16 @@ impl Service {
             .iter()
             .filter_map(|project| project::list_worktrees(&self.conn(), &project.name).ok())
             .flatten()
-            .map(|worktree| (worktree.workspace_id(), worktree.path))
+            .filter(|worktree| worktree.cleaned_at.is_none())
+            .flat_map(|worktree| {
+                let id = worktree.workspace_id();
+                let own = repositories::own(&self.conn(), &worktree).unwrap_or_default();
+                let others: Vec<_> = own
+                    .into_iter()
+                    .map(|known| (id.in_repository(&known.name), known.path))
+                    .collect();
+                std::iter::once((id, worktree.path)).chain(others)
+            })
             .collect()
     }
 
@@ -4540,10 +7256,11 @@ impl Service {
     }
 
     /// The projects whose pull requests the poller should read: each one's
-    /// root and the branch every workspace in it is on.
+    /// root and the branch every workspace in it is on, then the same of the
+    /// other repositories workspaces have worktrees of.
     ///
-    /// A plain folder, or a repository known to have no remote, has nothing
-    /// to ask GitHub about.
+    /// A plain folder has nothing to ask GitHub about. Whether a repository
+    /// has a remote is the poller's to look up, outside the service's lock.
     pub fn pull_request_plan(&self) -> Vec<PullRequestPlan> {
         let Ok(projects) = self.projects() else {
             return Vec::new();
@@ -4551,18 +7268,36 @@ impl Service {
         projects
             .into_iter()
             .filter(|project| project.kind == ginka_protocol::ProjectKind::Git)
-            .filter(|project| project.has_origin != Some(false))
             .filter_map(|project| {
                 let worktrees = project::list_worktrees(&self.conn(), &project.name).ok()?;
                 let branches = worktrees
                     .iter()
                     .map(|worktree| (worktree.workspace_id(), worktree.branch.clone()))
                     .collect();
-                Some(PullRequestPlan {
+                let mut plans = vec![PullRequestPlan {
                     root: project.path,
                     branches,
-                })
+                }];
+                for worktree in worktrees.iter().filter(|known| known.cleaned_at.is_none()) {
+                    let id = worktree.workspace_id();
+                    let own = repositories::own(&self.conn(), worktree).unwrap_or_default();
+                    for known in own {
+                        let Some(branch) = git::current_branch(&known.path) else {
+                            continue;
+                        };
+                        let branch = (id.in_repository(&known.name), branch);
+                        match plans.iter_mut().find(|plan| plan.root == known.folder) {
+                            Some(plan) => plan.branches.push(branch),
+                            None => plans.push(PullRequestPlan {
+                                root: known.folder,
+                                branches: vec![branch],
+                            }),
+                        }
+                    }
+                }
+                Some(plans)
             })
+            .flatten()
             .collect()
     }
 
@@ -4587,10 +7322,20 @@ impl Service {
         if self.pull_requests.get(&workspace) == pull_request.as_ref() {
             return;
         }
+        let was_merged = self.is_merged(&workspace);
         match &pull_request {
             Some(known) => self.pull_requests.insert(workspace.clone(), known.clone()),
             None => self.pull_requests.remove(&workspace),
         };
+        // What is stacked on it says so too, and is told apart by it.
+        if was_merged != self.is_merged(&workspace)
+            && let Some((project, _)) = workspace.parts()
+            && self
+                .layers_of(&project)
+                .is_ok_and(|layers| !layers.is_empty())
+        {
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
+        }
         self.events.emit(DaemonEvent::WorkspacePullRequestChanged {
             workspace,
             pull_request,
@@ -4604,52 +7349,158 @@ impl Service {
     /// reason that has nothing to do with its task. What went wrong is logged
     /// rather than returned: the worktree exists by now, and removing it
     /// because an install failed would throw away the branch the user asked
-    /// for.
+    /// for. Commands the user has not allowed, and a file that cannot be read,
+    /// leave the workspace waiting for an answer.
     fn set_up(
         &self,
-        project: &std::path::Path,
-        worktree: &std::path::Path,
-        workspace: &WorkspaceId,
-    ) {
-        let setup = match crate::setup::read(project) {
+        folder: &std::path::Path,
+        path: &std::path::Path,
+        worktree: &Worktree,
+    ) -> Result<(), RpcError> {
+        let setup = match crate::setup::read(folder) {
             Ok(setup) => setup,
             Err(error) => {
                 tracing::warn!(%error, "a project's setup file could not be read");
-                return;
+                return setup_trust::wait(&self.conn(), worktree, folder).map_err(failed);
             }
         };
-        if setup.copy.is_empty() && setup.commands.is_empty() {
-            return;
-        }
         // The files first, before anything can start in the worktree.
+        self.copy_setup_files(folder, path, &setup);
+        if setup_trust::allows(&self.conn(), folder, &setup.commands).map_err(failed)? {
+            self.run_setup(path, &setup.commands, &worktree.workspace_id());
+            Ok(())
+        } else {
+            setup_trust::wait(&self.conn(), worktree, folder).map_err(failed)
+        }
+    }
+
+    /// Bring across the untracked files a repository's setup names.
+    fn copy_setup_files(
+        &self,
+        folder: &std::path::Path,
+        path: &std::path::Path,
+        setup: &crate::setup::Setup,
+    ) {
         let copying = crate::setup::Setup {
             copy: setup.copy.clone(),
             commands: Vec::new(),
         };
-        let report = crate::setup::run(project, worktree, &copying);
-        for problem in &report.problems {
-            tracing::warn!(problem, worktree = %worktree.display(), "setting up the worktree");
+        for problem in crate::setup::run(folder, path, &copying).problems {
+            tracing::warn!(problem, worktree = %path.display(), "setting up the worktree");
         }
-        // The commands in a terminal of the workspace's own, as Orca runs
-        // its setup script: an install is minutes, and the reader should see
-        // it happen rather than wait on a request that says nothing.
-        if !setup.commands.is_empty() {
-            let command = crate::terminal::TerminalCommand {
-                program: "sh".to_string(),
-                args: crate::setup::terminal_args(&setup.commands),
-                env: Vec::new(),
-                title: "setup".to_string(),
-                on_exit: None,
-            };
-            if let Err(error) = self
-                .terminals
-                .open_command(workspace, worktree, command, 24, 100)
-            {
-                tracing::warn!(%error, "could not start the project's setup");
-            }
-        }
-        tracing::info!(copied = report.copied.len(), "set up the worktree");
     }
+
+    /// Run setup commands in a terminal of the workspace's own, as Orca runs
+    /// its setup script: an install is minutes, and the reader should see it
+    /// happen rather than wait on a request that says nothing.
+    fn run_setup(&self, path: &std::path::Path, commands: &[String], workspace: &WorkspaceId) {
+        if commands.is_empty() {
+            return;
+        }
+        let command = crate::terminal::TerminalCommand {
+            program: "sh".to_string(),
+            args: crate::setup::terminal_args(commands),
+            env: Vec::new(),
+            title: "setup".to_string(),
+            on_exit: None,
+        };
+        if let Err(error) = self
+            .terminals
+            .open_command(workspace, path, command, 24, 100)
+        {
+            tracing::warn!(%error, "could not start the project's setup");
+        }
+    }
+
+    /// The folders of a project that new worktrees are made of.
+    fn setup_folders(&self, project: &Project) -> Vec<std::path::PathBuf> {
+        if project.kind != ginka_protocol::model::ProjectKind::Git {
+            return Vec::new();
+        }
+        std::iter::once(&project.path)
+            .chain(&project.folders)
+            .filter(|folder| repositories::is_root(folder))
+            .cloned()
+            .collect()
+    }
+
+    /// Refuse a folder that is not one of the project's repositories.
+    fn setup_folder(
+        &self,
+        project: &ProjectName,
+        folder: &std::path::Path,
+    ) -> Result<(), RpcError> {
+        let project = self.project(project)?;
+        if self
+            .setup_folders(&project)
+            .iter()
+            .any(|known| known == folder)
+        {
+            return Ok(());
+        }
+        Err(RpcError::not_found(format!(
+            "{} is not a repository of {}",
+            folder.display(),
+            project.name
+        )))
+    }
+
+    fn project_setup(&self, project: &ProjectName) -> Result<Response, RpcError> {
+        let project = self.project(project)?;
+        let conn = self.conn();
+        let setups = self
+            .setup_folders(&project)
+            .iter()
+            .map(|folder| setup_trust::describe(&conn, &project.name, folder))
+            .collect::<anyhow::Result<_>>()
+            .map_err(failed)?;
+        Ok(Response::ProjectSetup { setups })
+    }
+
+    /// Let `folder`'s commands run, and run them where they are waited for.
+    fn allow_setup(
+        &mut self,
+        folder: &std::path::Path,
+        commands: &[String],
+    ) -> Result<(), RpcError> {
+        setup_trust::allow(&self.conn(), folder, commands).map_err(failed)?;
+        let waiting = setup_trust::take_waiting(&self.conn(), folder).map_err(failed)?;
+        let setup =
+            crate::setup::read(folder).map_err(|error| RpcError::failed(format!("{error:#}")))?;
+        for (project, name) in waiting {
+            let workspace = WorkspaceId::new(&project, &name);
+            let Ok(worktree) = self.worktree(&workspace) else {
+                continue;
+            };
+            let path = if self.project(&project)?.path == folder {
+                worktree.path.clone()
+            } else {
+                match repositories::own(&self.conn(), &worktree)
+                    .map_err(failed)?
+                    .into_iter()
+                    .find(|known| known.folder == folder)
+                {
+                    Some(known) => known.path,
+                    None => continue,
+                }
+            };
+            // An archived workspace's worktree may have been cleaned up.
+            if path.is_dir() {
+                self.run_setup(&path, &setup.commands, &workspace);
+            }
+            self.events.emit(DaemonEvent::WorkspacesChanged { project });
+        }
+        Ok(())
+    }
+}
+
+/// The lines that say something, without the space around them.
+fn filled(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 /// Turn a domain failure into the protocol's generic failure.
@@ -4666,34 +7517,37 @@ fn account_error(error: crate::account::AccountError) -> RpcError {
     }
 }
 
-fn goal_preamble(objective: &str) -> String {
-    format!(
-        "The conversation has a durable goal: {objective}\nWork toward this goal on this turn. Report concrete progress and remaining work. The goal stays active until the user sends /goal done."
-    )
+/// [`failed`] with everything that led to it.
+fn failed_because(error: anyhow::Error) -> RpcError {
+    RpcError::failed(format!("{error:#}"))
 }
 
 fn failed(error: impl std::fmt::Display) -> RpcError {
     RpcError::failed(error.to_string())
 }
 
-/// Replace every value in an `env` map with `[set]`: which variables an agent
-/// is given is the reader's to see; what they hold — keys, tokens — is not
-/// for the wire (`docs/accounts.md` §10).
-fn redact_env(value: &mut serde_json::Value) {
+/// Replace every value in an `env` or `headers` map with `[set]`, and what
+/// could be a key in a `url` with `…`: which variables an agent is given is
+/// the reader's to see; what they hold — keys, tokens — is not for the wire
+/// (`docs/accounts.md` §10).
+fn redact_secrets(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(fields) => {
             for (key, field) in fields.iter_mut() {
                 match field {
-                    serde_json::Value::Object(env) if key == "env" => {
-                        for secret in env.values_mut() {
+                    serde_json::Value::Object(secrets) if key == "env" || key == "headers" => {
+                        for secret in secrets.values_mut() {
                             *secret = serde_json::Value::String("[set]".into());
                         }
                     }
-                    other => redact_env(other),
+                    serde_json::Value::String(url) if key == "url" => {
+                        *url = crate::mcp_inventory::redact(url);
+                    }
+                    other => redact_secrets(other),
                 }
             }
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_env),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_secrets),
         _ => {}
     }
 }

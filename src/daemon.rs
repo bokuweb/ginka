@@ -10,19 +10,20 @@
 //! starts a new one, because a UI that has to be relaunched to reconnect is a
 //! UI that gets relaunched.
 
-use ginka_client::{Client, Discovery, Event};
+use ginka_client::{Client, Discovery, Event, SshHost};
 use ginka_core::Paths;
 use std::path::PathBuf;
 
 use ginka_protocol::model::{
     Account, AgentStatus, Attachment, BranchInfo, ChangeSource, Changes, Checkpoint, ContentMatch,
     FileContent, FileEntry, Note, PlanSnapshot, Project, ReviewComment, Session, SessionMatch,
-    Skill, SlashCommand, TerminalInfo, TranscriptEntry, WorkspaceSummary,
+    Skill, SlashCommand, TerminalInfo, TerminalSizeMark, TranscriptEntry, WorkspaceSummary,
 };
 use ginka_protocol::rpc::{ProviderSetting, Request, Response};
 use ginka_protocol::{AccountId, CheckpointId, ProjectName, SessionId, TerminalId, WorkspaceId};
 use ginka_ui::workspace::SessionRow;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A daemon connection shared by everything in the window.
 pub struct DaemonLink {
@@ -31,7 +32,18 @@ pub struct DaemonLink {
     local_paths: bool,
     /// `None` until the first request, and again after one fails.
     client: Mutex<Option<Arc<Client>>>,
+    /// The other machine this window is for.
+    host: Option<String>,
+    /// Held while connecting: a window asks a dozen things at once when it
+    /// opens, and over ssh each would otherwise start a process of its own.
+    connecting: smol::lock::Mutex<()>,
+    /// Why the last attempt to connect failed, and when.
+    trouble: Mutex<Option<(String, Instant)>>,
 }
+
+/// How long a machine that could not be reached is left alone. This window
+/// asks for things every couple of seconds, and each would be an ssh.
+const HOST_RETRY: Duration = Duration::from_secs(10);
 
 /// Everything the composer chooses when it starts a new conversation.
 pub(crate) struct SessionLaunch {
@@ -54,10 +66,16 @@ pub(crate) struct SessionLaunch {
 }
 
 impl DaemonLink {
-    /// Build a link to the daemon that owns `paths`.
-    pub fn new(paths: &Paths) -> Arc<Self> {
-        let discovery = Discovery::new(paths.daemon_handshake()).with_home(paths.root());
+    /// Build a link to the daemon that owns `paths`, or to the one on `host`.
+    pub fn new(paths: &Paths, host: Option<SshHost>) -> Arc<Self> {
+        let name = host.as_ref().map(|host| host.name.clone());
+        let discovery = Discovery::new(paths.daemon_handshake())
+            .with_home(paths.root())
+            .on_host(host);
         Arc::new(Self {
+            host: name,
+            connecting: Default::default(),
+            trouble: Mutex::new(None),
             local_paths: discovery.location().allows_local_paths(),
             discovery,
             client: Mutex::new(None),
@@ -67,6 +85,21 @@ impl DaemonLink {
     /// Whether a daemon-host path may be passed to a local picker or process.
     pub fn allows_local_paths(&self) -> bool {
         self.local_paths
+    }
+
+    /// The machine this window is for, when it is not this one.
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    /// Whether there is a connection now.
+    pub fn is_connected(&self) -> bool {
+        self.cached().is_some()
+    }
+
+    /// Why there is no connection, in the words of whatever refused it.
+    pub fn trouble(&self) -> Option<String> {
+        held(&self.trouble).as_ref().map(|(why, _)| why.clone())
     }
 
     /// The rows the sidebar draws.
@@ -108,6 +141,59 @@ impl DaemonLink {
         {
             Some(Response::Workspace { workspace }) => Some(workspace),
             _ => None,
+        }
+    }
+
+    /// Cut a worktree on `branch` in a project; the refusal is the daemon's
+    /// own words.
+    pub async fn create_workspace(
+        &self,
+        project: &ProjectName,
+        branch: String,
+    ) -> Result<WorkspaceSummary, String> {
+        match self
+            .ask_result(Request::CreateWorkspace {
+                project: project.clone(),
+                branch,
+                base: None,
+            })
+            .await?
+        {
+            Response::Workspace { workspace } => Ok(workspace),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Cut a worktree on `branch` from another workspace's and stack it there.
+    pub async fn stack_workspace(
+        &self,
+        on: WorkspaceId,
+        branch: String,
+    ) -> Result<WorkspaceSummary, String> {
+        match self
+            .ask_result(Request::StackWorkspace { on, branch })
+            .await?
+        {
+            Response::Workspace { workspace } => Ok(workspace),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Put the stack `workspace` is in back in order, and push what of it was
+    /// pushed before.
+    pub async fn restack(
+        &self,
+        workspace: WorkspaceId,
+    ) -> Result<ginka_protocol::model::Restacked, String> {
+        match self
+            .ask_result(Request::Restack {
+                workspace,
+                push: true,
+            })
+            .await?
+        {
+            Response::Restacked { outcome } => Ok(outcome),
+            other => Err(format!("unexpected answer: {other:?}")),
         }
     }
 
@@ -156,6 +242,17 @@ impl DaemonLink {
         match self.ask(Request::DaemonSettings).await {
             Some(Response::DaemonSettings { json }) => json,
             _ => String::new(),
+        }
+    }
+
+    /// Ask what the user might say next in `session`, when the daemon's
+    /// `suggest_prompts` setting is on. The answer arrives as
+    /// `DaemonEvent::PromptSuggested`.
+    pub async fn suggest_prompt(&self, session: SessionId) {
+        let on = ginka_ui::daemon_settings::toggles(&self.daemon_settings().await)
+            .contains(&("suggest_prompts", true));
+        if on {
+            self.ask(Request::SuggestPrompt { session }).await;
         }
     }
 
@@ -238,6 +335,20 @@ impl DaemonLink {
             .ask(Request::ListSessions {
                 workspace: Some(workspace),
                 origin: None,
+            })
+            .await
+        {
+            Some(Response::Sessions { sessions }) => sessions,
+            _ => Vec::new(),
+        }
+    }
+
+    /// The conversations with `query` in their title, in any workspace.
+    pub async fn find_sessions(&self, query: &str) -> Vec<Session> {
+        match self
+            .ask(Request::FindSessions {
+                query: query.to_string(),
+                limit: None,
             })
             .await
         {
@@ -357,9 +468,39 @@ impl DaemonLink {
         }
     }
 
-    /// What the work cost over `days`, and where each login stands.
-    pub async fn usage(&self, days: u32) -> Option<ginka_ui::reports::UsageReport> {
-        match self.ask(Request::Usage { days: Some(days) }).await {
+    /// Change what a conversation's agent may do without asking, from its next
+    /// turn on.
+    pub async fn set_session_access(
+        &self,
+        session: SessionId,
+        access_mode: ginka_protocol::AccessMode,
+    ) -> Option<Session> {
+        match self
+            .ask(Request::SetSessionAccess {
+                session,
+                access_mode,
+            })
+            .await
+        {
+            Some(Response::Session { session }) => Some(session),
+            _ => None,
+        }
+    }
+
+    /// What the work cost over `days`, counting only `asked` models unless it
+    /// is empty, and where each login stands.
+    pub async fn usage(
+        &self,
+        days: u32,
+        asked: Vec<String>,
+    ) -> Option<ginka_ui::reports::UsageReport> {
+        match self
+            .ask(Request::Usage {
+                days: Some(days),
+                models: asked.clone(),
+            })
+            .await
+        {
             Some(Response::Usage {
                 by_day,
                 by_agent,
@@ -368,6 +509,7 @@ impl DaemonLink {
                 rates_fetched_at,
                 by_model,
                 by_project,
+                models: _,
             }) => Some(ginka_ui::reports::UsageReport {
                 by_day,
                 by_agent,
@@ -376,6 +518,7 @@ impl DaemonLink {
                 rates_fetched_at,
                 by_model,
                 by_project,
+                asked,
             }),
             _ => None,
         }
@@ -383,7 +526,14 @@ impl DaemonLink {
 
     /// The agents' own reusable skills, narrowed to one project when asked.
     pub async fn skills(&self, project: Option<ProjectName>) -> Result<(Vec<Skill>, bool), String> {
-        match self.ask_result(Request::ListSkills { project }).await? {
+        match self
+            .ask_result(Request::ListSkills {
+                project,
+                workspace: None,
+                query: None,
+            })
+            .await?
+        {
             Response::Skills { skills, truncated } => Ok((skills, truncated)),
             other => Err(format!("unexpected answer {other:?}")),
         }
@@ -440,12 +590,16 @@ impl DaemonLink {
         id: AccountId,
         provider: ginka_protocol::ProviderKind,
         label: String,
+        home: Option<std::path::PathBuf>,
+        isolated: bool,
     ) -> Result<Account, String> {
         match self
             .ask_result(Request::AddAccount {
                 id,
                 provider,
                 label,
+                home,
+                isolated,
             })
             .await?
         {
@@ -471,13 +625,54 @@ impl DaemonLink {
         .await
     }
 
+    /// Carry an idle conversation on, in place, on another login of its
+    /// provider.
+    pub async fn switch_account(
+        &self,
+        session: &SessionId,
+        account: &AccountId,
+    ) -> Result<Session, String> {
+        match self
+            .ask_result(Request::SwitchSession {
+                session: session.clone(),
+                account: Some(account.clone()),
+                agent: None,
+                model: None,
+            })
+            .await?
+        {
+            Response::Session { session } => Ok(session),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Carry an idle conversation on, in place, in another workspace.
+    pub async fn move_session(
+        &self,
+        session: &SessionId,
+        workspace: &WorkspaceId,
+    ) -> Result<(), String> {
+        self.ask_result(Request::MoveSession {
+            session: session.clone(),
+            workspace: workspace.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// The latest reading of every account's rate-limit windows.
     ///
     /// Comes with the usage report, of which the readings are the part the
     /// composer wants; the totals are asked for a day so the rest stays
     /// small.
     pub async fn plans(&self) -> Vec<PlanSnapshot> {
-        match self.ask(Request::Usage { days: Some(1) }).await {
+        match self
+            .ask(Request::Usage {
+                days: Some(1),
+                models: Vec::new(),
+            })
+            .await
+        {
             Some(Response::Usage { plans, .. }) => plans,
             _ => Vec::new(),
         }
@@ -497,26 +692,63 @@ impl DaemonLink {
         }
     }
 
-    /// Run the vendor's own sign-in for an account in a terminal in the
-    /// workspace's dock, and return the terminal.
-    pub async fn login_account(
+    /// Make an isolated login share the provider's conversations.
+    pub async fn share_account(&self, account: &AccountId) -> Result<(), String> {
+        self.ask_result(Request::ShareAccount {
+            id: account.clone(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Have a login's own CLI keep an API key and run on it.
+    pub async fn set_account_key(
         &self,
         account: &AccountId,
-        workspace: &WorkspaceId,
-        rows: u16,
-        cols: u16,
-    ) -> Option<TerminalId> {
+        key: ginka_protocol::model::ApiKey,
+        replace: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetAccountKey {
+            id: account.clone(),
+            key,
+            replace,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Forget a login. Its directory, and the sign-in in it, stay.
+    pub async fn remove_account(&self, account: &AccountId) -> Result<(), String> {
+        self.ask_result(Request::RemoveAccount {
+            id: account.clone(),
+            delete_home: false,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Spend one of the resets a login has earned.
+    pub async fn spend_reset(
+        &self,
+        account: &AccountId,
+    ) -> Result<ginka_protocol::model::ResetOutcome, String> {
         match self
-            .ask(Request::LoginAccount {
-                id: account.clone(),
-                workspace: workspace.clone(),
-                rows,
-                cols,
+            .ask_result(Request::SpendResetCredit {
+                account: account.clone(),
             })
-            .await
+            .await?
         {
-            Some(Response::Terminal { terminal }) => Some(terminal),
-            _ => None,
+            Response::ResetCredit { outcome, .. } => Ok(outcome),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Ask for a sign-in, [`Request::LoginAccount`] or
+    /// [`Request::LoginRegistryAgent`], and return the terminal it runs in.
+    pub async fn login(&self, request: Request) -> Result<TerminalId, String> {
+        match self.ask_result(request).await? {
+            Response::Terminal { terminal } => Ok(terminal),
+            other => Err(format!("unexpected answer: {other:?}")),
         }
     }
 
@@ -568,14 +800,18 @@ impl DaemonLink {
     pub async fn generate_commit_message(
         &self,
         workspace: &WorkspaceId,
+        generation_id: String,
         only_staged: bool,
+        paths: Vec<String>,
     ) -> Result<(), String> {
         let client = self.client().await.ok_or("no daemon")?;
         client
             .request(Request::GenerateCommitMessage {
                 workspace: workspace.clone(),
+                generation_id: Some(generation_id),
                 agent: None,
                 staged: only_staged,
+                paths,
             })
             .await
             .map(|_| ())
@@ -588,6 +824,7 @@ impl DaemonLink {
         message: String,
         all: bool,
         amend: bool,
+        paths: Vec<String>,
     ) -> Result<(), String> {
         let client = self.client().await.ok_or("no daemon")?;
         match client
@@ -596,6 +833,7 @@ impl DaemonLink {
                 message,
                 all,
                 amend,
+                paths,
             })
             .await
         {
@@ -694,10 +932,92 @@ impl DaemonLink {
     /// The registered project comes back so the caller can aim the next chat
     /// at what the reader just added, rather than at whatever was selected
     /// before they went looking for a folder.
-    pub async fn add_project(&self, path: PathBuf, label: Option<String>) -> Option<Project> {
-        match self.ask(Request::AddProject { path, label }).await {
-            Some(Response::Project { project }) => Some(project),
-            _ => None,
+    pub async fn add_project(
+        &self,
+        path: PathBuf,
+        label: Option<String>,
+    ) -> Result<Project, String> {
+        match self.ask_result(Request::AddProject { path, label }).await? {
+            Response::Project { project } => Ok(project),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Change which other folders a project's agents work in.
+    pub async fn edit_project_folders(
+        &self,
+        project: &ProjectName,
+        add: Vec<PathBuf>,
+        remove: Vec<PathBuf>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::EditProjectFolders {
+            project: project.clone(),
+            add,
+            remove,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// What each of a project's repositories wants done in a new worktree.
+    pub async fn project_setup(
+        &self,
+        project: &ProjectName,
+    ) -> Result<Vec<ginka_protocol::model::FolderSetup>, String> {
+        self.setups(Request::ProjectSetup {
+            project: project.clone(),
+        })
+        .await
+    }
+
+    /// Ask something whose answer is a project's setups.
+    pub async fn setups(
+        &self,
+        request: Request,
+    ) -> Result<Vec<ginka_protocol::model::FolderSetup>, String> {
+        match self.ask_result(request).await? {
+            Response::ProjectSetup { setups } => Ok(setups),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Leave a workspace without the setup it waits for.
+    pub async fn skip_setup(&self, workspace: WorkspaceId) -> Result<(), String> {
+        self.ask_result(Request::SkipSetup { workspace })
+            .await
+            .map(|_| ())
+    }
+
+    /// Clone a repository into `into`, or into Ginka's own directory, and
+    /// register it. The refusal is git's own.
+    pub async fn clone_project(
+        &self,
+        url: String,
+        into: Option<PathBuf>,
+        label: Option<String>,
+    ) -> Result<Project, String> {
+        match self
+            .ask_result(Request::CloneProject { url, into, label })
+            .await?
+        {
+            Response::Project { project } => Ok(project),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Make a private GitHub repository for a project and push it there.
+    /// Answers with its address.
+    pub async fn publish_project(&self, project: ProjectName) -> Result<String, String> {
+        match self
+            .ask_result(Request::PublishProject {
+                project,
+                repository: None,
+                public: false,
+            })
+            .await?
+        {
+            Response::Published { url } => Ok(url),
+            other => Err(format!("unexpected answer: {other:?}")),
         }
     }
 
@@ -873,15 +1193,19 @@ impl DaemonLink {
         }
     }
 
-    /// What a shell printed while this window was not looking.
-    pub async fn terminal_history(&self, terminal: &TerminalId) -> Option<String> {
+    /// What a shell printed while this window was not looking, and the sizes
+    /// it was printed at.
+    pub async fn terminal_history(
+        &self,
+        terminal: &TerminalId,
+    ) -> Option<(String, Vec<TerminalSizeMark>)> {
         match self
             .ask(Request::TerminalHistory {
                 terminal: terminal.clone(),
             })
             .await
         {
-            Some(Response::TerminalHistory { data }) => Some(data),
+            Some(Response::TerminalHistory { data, sizes }) => Some((data, sizes)),
             _ => None,
         }
     }
@@ -931,6 +1255,14 @@ impl DaemonLink {
             session: session.clone(),
         })
         .await;
+    }
+
+    /// Undo a supported completed turn and return any guard refusal to the view.
+    pub async fn undo_turn(&self, checkpoint: &CheckpointId) -> Result<(), String> {
+        self.git_sync(Request::UndoTurn {
+            checkpoint: checkpoint.clone(),
+        })
+        .await
     }
 
     /// Put a workspace back to the state a checkpoint captured.
@@ -985,6 +1317,69 @@ impl DaemonLink {
             .await
         {
             Some(Response::Commands { commands }) => commands,
+            _ => Vec::new(),
+        }
+    }
+
+    /// The skills matching `query` that a prompt can call: in a workspace
+    /// where there is one, else in a project.
+    pub async fn callable_skills(
+        &self,
+        workspace: Option<WorkspaceId>,
+        project: Option<ProjectName>,
+        query: &str,
+    ) -> Vec<Skill> {
+        match self
+            .ask(Request::ListSkills {
+                project,
+                workspace,
+                query: Some(query.to_string()),
+            })
+            .await
+        {
+            Some(Response::Skills { skills, .. }) => skills,
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a `ginka://` link opens, or why it opens nothing.
+    pub async fn open_link(
+        &self,
+        link: String,
+    ) -> Result<ginka_protocol::model::LinkTarget, String> {
+        match self.ask_result(Request::OpenLink { link }).await? {
+            Response::LinkTarget { target } => Ok(target),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// Write a link, with `Request::MakeLink`.
+    pub async fn make_link(&self, wanted: Request) -> Result<String, String> {
+        match self.ask_result(wanted).await? {
+            Response::Link { link } => Ok(link),
+            other => Err(format!("unexpected answer: {other:?}")),
+        }
+    }
+
+    /// The pull requests `query` may mean, in `workspace`'s repository or, with
+    /// no workspace yet, `project`'s. None when `gh` cannot say, as it cannot
+    /// where there is no host.
+    pub async fn find_pull_requests(
+        &self,
+        workspace: Option<WorkspaceId>,
+        project: Option<ProjectName>,
+        query: &str,
+    ) -> Vec<ginka_protocol::model::PullRequestEntry> {
+        match self
+            .ask(Request::FindPullRequests {
+                workspace,
+                project,
+                query: query.to_string(),
+                limit: Some(20),
+            })
+            .await
+        {
+            Some(Response::PullRequests { found }) => found,
             _ => Vec::new(),
         }
     }
@@ -1434,6 +1829,75 @@ impl DaemonLink {
         }
     }
 
+    /// Every directory on the daemon's host the agents' CLIs have been run
+    /// in, newest first.
+    pub async fn cli_directories(
+        &self,
+    ) -> Result<Vec<ginka_protocol::model::CliDirectory>, String> {
+        match self.ask_result(Request::CliDirectories).await? {
+            Response::CliDirectories { directories } => Ok(directories),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Bring in every conversation the CLIs keep for a project. Answers how
+    /// many that was.
+    pub async fn import_cli_sessions(&self, project: &ProjectName) -> Result<usize, String> {
+        match self
+            .ask_result(Request::ImportCliSessions {
+                project: project.clone(),
+                days: Some(0),
+            })
+            .await?
+        {
+            Response::CliImported { sessions, .. } => Ok(sessions.len()),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Have the daemon read what the vendor's own CLI added to a session's
+    /// thread. What it finds is pushed like anything else said.
+    pub async fn sync_cli_session(&self, session: &SessionId) {
+        let _ = self
+            .ask_result(Request::SyncCliSession {
+                session: session.clone(),
+            })
+            .await;
+    }
+
+    /// The line that carries a session on in the vendor's own CLI.
+    pub async fn resume_command(&self, session: &SessionId) -> Result<String, String> {
+        match self
+            .ask_result(Request::ResumeCommand {
+                session: session.clone(),
+            })
+            .await?
+        {
+            Response::ResumeCommand { command } => Ok(command.shell_line()),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Carry a session on in the vendor's own CLI, in the workspace's dock.
+    pub async fn open_in_cli(
+        &self,
+        session: &SessionId,
+        rows: u16,
+        cols: u16,
+    ) -> Result<TerminalId, String> {
+        match self
+            .ask_result(Request::OpenSessionInCli {
+                session: session.clone(),
+                rows,
+                cols,
+            })
+            .await?
+        {
+            Response::Terminal { terminal } => Ok(terminal),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
     /// Bring one of those conversations in as a session of the workspace.
     pub async fn adopt_cli_session(
         &self,
@@ -1597,11 +2061,167 @@ impl DaemonLink {
         self.git_sync(Request::DismissTicket { ticket }).await
     }
 
+    /// Assign or clear a project-local sidebar folder through the daemon.
+    pub async fn set_workspace_folder(
+        &self,
+        workspace: &WorkspaceId,
+        folder: Option<String>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetWorkspaceFolder {
+            workspace: workspace.clone(),
+            folder,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Move a project-local batch atomically through the shared protocol.
+    pub async fn set_workspace_folders(
+        &self,
+        project: &ProjectName,
+        workspaces: Vec<WorkspaceId>,
+        folder: Option<String>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetWorkspaceFolders {
+            project: project.clone(),
+            workspaces,
+            folder,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Atomically pin or unpin project-local workspaces through the daemon.
+    pub async fn pin_workspaces(
+        &self,
+        project: &ProjectName,
+        workspaces: Vec<WorkspaceId>,
+        pinned: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::PinWorkspaces {
+            project: project.clone(),
+            workspaces,
+            pinned,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Atomically archive or restore project-local workspaces through the daemon.
+    pub async fn archive_workspaces(
+        &self,
+        project: &ProjectName,
+        workspaces: Vec<WorkspaceId>,
+        archived: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::ArchiveWorkspaces {
+            project: project.clone(),
+            workspaces,
+            archived,
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// Pin or unpin a workspace; the refusal is the daemon's own words.
     pub async fn pin_workspace(&self, workspace: &WorkspaceId, pinned: bool) -> Result<(), String> {
         self.ask_result(Request::PinWorkspace {
             workspace: workspace.clone(),
             pinned,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Put a workspace aside until a time, or wake it.
+    pub async fn snooze_workspace(
+        &self,
+        workspace: &WorkspaceId,
+        until: Option<i64>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SnoozeWorkspace {
+            workspace: workspace.clone(),
+            until,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Put a prompt aside, to be taken back in any conversation.
+    pub async fn stash_prompt(&self, text: String) -> Result<(), String> {
+        self.ask_result(Request::StashPrompt { text })
+            .await
+            .map(|_| ())
+    }
+
+    /// Take back the prompt put aside last; empty when there is none.
+    pub async fn take_stashed_prompt(&self) -> Result<String, String> {
+        match self.ask_result(Request::TakeStashedPrompt).await? {
+            Response::Draft { text } => Ok(text),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// What agents may always do without asking, in every project.
+    pub async fn approvals(&self) -> Result<Vec<ginka_protocol::model::StandingApproval>, String> {
+        match self
+            .ask_result(Request::ListApprovals { project: None })
+            .await?
+        {
+            Response::Approvals { approvals } => Ok(approvals),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Take one of them back.
+    pub async fn forget_approval(&self, id: i64) -> Result<(), String> {
+        self.ask_result(Request::ForgetApproval { id })
+            .await
+            .map(|_| ())
+    }
+
+    /// Add a model an agent does not list, or forget one added.
+    pub async fn set_added_model(
+        &self,
+        agent: String,
+        model: String,
+        added: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetAddedModel {
+            agent,
+            model,
+            added,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Mark a model as a favorite, or take the mark away.
+    pub async fn set_favorite_model(
+        &self,
+        agent: String,
+        model: String,
+        favorite: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetFavoriteModel {
+            agent,
+            model,
+            favorite,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Say what a model costs; no price forgets what was said.
+    pub async fn set_model_price(
+        &self,
+        model: String,
+        price: Option<ginka_protocol::model::ModelPrice>,
+    ) -> Result<(), String> {
+        self.ask_result(Request::SetModelPrice {
+            model,
+            price,
+            same_as: None,
         })
         .await
         .map(|_| ())
@@ -1651,7 +2271,7 @@ impl DaemonLink {
         }
     }
 
-    /// Add an MCP server through its vendor's CLI; the vendor's refusal is
+    /// Add an MCP server for every agent or through a vendor's CLI; a refusal is
     /// the error.
     pub async fn add_mcp_server(
         &self,
@@ -1663,7 +2283,7 @@ impl DaemonLink {
             .map(|_| ())
     }
 
-    /// Remove an MCP server through its vendor's CLI.
+    /// Remove an MCP server from Ginka's settings or through its vendor's CLI.
     pub async fn remove_mcp_server(
         &self,
         workspace: Option<WorkspaceId>,
@@ -1688,7 +2308,7 @@ impl DaemonLink {
             .map(|_| ())
     }
 
-    /// The MCP servers the agent CLIs are configured with outside Ginka.
+    /// The MCP servers every agent is handed, and those the agent CLIs have.
     pub async fn mcp_servers(
         &self,
         workspace: Option<WorkspaceId>,
@@ -1706,6 +2326,22 @@ impl DaemonLink {
         self.ask_result(Request::FixFailingChecks {
             workspace: workspace.clone(),
             agent: None,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Have the workspace's latest conversation told what happens on its
+    /// pull request, or stop that.
+    pub async fn watch_pull_request(
+        &self,
+        workspace: &WorkspaceId,
+        watch: bool,
+    ) -> Result<(), String> {
+        self.ask_result(Request::WatchPullRequest {
+            workspace: workspace.clone(),
+            watch,
+            session: None,
         })
         .await
         .map(|_| ())
@@ -1796,6 +2432,28 @@ impl DaemonLink {
         .await;
     }
 
+    /// Claim something asked of a browser for this window. False when another
+    /// has it, or the asker is gone.
+    pub async fn take_browser_ask(&self, ask: &str) -> bool {
+        self.ask_result(Request::TakeBrowserAsk { ask: ask.into() })
+            .await
+            .is_ok()
+    }
+
+    /// Say what came of it.
+    pub async fn answer_browser_ask(
+        &self,
+        ask: String,
+        outcome: Result<ginka_protocol::model::BrowserPage, String>,
+    ) {
+        let (page, error) = match outcome {
+            Ok(page) => (Some(page), None),
+            Err(error) => (None, Some(error)),
+        };
+        self.ask(Request::AnswerBrowserAsk { ask, page, error })
+            .await;
+    }
+
     /// Pages from a workspace's history for what is typed in its address
     /// bar; none for an empty field.
     pub async fn browser_suggestions(
@@ -1872,7 +2530,7 @@ impl DaemonLink {
         .map(|_| ())
     }
 
-    async fn ask_result(&self, request: Request) -> Result<Response, String> {
+    pub async fn ask_result(&self, request: Request) -> Result<Response, String> {
         let client = self
             .client()
             .await
@@ -1891,9 +2549,12 @@ impl DaemonLink {
             Ok(response) => Some(response),
             Err(error) => {
                 tracing::warn!(%error, "the daemon refused a request");
-                // Whatever went wrong, the next request reconnects rather than
-                // retrying down a socket that may already be closed.
-                self.forget();
+                // The next request reconnects rather than retrying down a
+                // closed socket. Another machine's is kept if it only said
+                // no: an ssh for every refusal is seconds each.
+                if self.host.is_none() || client.is_closed() {
+                    self.forget();
+                }
                 None
             }
         }
@@ -1904,8 +2565,20 @@ impl DaemonLink {
         if let Some(client) = self.cached() {
             return Some(client);
         }
+        let _turn = self.connecting.lock().await;
+        // Whoever had the turn before may have connected, or just failed to.
+        if let Some(client) = self.cached() {
+            return Some(client);
+        }
+        if self.host.is_some()
+            && let Some((_, at)) = &*held(&self.trouble)
+            && at.elapsed() < HOST_RETRY
+        {
+            return None;
+        }
         match self.discovery.connect(None).await {
             Ok(client) => {
+                *held(&self.trouble) = None;
                 let client = Arc::new(client);
                 *self.lock() = Some(client.clone());
                 tracing::info!(version = client.daemon_version(), "connected to the daemon");
@@ -1913,13 +2586,14 @@ impl DaemonLink {
             }
             Err(error) => {
                 tracing::error!(%error, "could not reach a daemon");
+                *held(&self.trouble) = Some((format!("{error:#}"), Instant::now()));
                 None
             }
         }
     }
 
     fn cached(&self) -> Option<Arc<Client>> {
-        self.lock().clone()
+        self.lock().clone().filter(|client| !client.is_closed())
     }
 
     fn forget(&self) {
@@ -1927,10 +2601,14 @@ impl DaemonLink {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Arc<Client>>> {
-        self.client
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        held(&self.client)
     }
+}
+
+fn held<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Unix seconds, for the relative ages the sidebar shows.

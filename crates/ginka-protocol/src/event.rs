@@ -131,6 +131,12 @@ pub enum AgentEvent {
         /// A human-readable description of the operation awaiting approval.
         request: String,
     },
+    /// The agent asked to do something the user had already said it may
+    /// always do in this project, and was told to go ahead.
+    PreApproved {
+        /// What it asked, as the card would have said it.
+        request: String,
+    },
     /// A steered message reached the running turn.
     SteerAccepted,
     /// It did not, and the caller has to fall back to the queue.
@@ -342,6 +348,13 @@ pub enum DaemonEvent {
         /// The new session's full record.
         session: Box<Session>,
     },
+    /// The vendor's own CLI, opened on a session with
+    /// `Request::OpenSessionInCli`, was closed. What was said in it is read
+    /// with `Request::SyncCliSession`.
+    CliSessionClosed {
+        /// The session it was carrying on.
+        session: SessionId,
+    },
     /// A conversation's provider options changed for its later turns.
     SessionOptionsChanged {
         /// The session's record with its new options.
@@ -399,11 +412,24 @@ pub enum DaemonEvent {
     },
     /// An account was added, removed, or signed in. Clients re-read the list.
     AccountsChanged,
+    /// What an agent offers changed: it listed other models. Clients re-read
+    /// the agents.
+    AgentsChanged,
     /// A chat connector connected, dropped, or failed. The whole state
     /// travels so a window shows the dot going red without asking.
     ConnectorStateChanged {
         /// The connector's whole current state.
         state: ConnectorState,
+    },
+    /// Someone asked for something to be done in a workspace's browser. A
+    /// window that has one takes the ask (`TakeBrowserAsk`) before doing it.
+    BrowserAsked {
+        /// The id to take and answer it under.
+        ask: String,
+        /// The workspace whose browser it is.
+        workspace: WorkspaceId,
+        /// What to do there.
+        action: crate::model::BrowserAction,
     },
     /// A commit message asked for with `generate_commit_message` is ready, or
     /// could not be written. Pushed rather than answered because generation
@@ -412,10 +438,26 @@ pub enum DaemonEvent {
     CommitMessageGenerated {
         /// The workspace the message was asked for.
         workspace: WorkspaceId,
+        /// The caller's generation id; absent for a legacy request.
+        #[serde(default)]
+        generation_id: Option<String>,
         /// Subject, blank line, body — as git takes it. `None` when it
         /// failed, and `error` says why.
         message: Option<String>,
         /// Why generation failed; `None` when it succeeded.
+        error: Option<String>,
+    },
+
+    /// What the user might say next in a conversation, asked for with
+    /// `SuggestPrompt`. Pushed for the same reason as
+    /// `CommitMessageGenerated`.
+    PromptSuggested {
+        /// The conversation it was asked for.
+        session: SessionId,
+        /// The suggestion; `None` when nothing clearly follows, when the
+        /// conversation has gone on since, or when it failed.
+        text: Option<String>,
+        /// Why there is none, when asking failed.
         error: Option<String>,
     },
 
@@ -451,6 +493,29 @@ pub enum DaemonEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_commit_message_ids_roundtrip_and_default_for_legacy_events() {
+        let event = DaemonEvent::CommitMessageGenerated {
+            workspace: crate::WorkspaceId("comet/harbor".into()),
+            generation_id: Some("caller-id".into()),
+            message: Some("Add a parser".into()),
+            error: None,
+        };
+        let mut wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DaemonEvent>(wire.clone()).unwrap(),
+            event
+        );
+        wire.as_object_mut().unwrap().remove("generation_id");
+        assert!(matches!(
+            serde_json::from_value::<DaemonEvent>(wire).unwrap(),
+            DaemonEvent::CommitMessageGenerated {
+                generation_id: None,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn a_tool_call_and_its_result_are_correlated_by_id() {

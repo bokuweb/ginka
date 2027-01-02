@@ -32,7 +32,7 @@ pub use process::AgentProcess;
 pub use spec::SessionSpec as ProcessSessionSpec;
 
 use anyhow::Result;
-use ginka_protocol::model::PlanUsage;
+use ginka_protocol::model::{PlanUsage, ResetOutcome};
 pub use ginka_protocol::provider::ProviderModel;
 use ginka_protocol::provider::{AccessMode, OptionOutcome, SessionOptions};
 use std::path::PathBuf;
@@ -67,6 +67,38 @@ pub struct ModelCatalogueProbe {
     pub command: CommandSpec,
     /// JSONL requests written to the endpoint in order.
     pub input: Vec<String>,
+}
+
+/// The models an agent offered when it opened a conversation, for an agent
+/// that says it nowhere else ([`AgentDriver::learns_models`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeenModels {
+    /// What it offered, in its own order. One is marked the default only when
+    /// the agent had been told nothing, so what it had chosen was its own.
+    pub models: Vec<ProviderModel>,
+    /// The model in use, whose reasoning levels are the ones known for sure:
+    /// an agent may only say them for that one.
+    pub current: Option<String>,
+}
+
+impl SeenModels {
+    /// This list, with what `known` still says that it leaves out: the
+    /// default, and the reasoning levels of models not in use.
+    pub fn onto(mut self, known: &[ProviderModel]) -> Vec<ProviderModel> {
+        let has_default = self.models.iter().any(|model| model.is_default);
+        for model in &mut self.models {
+            let Some(before) = known.iter().find(|before| before.id == model.id) else {
+                continue;
+            };
+            if !has_default {
+                model.is_default = before.is_default;
+            }
+            if model.reasoning_efforts.is_empty() && self.current.as_ref() != Some(&model.id) {
+                model.reasoning_efforts = before.reasoning_efforts.clone();
+            }
+        }
+        self.models
+    }
 }
 
 /// One provider-owned manual compaction process.
@@ -130,14 +162,25 @@ impl CommandSpec {
 pub struct SessionSpec {
     /// The worktree the agent runs in. Agents are scoped to one workspace.
     pub workspace_path: PathBuf,
+    /// The project's other folders, which the agent may read and change as it
+    /// may the worktree.
+    pub folders: Vec<PathBuf>,
     /// The opening prompt.
     pub prompt: String,
     /// What the agent is told before the prompt, and the transcript is not:
     /// the digest of a conversation moved here from another agent
     /// (`crate::handoff`). Sent once, on the turn that carries it.
     pub preamble: Option<String>,
+    /// The skills a prompt can call by `$name`.
+    pub skills: crate::skill_calls::SkillCalls,
+    /// The prompt with its calls resolved for the agent, set as a turn
+    /// starts. The transcript keeps [`SessionSpec::prompt`].
+    pub resolved_prompt: Option<String>,
     /// Model id to run; `None` lets the CLI pick its default.
     pub model: Option<String>,
+    /// The user added that model themselves: it runs although the agent does
+    /// not list it, and whether it exists is the agent's to say.
+    pub model_added: bool,
     /// Provider reasoning level passed on every turn.
     pub reasoning_effort: Option<String>,
     /// Provider service tier passed on every turn.
@@ -145,11 +188,24 @@ pub struct SessionSpec {
     /// What the agent may do without asking. A launch argument on every
     /// transport this build drives, so it is fixed for the process.
     pub access_mode: AccessMode,
+    /// This turn alone runs narrower than its conversation (`/plan`). Not read
+    /// off the two modes: the conversation's can change while the turn runs.
+    pub narrowed: bool,
     /// Extra environment, used by tests to point a driver at a fake agent.
     pub env: Vec<(String, String)>,
     /// The MCP servers the agent is told about (`crate::tools`). Each driver
     /// puts them on the command line in its vendor's own way.
     pub mcp_servers: Vec<crate::tools::McpServer>,
+    /// Where the daemon keeps attachments, for a driver that hands over those
+    /// a prompt mentions rather than only naming them.
+    pub attachments: Option<PathBuf>,
+    /// Resume as a branch of the vendor's thread rather than a continuation
+    /// of it: the first turn of a fork that shares the original's thread
+    /// (only for a driver whose [`AgentDriver::branches_threads`] is true).
+    pub fork_thread: bool,
+    /// Nobody goes back to this conversation: the vendor is told not to keep
+    /// it, where it can be told, so it is not listed among the user's own.
+    pub throwaway: bool,
 }
 
 impl SessionSpec {
@@ -157,20 +213,78 @@ impl SessionSpec {
     pub fn new(workspace_path: impl Into<PathBuf>, prompt: impl Into<String>) -> Self {
         Self {
             workspace_path: workspace_path.into(),
+            folders: Vec::new(),
             prompt: prompt.into(),
             preamble: None,
+            skills: Default::default(),
+            resolved_prompt: None,
             model: None,
+            model_added: false,
             reasoning_effort: None,
             service_tier: None,
             access_mode: AccessMode::default(),
+            narrowed: false,
             env: Vec::new(),
             mcp_servers: Vec::new(),
+            attachments: None,
+            fork_thread: false,
+            throwaway: false,
         }
+    }
+
+    /// Say that the conversation is not to be kept ([`SessionSpec::throwaway`]).
+    pub fn with_throwaway(mut self, throwaway: bool) -> Self {
+        self.throwaway = throwaway;
+        self
+    }
+
+    /// Say whether the model is one the user added
+    /// ([`SessionSpec::model_added`]).
+    pub fn with_model_added(mut self, added: bool) -> Self {
+        self.model_added = added;
+        self
+    }
+
+    /// Resume as a branch of the vendor's thread ([`SessionSpec::fork_thread`]).
+    pub fn with_fork_thread(mut self, fork: bool) -> Self {
+        self.fork_thread = fork;
+        self
+    }
+
+    /// Let the agent into these folders too ([`SessionSpec::folders`]).
+    pub fn with_folders(mut self, folders: Vec<PathBuf>) -> Self {
+        self.folders = folders;
+        self
+    }
+
+    /// [`SessionSpec::agent_prompt`] with the other folders named after it,
+    /// for an agent that is not told of them any other way. After it, because
+    /// some agents read a command only at the very start.
+    fn prompt_naming_folders(&self) -> String {
+        let prompt = self.agent_prompt();
+        if self.folders.is_empty() {
+            return prompt;
+        }
+        let folders: String = self
+            .folders
+            .iter()
+            .map(|folder| format!("\n- {}", folder.display()))
+            .collect();
+        format!(
+            "{prompt}\n\n---\n\nThis project has other folders beside the working directory, \
+             and you may read and change files in them where the task needs it:{folders}"
+        )
     }
 
     /// Tell the agent about these MCP servers.
     pub fn with_mcp_servers(mut self, servers: Vec<crate::tools::McpServer>) -> Self {
         self.mcp_servers = servers;
+        self
+    }
+
+    /// Say where attachments are kept ([`SessionSpec::attachments`]).
+    pub fn with_attachments(mut self, root: impl Into<PathBuf>) -> Self {
+        self.attachments = Some(root.into());
         self
     }
 
@@ -180,13 +294,20 @@ impl SessionSpec {
         self
     }
 
+    /// Let the prompts call these skills.
+    pub fn with_skills(mut self, skills: crate::skill_calls::SkillCalls) -> Self {
+        self.skills = skills;
+        self
+    }
+
     /// The message the agent is actually sent: the preamble, when there is
     /// one, then the prompt. The transcript records only the prompt, because
     /// the preamble is addressed to the agent and the reader has the original.
     pub fn agent_prompt(&self) -> String {
+        let prompt = self.resolved_prompt.as_ref().unwrap_or(&self.prompt);
         match &self.preamble {
-            Some(preamble) => format!("{preamble}\n\n---\n\n{}", self.prompt),
-            None => self.prompt.clone(),
+            Some(preamble) => format!("{preamble}\n\n---\n\n{prompt}"),
+            None => prompt.clone(),
         }
     }
 
@@ -214,11 +335,39 @@ impl SessionSpec {
         self
     }
 
+    /// Say that this turn alone runs narrower than its conversation.
+    pub fn with_narrowed(mut self, narrowed: bool) -> Self {
+        self.narrowed = narrowed;
+        self
+    }
+
     /// Add an environment variable for the agent process.
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.push((key.into(), value.into()));
         self
     }
+}
+
+/// The turn a message is sent into, for a transport that asks for it by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnAt {
+    /// The vendor's id of the conversation.
+    pub thread: String,
+    /// The vendor's id of the turn that is running.
+    pub turn: String,
+}
+
+/// What the id of a steering request starts with; the message's own follows.
+const STEER: &str = "steer-";
+
+/// The request id message `id` goes into a turn under.
+fn steer_id(id: u64) -> String {
+    format!("{STEER}{id}")
+}
+
+/// The message a request id made by [`steer_id`] stands for.
+fn steered_id(value: &serde_json::Value) -> Option<u64> {
+    value.as_str()?.strip_prefix(STEER)?.parse().ok()
 }
 
 /// What a driver carries between the lines of one session.
@@ -250,6 +399,14 @@ pub struct ParseState {
     /// conversation — ACP answers `session/new` before it can be prompted —
     /// replies without the parser doing any I/O.
     pub outbox: Vec<String>,
+    /// What became of messages sent into the turn, by their id: whether the
+    /// model was given it. Taken by the supervisor after every line.
+    pub steered: Vec<(u64, bool)>,
+    /// The turn a message can be sent into, while there is one and the
+    /// transport names it.
+    pub turn_at: Option<TurnAt>,
+    /// The models the agent just said it offers, taken by whoever keeps them.
+    pub seen_models: Option<SeenModels>,
     /// The ACP driver's half of the exchange.
     pub acp: acp::AcpState,
     /// The Codex app server's half of the exchange.
@@ -266,6 +423,13 @@ impl ParseState {
         self.recognized == 0 && self.unrecognized > 0
     }
 }
+
+/// The choice that lets what a card asks go ahead once.
+pub const ALLOW: &str = "Allow";
+/// The choice that lets it, and the same again, go ahead for the session.
+pub const ALLOW_SESSION: &str = "Allow for this session";
+/// The choice that refuses it; the agent carries on without it.
+pub const DENY: &str = "Deny";
 
 /// One vendor's CLI, normalized.
 pub trait AgentDriver: Send + Sync + 'static {
@@ -288,11 +452,47 @@ pub trait AgentDriver: Send + Sync + 'static {
         None
     }
 
+    /// Whether the agent runs a model it does not list. Most of those on ACP
+    /// refuse one, and list whatever their own configuration adds.
+    fn takes_unlisted_models(&self) -> bool {
+        false
+    }
+
+    /// Whether the agent only says what models it has once a conversation is
+    /// open, so the daemon keeps what each turn showed
+    /// ([`ParseState::seen_models`]).
+    fn learns_models(&self) -> bool {
+        false
+    }
+
+    /// Open a conversation in `cwd` only to see what models there are, for a
+    /// driver that [learns them](AgentDriver::learns_models). Used when
+    /// nothing is known yet: some agents keep the empty conversation.
+    fn browse_models(
+        &self,
+        _cwd: &std::path::Path,
+        _state: &mut ParseState,
+    ) -> Option<ModelCatalogueProbe> {
+        None
+    }
+
     /// The binary this driver would run.
     fn program(&self) -> &str;
 
     /// A command that reports whether the CLI is installed, and its version.
     fn probe_command(&self) -> CommandSpec;
+
+    /// The release of an agent Ginka installed itself, which is then known
+    /// and not asked for: whether an agent takes `--version` is not.
+    fn release(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether a conversation can be picked up again by the vendor's id for
+    /// it. One that cannot is told what was said so far on every turn.
+    fn remembers(&self) -> bool {
+        true
+    }
 
     /// Read a version out of what [`AgentDriver::probe_command`] printed.
     ///
@@ -366,6 +566,35 @@ pub trait AgentDriver: Send + Sync + 'static {
         false
     }
 
+    /// Whether a message sent into a running turn is answered once the model
+    /// has been given it ([`AgentDriver::encode_steer`]).
+    fn confirms_steer(&self) -> bool {
+        false
+    }
+
+    /// The message `id` for the turn that is running, on a transport that
+    /// says what became of it: [`ParseState::steered`] is filled with the
+    /// answers. Attachments are kept in `attachments`, and `at` is the last
+    /// [`ParseState::turn_at`]. `None` from a transport that
+    /// [confirms](AgentDriver::confirms_steer) means its turn is not open yet.
+    fn encode_steer(
+        &self,
+        _id: u64,
+        _text: &str,
+        _attachments: Option<&std::path::Path>,
+        _at: Option<&TurnAt>,
+    ) -> Option<String> {
+        None
+    }
+
+    /// Whether the vendor can resume a thread as a new branch of it
+    /// ([`SessionSpec::fork_thread`]), so a fork from the end of a
+    /// conversation keeps the agent's own memory of it. Without it a fork
+    /// starts a thread of its own and is handed the record instead.
+    fn branches_threads(&self) -> bool {
+        false
+    }
+
     /// Decide whether later turns can use `after` without abandoning the
     /// provider's conversation. Drivers default to the conservative answer;
     /// a transport opts into carrying model, effort and tier on resume.
@@ -395,6 +624,24 @@ pub trait AgentDriver: Send + Sync + 'static {
         false
     }
 
+    /// What a request asks to do, when it is something the user can allow for
+    /// good: an exact command, or one of Ginka's own tools. `None` keeps the
+    /// card to its own choices. Answering such a request with [`ALLOW`] lets
+    /// it go ahead once.
+    fn standing_request(&self, _request_id: &str) -> Option<crate::approval::Subject> {
+        None
+    }
+
+    /// What [`ALLOW_SESSION`] lets a request do again, one key per thing. A
+    /// later request goes ahead when all of its keys have been granted. Empty
+    /// for a request that is asked about every time.
+    ///
+    /// An agent is one process per turn, so what it was told for the session
+    /// it forgets with the turn; the supervisor is what remembers.
+    fn session_grants(&self, _request_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Encode one answer for the transport's live input stream.
     fn encode_response(&self, _request_id: &str, _response: &str) -> Option<String> {
         None
@@ -410,12 +657,52 @@ pub trait AgentDriver: Send + Sync + 'static {
         None
     }
 
+    /// Which parts of that directory two logins can have in common, so one
+    /// can continue the other's conversations (`docs/accounts.md` §4.1).
+    /// `None` means each login keeps its own.
+    fn shared_state(&self) -> Option<crate::account::share::SharedState> {
+        None
+    }
+
+    /// Where the agent finds skills itself, relative to the home directory
+    /// and to a project. Empty for one that is not known to look.
+    fn skill_roots(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// `prompt` with its `$name` put as this agent's own call for a skill it
+    /// finds itself. `at_start` says nothing comes before it in the message.
+    /// `None` where the agent cannot be told, and the skill goes along.
+    fn skill_call(&self, _prompt: &str, _name: &str, _at_start: bool) -> Option<String> {
+        None
+    }
+
+    /// The vendor's own interactive CLI, picking up a thread: what a person
+    /// would type to carry a session on in a terminal.
+    fn interactive_resume(&self, _vendor_session_id: &str) -> Option<CommandSpec> {
+        None
+    }
+
     /// The vendor's own sign-in, to be run in a terminal with the account's
     /// environment. `None` for a CLI that has no such command.
     ///
     /// Ginka never performs a login itself: the browser round-trip and the
     /// token file are the vendor's, written into the account's directory.
     fn login_command(&self) -> Option<CommandSpec> {
+        None
+    }
+
+    /// What makes the CLI forget an account's sign-in, for one that keeps it
+    /// outside the account's directory: deleting the directory would leave it
+    /// behind. `None` where the directory is all there is.
+    fn logout_command(&self) -> Option<CommandSpec> {
+        None
+    }
+
+    /// How the vendor's CLI takes an API key it is to keep as its sign-in.
+    /// `None` for one that has no way a program can use, or whose key goes in
+    /// the account's `env`.
+    fn key_handover(&self) -> Option<crate::account::key::KeyHandover> {
         None
     }
 
@@ -428,6 +715,19 @@ pub trait AgentDriver: Send + Sync + 'static {
     /// Read the windows out of one line the probe printed, if this is the
     /// line that carries them.
     fn parse_plan_usage(&self, _line: &str) -> Option<PlanUsage> {
+        None
+    }
+
+    /// How to spend one of the resets an account has earned. `attempt` names
+    /// this one request, so that the provider never counts it twice. `None`
+    /// for a provider that has no such thing.
+    fn reset_credit_probe(&self, _attempt: &str) -> Option<PlanUsageProbe> {
+        None
+    }
+
+    /// Read what became of it out of one line the probe printed: the outcome,
+    /// or the provider's own refusal.
+    fn parse_reset_credit(&self, _line: &str) -> Option<Result<ResetOutcome, String>> {
         None
     }
 }
@@ -494,7 +794,7 @@ impl Registry {
         }
 
         // Every agent reached over ACP, in the same shape.
-        for base in [acp::AcpDriver::gemini(), acp::AcpDriver::opencode()] {
+        for base in acp::AcpDriver::all() {
             let Some(provider) = ProviderKind::parse(base.id()) else {
                 continue;
             };
@@ -510,6 +810,14 @@ impl Registry {
                 driver = driver.with_env(key, value);
             }
             registry.insert(Arc::new(driver));
+        }
+
+        // What the user installed from the ACP registry, after Ginka's own
+        // and never in the place of one.
+        for (id, agent) in &settings.acp_agents {
+            if Self::with_defaults().get(id).is_none() {
+                registry.insert(Arc::new(acp::AcpDriver::from_registry(id, agent)));
+            }
         }
 
         registry
@@ -572,14 +880,21 @@ mod tests {
         settings.set_enabled(ProviderKind::Codex, false);
         settings.set_enabled(ProviderKind::Gemini, false);
         let registry = Registry::from_settings(&settings);
-        assert_eq!(registry.ids(), vec!["claude", "opencode"]);
+        assert_eq!(
+            registry.ids(),
+            vec![
+                "claude", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
+            ]
+        );
         assert!(registry.get("codex").is_none());
         assert!(registry.get("gemini").is_none());
 
         settings.set_enabled(ProviderKind::Codex, true);
         assert_eq!(
             Registry::from_settings(&settings).ids(),
-            vec!["claude", "codex", "opencode"]
+            vec![
+                "claude", "codex", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
+            ]
         );
     }
 
@@ -651,8 +966,39 @@ mod tests {
         let registry = Registry::from_settings(&settings);
         assert_eq!(
             registry.ids(),
-            vec!["claude", "codex", "gemini", "opencode"]
+            vec![
+                "claude", "codex", "gemini", "opencode", "copilot", "grok", "kimi", "qwen", "ginka"
+            ]
         );
+    }
+
+    #[test]
+    fn an_installed_registry_agent_is_offered_after_the_ones_ginka_ships() {
+        let mut settings = crate::settings::DaemonSettings::default();
+        let installed = crate::settings::AcpAgentSettings {
+            name: "Junie".into(),
+            version: "1.2.3".into(),
+            program: "/acp/junie".into(),
+            args: vec!["--acp=true".into()],
+            env: [("A".to_string(), "1".to_string())].into(),
+            remembers: false,
+        };
+        settings
+            .acp_agents
+            .insert("junie".into(), installed.clone());
+        // Never in the place of one of Ginka's own, even one switched off.
+        settings.acp_agents.insert("gemini".into(), installed);
+        settings.set_enabled(ProviderKind::Gemini, false);
+        let registry = Registry::from_settings(&settings);
+        assert_eq!(registry.ids().last(), Some(&"junie"));
+        assert!(registry.get("gemini").is_none());
+
+        let junie = registry.get("junie").unwrap();
+        assert_eq!(junie.display_name(), "Junie");
+        assert_eq!(junie.release(), Some("1.2.3"));
+        assert!(!junie.remembers());
+        let command = junie.start_command(&SessionSpec::new("/tmp/wt", "hello"));
+        assert_eq!(command, settings.acp_agents["junie"].command());
     }
 
     #[test]

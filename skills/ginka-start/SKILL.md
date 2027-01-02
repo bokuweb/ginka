@@ -39,3 +39,40 @@ command; add `--json` to any of them for machine-readable output.
 Then follow it with the `ginka-chat` skill. Pick an agent that `ginka agents`
 reports ready; give the prompt everything the other agent needs, since it
 does not see this conversation.
+
+## On top of work not merged yet
+
+To send a large change to review in parts, build each on the one before:
+
+```bash
+ginka stack new <project>/<branch> <next-branch>   # commit there first
+ginka pr <project>/<next-branch>                   # against <branch>
+ginka stack restack <project>/<branch> --push      # after <branch> changed or was merged
+```
+
+A restack is refused while an agent works anywhere in the stack.
+
+## On another machine
+
+When the task needs what this machine lacks, such as a GPU or another operating
+system, see whether one that has it is linked:
+
+```bash
+ginka host list                   # the linked machines
+ginka host check <name>           # what one has
+```
+
+Leave alone a machine the list marks as not offered to agents.
+
+Every command above takes `--host <name>` and then happens there. Ids and paths
+are that machine's, and files are not shared, so send the code by git:
+
+```bash
+git push -u origin HEAD
+ginka --host <name> project list
+ginka --host <name> workspace new <project> <new-branch> --base origin/<your-branch>
+ginka --host <name> session start <project>/<new-branch> "<prompt>" --agent claude
+ginka --host <name> session wait <session>
+```
+
+Tell that agent to commit and push what it makes, then fetch its branch.

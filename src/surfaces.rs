@@ -11,27 +11,32 @@ use ginka_protocol::model::{
 };
 use ginka_protocol::{ProjectName, WorkspaceId};
 use ginka_ui::Tokens;
+use ginka_ui::chrome;
+use ginka_ui::commit_selection::{CommitMessageGeneration, CommitSelection};
 use ginka_ui::diff_filter::DiffFilter;
 use ginka_ui::dock::{DockNode, SurfaceDock};
 use ginka_ui::editor::{
-    DefinitionTarget, FileTabs, PreviewKind, SaveState, definition_selection, image_data_url,
+    DefinitionTarget, FilePlace, FileTabs, PreviewKind, SaveState, definition_selection,
     language_for_path, markdown_preview, preview_kind, save_state, saved_selection_reference,
     selected_text,
 };
+use ginka_ui::file_explorer::{ExplorerOpen, FileExplorer};
 use ginka_ui::file_search::FileSearchScope;
-use ginka_ui::file_tree::{FileTree, TreeRowKind};
+use ginka_ui::image_preview::ImagePreview;
 use ginka_ui::skills::{ScopeFilter, SkillFilter, StateFilter};
 use ginka_ui::surface::Surface;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::Selectable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::dock::{
     BasePanel, DockArea, DockEvent, DockLayout, Panel, PanelControl, PanelEvent, panel_handle,
 };
 use gpui_component::input::{
     Editor, EditorState, InputEvent, InputState, Replace, Search, TabSize, Textarea, TextareaState,
 };
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -51,6 +56,7 @@ struct FileBuffer {
     workspace: WorkspaceId,
     file: FileContent,
     editor: Option<Entity<EditorState>>,
+    image_view: Option<Entity<ImagePreview>>,
     complaint: Option<SharedString>,
     previewing: bool,
     /// When the reader last typed in it, for autosave.
@@ -60,6 +66,46 @@ struct FileBuffer {
     /// The daemon refused the last save — the file changed on disk — so it
     /// is not saved again without the reader.
     conflicted: bool,
+    /// Where the repository is, for one that is not the workspace's own: what
+    /// names one of its files to an agent working in the other.
+    root: Option<std::path::PathBuf>,
+}
+
+impl FileBuffer {
+    fn place(&self) -> FilePlace {
+        FilePlace {
+            workspace: self.workspace.clone(),
+            path: self.file.path.clone(),
+        }
+    }
+
+    fn is(&self, place: &FilePlace) -> bool {
+        self.workspace == place.workspace && self.file.path == place.path
+    }
+
+    /// Its path as the reader sees it, with the repository unless it is the
+    /// workspace's own.
+    fn heading(&self) -> String {
+        named(&self.workspace, self.file.path.clone())
+    }
+
+    /// Its path as an agent in the workspace finds it.
+    fn for_agent(&self) -> FileContent {
+        let mut file = self.file.clone();
+        if let Some(root) = &self.root {
+            file.path = root.join(&file.path).to_string_lossy().into_owned();
+        }
+        file
+    }
+}
+
+/// `label` after the name of the repository it is in, unless that is the
+/// workspace's own.
+fn named(workspace: &WorkspaceId, label: String) -> String {
+    match workspace.repository() {
+        Some(repository) => format!("{repository} · {label}"),
+        None => label,
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -107,6 +153,8 @@ pub struct SurfacePanel {
     staged_changes: Option<Changes>,
     /// View-only path filter shared by current changes and the commit reader.
     diff_filter: DiffFilter,
+    /// Explicit whole-file commit scope, independent of staging and filtering.
+    commit_selection: CommitSelection,
     /// Surrounding lines requested for each displayed diff hunk.
     diff_context: u8,
     /// Input for the view-only diff path filter.
@@ -138,6 +186,25 @@ pub struct SurfacePanel {
     /// The workspace's branch has an open pull request, so its checks can
     /// be handed to the agent.
     open_pull_request: bool,
+    /// The watch on that pull request, going on or ended.
+    pull_request_watch: Option<ginka_protocol::PullRequestWatch>,
+    /// The stack the workspace's branch is in.
+    stack: Option<ginka_ui::stack::StackLine>,
+    /// That stack is being put in order.
+    restacking: bool,
+    /// Why the last restack was refused, or what it left to do.
+    restack_left: Option<SharedString>,
+    /// The project has no `origin`, so publishing it is offered — and `true`
+    /// once the reader has asked once and must confirm.
+    publish: Option<bool>,
+    /// The project is being published.
+    publishing: bool,
+    /// The project's other repositories in the workspace on screen.
+    repositories: Vec<ginka_protocol::model::WorkspaceRepository>,
+    /// Whether the project's own has uncommitted work.
+    own_dirty: bool,
+    /// The one of them the Git and Files surfaces show, or the project's own.
+    repository: Option<WorkspaceId>,
     /// The pull request's checks are listed under the remote actions.
     checks_open: bool,
     /// Its checks, failures first, or why they could not be read; `None`
@@ -181,7 +248,7 @@ pub struct SurfacePanel {
     /// Why the last commit did not happen.
     complaint: Option<SharedString>,
     /// An agent is writing the message; the button says so meanwhile.
-    generating: bool,
+    generation: CommitMessageGeneration,
     /// A message that arrived while the box was drawn: put into it on the
     /// next render, which is the first place a window is to hand.
     generated: Option<String>,
@@ -189,14 +256,10 @@ pub struct SurfacePanel {
     finder: Entity<InputState>,
     /// The paths that match it, best first.
     files: Vec<FileEntry>,
-    /// The bounded flat catalogue folded into the explorer tree.
-    tree_files: Vec<FileEntry>,
+    /// Virtualized explorer owns bounded catalogue and keyboard navigation.
+    file_explorer: Entity<FileExplorer>,
     /// Workspace whose asynchronous tree response may replace the catalogue.
     tree_workspace: Option<WorkspaceId>,
-    /// Directory expansion retained while a search replaces the explorer.
-    file_tree: FileTree,
-    /// Whether the worktree had more files than the explorer retains.
-    file_tree_truncated: bool,
     /// The lines that contain what was typed, if any do.
     matches: Vec<ContentMatch>,
     /// Whether the finder reads this worktree or every active one in its project.
@@ -208,7 +271,7 @@ pub struct SurfacePanel {
     /// Identity of the latest project request, rejecting older async answers.
     project_search: Option<(ProjectName, String)>,
     /// Open file paths and the tab currently in front.
-    file_tabs: FileTabs,
+    file_tabs: FileTabs<FilePlace>,
     /// The independently editable buffer behind each open tab.
     file_buffers: Vec<FileBuffer>,
     /// Whether the finder is in front while open tabs remain behind it.
@@ -222,6 +285,8 @@ pub struct SurfacePanel {
     /// What the work cost and where each login stands, as the shell last
     /// read it. `None` until the Reports surface has been opened.
     usage: Option<ginka_ui::reports::UsageReport>,
+    /// The models the report is narrowed to; everything when empty.
+    usage_models: Vec<String>,
     /// The selected project's skills plus the user's own, as last read from
     /// the daemon. `None` while the first read is in flight.
     skills: Option<Vec<Skill>>,
@@ -233,6 +298,11 @@ pub struct SurfacePanel {
     skill_body: Entity<TextareaState>,
     /// Whether the new skill belongs to the selected project.
     skill_create_project: bool,
+    /// Whether the form for a new skill is open over the library.
+    skill_form_open: bool,
+    /// Whether there is a worktree for the surfaces to read. Without one the
+    /// Git surface has nothing to wait for.
+    has_worktree: bool,
     skill_project_available: bool,
     skill_creating: bool,
     /// Scope and enablement facets composed with the skills finder.
@@ -255,6 +325,10 @@ pub enum CommitThen {
 }
 
 pub enum SurfaceEvent {
+    /// Read the usage report again, for other models.
+    UsageModelsChanged,
+    /// A surface came on screen whose content the refresh had been skipping.
+    Refresh,
     /// Re-read the current diff with a different number of surrounding lines.
     DiffContextChanged {
         commit: Option<GitCommit>,
@@ -294,10 +368,17 @@ pub enum SurfaceEvent {
         /// Fold into the last commit rather than adding one; an empty
         /// `message` then keeps that commit's.
         amend: bool,
+        /// Literal whole-file selection; empty retains the normal staged/all scope.
+        paths: Vec<String>,
     },
     /// Have an agent write the message (§3.3 N9). It arrives later, as an
     /// event the shell hands back through [`SurfacePanel::set_generated`].
-    GenerateCommitMessage { only_staged: bool },
+    GenerateCommitMessage {
+        /// Fresh id identifying the result allowed to update this draft.
+        generation_id: String,
+        only_staged: bool,
+        paths: Vec<String>,
+    },
     /// Fast-forward the workspace from its configured upstream.
     Pull,
     /// Pull then push in one action, or publish a branch never pushed.
@@ -310,8 +391,16 @@ pub enum SurfaceEvent {
     /// Hand a refused commit — what git and its hooks said, and the message
     /// it was going to use — to the workspace's agent to fix.
     FixCommit { message: String, output: String },
+    /// The Git surface turned to another repository or workspace, whose
+    /// changes are still to be read.
+    RepositoryChanged,
     /// Hand the failing checks of the branch's pull request to the agent.
     FixChecks,
+    /// Start telling the workspace's conversation what happens on the
+    /// branch's pull request, or stop.
+    WatchPullRequest(bool),
+    /// Make a private GitHub repository for the project and push to it.
+    Publish,
     /// Read the checks of the branch's pull request; they come back
     /// through [`Surfaces::set_checks`].
     LoadChecks,
@@ -322,6 +411,8 @@ pub enum SurfaceEvent {
         old_path: Option<String>,
         source: ginka_protocol::model::ChangeSource,
     },
+    /// Put the stack the branch is in back in order, and push it.
+    Restack,
     /// Refresh recent commits after the reader expands history.
     RefreshHistory,
     /// Read what one commit did; it comes back through
@@ -349,7 +440,7 @@ pub enum SurfaceEvent {
     /// Look for files whose path matches this.
     FindFiles(String),
     /// Read a file and show it.
-    OpenFile(String),
+    OpenFile(FilePlace),
     /// Select another workspace and open one of its project-search hits.
     OpenWorkspaceFile {
         workspace: WorkspaceId,
@@ -361,7 +452,7 @@ pub enum SurfaceEvent {
         target: DefinitionTarget,
     },
     /// Reload a closed file selected by back/forward history.
-    OpenFileFromHistory(String),
+    OpenFileFromHistory(FilePlace),
     /// Save an editor buffer against the revision it was opened from.
     SaveFile {
         workspace: WorkspaceId,
@@ -382,6 +473,16 @@ pub enum SurfaceEvent {
     /// Add one sanitized inspect-mode bundle to the active chat draft.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     AddBrowserContext(String),
+    /// Show a local viewport capture to the user before attaching anything.
+    #[cfg(target_os = "macos")]
+    AnnotateBrowser(std::sync::Arc<gpui::Image>, (u32, u32)),
+    /// User-approved browser evidence.
+    #[cfg(target_os = "macos")]
+    BrowserRepro(
+        WeakEntity<crate::browser::BrowserPane>,
+        std::rc::Rc<ginka_core::repro::Recording>,
+        u32,
+    ),
     /// Read the selected project's skills plus the user's own.
     RefreshSkills,
     /// Create a shared skill in the user or selected project scope.
@@ -413,7 +514,42 @@ pub enum SurfaceEvent {
 
 impl EventEmitter<SurfaceEvent> for SurfacePanel {}
 
+/// The pieces of the panel's header, for the tab bar that is it.
+pub struct PanelHeader {
+    /// Where the first tab starts.
+    pub leading: Pixels,
+    /// Opens another surface; sits after the last tab.
+    pub plus: AnyElement,
+    /// Maximize and close, at the trailing edge.
+    pub controls: AnyElement,
+}
+
 impl SurfacePanel {
+    /// Put the fields' placeholders in the language the window is now in.
+    /// A field keeps the text it was made with, so the rest of the window
+    /// changing language would leave these behind.
+    pub fn retranslate(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for (field, key) in [
+            (&self.finder, "surface.files.search"),
+            (&self.diff_finder, "surface.git.filter"),
+            (&self.skill_finder, "surface.skills.search"),
+            (&self.skill_name, "surface.skills.create.name"),
+            (&self.skill_description, "surface.skills.create.description"),
+        ] {
+            let text = rust_i18n::t!(key).to_string();
+            field.update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+        let text = rust_i18n::t!("surface.skills.create.body").to_string();
+        self.skill_body
+            .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let text = rust_i18n::t!("surface.browser.feedback").to_string();
+            self.browser_feedback
+                .update(cx, |field, cx| field.set_placeholder(text, window, cx));
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>, local_paths: bool) -> Self {
         let finder = cx.new(|cx| {
             InputState::new(window, cx)
@@ -427,6 +563,11 @@ impl SurfacePanel {
                 let query = finder.read(cx).value().to_string();
                 cx.emit(SurfaceEvent::FindFiles(query));
             }
+        })
+        .detach();
+        let file_explorer = cx.new(FileExplorer::new);
+        cx.subscribe(&file_explorer, |this, _, event: &ExplorerOpen, cx| {
+            this.open_listed(event.path.clone(), event.preview, cx);
         })
         .detach();
         let diff_finder = cx.new(|cx| {
@@ -467,7 +608,8 @@ impl SurfacePanel {
             TextareaState::new(window, cx)
                 .placeholder(rust_i18n::t!("surface.browser.feedback").to_string())
         });
-        let dock_area = crate::surface_dock::dock_area("surfaces", Some(1), window, cx);
+        let dock_area =
+            crate::surface_dock::dock_area("surfaces", Some(1), cx.weak_entity(), window, cx);
         cx.subscribe(&dock_area, |this, area, event: &DockEvent, cx| {
             if matches!(event, DockEvent::LayoutChanged) {
                 this.read_dock(&area, cx);
@@ -485,10 +627,8 @@ impl SurfacePanel {
             terminal_view: None,
             finder,
             files: Vec::new(),
-            tree_files: Vec::new(),
+            file_explorer,
             tree_workspace: None,
-            file_tree: FileTree::default(),
-            file_tree_truncated: false,
             matches: Vec::new(),
             file_search_scope: FileSearchScope::default(),
             project_matches: Vec::new(),
@@ -511,6 +651,7 @@ impl SurfacePanel {
             changes: None,
             staged_changes: None,
             diff_filter: DiffFilter::default(),
+            commit_selection: CommitSelection::default(),
             diff_context: 3,
             diff_finder,
             history: Vec::new(),
@@ -524,6 +665,15 @@ impl SurfacePanel {
             lease_push: None,
             commit_refused: false,
             open_pull_request: false,
+            pull_request_watch: None,
+            stack: None,
+            restacking: false,
+            restack_left: None,
+            publish: None,
+            publishing: false,
+            repositories: Vec::new(),
+            own_dirty: false,
+            repository: None,
             checks_open: false,
             checks: None,
             preview_next: false,
@@ -536,16 +686,19 @@ impl SurfacePanel {
             reverting: None,
             reverting_hunk: None,
             message: None,
-            generating: false,
+            generation: CommitMessageGeneration::default(),
             generated: None,
             complaint: None,
             usage: None,
+            usage_models: Vec::new(),
             skills: None,
             skill_finder,
             skill_name,
             skill_description,
             skill_body,
             skill_create_project: false,
+            skill_form_open: false,
+            has_worktree: false,
             skill_project_available: false,
             skill_creating: false,
             skill_filter: SkillFilter::default(),
@@ -562,9 +715,12 @@ impl SurfacePanel {
         cx: &mut Context<Self>,
     ) {
         self.skill_changing = None;
-        self.skill_creating = false;
+        let created = std::mem::take(&mut self.skill_creating);
         match result {
             Ok((skills, truncated)) => {
+                if created {
+                    self.skill_form_open = false;
+                }
                 self.skills = Some(skills);
                 self.skills_truncated = truncated;
                 self.skill_error = None;
@@ -608,11 +764,32 @@ impl SurfacePanel {
 
     /// Hand the panel the usage report. Called from the shell's refresh while
     /// the Reports surface is open.
+    ///
+    /// One that was asked for before the choice of models changed is dropped;
+    /// the one that answers the choice is on its way.
     pub fn set_usage(&mut self, usage: ginka_ui::reports::UsageReport, cx: &mut Context<Self>) {
+        if usage.asked != self.usage_models {
+            return;
+        }
         if self.usage.as_ref() != Some(&usage) {
             self.usage = Some(usage);
             cx.notify();
         }
+    }
+
+    /// Whether the Git surface is on screen with no diff read for it yet.
+    pub fn awaits_changes(&self) -> bool {
+        self.changes.is_none() && self.shows(ginka_ui::surface::Surface::Git)
+    }
+
+    /// Whether the report is on screen with nothing read for it yet.
+    pub fn awaits_usage(&self) -> bool {
+        self.usage.is_none() && self.shows(ginka_ui::surface::Surface::Reports)
+    }
+
+    /// The models to ask the usage report for.
+    pub fn usage_models(&self) -> Vec<String> {
+        self.usage_models.clone()
     }
 
     /// A login's windows were read again: the report shows the new reading
@@ -659,11 +836,8 @@ impl SurfacePanel {
         if self.tree_workspace.as_ref() != Some(&workspace) {
             return;
         }
-        if self.tree_files != files || self.file_tree_truncated != truncated {
-            self.tree_files = files;
-            self.file_tree_truncated = truncated;
-            cx.notify();
-        }
+        self.file_explorer
+            .update(cx, |explorer, cx| explorer.set_files(files, truncated, cx));
     }
 
     /// Clear search-only rows as soon as the empty query restores the tree.
@@ -671,12 +845,6 @@ impl SurfacePanel {
         self.tree_workspace = Some(workspace);
         self.files.clear();
         self.matches.clear();
-        cx.notify();
-    }
-
-    /// Expand or collapse one directory without losing descendant state.
-    fn toggle_file_directory(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.file_tree.toggle(path);
         cx.notify();
     }
 
@@ -745,11 +913,20 @@ impl SurfacePanel {
     /// (MonoCode's preview tabs). The keyboard keeps it too.
     fn open_from_list(&mut self, path: String, event: &ClickEvent, cx: &mut Context<Self>) {
         let single = matches!(event, ClickEvent::Mouse(click) if click.up.click_count < 2);
-        if !single {
-            self.file_tabs.pin(&path);
+        self.open_listed(path, single, cx);
+    }
+
+    /// Open a file of the repository that is shown.
+    fn open_listed(&mut self, path: String, preview: bool, cx: &mut Context<Self>) {
+        let Some(workspace) = self.repository.clone().or(self.browser_workspace.clone()) else {
+            return;
+        };
+        let place = FilePlace { workspace, path };
+        if !preview {
+            self.file_tabs.pin(&place);
         }
-        self.preview_next = single;
-        cx.emit(SurfaceEvent::OpenFile(path));
+        self.preview_next = preview;
+        cx.emit(SurfaceEvent::OpenFile(place));
     }
 
     /// Mark the workspace and path whose asynchronous read is current.
@@ -764,17 +941,14 @@ impl SurfacePanel {
         cx: &mut Context<Self>,
     ) -> bool {
         self.definition = None;
-        if self
-            .file_buffers
-            .iter()
-            .any(|buffer| buffer.workspace == workspace && buffer.file.path == path)
-        {
+        let place = FilePlace { workspace, path };
+        if self.file_buffers.iter().any(|buffer| buffer.is(&place)) {
             if from_history {
-                self.file_tabs.restore(path);
+                self.file_tabs.restore(place);
             } else if std::mem::take(&mut self.preview_next) {
-                self.file_tabs.open_preview(path);
+                self.file_tabs.open_preview(place);
             } else {
-                self.file_tabs.open(path);
+                self.file_tabs.open(place);
             }
             self.browsing_files = false;
             cx.notify();
@@ -785,7 +959,7 @@ impl SurfacePanel {
         } else {
             FileOpenMode::Visit
         };
-        self.opening = Some((workspace, path, mode));
+        self.opening = Some((place.workspace, place.path, mode));
         cx.notify();
         true
     }
@@ -818,10 +992,9 @@ impl SurfacePanel {
         self.project_matches.clear();
         self.project_files.clear();
         self.project_search = None;
-        self.tree_files.clear();
+        self.file_explorer
+            .update(cx, |explorer, cx| explorer.clear(cx));
         self.tree_workspace = None;
-        self.file_tree = FileTree::default();
-        self.file_tree_truncated = false;
         self.browsing_files = true;
         self.opening = None;
         self.definition = None;
@@ -857,6 +1030,7 @@ impl SurfacePanel {
         let surface = cx.entity().downgrade();
         let definition_workspace = workspace.clone();
         let local_paths = self.local_paths;
+        let root = workspace.repository().is_some().then(|| worktree.clone());
         let editor = (!file.binary && !file.truncated).then(|| {
             let editor = cx.new(|cx| {
                 EditorState::new(window, cx)
@@ -870,10 +1044,13 @@ impl SurfacePanel {
             });
             let lsp = crate::lsp::EditorLspBinding::default();
             let lsp_for_changes = lsp.clone();
-            let edited_path = file.path.clone();
+            let edited = FilePlace {
+                workspace: workspace.clone(),
+                path: file.path.clone(),
+            };
             cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.note_edit(&edited_path, cx);
+                    this.note_edit(&edited, cx);
                     let text = editor.read(cx).value().to_string();
                     let (version, server) = lsp_for_changes.change_target();
                     if let Some(server) = server {
@@ -915,37 +1092,37 @@ impl SurfacePanel {
             }
             editor
         });
+        let image_view = ImagePreview::from_file(&file, cx).map(|preview| cx.new(|_| preview));
         self.file_buffers.push(FileBuffer {
             workspace: workspace.clone(),
             file,
             editor,
+            image_view,
             complaint: None,
             previewing: false,
             last_edit: None,
             saving: false,
             conflicted: false,
+            root,
         });
-        let path = self
+        let place = self
             .file_buffers
             .last()
             .expect("a file buffer was just inserted")
-            .file
-            .path
-            .clone();
+            .place();
         match mode {
             FileOpenMode::Visit if std::mem::take(&mut self.preview_next) => {
                 // The previewed file this one replaces: its buffer goes
                 // with its tab, unless it holds unsaved work, in which case
                 // it was kept the moment it was edited and is not displaced.
-                if let Some(displaced) = self.file_tabs.open_preview(path.clone()) {
-                    self.file_buffers
-                        .retain(|buffer| buffer.file.path != displaced);
+                if let Some(displaced) = self.file_tabs.open_preview(place.clone()) {
+                    self.file_buffers.retain(|buffer| !buffer.is(&displaced));
                 }
             }
-            FileOpenMode::Visit => self.file_tabs.open(path.clone()),
-            FileOpenMode::History => self.file_tabs.restore(path.clone()),
+            FileOpenMode::Visit => self.file_tabs.open(place.clone()),
+            FileOpenMode::History => self.file_tabs.restore(place.clone()),
         }
-        self.apply_definition(&workspace, &path, window, cx);
+        self.apply_definition(&place.workspace, &place.path, window, cx);
         self.browsing_files = false;
         cx.notify();
     }
@@ -1000,38 +1177,30 @@ impl SurfacePanel {
         }
     }
 
-    /// The reader typed in `path`: autosave it once typing pauses for
+    /// The reader typed in `place`: autosave it once typing pauses for
     /// [`ginka_ui::editor::AUTOSAVE_AFTER`] (MonoCode's autosave).
-    fn note_edit(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(buffer) = self
-            .file_buffers
-            .iter_mut()
-            .find(|buffer| buffer.file.path == path)
-        else {
+    fn note_edit(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        let Some(buffer) = self.file_buffers.iter_mut().find(|buffer| buffer.is(place)) else {
             return;
         };
         buffer.last_edit = Some(std::time::Instant::now());
         // An edited preview is kept: it is no longer only being looked at.
-        self.file_tabs.pin(path);
-        let path = path.to_string();
+        self.file_tabs.pin(place);
+        let place = place.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(ginka_ui::editor::AUTOSAVE_AFTER)
                 .await;
-            this.update(cx, |this, cx| this.autosave(&path, cx)).ok();
+            this.update(cx, |this, cx| this.autosave(&place, cx)).ok();
         })
         .detach();
     }
 
-    /// Save `path` if [`ginka_ui::editor::autosave_due`] says so — the timer
+    /// Save `place` if [`ginka_ui::editor::autosave_due`] says so — the timer
     /// of an earlier keystroke finds the buffer still being typed in, and
     /// does nothing.
-    fn autosave(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(buffer) = self
-            .file_buffers
-            .iter_mut()
-            .find(|buffer| buffer.file.path == path)
-        else {
+    fn autosave(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        let Some(buffer) = self.file_buffers.iter_mut().find(|buffer| buffer.is(place)) else {
             return;
         };
         let Some(editor) = buffer.editor.as_ref() else {
@@ -1080,14 +1249,12 @@ impl SurfacePanel {
     }
 
     fn active_file(&self) -> Option<&FileBuffer> {
-        let path = self.file_tabs.active()?;
-        self.file_buffers
-            .iter()
-            .find(|buffer| buffer.file.path == path)
+        let place = self.file_tabs.active()?;
+        self.file_buffers.iter().find(|buffer| buffer.is(place))
     }
 
-    fn focus_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.file_tabs.focus(path);
+    fn focus_file(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        self.file_tabs.focus(place);
         self.browsing_files = false;
         cx.notify();
     }
@@ -1097,11 +1264,11 @@ impl SurfacePanel {
         cx.notify();
     }
 
-    fn toggle_file_preview(&mut self, path: &str, cx: &mut Context<Self>) {
+    fn toggle_file_preview(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
         if let Some(buffer) = self
             .file_buffers
             .iter_mut()
-            .find(|buffer| buffer.file.path == path && preview_kind(&buffer.file).is_some())
+            .find(|buffer| buffer.is(place) && preview_kind(&buffer.file).is_some())
         {
             buffer.previewing = !buffer.previewing;
             cx.notify();
@@ -1109,39 +1276,27 @@ impl SurfacePanel {
     }
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.file_tabs.go_back() {
+        if let Some(place) = self.file_tabs.go_back() {
             self.browsing_files = false;
-            if !self
-                .file_buffers
-                .iter()
-                .any(|buffer| buffer.file.path == path)
-            {
-                cx.emit(SurfaceEvent::OpenFileFromHistory(path));
+            if !self.file_buffers.iter().any(|buffer| buffer.is(&place)) {
+                cx.emit(SurfaceEvent::OpenFileFromHistory(place));
             }
             cx.notify();
         }
     }
 
     fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.file_tabs.go_forward() {
+        if let Some(place) = self.file_tabs.go_forward() {
             self.browsing_files = false;
-            if !self
-                .file_buffers
-                .iter()
-                .any(|buffer| buffer.file.path == path)
-            {
-                cx.emit(SurfaceEvent::OpenFileFromHistory(path));
+            if !self.file_buffers.iter().any(|buffer| buffer.is(&place)) {
+                cx.emit(SurfaceEvent::OpenFileFromHistory(place));
             }
             cx.notify();
         }
     }
 
-    fn close_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(buffer) = self
-            .file_buffers
-            .iter()
-            .find(|buffer| buffer.file.path == path)
-        else {
+    fn close_file(&mut self, place: &FilePlace, cx: &mut Context<Self>) {
+        let Some(buffer) = self.file_buffers.iter().find(|buffer| buffer.is(place)) else {
             return;
         };
         let state = buffer
@@ -1149,14 +1304,10 @@ impl SurfacePanel {
             .as_ref()
             .map(|editor| save_state(&buffer.file, &editor.read(cx).value()))
             .unwrap_or(SaveState::ReadOnly);
-        if !self.file_tabs.close(path, state) {
-            self.file_tabs.focus(path);
+        if !self.file_tabs.close(place, state) {
+            self.file_tabs.focus(place);
             self.browsing_files = false;
-            if let Some(buffer) = self
-                .file_buffers
-                .iter_mut()
-                .find(|buffer| buffer.file.path == path)
-            {
+            if let Some(buffer) = self.file_buffers.iter_mut().find(|buffer| buffer.is(place)) {
                 buffer.complaint = Some(
                     rust_i18n::t!("surface.files.close_dirty")
                         .to_string()
@@ -1166,7 +1317,7 @@ impl SurfacePanel {
             cx.notify();
             return;
         }
-        self.file_buffers.retain(|buffer| buffer.file.path != path);
+        self.file_buffers.retain(|buffer| !buffer.is(place));
         self.browsing_files = self.file_tabs.active().is_none();
         cx.notify();
     }
@@ -1181,17 +1332,44 @@ impl SurfacePanel {
 
     /// Whether the commit box would commit only part of what is on screen.
     fn only_staged(&self) -> bool {
-        !self.staged.is_empty()
+        !self.commit_selection.active() && !self.staged.is_empty()
+    }
+
+    /// Resolve selection against both sections, regardless of the path filter.
+    fn commit_files(&self) -> impl Iterator<Item = &ginka_protocol::model::FileChange> {
+        self.changes
+            .iter()
+            .chain(self.staged_changes.iter())
+            .flat_map(|changes| changes.files.iter())
+    }
+
+    /// An empty explicit selection must never fall back to committing everything.
+    fn valid_commit_scope(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.commit_selection.active()
+            && self.commit_selection.paths(self.commit_files()).is_empty()
+        {
+            self.complaint = Some(
+                rust_i18n::t!("surface.git.needs_selection")
+                    .to_string()
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        }
+        true
     }
 
     /// What the agent wrote, or why it could not (`CommitMessageGenerated`).
     pub fn set_generated(
         &mut self,
+        generation_id: Option<&str>,
         message: Option<String>,
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.generating = false;
+        if !self.generation.finish(generation_id) {
+            return;
+        }
         match message {
             Some(message) => self.generated = Some(message.trim_end().to_string()),
             None => {
@@ -1208,6 +1386,7 @@ impl SurfacePanel {
         if self.complaint.is_none() {
             // It went in; the message belongs to the commit now.
             self.message = None;
+            self.commit_selection.clear();
         }
         cx.notify();
     }
@@ -1331,6 +1510,36 @@ impl SurfacePanel {
         self.open_pull_request = open;
     }
 
+    /// The watch on that pull request.
+    pub fn set_pull_request_watch(&mut self, watch: Option<ginka_protocol::PullRequestWatch>) {
+        self.pull_request_watch = watch;
+    }
+
+    /// The stack the workspace's branch is in.
+    pub fn set_stack(&mut self, stack: Option<ginka_ui::stack::StackLine>) {
+        self.stack = stack;
+    }
+
+    /// The restack is over; `left` says why it was refused or stopped.
+    pub fn set_restacked(&mut self, left: Option<String>, cx: &mut Context<Self>) {
+        self.restacking = false;
+        self.restack_left = left.map(SharedString::from);
+        cx.notify();
+    }
+
+    /// Whether the workspace's project has no remote to push to.
+    pub fn set_unpublished(&mut self, unpublished: bool) {
+        if unpublished != self.publish.is_some() {
+            self.publish = unpublished.then_some(false);
+        }
+    }
+
+    /// Where the project was published, or why it was not.
+    pub fn set_published(&mut self, result: Result<String, String>, cx: &mut Context<Self>) {
+        self.publishing = false;
+        self.set_pull_request(result, cx);
+    }
+
     /// The checks read for `workspace`'s pull request, or why they could
     /// not be. Dropped when the reader has moved to another workspace since.
     pub fn set_checks(
@@ -1339,7 +1548,8 @@ impl SurfacePanel {
         checks: Result<Vec<ginka_protocol::model::CheckRun>, String>,
         cx: &mut Context<Self>,
     ) {
-        if self.browser_workspace.as_ref() != Some(workspace) {
+        let shown = self.repository.as_ref().or(self.browser_workspace.as_ref());
+        if shown != Some(workspace) {
             return;
         }
         self.checks = Some(
@@ -1464,6 +1674,11 @@ impl SurfacePanel {
         // anything is typed.
         if surface == Surface::Files && self.files.is_empty() {
             cx.emit(SurfaceEvent::FindFiles(String::new()));
+        }
+        // What these show is fetched only while they are on screen, and the
+        // next periodic refresh is too long to look at a loading line for.
+        if matches!(surface, Surface::Git | Surface::Reports) {
+            cx.emit(SurfaceEvent::Refresh);
         }
         if surface == Surface::Skills {
             self.skills = None;
@@ -1622,6 +1837,104 @@ impl SurfacePanel {
         }
     }
 
+    /// Make a workspace's browser, if it has none yet.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn ensure_browser(
+        &mut self,
+        workspace: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.browser_tabs.contains_key(workspace) {
+            let created = crate::browser::BrowserPane::create(workspace, window, cx)
+                .map_err(SharedString::from);
+            if let Ok(browser) = &created {
+                let expected = workspace.clone();
+                cx.subscribe(browser, move |this, _pane, event, cx| {
+                    if this.browser_workspace.as_ref() != Some(&expected) {
+                        return;
+                    }
+                    match event {
+                        #[cfg(target_os = "macos")]
+                        crate::browser::BrowserEvent::Annotate(image, size) => {
+                            cx.emit(SurfaceEvent::AnnotateBrowser(image.clone(), *size));
+                        }
+                        #[cfg(target_os = "macos")]
+                        crate::browser::BrowserEvent::Repro(clip, ms) => {
+                            cx.emit(SurfaceEvent::BrowserRepro(
+                                _pane.downgrade(),
+                                clip.clone(),
+                                *ms,
+                            ));
+                        }
+                        crate::browser::BrowserEvent::Inspected(capture) => {
+                            this.browser_capture = Some((**capture).clone());
+                            cx.notify();
+                        }
+                        crate::browser::BrowserEvent::Visited { url, title } => {
+                            cx.emit(SurfaceEvent::BrowserVisited {
+                                workspace: expected.clone(),
+                                url: url.clone(),
+                                title: title.clone(),
+                            });
+                            // The tab carries the page's title.
+                            cx.notify();
+                        }
+                        crate::browser::BrowserEvent::Typed(query) => {
+                            cx.emit(SurfaceEvent::BrowserTyped {
+                                workspace: expected.clone(),
+                                query: query.clone(),
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
+            self.browser_tabs.insert(workspace.clone(), created);
+        }
+    }
+
+    /// A workspace's browser for an agent to use, made if need be, and whether
+    /// the user has still to allow it. `None` where there is no browser.
+    pub fn browser_for_agent(
+        &mut self,
+        action: &ginka_protocol::model::BrowserAction,
+        workspace: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            self.ensure_browser(workspace, window, cx);
+            let browser = self.browser_tabs.get(workspace)?.as_ref().ok()?;
+            if self.browser_workspace.as_ref() != Some(workspace) {
+                browser.update(cx, |browser, cx| browser.set_visible(false, cx));
+            }
+            Some(browser.read(cx).agents_need_leave(action, cx))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (workspace, window, cx, action);
+            None
+        }
+    }
+
+    /// Do something in a workspace's browser for an agent.
+    pub fn use_browser(
+        &mut self,
+        workspace: &WorkspaceId,
+        action: ginka_protocol::model::BrowserAction,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ginka_protocol::model::BrowserPage, String>> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(Ok(browser)) = self.browser_tabs.get(workspace) {
+            return browser.update(cx, |browser, cx| browser.act(action, cx));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (workspace, action, cx);
+        Task::ready(Err("the browser was closed".into()))
+    }
+
     /// Select the browser tab owned by a workspace, creating it lazily.
     pub fn set_workspace(
         &mut self,
@@ -1633,8 +1946,12 @@ impl SurfacePanel {
             return;
         }
         // Another workspace, another pull request.
-        self.checks_open = false;
-        self.checks = None;
+        self.repository = None;
+        self.repositories.clear();
+        self.forget_repository();
+        self.publish = None;
+        self.restacking = false;
+        self.restack_left = None;
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = window;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1647,39 +1964,7 @@ impl SurfacePanel {
             {
                 previous.update(cx, |browser, cx| browser.set_visible(false, cx));
             }
-            if !self.browser_tabs.contains_key(&workspace) {
-                let created =
-                    crate::browser::BrowserPane::create(window, cx).map_err(SharedString::from);
-                if let Ok(browser) = &created {
-                    let expected = workspace.clone();
-                    cx.subscribe(browser, move |this, _, event, cx| {
-                        if this.browser_workspace.as_ref() != Some(&expected) {
-                            return;
-                        }
-                        match event {
-                            crate::browser::BrowserEvent::Inspected(capture) => {
-                                this.browser_capture = Some((**capture).clone());
-                                cx.notify();
-                            }
-                            crate::browser::BrowserEvent::Visited { url, title } => {
-                                cx.emit(SurfaceEvent::BrowserVisited {
-                                    workspace: expected.clone(),
-                                    url: url.clone(),
-                                    title: title.clone(),
-                                });
-                            }
-                            crate::browser::BrowserEvent::Typed(query) => {
-                                cx.emit(SurfaceEvent::BrowserTyped {
-                                    workspace: expected.clone(),
-                                    query: query.clone(),
-                                });
-                            }
-                        }
-                    })
-                    .detach();
-                }
-                self.browser_tabs.insert(workspace.clone(), created);
-            }
+            self.ensure_browser(&workspace, window, cx);
             if let Some(browser) = self
                 .browser_tabs
                 .get(&workspace)
@@ -1691,7 +1976,165 @@ impl SurfacePanel {
         }
         self.browser_workspace = Some(workspace);
         self.browser_capture = None;
+        if self.shows(Surface::Git) {
+            cx.emit(SurfaceEvent::RepositoryChanged);
+        }
         cx.notify();
+    }
+
+    /// Forget what belongs to the repository that was shown: nothing of it
+    /// may be staged, reverted or committed in the next.
+    fn forget_repository(&mut self) {
+        self.generation.clear();
+        self.generated = None;
+        self.commit_selection.clear();
+        self.checks_open = false;
+        self.checks = None;
+        self.changes = None;
+        self.staged_changes = None;
+        self.image_diffs.clear();
+        self.staged.clear();
+        self.comments.clear();
+        self.commenting = None;
+        self.reverting = None;
+        self.reverting_hunk = None;
+        self.expanded = None;
+        self.history.clear();
+        self.checkpoints.clear();
+        self.commit_view = None;
+        self.turn_view = None;
+        self.pull_request = None;
+        self.opening_pull_request = false;
+        self.lease_push = None;
+    }
+
+    /// The repositories beside the project's own in the workspace on screen,
+    /// and whether its own has uncommitted work.
+    pub fn set_repositories(
+        &mut self,
+        repositories: Vec<ginka_protocol::model::WorkspaceRepository>,
+        own_dirty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.own_dirty != own_dirty {
+            self.own_dirty = own_dirty;
+            cx.notify();
+        }
+        if self.repositories == repositories {
+            return;
+        }
+        self.repositories = repositories;
+        if self.shown_repository().is_none() && self.repository.is_some() {
+            self.show_repository(None, cx);
+        }
+        cx.notify();
+    }
+
+    /// The repository the Git and Files surfaces show, unless it is the project's own.
+    pub fn shown_repository(&self) -> Option<&ginka_protocol::model::WorkspaceRepository> {
+        let shown = self.repository.as_ref()?;
+        self.repositories.iter().find(|known| known.id == *shown)
+    }
+
+    /// Turn the Git and Files surfaces to another repository, and have it
+    /// read.
+    fn show_repository(&mut self, repository: Option<WorkspaceId>, cx: &mut Context<Self>) {
+        if self.repository == repository {
+            return;
+        }
+        self.repository = repository;
+        self.forget_repository();
+        // The open files stay: each tab knows its repository.
+        self.files.clear();
+        self.matches.clear();
+        self.tree_workspace = None;
+        self.file_explorer
+            .update(cx, |explorer, cx| explorer.clear(cx));
+        if self.shows(Surface::Files) {
+            self.browsing_files = true;
+            let query = self.finder.read(cx).value().to_string();
+            cx.emit(SurfaceEvent::FindFiles(query));
+        }
+        cx.emit(SurfaceEvent::RepositoryChanged);
+        cx.notify();
+    }
+
+    /// Which of the workspace's repositories the surface shows. Nothing in a
+    /// workspace that has only the one.
+    /// `surface` keeps the two that can be on screen at once apart.
+    fn repository_picker(
+        &self,
+        surface: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        if self.repositories.is_empty() {
+            return None;
+        }
+        let tokens = Tokens::global(cx).clone();
+        let own = self
+            .browser_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.parts())
+            .map(|(project, _)| project.0)
+            .unwrap_or_default();
+        let choices = std::iter::once((None, own, self.own_dirty)).chain(
+            self.repositories.iter().map(|known| {
+                (
+                    Some(known.id.clone()),
+                    known.name.clone(),
+                    known.status.dirty,
+                )
+            }),
+        );
+        let mut picker = chrome::segmented(cx);
+        for (id, name, dirty) in choices {
+            let on = self.repository == id;
+            picker = picker.child(
+                chrome::segment(
+                    SharedString::from(format!("{surface}-repository:{name}")),
+                    name,
+                    on,
+                    cx,
+                )
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(dirty, |this| {
+                    this.child(
+                        div()
+                            .size(px(5.))
+                            .rounded_full()
+                            .bg(tokens.colors().text_muted),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.show_repository(id.clone(), cx))),
+            );
+        }
+        let shared = self.shown_repository().is_some_and(|known| !known.own);
+        Some(
+            v_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_1p5()
+                .border_b_1()
+                .border_color(tokens.colors().border_subtle)
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("{surface}-repositories")))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .child(picker),
+                )
+                .when(shared, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .child(rust_i18n::t!("surface.git.repository.shared").to_string()),
+                    )
+                }),
+        )
     }
 
     /// Offer these pages under a workspace's address bar.
@@ -1737,6 +2180,15 @@ impl SurfacePanel {
         }
     }
 
+    /// Say whether a worktree is selected, so that the Git surface can tell a
+    /// diff on its way from one that will never come.
+    pub fn set_has_worktree(&mut self, has: bool, cx: &mut Context<Self>) {
+        if self.has_worktree != has {
+            self.has_worktree = has;
+            cx.notify();
+        }
+    }
+
     /// Hand the panel the index-only diff, separate from worktree edits.
     pub fn set_staged_changes(&mut self, changes: Option<Changes>, cx: &mut Context<Self>) {
         if self.staged_changes != changes {
@@ -1770,65 +2222,108 @@ impl SurfacePanel {
         }
     }
 
-    /// The strip across the top of the panel.
+    /// What the tab bar takes in when it is the panel's header: with one group
+    /// of tabs there is one strip across the top rather than a strip of
+    /// controls over a strip of tabs. A split has several tab bars and none of
+    /// them is the top of the panel, and the chooser has none.
+    pub fn header_in_tabs(&self, window: &Window, cx: &mut Context<Self>) -> Option<PanelHeader> {
+        self.header_is_tabs().then(|| PanelHeader {
+            leading: self.header_leading(window),
+            plus: self.choose_button(cx).into_any_element(),
+            controls: self.panel_controls(cx).into_any_element(),
+        })
+    }
+
+    fn header_is_tabs(&self) -> bool {
+        !self.choosing && matches!(self.dock.root(), Some(DockNode::Tabs { .. }))
+    }
+
+    /// Filling the window, the strip starts where the traffic lights are, and
+    /// keeps clear of them the way the centre's does.
+    fn header_leading(&self, window: &Window) -> Pixels {
+        if self.maximized {
+            ginka_ui::layout::leading_inset(window.is_fullscreen())
+        } else {
+            px(8.)
+        }
+    }
+
+    /// The panel's header where no tab bar can be it.
     ///
     /// The window has no title bar (`docs/ui.md` §3.1), so this is the right
     /// column's own header and it is the same height as the other two — three
     /// strips at three heights would read as three windows.
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         h_flex()
             .w_full()
             .flex_shrink_0()
             .h(ginka_ui::layout::HEADER_HEIGHT)
-            .px_3()
-            // Filling the window, the strip starts where the traffic lights
-            // are, and keeps clear of them the way the centre's does.
-            .when(self.maximized, |this| {
-                this.pl(ginka_ui::layout::TRAFFIC_LIGHT_INSET)
-            })
+            .pl(self.header_leading(window))
+            .pr_3()
             .justify_between()
             .items_center()
+            .child(self.choose_button(cx))
+            .child(self.panel_controls(cx))
+    }
+
+    fn choose_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        Button::new("choose-surface")
+            .icon(IconName::Plus)
+            .ghost()
+            .compact()
+            .small()
+            .tooltip(rust_i18n::t!("surface.choose").to_string())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_chooser(cx)))
+    }
+
+    /// Fill the window with the panel, or close it.
+    fn panel_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .flex_shrink_0()
+            .gap_1()
             .child(
-                Button::new("choose-surface")
-                    .icon(IconName::Plus)
+                Button::new("maximize-surfaces")
+                    .icon(if self.maximized {
+                        IconName::Minimize
+                    } else {
+                        IconName::Maximize
+                    })
                     .ghost()
                     .compact()
                     .small()
-                    .tooltip(rust_i18n::t!("surface.choose").to_string())
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_chooser(cx))),
+                    .tooltip(if self.maximized {
+                        rust_i18n::t!("surface.restore").to_string()
+                    } else {
+                        rust_i18n::t!("surface.maximize").to_string()
+                    })
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::ToggleMaximized))),
             )
             .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new("maximize-surfaces")
-                            .icon(if self.maximized {
-                                IconName::Minimize
-                            } else {
-                                IconName::Maximize
-                            })
-                            .ghost()
-                            .compact()
-                            .small()
-                            .tooltip(if self.maximized {
-                                rust_i18n::t!("surface.restore").to_string()
-                            } else {
-                                rust_i18n::t!("surface.maximize").to_string()
-                            })
-                            .on_click(
-                                cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::ToggleMaximized)),
-                            ),
-                    )
-                    .child(
-                        Button::new("close-surfaces")
-                            .icon(IconName::PanelRight)
-                            .ghost()
-                            .compact()
-                            .small()
-                            .tooltip(rust_i18n::t!("surface.close_panel").to_string())
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::Close))),
-                    ),
+                Button::new("close-surfaces")
+                    .icon(IconName::PanelRight)
+                    .ghost()
+                    .compact()
+                    .small()
+                    .tooltip(rust_i18n::t!("surface.close_panel").to_string())
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::Close))),
             )
+    }
+
+    /// What a surface's tab says: the page's title for a browser that has one
+    /// open, the surface's name otherwise.
+    fn tab_title(&self, surface: Surface, cx: &App) -> String {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if surface == Surface::Browser
+            && let Some(Ok(browser)) = self
+                .browser_workspace
+                .as_ref()
+                .and_then(|workspace| self.browser_tabs.get(workspace))
+            && let Some(title) = browser.read(cx).page_title(cx)
+        {
+            return title;
+        }
+        let _ = cx;
+        surface.title()
     }
 
     /// Say whether the panel fills the window, so its control says which way
@@ -1845,21 +2340,14 @@ impl SurfacePanel {
         h_flex()
             .id(surface.label())
             .w_full()
-            .px_3p5()
-            .py_3()
-            .gap_2p5()
+            .px_2()
+            .h(px(38.))
+            .gap_3()
             .items_center()
-            .rounded(px(tokens.radius.panel))
-            .bg(tokens.colors().bg_surface)
-            .border_1()
-            .border_color(tokens.colors().border_subtle)
-            .hover(|this| this.bg(tokens.colors().bg_raised))
-            .child(
-                surface
-                    .icon()
-                    .size_4()
-                    .text_color(tokens.colors().text_secondary),
-            )
+            .rounded(px(tokens.radius.row))
+            .cursor_pointer()
+            .hover(|this| this.bg(tokens.colors().row_hover()))
+            .child(chrome::icon_tile(surface.icon(), cx))
             .child(
                 div()
                     .text_sm()
@@ -1883,19 +2371,20 @@ impl SurfacePanel {
                     .gap_1p5()
                     .child(
                         div()
-                            .text_lg()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(tokens.colors().text_primary)
                             .child(rust_i18n::t!("surface.empty.title").to_string()),
                     )
                     .child(
                         div()
-                            .text_sm()
+                            .text_xs()
                             .text_color(tokens.colors().text_muted)
                             .child(rust_i18n::t!("surface.empty.hint").to_string()),
                     ),
             )
             .child(
-                v_flex().w_full().max_w(px(360.)).gap_2().children(
+                v_flex().w_full().max_w(px(240.)).gap_0p5().children(
                     Surface::ALL
                         .iter()
                         .map(|surface| self.chooser_button(*surface, cx).into_any_element()),
@@ -1908,30 +2397,35 @@ impl SurfacePanel {
         if let Some(view) = self.read_only_diff_view(cx) {
             return view;
         }
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .children(self.repository_picker("git", cx))
+            .child(self.git_changes(cx))
+            .into_any_element()
+    }
+
+    /// The changes, actions and commit box of the repository that is shown.
+    fn git_changes(&self, cx: &mut Context<Self>) -> AnyElement {
         let tokens = Tokens::global(cx).clone();
-        let Some(changes) = self.changes.clone() else {
+        let (Some(changes), Some(staged_changes)) =
+            (self.changes.clone(), self.staged_changes.clone())
+        else {
             return v_flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
+                .px_6()
                 .child(
                     div()
                         .text_sm()
+                        .text_center()
                         .text_color(tokens.colors().text_muted)
-                        .child(rust_i18n::t!("surface.git.reading").to_string()),
-                )
-                .into_any_element();
-        };
-        let Some(staged_changes) = self.staged_changes.clone() else {
-            return v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(tokens.colors().text_muted)
-                        .child(rust_i18n::t!("surface.git.reading").to_string()),
+                        .child(if self.has_worktree {
+                            rust_i18n::t!("surface.git.reading").to_string()
+                        } else {
+                            rust_i18n::t!("surface.git.no_worktree").to_string()
+                        }),
                 )
                 .into_any_element();
         };
@@ -1941,11 +2435,11 @@ impl SurfacePanel {
                 .flex_1()
                 .child(self.git_remote_actions(cx))
                 .children(self.pull_request_line(cx))
+                .children(self.watch_line(cx))
+                .children(self.stack_line(cx))
                 .children(self.git_checks(cx))
                 .when(self.history_open, |this| this.child(self.git_history(cx)))
                 .when(self.turns_open, |this| this.child(self.git_turns(cx)))
-                .child(self.diff_filter_input(cx))
-                .child(self.diff_context_control(cx))
                 .child(
                     div()
                         .flex_1()
@@ -1977,16 +2471,17 @@ impl SurfacePanel {
             .overflow_y_scroll()
             .child(self.git_remote_actions(cx))
             .children(self.pull_request_line(cx))
+            .children(self.watch_line(cx))
+            .children(self.stack_line(cx))
             .children(self.git_checks(cx))
             .when(self.history_open, |this| this.child(self.git_history(cx)))
             .when(self.turns_open, |this| this.child(self.git_turns(cx)))
             .child(self.diff_filter_input(cx))
-            .child(self.diff_context_control(cx))
             .child(
                 h_flex()
                     .w_full()
                     .px_3()
-                    .py_1p5()
+                    .py_1()
                     .gap_2()
                     .items_center()
                     .child(
@@ -2016,7 +2511,8 @@ impl SurfacePanel {
                             .text_xs()
                             .text_color(tokens.colors().status_error)
                             .child(format!("-{removed}")),
-                    ),
+                    )
+                    .child(self.diff_context_control(cx)),
             )
             .when(visible == 0, |this| {
                 this.child(
@@ -2060,44 +2556,43 @@ impl SurfacePanel {
 
     /// Switch the number of context lines without changing Git's review state.
     fn diff_context_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx).clone();
-        h_flex()
-            .w_full()
-            .px_3()
-            .py_1()
-            .gap_1()
-            .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .text_xs()
-                    .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("surface.git.context").to_string()),
-            )
-            .children([3_u8, 10, 25].map(|lines| {
-                Button::new(format!("diff-context-{lines}"))
-                    .ghost()
-                    .compact()
-                    .small()
-                    .label(if self.diff_context == lines {
-                        format!("{lines} ✓")
-                    } else {
-                        lines.to_string()
-                    })
-                    .tooltip(rust_i18n::t!("surface.git.context_tooltip").to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.diff_context == lines {
-                            return;
-                        }
-                        this.diff_context = lines;
-                        this.reverting_hunk = None;
-                        cx.emit(SurfaceEvent::DiffContextChanged {
-                            commit: this.commit_view.as_ref().map(|(commit, _)| commit.clone()),
-                            turn: this.turn_view.as_ref().map(|(turn, _)| turn.clone()),
-                        });
-                        cx.notify();
-                    }))
-            }))
+        let panel = cx.entity();
+        let now = self.diff_context;
+        Button::new("diff-context")
+            .ghost()
+            .compact()
+            .xsmall()
+            .label(rust_i18n::t!("surface.git.context", lines = now).to_string())
+            .dropdown_caret(true)
+            .tooltip(rust_i18n::t!("surface.git.context_tooltip").to_string())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                [3_u8, 10, 25].into_iter().fold(menu, |menu, lines| {
+                    let panel = panel.clone();
+                    menu.item(
+                        PopupMenuItem::new(
+                            rust_i18n::t!("surface.git.context", lines = lines).to_string(),
+                        )
+                        .checked(lines == now)
+                        .on_click(move |_, _, cx| {
+                            panel.update(cx, |this, cx| this.set_diff_context(lines, cx))
+                        }),
+                    )
+                })
+            })
+    }
+
+    /// Read the diff on screen again with `lines` of context.
+    fn set_diff_context(&mut self, lines: u8, cx: &mut Context<Self>) {
+        if self.diff_context == lines {
+            return;
+        }
+        self.diff_context = lines;
+        self.reverting_hunk = None;
+        cx.emit(SurfaceEvent::DiffContextChanged {
+            commit: self.commit_view.as_ref().map(|(commit, _)| commit.clone()),
+            turn: self.turn_view.as_ref().map(|(turn, _)| turn.clone()),
+        });
+        cx.notify();
     }
 
     /// One side of the index boundary and the files on that side.
@@ -2125,28 +2620,24 @@ impl SurfacePanel {
                     } else {
                         rust_i18n::t!("surface.git.section.unstaged").to_string()
                     }))
-                    .children(
+                    .child(chrome::segmented(cx).children(
                         [(false, "surface.git.unified"), (true, "surface.git.split")].map(
                             |(split, key)| {
-                                let on = self.split == split;
-                                div()
-                                    .id(SharedString::from(format!("diff-layout:{staged}:{split}")))
-                                    .px_1p5()
-                                    .rounded(px(4.))
-                                    .cursor_pointer()
-                                    .when(on, |this| {
-                                        this.bg(tokens.colors().row_active())
-                                            .text_color(tokens.colors().text_primary)
-                                    })
-                                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                chrome::segment(
+                                    SharedString::from(format!("diff-layout:{staged}:{split}")),
+                                    rust_i18n::t!(key).to_string(),
+                                    self.split == split,
+                                    cx,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.split = split;
                                         cx.notify();
-                                    }))
-                                    .child(rust_i18n::t!(key).to_string())
+                                    },
+                                ))
                             },
                         ),
-                    ),
+                    )),
             )
             .children(
                 changes
@@ -2161,13 +2652,19 @@ impl SurfacePanel {
     fn git_remote_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
         let history_open = self.history_open;
-        let turns_open = self.turns_open;
         let checks_open = self.checks_open;
+        let watching = self
+            .pull_request_watch
+            .as_ref()
+            .is_some_and(|watch| watch.ended.is_none());
         h_flex()
             .w_full()
             .px_3()
             .py_1p5()
-            .gap_2()
+            .gap_1()
+            // A narrow panel puts the last of them on a second line: cut off
+            // at the edge they could not be reached.
+            .flex_wrap()
             .border_b_1()
             .border_color(tokens.colors().border_subtle)
             .child(
@@ -2179,15 +2676,6 @@ impl SurfacePanel {
                     .label(rust_i18n::t!("surface.git.sync").to_string())
                     .tooltip(rust_i18n::t!("surface.git.sync_tooltip").to_string())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::Sync))),
-            )
-            .child(
-                Button::new("git-pull")
-                    .ghost()
-                    .compact()
-                    .small()
-                    .label(rust_i18n::t!("surface.git.pull").to_string())
-                    .tooltip(rust_i18n::t!("surface.git.pull_tooltip").to_string())
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::Pull))),
             )
             .child(
                 Button::new("git-push")
@@ -2221,25 +2709,52 @@ impl SurfacePanel {
                         cx.notify();
                     }))
             }))
-            .child(
-                Button::new("git-create-pr")
+            .children(self.publish.map(|armed| {
+                // Two activations: the code leaves this machine.
+                Button::new("git-publish")
                     .ghost()
                     .compact()
                     .small()
-                    .label(if self.opening_pull_request {
-                        rust_i18n::t!("surface.git.create_pr.working").to_string()
+                    .label(if self.publishing {
+                        rust_i18n::t!("surface.git.publish.working").to_string()
+                    } else if armed {
+                        rust_i18n::t!("surface.git.publish.confirm").to_string()
                     } else {
-                        rust_i18n::t!("surface.git.create_pr").to_string()
+                        rust_i18n::t!("surface.git.publish").to_string()
                     })
-                    .tooltip(rust_i18n::t!("surface.git.create_pr_tooltip").to_string())
-                    .disabled(self.opening_pull_request)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.opening_pull_request = true;
-                        this.pull_request = None;
-                        cx.emit(SurfaceEvent::CreatePullRequest);
+                    .tooltip(rust_i18n::t!("surface.git.publish_tooltip").to_string())
+                    .disabled(self.publishing)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.publish = Some(!armed);
+                        if armed {
+                            this.publishing = true;
+                            this.pull_request = None;
+                            cx.emit(SurfaceEvent::Publish);
+                        }
                         cx.notify();
-                    })),
-            )
+                    }))
+            }))
+            .when(!self.open_pull_request, |row| {
+                row.child(
+                    Button::new("git-create-pr")
+                        .ghost()
+                        .compact()
+                        .small()
+                        .label(if self.opening_pull_request {
+                            rust_i18n::t!("surface.git.create_pr.working").to_string()
+                        } else {
+                            rust_i18n::t!("surface.git.create_pr").to_string()
+                        })
+                        .tooltip(rust_i18n::t!("surface.git.create_pr_tooltip").to_string())
+                        .disabled(self.opening_pull_request)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.opening_pull_request = true;
+                            this.pull_request = None;
+                            cx.emit(SurfaceEvent::CreatePullRequest);
+                            cx.notify();
+                        })),
+                )
+            })
             .when(self.open_pull_request, |row| {
                 // Orca's "Fix broken checks": what failed, and where its log
                 // is, goes to the agent; nothing is sent when all is green.
@@ -2252,6 +2767,23 @@ impl SurfacePanel {
                         .tooltip(rust_i18n::t!("surface.git.fix_checks_tooltip").to_string())
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(SurfaceEvent::FixChecks))),
                 )
+                // Only the workspace's own can be watched.
+                .children(self.repository.is_none().then(|| {
+                    Button::new("git-watch-pr")
+                        .ghost()
+                        .compact()
+                        .small()
+                        .selected(watching)
+                        .label(if watching {
+                            rust_i18n::t!("surface.git.watching").to_string()
+                        } else {
+                            rust_i18n::t!("surface.git.watch").to_string()
+                        })
+                        .tooltip(rust_i18n::t!("surface.git.watch_tooltip").to_string())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(SurfaceEvent::WatchPullRequest(!watching))
+                        }))
+                }))
                 .child(
                     Button::new("git-checks")
                         .ghost()
@@ -2270,21 +2802,7 @@ impl SurfacePanel {
                         })),
                 )
             })
-            .child(
-                Button::new("git-create-pr-written")
-                    .ghost()
-                    .compact()
-                    .small()
-                    .label(rust_i18n::t!("surface.git.create_pr_written").to_string())
-                    .tooltip(rust_i18n::t!("surface.git.create_pr_written_tooltip").to_string())
-                    .disabled(self.opening_pull_request)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.opening_pull_request = true;
-                        this.pull_request = None;
-                        cx.emit(SurfaceEvent::CreateGeneratedPullRequest);
-                        cx.notify();
-                    })),
-            )
+            .child(div().flex_1())
             .child(
                 Button::new("git-history")
                     .ghost()
@@ -2300,18 +2818,125 @@ impl SurfacePanel {
                         cx.notify();
                     })),
             )
+            .child(self.git_more_menu(cx))
+    }
+
+    /// What is done to the branch less often, or read rather than done. One
+    /// row of eight verbs gave *Pull* and a second way to open a pull request
+    /// the same weight as *Sync*.
+    fn git_more_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let panel = cx.entity();
+        let turns_open = self.turns_open;
+        let can_open = !self.open_pull_request && !self.opening_pull_request;
+        Button::new("git-more")
+            .ghost()
+            .compact()
+            .small()
+            .icon(IconName::Ellipsis)
+            .tooltip(rust_i18n::t!("surface.git.more").to_string())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let (pull, written, turns) = (panel.clone(), panel.clone(), panel.clone());
+                menu.item(
+                    PopupMenuItem::new(rust_i18n::t!("surface.git.pull").to_string()).on_click(
+                        move |_, _, cx| pull.update(cx, |_, cx| cx.emit(SurfaceEvent::Pull)),
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(rust_i18n::t!("surface.git.create_pr_written").to_string())
+                        .disabled(!can_open)
+                        .on_click(move |_, _, cx| {
+                            written.update(cx, |this, cx| {
+                                this.opening_pull_request = true;
+                                this.pull_request = None;
+                                cx.emit(SurfaceEvent::CreateGeneratedPullRequest);
+                                cx.notify();
+                            })
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(rust_i18n::t!("surface.git.turns").to_string())
+                        .checked(turns_open)
+                        .on_click(move |_, _, cx| {
+                            turns.update(cx, |this, cx| {
+                                this.turns_open = !turns_open;
+                                cx.notify();
+                            })
+                        }),
+                )
+            })
+    }
+
+    /// What the branch is stacked on, or what is on it, and the way to put
+    /// the stack back in order.
+    fn stack_line(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let stack = self.stack.clone()?;
+        let tokens = Tokens::global(cx).clone();
+        let line = h_flex()
+            .w_full()
+            .gap_2()
             .child(
-                Button::new("git-turns")
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if stack.due {
+                        tokens.colors().status_attention
+                    } else {
+                        tokens.colors().text_muted
+                    })
+                    .child(stack.text),
+            )
+            .child(
+                Button::new("git-restack")
                     .ghost()
                     .compact()
                     .small()
-                    .label(rust_i18n::t!("surface.git.turns").to_string())
-                    .tooltip(rust_i18n::t!("surface.git.turns_tooltip").to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.turns_open = !turns_open;
+                    .label(if self.restacking {
+                        rust_i18n::t!("surface.git.restack.working").to_string()
+                    } else {
+                        rust_i18n::t!("surface.git.restack").to_string()
+                    })
+                    .tooltip(rust_i18n::t!("surface.git.restack_tooltip").to_string())
+                    .disabled(self.restacking)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.restacking = true;
+                        this.restack_left = None;
+                        cx.emit(SurfaceEvent::Restack);
                         cx.notify();
                     })),
-            )
+            );
+        Some(
+            v_flex()
+                .w_full()
+                .px_3()
+                .py_1()
+                .gap_1()
+                .text_xs()
+                .border_b_1()
+                .border_color(tokens.colors().border_subtle)
+                .child(line)
+                .children(self.restack_left.clone().map(|left| {
+                    div()
+                        .w_full()
+                        .text_color(tokens.colors().status_error)
+                        .child(left)
+                })),
+        )
+    }
+
+    /// Why the open pull request is no longer being watched.
+    fn watch_line(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let why = self.pull_request_watch.as_ref()?.ended?;
+        self.open_pull_request.then(|| {
+            div()
+                .w_full()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(Tokens::global(cx).colors().text_muted)
+                .child(ginka_ui::checks::watch_ended(why))
+        })
     }
 
     /// The pull request's checks, failures first, under a line that sums
@@ -2956,11 +3581,10 @@ impl SurfacePanel {
     /// once you have read them, and a box at the top invites writing it first.
     fn commit_box(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
-        let open = self.message.clone();
-        let generating = self.generating;
-        // Offered only while the last commit is still this clone's alone:
-        // the daemon refuses the rest, and a button that always fails is noise.
-        let amendable = self.history.first().is_some_and(|head| !head.published);
+        let selected = self.commit_selection.active();
+        let count = self.commit_selection.count(self.commit_files());
+        let blocked = self.generation.active() || (selected && count == 0);
+        let amendable = !selected && self.history.first().is_some_and(|head| !head.published);
 
         v_flex()
             .w_full()
@@ -2968,6 +3592,54 @@ impl SurfacePanel {
             .gap_1p5()
             .border_t_1()
             .border_color(tokens.colors().border_subtle)
+            .when(selected, |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(tokens.colors().text_secondary)
+                                        .child(
+                                            rust_i18n::t!(
+                                                "surface.git.selected_files",
+                                                count = count
+                                            )
+                                            .to_string(),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("clear-commit-selection")
+                                        .ghost()
+                                        .compact()
+                                        .small()
+                                        .disabled(self.generation.active())
+                                        .label(
+                                            rust_i18n::t!("surface.git.clear_selection")
+                                                .to_string(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.commit_selection.clear();
+                                            this.complaint = None;
+                                            this.commit_refused = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tokens.colors().text_muted)
+                                .child(rust_i18n::t!("surface.git.selection_hint").to_string()),
+                        ),
+                )
+            })
             .children(self.complaint.clone().map(|why| {
                 div()
                     .w_full()
@@ -2978,9 +3650,7 @@ impl SurfacePanel {
                     .text_color(tokens.colors().status_error)
                     .child(why)
             }))
-            .when(self.commit_refused, |this| {
-                // Orca's "Fix with AI": the hook said what is wrong, and the
-                // agent that wrote the code is the one to fix it.
+            .when(self.commit_refused && !selected, |this| {
                 this.child(
                     Button::new("commit-fix-with-agent")
                         .ghost()
@@ -3007,154 +3677,134 @@ impl SurfacePanel {
                         })),
                 )
             })
-            .child(match open {
+            .child(match self.message.clone() {
                 Some(state) => v_flex()
                     .w_full()
                     .gap_1p5()
                     .child(
                         div()
                             .w_full()
-                            .px_2()
-                            .py_1p5()
+                            .px_1()
+                            .py_0p5()
                             .rounded(px(tokens.radius.panel))
                             .bg(tokens.colors().bg_surface)
                             .border_1()
-                            .border_color(tokens.colors().border_subtle)
-                            .child(Textarea::new(&state)),
+                            .border_color(tokens.colors().accent.opacity(0.55))
+                            .child(Textarea::new(&state).appearance(false)),
                     )
                     .child(
                         h_flex()
                             .w_full()
                             .gap_2()
+                            .flex_wrap()
                             .child(
-                                div()
-                                    .id("commit")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(tokens.radius.row))
-                                    .bg(tokens.colors().primary_fill())
-                                    .text_xs()
-                                    .text_color(tokens.colors().bg_window_opaque())
-                                    .cursor_pointer()
-                                    .hover(|this| this.bg(tokens.colors().accent))
+                                Button::new("commit")
+                                    .primary()
+                                    .small()
+                                    .disabled(blocked)
+                                    .label(rust_i18n::t!("surface.git.commit").to_string())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.commit(CommitThen::Nothing, false, cx)
-                                    }))
-                                    .child(rust_i18n::t!("surface.git.commit").to_string()),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id("commit-push")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(tokens.radius.row))
-                                    .text_xs()
-                                    .text_color(tokens.colors().text_secondary)
-                                    .cursor_pointer()
-                                    .hover(|this| this.bg(tokens.colors().row_hover()))
+                                Button::new("commit-push")
+                                    .ghost()
+                                    .compact()
+                                    .small()
+                                    .disabled(blocked)
+                                    .label(rust_i18n::t!("surface.git.commit_push").to_string())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.commit(CommitThen::Push, false, cx)
-                                    }))
-                                    .child(rust_i18n::t!("surface.git.commit_push").to_string()),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id("commit-pr")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(tokens.radius.row))
-                                    .text_xs()
-                                    .text_color(tokens.colors().text_secondary)
-                                    .cursor_pointer()
-                                    .hover(|this| this.bg(tokens.colors().row_hover()))
+                                Button::new("commit-pr")
+                                    .ghost()
+                                    .compact()
+                                    .small()
+                                    .disabled(blocked)
+                                    .label(rust_i18n::t!("surface.git.commit_pr").to_string())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.opening_pull_request = true;
-                                        this.pull_request = None;
                                         this.commit(CommitThen::PullRequest, false, cx)
-                                    }))
-                                    .child(rust_i18n::t!("surface.git.commit_pr").to_string()),
+                                    })),
                             )
                             .when(amendable, |row| {
                                 row.child(
-                                    div()
-                                        .id("commit-amend")
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded(px(tokens.radius.row))
-                                        .text_xs()
-                                        .text_color(tokens.colors().text_secondary)
-                                        .cursor_pointer()
-                                        .hover(|this| this.bg(tokens.colors().row_hover()))
-                                        .tooltip(|window, cx| {
-                                            Tooltip::new(
-                                                rust_i18n::t!("surface.git.amend_hint").to_string(),
-                                            )
-                                            .build(window, cx)
-                                        })
+                                    Button::new("commit-amend")
+                                        .ghost()
+                                        .compact()
+                                        .small()
+                                        .disabled(blocked)
+                                        .label(rust_i18n::t!("surface.git.amend").to_string())
+                                        .tooltip(
+                                            rust_i18n::t!("surface.git.amend_hint").to_string(),
+                                        )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.commit(CommitThen::Nothing, true, cx)
-                                        }))
-                                        .child(rust_i18n::t!("surface.git.amend").to_string()),
+                                        })),
                                 )
                             })
                             .child(
-                                div()
-                                    .id("generate-commit")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(tokens.radius.row))
-                                    .text_xs()
-                                    .text_color(tokens.colors().text_secondary)
-                                    .cursor_pointer()
-                                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.generating {
-                                            return;
-                                        }
-                                        this.generating = true;
-                                        this.complaint = None;
-                                        cx.emit(SurfaceEvent::GenerateCommitMessage {
-                                            only_staged: this.only_staged(),
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(if generating {
+                                Button::new("generate-commit")
+                                    .ghost()
+                                    .compact()
+                                    .small()
+                                    .disabled(blocked)
+                                    .label(if self.generation.active() {
                                         rust_i18n::t!("surface.git.generating").to_string()
                                     } else {
                                         rust_i18n::t!("surface.git.generate").to_string()
-                                    }),
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.generation.active() || !this.valid_commit_scope(cx)
+                                        {
+                                            return;
+                                        }
+                                        let generation_id = uuid::Uuid::new_v4().to_string();
+                                        this.generation.start(generation_id.clone());
+                                        this.complaint = None;
+                                        cx.emit(SurfaceEvent::GenerateCommitMessage {
+                                            generation_id,
+                                            only_staged: this.only_staged(),
+                                            paths: this.commit_selection.paths(this.commit_files()),
+                                        });
+                                        cx.notify();
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id("cancel-commit")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(tokens.radius.row))
-                                    .text_xs()
-                                    .text_color(tokens.colors().text_muted)
-                                    .cursor_pointer()
-                                    .hover(|this| this.bg(tokens.colors().row_hover()))
+                                Button::new("cancel-commit")
+                                    .ghost()
+                                    .compact()
+                                    .small()
+                                    .label(rust_i18n::t!("surface.git.cancel").to_string())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.message = None;
                                         this.complaint = None;
                                         cx.notify();
-                                    }))
-                                    .child(rust_i18n::t!("surface.git.cancel").to_string()),
+                                    })),
                             ),
                     )
                     .into_any_element(),
+                // Drawn as the field it opens, so the way to commit is the
+                // one thing under the files that looks like somewhere to type.
                 None => div()
                     .id("write-commit")
+                    .tab_index(0)
                     .w_full()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded(px(tokens.radius.row))
-                    .text_xs()
-                    .text_color(tokens.colors().text_secondary)
-                    .cursor_pointer()
-                    .hover(|this| this.bg(tokens.colors().row_hover()))
-                    .on_click(cx.listener(|this, _, window, cx| this.write_commit(window, cx)))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(tokens.radius.panel))
+                    .border_1()
+                    .border_color(tokens.colors().border_strong)
+                    .bg(tokens.colors().bg_surface)
+                    .text_size(px(12.5))
+                    .text_color(tokens.colors().text_muted)
+                    .cursor_text()
+                    .hover(|this| this.bg(tokens.colors().surface_hover()))
+                    .focus_visible(|this| this.border_color(tokens.colors().accent.opacity(0.55)))
                     .child(rust_i18n::t!("surface.git.write_commit").to_string())
+                    .on_click(cx.listener(|this, _, window, cx| this.write_commit(window, cx)))
                     .into_any_element(),
             })
     }
@@ -3175,6 +3825,12 @@ impl SurfacePanel {
 
     /// Hand the message to the shell, which is the one holding the daemon.
     fn commit(&mut self, then: CommitThen, amend: bool, cx: &mut Context<Self>) {
+        if self.generation.active()
+            || (amend && self.commit_selection.active())
+            || !self.valid_commit_scope(cx)
+        {
+            return;
+        }
         let Some(state) = self.message.as_ref() else {
             return;
         };
@@ -3188,11 +3844,16 @@ impl SurfacePanel {
             cx.notify();
             return;
         }
+        if matches!(then, CommitThen::PullRequest) {
+            self.opening_pull_request = true;
+            self.pull_request = None;
+        }
         cx.emit(SurfaceEvent::Commit {
             message,
             only_staged: self.only_staged(),
             then,
             amend,
+            paths: self.commit_selection.paths(self.commit_files()),
         });
     }
 
@@ -3433,6 +4094,25 @@ impl SurfacePanel {
         let expand_key = row_key.clone();
         let mono = gpui_component::Theme::global(cx).mono_font_family.clone();
 
+        let selected_path = file.path.clone();
+        let selection = Checkbox::new(SharedString::from(format!("commit-select:{row_key}")))
+            .small()
+            .checked(self.commit_selection.contains(&file.path))
+            .disabled(self.generation.active())
+            .accessibility_label(
+                rust_i18n::t!("surface.git.select_file", path = file.path.as_str()).to_string(),
+            )
+            .tooltip(rust_i18n::t!("surface.git.selection_hint").to_string())
+            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                cx.stop_propagation();
+                this.commit_selection.set(selected_path.clone(), *checked);
+                this.complaint = None;
+                this.commit_refused = false;
+                cx.notify();
+            }));
+        let selected = self.commit_selection.contains(&file.path);
+        let selection = ginka_ui::field::outlined(selection, selected, cx);
+
         v_flex()
             .w_full()
             .child(
@@ -3450,6 +4130,7 @@ impl SurfacePanel {
                         this.expanded = (!expanded).then(|| expand_key.clone());
                         cx.notify();
                     }))
+                    .child(selection)
                     .child(
                         div()
                             .w(px(26.))
@@ -3901,6 +4582,45 @@ impl SurfacePanel {
                 })
                 .collect::<Vec<_>>()
         };
+        let model_name = |model: &str| {
+            if model.is_empty() {
+                rust_i18n::t!("surface.reports.unnamed_model").to_string()
+            } else {
+                model.to_string()
+            }
+        };
+        // Each can be ticked, which narrows everything above and below.
+        let model_rows: Vec<AnyElement> = usage
+            .by_model
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let model = entry.label.clone();
+                let ticked = self.usage_models.contains(&model);
+                h_flex()
+                    .w_full()
+                    .pl_3()
+                    .items_center()
+                    .child(ginka_ui::field::outlined(
+                        Checkbox::new(("report-model", index))
+                            .checked(ticked)
+                            .accessibility_label(model_name(&model))
+                            .tooltip(rust_i18n::t!("surface.reports.only_this").to_string())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                ginka_ui::reports::toggle_model(&mut this.usage_models, &model);
+                                cx.emit(SurfaceEvent::UsageModelsChanged);
+                                cx.notify();
+                            })),
+                        ticked,
+                        cx,
+                    ))
+                    .child(div().flex_1().min_w_0().child(row(
+                        model_name(&entry.label),
+                        ginka_ui::reports::totals_line(&entry.totals),
+                    )))
+                    .into_any_element()
+            })
+            .collect();
         let at_the_wall = rust_i18n::t!("composer.account.at_wall").to_string();
         let plan_rows: Vec<AnyElement> = usage
             .plans
@@ -3939,6 +4659,48 @@ impl SurfacePanel {
                     .text_color(tokens.colors().text_muted)
                     .child(rust_i18n::t!("surface.reports.no_reading").to_string())
             }))
+            .children((!self.usage_models.is_empty()).then(|| {
+                let models = self
+                    .usage_models
+                    .iter()
+                    .map(|model| model_name(model))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                h_flex()
+                    .mx_3()
+                    .mt_3()
+                    .pl_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(tokens.radius.row))
+                    .bg(tokens.colors().row_active())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(tokens.colors().text_primary)
+                            .child(
+                                rust_i18n::t!("surface.reports.only_models", models = models)
+                                    .to_string(),
+                            ),
+                    )
+                    .child(
+                        Button::new("reports-all-models")
+                            .ghost()
+                            .compact()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .child(rust_i18n::t!("surface.reports.all_models").to_string()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.usage_models.clear();
+                                cx.emit(SurfaceEvent::UsageModelsChanged);
+                                cx.notify();
+                            })),
+                    )
+            }))
             .child(heading(
                 rust_i18n::t!("surface.reports.by_account").to_string(),
             ))
@@ -3954,7 +4716,7 @@ impl SurfacePanel {
             .child(heading(
                 rust_i18n::t!("surface.reports.by_model").to_string(),
             ))
-            .children(usage_rows(&usage.by_model))
+            .children(model_rows)
             .child(heading(rust_i18n::t!("surface.reports.by_day").to_string()))
             .children(usage_rows(&usage.by_day))
             // Where the estimates came from, so a `≈` is never unexplained.
@@ -4017,9 +4779,11 @@ impl SurfacePanel {
         let visible_count = visible.len();
         let scope = self.skill_filter.scope;
         let state = self.skill_filter.state;
-        let active_bg = tokens.colors().row_active();
         let local_paths = self.local_paths;
 
+        let form = self
+            .skill_form_open
+            .then(|| self.skill_form(cx).into_any_element());
         let rows = visible.into_iter().map(|skill| {
             let request = ginka_ui::skills::toggle_request(&skill);
             let name = request.name.clone();
@@ -4158,123 +4922,91 @@ impl SurfacePanel {
                     .border_b_1()
                     .border_color(tokens.colors().border_subtle)
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(ginka_ui::field::input(&self.skill_name))
-                            .child(ginka_ui::field::input(&self.skill_description))
-                            .child(Textarea::new(&self.skill_body).h(px(80.)))
+                        h_flex()
+                            .w_full()
+                            .gap_2()
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("skill-create-user")
-                                            .ghost()
-                                            .when(!self.skill_create_project, |this| {
-                                                this.bg(active_bg)
-                                            })
-                                            .child(format!(
-                                                "{}{}",
-                                                if self.skill_create_project {
-                                                    ""
-                                                } else {
-                                                    "✓ "
-                                                },
-                                                rust_i18n::t!("surface.skills.scope.user")
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.skill_create_project = false;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(self.skill_project_available, |this| {
-                                        this.child(
-                                            Button::new("skill-create-project")
-                                                .ghost()
-                                                .when(self.skill_create_project, |this| {
-                                                    this.bg(active_bg)
-                                                })
-                                                .child(format!(
-                                                    "{}{}",
-                                                    if self.skill_create_project {
-                                                        "✓ "
-                                                    } else {
-                                                        ""
-                                                    },
-                                                    rust_i18n::t!("surface.skills.scope.project")
-                                                ))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.skill_create_project = true;
-                                                    cx.notify();
-                                                })),
-                                        )
+                                div()
+                                    .flex_1()
+                                    .child(ginka_ui::field::input(&self.skill_finder)),
+                            )
+                            .child(
+                                Button::new("skill-new")
+                                    .ghost()
+                                    .compact()
+                                    .icon(if self.skill_form_open {
+                                        IconName::Close
+                                    } else {
+                                        IconName::Plus
                                     })
-                                    .child(div().flex_1())
-                                    .child(
-                                        Button::new("skill-create")
-                                            .disabled(self.skill_creating)
-                                            .child(
-                                                rust_i18n::t!("surface.skills.create.action")
-                                                    .to_string(),
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                cx.emit(SurfaceEvent::CreateSkill {
-                                                    name: this
-                                                        .skill_name
-                                                        .read(cx)
-                                                        .value()
-                                                        .to_string(),
-                                                    description: this
-                                                        .skill_description
-                                                        .read(cx)
-                                                        .value()
-                                                        .to_string(),
-                                                    body: this
-                                                        .skill_body
-                                                        .read(cx)
-                                                        .value()
-                                                        .to_string(),
-                                                    project: this.skill_create_project,
-                                                });
-                                            })),
-                                    ),
+                                    .label(if self.skill_form_open {
+                                        rust_i18n::t!("surface.git.cancel").to_string()
+                                    } else {
+                                        rust_i18n::t!("surface.skills.create.new").to_string()
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.skill_form_open = !this.skill_form_open;
+                                        if this.skill_form_open {
+                                            this.skill_name.update(cx, |name, cx| {
+                                                name.focus(window, cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
                             ),
                     )
-                    .child(ginka_ui::field::input(&self.skill_finder))
+                    .children(form)
                     .child(
                         h_flex()
                             .w_full()
-                            .gap_1()
+                            .gap_2()
+                            .flex_wrap()
+                            .items_center()
                             .child(
-                                Button::new("skill-scope-all")
-                                    .ghost()
-                                    .when(scope == ScopeFilter::All, |this| this.bg(active_bg))
-                                    .child(rust_i18n::t!("surface.skills.filter.all").to_string())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.skill_filter.scope = ScopeFilter::All;
-                                        cx.notify();
-                                    })),
+                                chrome::segmented(cx).children(
+                                    [
+                                        (ScopeFilter::All, "surface.skills.filter.all"),
+                                        (ScopeFilter::Project, "surface.skills.filter.project"),
+                                        (ScopeFilter::User, "surface.skills.filter.user"),
+                                    ]
+                                    .map(|(value, key)| {
+                                        chrome::segment(
+                                            SharedString::from(format!("skill-scope:{key}")),
+                                            rust_i18n::t!(key).to_string(),
+                                            scope == value,
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.skill_filter.scope = value;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                                ),
                             )
                             .child(
-                                Button::new("skill-scope-project")
-                                    .ghost()
-                                    .when(scope == ScopeFilter::Project, |this| this.bg(active_bg))
-                                    .child(
-                                        rust_i18n::t!("surface.skills.scope.project").to_string(),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.skill_filter.scope = ScopeFilter::Project;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("skill-scope-user")
-                                    .ghost()
-                                    .when(scope == ScopeFilter::User, |this| this.bg(active_bg))
-                                    .child(rust_i18n::t!("surface.skills.scope.user").to_string())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.skill_filter.scope = ScopeFilter::User;
-                                        cx.notify();
-                                    })),
+                                chrome::segmented(cx).children(
+                                    [
+                                        (StateFilter::All, "surface.skills.filter.any_state"),
+                                        (StateFilter::Enabled, "surface.skills.filter.enabled"),
+                                        (StateFilter::Disabled, "surface.skills.filter.disabled"),
+                                    ]
+                                    .map(|(value, key)| {
+                                        chrome::segment(
+                                            SharedString::from(format!("skill-state:{key}")),
+                                            rust_i18n::t!(key).to_string(),
+                                            state == value,
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.skill_filter.state = value;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                                ),
                             )
                             .child(div().flex_1())
                             .child(
@@ -4289,44 +5021,6 @@ impl SurfacePanel {
                                         )
                                         .to_string(),
                                     ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                Button::new("skill-state-all")
-                                    .ghost()
-                                    .when(state == StateFilter::All, |this| this.bg(active_bg))
-                                    .child(
-                                        rust_i18n::t!("surface.skills.filter.any_state")
-                                            .to_string(),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.skill_filter.state = StateFilter::All;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("skill-state-enabled")
-                                    .ghost()
-                                    .when(state == StateFilter::Enabled, |this| this.bg(active_bg))
-                                    .child(rust_i18n::t!("surface.skills.enabled").to_string())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.skill_filter.state = StateFilter::Enabled;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("skill-state-disabled")
-                                    .ghost()
-                                    .when(state == StateFilter::Disabled, |this| this.bg(active_bg))
-                                    .child(rust_i18n::t!("surface.skills.disabled").to_string())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.skill_filter.state = StateFilter::Disabled;
-                                        cx.notify();
-                                    })),
                             ),
                     ),
             )
@@ -4373,6 +5067,68 @@ impl SurfacePanel {
             .into_any_element()
     }
 
+    /// The form a new skill is written in: its name, what it is for, what it
+    /// says, and whether it belongs to the reader or to the project.
+    fn skill_form(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let scopes = [
+            (false, "surface.skills.filter.user"),
+            (true, "surface.skills.filter.project"),
+        ];
+        chrome::tray(cx).child(
+            chrome::card(cx)
+                .p_2()
+                .gap_1p5()
+                .child(ginka_ui::field::input(&self.skill_name))
+                .child(ginka_ui::field::input(&self.skill_description))
+                .child(Textarea::new(&self.skill_body).h(px(96.)))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .child(
+                            chrome::segmented(cx).children(
+                                scopes
+                                    .into_iter()
+                                    .filter(|(project, _)| !project || self.skill_project_available)
+                                    .map(|(project, key)| {
+                                        chrome::segment(
+                                            SharedString::from(format!("skill-create:{key}")),
+                                            rust_i18n::t!(key).to_string(),
+                                            self.skill_create_project == project,
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.skill_create_project = project;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                            ),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("skill-create")
+                                .primary()
+                                .compact()
+                                .disabled(self.skill_creating)
+                                .label(rust_i18n::t!("surface.skills.create.action").to_string())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.emit(SurfaceEvent::CreateSkill {
+                                        name: this.skill_name.read(cx).value().to_string(),
+                                        description: this
+                                            .skill_description
+                                            .read(cx)
+                                            .value()
+                                            .to_string(),
+                                        body: this.skill_body.read(cx).value().to_string(),
+                                        project: this.skill_create_project,
+                                    });
+                                })),
+                        ),
+                ),
+        )
+    }
+
     /// The files surface: a finder over the worktree, and what it opens.
     ///
     fn files(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -4382,6 +5138,7 @@ impl SurfacePanel {
         v_flex()
             .flex_1()
             .min_h_0()
+            .children(self.repository_picker("files", cx))
             .child(
                 v_flex()
                     .w_full()
@@ -4391,34 +5148,33 @@ impl SurfacePanel {
                     .border_color(tokens.colors().border_subtle)
                     .child(ginka_ui::field::input(&self.finder))
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("file-search-workspace")
-                                    .ghost()
-                                    .when(
-                                        self.file_search_scope == FileSearchScope::Workspace,
-                                        |this| this.bg(tokens.colors().row_hover()),
+                        h_flex().child(
+                            chrome::segmented(cx).children(
+                                [
+                                    (
+                                        FileSearchScope::Workspace,
+                                        // One of several is what it searches.
+                                        if self.repositories.is_empty() {
+                                            "surface.files.scope.workspace"
+                                        } else {
+                                            "surface.files.scope.repository"
+                                        },
+                                    ),
+                                    (FileSearchScope::Project, "surface.files.scope.project"),
+                                ]
+                                .map(|(scope, key)| {
+                                    chrome::segment(
+                                        key,
+                                        rust_i18n::t!(key).to_string(),
+                                        self.file_search_scope == scope,
+                                        cx,
                                     )
-                                    .child(
-                                        rust_i18n::t!("surface.files.scope.workspace").to_string(),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_file_search_scope(FileSearchScope::Workspace, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("file-search-project")
-                                    .ghost()
-                                    .when(
-                                        self.file_search_scope == FileSearchScope::Project,
-                                        |this| this.bg(tokens.colors().row_hover()),
-                                    )
-                                    .child(rust_i18n::t!("surface.files.scope.project").to_string())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_file_search_scope(FileSearchScope::Project, cx)
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| this.set_file_search_scope(scope, cx),
+                                    ))
+                                }),
                             ),
+                        ),
                     ),
             )
             .children(
@@ -4435,7 +5191,7 @@ impl SurfacePanel {
 
     fn file_tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tokens = Tokens::global(cx).clone();
-        let active = self.file_tabs.active().map(str::to_owned);
+        let active = self.file_tabs.active().cloned();
         h_flex()
             .id("file-tabs")
             .w_full()
@@ -4473,26 +5229,29 @@ impl SurfacePanel {
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.browse_files(cx))),
             )
-            .children(self.file_tabs.paths().iter().map(|path| {
-                let focusing = path.clone();
-                let closing = path.clone();
+            .children(self.file_tabs.paths().iter().map(|place| {
+                let focusing = place.clone();
+                let closing = place.clone();
+                let path = &place.path;
+                let id = format!("{}:{path}", place.workspace);
                 let label = std::path::Path::new(path)
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or(path)
                     .to_string();
-                let showing = active.as_deref() == Some(path);
+                let label = named(&place.workspace, label);
+                let showing = active.as_ref() == Some(place);
                 // A preview tab is said in words, not only in italics: the
                 // next single click replaces it.
-                let label = if self.file_tabs.is_preview(path) {
+                let label = if self.file_tabs.is_preview(place) {
                     rust_i18n::t!("surface.files.preview_tab", name = label).to_string()
                 } else {
                     label
                 };
-                ginka_ui::chrome::tab(SharedString::from(format!("file-tab:{path}")), showing, cx)
+                chrome::tab(SharedString::from(format!("file-tab:{id}")), showing, cx)
                     .gap_0p5()
                     .child(
-                        Button::new(SharedString::from(format!("focus-file-tab:{path}")))
+                        Button::new(SharedString::from(format!("focus-file-tab:{id}")))
                             .text()
                             .xsmall()
                             .max_w(px(150.))
@@ -4502,12 +5261,15 @@ impl SurfacePanel {
                             ),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("close-file-tab:{path}")))
+                        Button::new(SharedString::from(format!("close-file-tab:{id}")))
                             .ghost()
                             .xsmall()
                             .accessibility_label(
-                                rust_i18n::t!("surface.files.close", path = path.clone())
-                                    .to_string(),
+                                rust_i18n::t!(
+                                    "surface.files.close",
+                                    path = named(&place.workspace, path.clone())
+                                )
+                                .to_string(),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_file(&closing, cx);
@@ -4714,116 +5476,24 @@ impl SurfacePanel {
     }
 
     /// The empty-query explorer, folded from the daemon's bounded catalogue.
-    fn file_tree(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let tokens = Tokens::global(cx).clone();
-        let rows = self.file_tree.rows(&self.tree_files);
-        let empty = rows.is_empty();
+    fn file_tree(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.has_worktree {
+            return self.file_explorer.clone().into_any_element();
+        }
+        let tokens = Tokens::global(cx);
         v_flex()
-            .id("workspace-file-tree")
             .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .py_1()
-            .children(self.file_tree_truncated.then(|| {
+            .items_center()
+            .justify_center()
+            .px_6()
+            .child(
                 div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
-                    .text_color(tokens.colors().status_error)
-                    .child(
-                        rust_i18n::t!(
-                            "surface.files.tree.truncated",
-                            limit = ginka_ui::file_tree::TREE_FILE_LIMIT
-                        )
-                        .to_string(),
-                    )
-            }))
-            .children(rows.into_iter().map(|row| {
-                let path = row.path.clone();
-                let id = SharedString::from(format!("file-tree:{}", row.path));
-                let indent = px(8. + row.depth as f32 * 14.);
-                match row.kind {
-                    TreeRowKind::Directory => {
-                        Button::new(id)
-                            .ghost()
-                            .w_full()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .pl(indent)
-                                    .gap_1p5()
-                                    .child(
-                                        Icon::new(if row.expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .size_3()
-                                        .text_color(tokens.colors().text_muted),
-                                    )
-                                    .child(
-                                        Icon::new(if row.expanded {
-                                            IconName::FolderOpen
-                                        } else {
-                                            IconName::Folder
-                                        })
-                                        .size_4()
-                                        .text_color(tokens.colors().text_secondary),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .text_color(tokens.colors().text_secondary)
-                                            .truncate()
-                                            .child(row.name),
-                                    ),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_file_directory(&path, cx)
-                            }))
-                            .into_any_element()
-                    }
-                    TreeRowKind::File => Button::new(id)
-                        .ghost()
-                        .w_full()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .pl(indent + px(18.))
-                                .gap_1p5()
-                                .child(
-                                    Icon::new(IconName::File)
-                                        .size_4()
-                                        .text_color(tokens.colors().text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_sm()
-                                        .text_color(tokens.colors().text_secondary)
-                                        .truncate()
-                                        .child(row.name),
-                                ),
-                        )
-                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            this.open_from_list(path.clone(), event, cx)
-                        }))
-                        .into_any_element(),
-                }
-            }))
-            .children(empty.then(|| {
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
+                    .text_sm()
+                    .text_center()
                     .text_color(tokens.colors().text_muted)
-                    .child(rust_i18n::t!("surface.files.tree.empty").to_string())
-            }))
+                    .child(rust_i18n::t!("surface.files.no_worktree").to_string()),
+            )
+            .into_any_element()
     }
 
     /// One file, as it is on disk.
@@ -4882,7 +5552,7 @@ impl SurfacePanel {
                 saved_selection_reference(file, &editor.value(), editor.selected_range()).is_none()
             };
             let editor = editor.clone();
-            let file = file.clone();
+            let file = buffer.for_agent();
             (
                 disabled,
                 cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -4969,7 +5639,7 @@ impl SurfacePanel {
                             .text_xs()
                             .text_color(tokens.colors().text_secondary)
                             .truncate()
-                            .child(file.path.clone()),
+                            .child(buffer.heading()),
                     )
                     .child(
                         Button::new("save-file")
@@ -4990,14 +5660,14 @@ impl SurfacePanel {
                             .on_click(open)
                     }))
                     .children(preview_toggle.map(|label| {
-                        let path = file.path.clone();
+                        let place = buffer.place();
                         Button::new("toggle-file-preview")
                             .label(label)
                             .ghost()
                             .compact()
                             .small()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_file_preview(&path, cx)
+                                this.toggle_file_preview(&place, cx)
                             }))
                     }))
                     .children((!buffer.previewing).then_some(find).flatten().map(|find| {
@@ -5070,26 +5740,20 @@ impl SurfacePanel {
                     .p_4()
                     .child(
                         TextView::markdown(
-                            SharedString::from(format!("file-preview:{}", file.path)),
+                            SharedString::from(format!(
+                                "file-preview:{}:{}",
+                                buffer.workspace, file.path
+                            )),
                             markdown,
                         )
                         .markdown_mdx(),
                     )
                     .into_any_element()
-            } else if let Some(image_url) = image_data_url(file) {
-                div()
-                    .id("file-image-preview")
+            } else if let Some(image) = &buffer.image_view {
+                v_flex()
                     .flex_1()
                     .min_h_0()
-                    .p_4()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        img(SharedString::from(image_url))
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    .child(image.clone())
                     .into_any_element()
             } else {
                 match &buffer.editor {
@@ -5279,7 +5943,7 @@ impl Render for SurfacePanel {
         }
         let tokens = Tokens::global(cx);
         let border = tokens.colors().border_subtle;
-        let surface_bg = tokens.colors().bg_window;
+        let surface_bg = tokens.colors().reading();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(browser) = self
             .browser_workspace
@@ -5293,11 +5957,11 @@ impl Render for SurfacePanel {
 
         v_flex()
             .size_full()
-            // The same second coat as the conversation: a diff is read, too.
+            // Keep the right panel opaque, including when maximized.
             .bg(surface_bg)
             .border_l_1()
             .border_color(border)
-            .child(self.toolbar(cx))
+            .children((!self.header_is_tabs()).then(|| self.toolbar(window, cx)))
             .child(if self.choosing || self.dock.is_empty() {
                 self.empty_state(cx).into_any_element()
             } else {
@@ -5371,14 +6035,19 @@ impl Panel for SurfaceTab {
             .panel
             .upgrade()
             .is_some_and(|panel| panel.read(cx).shows(self.surface));
+        let title = self
+            .panel
+            .upgrade()
+            .map(|panel| panel.read(cx).tab_title(self.surface, cx))
+            .unwrap_or_else(|| self.surface.title());
         // What the tab holds; the tab itself — the same one as everywhere
         // else — is drawn around it by the dock's tab bar
         // (`crate::surface_dock`), which also owns closing it.
         h_flex()
             .gap(px(6.))
             .items_center()
-            .child(ginka_ui::chrome::tab_icon(self.surface.icon(), active, cx))
-            .child(ginka_ui::chrome::tab_label(self.surface.title()))
+            .child(chrome::tab_icon(self.surface.icon(), active, cx))
+            .child(chrome::tab_label(title).max_w(px(160.)))
     }
 
     fn tab_name(&self, _: &App) -> Option<SharedString> {

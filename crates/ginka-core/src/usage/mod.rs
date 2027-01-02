@@ -76,19 +76,21 @@ pub fn record_plan(
     source: PlanSource,
 ) -> Result<PlanSnapshot> {
     conn.execute(
-        "INSERT INTO plan_snapshots (account_id, plan, windows, observed_at, source)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO plan_snapshots (account_id, plan, windows, observed_at, source, reset_credits)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(account_id) DO UPDATE SET
              plan = excluded.plan,
              windows = excluded.windows,
              observed_at = excluded.observed_at,
-             source = excluded.source",
+             source = excluded.source,
+             reset_credits = excluded.reset_credits",
         rusqlite::params![
             account.0,
             usage.plan,
             serde_json::to_string(&usage.windows)?,
             at,
             source_str(source),
+            usage.reset_credits,
         ],
     )?;
     Ok(PlanSnapshot {
@@ -99,10 +101,34 @@ pub fn record_plan(
     })
 }
 
+/// Keep what a turn said about an account's windows.
+///
+/// A vendor may name only the window it is warning about. The ones it did not
+/// name are where they were last seen, until they reset; a whole reading
+/// replaces them all, because it names them all.
+pub fn record_reported(
+    conn: &Connection,
+    account: &AccountId,
+    usage: &ginka_protocol::model::PlanUsage,
+    at: i64,
+) -> Result<PlanSnapshot> {
+    let mut merged = usage.clone();
+    if let Some(known) = plan_for(conn, account)? {
+        merged.plan = merged.plan.or(known.usage.plan);
+        merged.reset_credits = merged.reset_credits.or(known.usage.reset_credits);
+        let unnamed = known.usage.windows.into_iter().filter(|window| {
+            window.resets_at.is_some_and(|resets| resets > at)
+                && !usage.windows.iter().any(|new| new.label == window.label)
+        });
+        merged.windows.extend(unnamed);
+    }
+    record_plan(conn, account, &merged, at, PlanSource::Reported)
+}
+
 /// The latest reading of every account that has one, newest first.
 pub fn plans(conn: &Connection) -> Result<Vec<PlanSnapshot>> {
     let mut statement = conn.prepare(
-        "SELECT account_id, plan, windows, observed_at, source
+        "SELECT account_id, plan, windows, observed_at, source, reset_credits
            FROM plan_snapshots
           ORDER BY observed_at DESC",
     )?;
@@ -113,7 +139,7 @@ pub fn plans(conn: &Connection) -> Result<Vec<PlanSnapshot>> {
 /// The latest reading of one account, if it has ever been read.
 pub fn plan_for(conn: &Connection, account: &AccountId) -> Result<Option<PlanSnapshot>> {
     let mut statement = conn.prepare(
-        "SELECT account_id, plan, windows, observed_at, source
+        "SELECT account_id, plan, windows, observed_at, source, reset_credits
            FROM plan_snapshots
           WHERE account_id = ?1",
     )?;
@@ -125,6 +151,7 @@ fn read_plan(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlanSnapshot> {
     Ok(PlanSnapshot {
         account: AccountId(row.get(0)?),
         usage: ginka_protocol::model::PlanUsage {
+            reset_credits: row.get(5)?,
             plan: row.get(1)?,
             windows: serde_json::from_str(&windows).map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -311,15 +338,48 @@ pub fn report(
     days: u32,
     rates: Option<&RateTable>,
     projects: &[(String, std::path::PathBuf)],
+    models: &[String],
 ) -> Result<Report> {
-    let spent = spent(conn, days)?;
+    let mut spent = spent(conn, days)?;
+    let by_model = fold(&spent, &Grouping::Model, rates);
+    let chosen = chosen_models(&by_model, models);
+    if !models.is_empty() {
+        spent.retain(|session| chosen.contains(&model_label(session, rates)));
+    }
     Ok(Report {
         by_day: fold(&spent, &Grouping::Day, rates),
         by_agent: fold(&spent, &Grouping::Agent, rates),
         by_account: fold(&spent, &Grouping::Account, rates),
-        by_model: fold(&spent, &Grouping::Model, rates),
+        by_model,
+        models: chosen,
         by_project: fold(&spent, &Grouping::Project(projects), rates),
     })
+}
+
+/// What a session's model is called in the reports: the one it is counted as.
+fn model_label(spent: &Spent, rates: Option<&RateTable>) -> String {
+    let model = spent.model.as_deref().unwrap_or_default();
+    rates
+        .map_or(model, |rates| rates.counted_as(model))
+        .to_string()
+}
+
+/// The rows `wanted` names: by their label, or else however a vendor spells
+/// the same model.
+fn chosen_models(rows: &[UsageRow], wanted: &[String]) -> Vec<String> {
+    let is_label = |name: &String| rows.iter().any(|row| row.label == *name);
+    let wants = |label: &String| {
+        wanted.iter().any(|name| {
+            name == label
+                || (!is_label(name)
+                    && pricing::normalize_model(name) == pricing::normalize_model(label))
+        })
+    };
+    rows.iter()
+        .map(|row| &row.label)
+        .filter(|label| wants(label))
+        .cloned()
+        .collect()
 }
 
 /// The usage page's reports.
@@ -331,8 +391,12 @@ pub struct Report {
     pub by_agent: Vec<UsageRow>,
     /// Cost per login, as [`by_account`]; work outside Ginka is absent.
     pub by_account: Vec<UsageRow>,
-    /// Cost per model, as [`by_model`] returns it.
+    /// Cost per model, as [`by_model`] returns it: all of them, whichever
+    /// were chosen.
     pub by_model: Vec<UsageRow>,
+    /// The chosen models that were used, which the other reports are of.
+    /// Empty when none were chosen and they are of everything.
+    pub models: Vec<String>,
     /// Cost per project, as [`by_project`] places it.
     pub by_project: Vec<UsageRow>,
 }
@@ -441,8 +505,12 @@ fn fold(spent: &[Spent], grouping: &Grouping<'_>, rates: Option<&RateTable>) -> 
     let mut groups: std::collections::BTreeMap<String, UsageTotals> = Default::default();
     let mut unpriced: std::collections::BTreeSet<(String, String)> = Default::default();
     for session in spent {
-        let Some(label) = grouping.label(session) else {
-            continue;
+        let label = match grouping {
+            Grouping::Model => model_label(session, rates),
+            _ => match grouping.label(session) {
+                Some(label) => label,
+                None => continue,
+            },
         };
         let cost = session
             .totals
@@ -864,6 +932,7 @@ mod tests {
         let conn = db::open_in_memory().unwrap();
         let account = AccountId("codex".into());
         let first = PlanUsage {
+            reset_credits: None,
             plan: Some("pro".into()),
             windows: vec![PlanWindow {
                 label: "week".into(),
@@ -1118,6 +1187,31 @@ mod tests {
         // Models and projects lead with what spent the most.
         assert_eq!(models[0].label, "gpt-6-sol", "{models:?}");
         assert_eq!(by_project[0].label, "/elsewhere", "{by_project:?}");
+
+        // Narrowed to some models, every report is of those alone, except
+        // the one the choice is made from.
+        let narrowed = |rates: Option<&RateTable>, models: &[&str]| {
+            let models: Vec<String> = models.iter().map(|model| model.to_string()).collect();
+            report(&conn, 30, rates, &projects, &models).unwrap()
+        };
+        let input = |rows: &[UsageRow]| -> u64 { rows.iter().map(|r| r.totals.input_tokens).sum() };
+        let all = narrowed(None, &[]);
+        assert!(all.models.is_empty());
+        let one = narrowed(None, &["openai/GPT-6-Sol"]);
+        assert_eq!(one.models, ["gpt-6-sol"], "however it is spelled");
+        for rows in [&one.by_day, &one.by_agent, &one.by_project] {
+            assert_eq!(input(rows), 5_000);
+        }
+        assert!(one.by_account.is_empty());
+        assert_eq!(one.by_model, all.by_model);
+        let none = narrowed(None, &["never-used"]);
+        assert!(none.by_day.is_empty() && none.models.is_empty());
+
+        // A model counted as another is chosen with it.
+        let aliases = [("gpt-6-sol".to_string(), "claude-opus-5-5".to_string())].into();
+        let rates = RateTable::empty(0).with_own(&Default::default(), &aliases);
+        let both = narrowed(Some(&rates), &["claude-opus-5-5"]);
+        assert_eq!(input(&both.by_day), 1_000 + 2_000 + 5_000);
 
         // Nothing run outside Ginka has an account to file it under.
         let accounts = by_account(&conn, 30, None).unwrap();

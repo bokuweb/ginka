@@ -5,7 +5,7 @@
 //! it to publish itself, and connects; the second one to arrive finds the file
 //! and reuses the process.
 
-use crate::Client;
+use crate::{Client, SshHost};
 use anyhow::{Context, Result, anyhow};
 use ginka_protocol::handshake::{DAEMON_ADDRESS_ENV, DAEMON_TOKEN_ENV};
 use ginka_protocol::{Handshake, Seq};
@@ -58,6 +58,8 @@ pub struct Discovery {
     handshake_path: PathBuf,
     binary: Option<PathBuf>,
     home: Option<PathBuf>,
+    /// The machine to ask instead of this one.
+    host: Option<SshHost>,
 }
 
 impl Discovery {
@@ -67,6 +69,7 @@ impl Discovery {
             handshake_path: handshake_path.into(),
             binary: None,
             home: None,
+            host: None,
         }
     }
 
@@ -85,6 +88,15 @@ impl Discovery {
         self
     }
 
+    /// Ask the daemon on another machine, over ssh, instead of this one's.
+    ///
+    /// Chosen by name for this connection, so it wins over the environment's
+    /// override.
+    pub fn on_host(mut self, host: Option<SshHost>) -> Self {
+        self.host = host;
+        self
+    }
+
     /// What the handshake file says, if there is one. It may be stale.
     pub fn published(&self) -> Option<Handshake> {
         let text = std::fs::read_to_string(&self.handshake_path).ok()?;
@@ -96,7 +108,8 @@ impl Discovery {
     /// A partial override is external too: the connection will be refused,
     /// and exposing a local-path action while misconfigured is not safe.
     pub fn location(&self) -> DaemonLocation {
-        if std::env::var_os(DAEMON_ADDRESS_ENV).is_some()
+        if self.host.is_some()
+            || std::env::var_os(DAEMON_ADDRESS_ENV).is_some()
             || std::env::var_os(DAEMON_TOKEN_ENV).is_some()
         {
             DaemonLocation::External
@@ -110,6 +123,9 @@ impl Discovery {
     ///
     /// `resume_from` is passed through to [`Client::connect`].
     pub async fn connect(&self, resume_from: Option<Seq>) -> Result<Client> {
+        if let Some(host) = &self.host {
+            return Client::connect_over_ssh(host, resume_from).await;
+        }
         if let Some(target) = self.override_target()? {
             return Client::connect_to(
                 &target.endpoint,
@@ -164,6 +180,9 @@ impl Discovery {
 
     /// Connect only if a daemon is already running.
     pub async fn connect_existing(&self, resume_from: Option<Seq>) -> Result<Client> {
+        if let Some(host) = &self.host {
+            return Client::connect_over_ssh(host, resume_from).await;
+        }
         if let Some(target) = self.override_target()? {
             return Client::connect_to(
                 &target.endpoint,
@@ -384,6 +403,17 @@ mod tests {
         assert_eq!(target.location, DaemonLocation::External);
         assert!(!target.location.allows_local_paths());
         assert!(DaemonLocation::Local.allows_local_paths());
+    }
+
+    #[test]
+    fn another_machines_paths_are_not_ours() {
+        let host = SshHost {
+            name: "pc".into(),
+            target: "me@pc".into(),
+            ginka: "ginka".into(),
+        };
+        let discovery = Discovery::new("/tmp/daemon.json").on_host(Some(host));
+        assert!(!discovery.location().allows_local_paths());
     }
 
     #[test]

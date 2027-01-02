@@ -1,5 +1,6 @@
 //! File-editor state that can be decided without constructing a GPUI view.
 
+use ginka_protocol::WorkspaceId;
 use ginka_protocol::model::FileContent;
 use std::ops::Range;
 use std::path::Path;
@@ -88,16 +89,38 @@ pub enum PreviewKind {
     Image,
 }
 
-/// The ordered file tabs in one workspace's editor surface.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct FileTabs {
-    paths: Vec<String>,
+/// One file among a workspace's repositories: two of them can have a file of
+/// the same path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FilePlace {
+    /// The workspace, or one of its other repositories.
+    pub workspace: WorkspaceId,
+    /// The path within it.
+    pub path: String,
+}
+
+/// The ordered file tabs in one workspace's editor surface. `K` names a file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileTabs<K> {
+    paths: Vec<K>,
     active: Option<usize>,
-    history: Vec<String>,
+    history: Vec<K>,
     history_index: Option<usize>,
     /// The tab a single click opened, which the next single click reuses
     /// until it is kept (MonoCode's preview tab).
-    preview: Option<String>,
+    preview: Option<K>,
+}
+
+impl<K> Default for FileTabs<K> {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            active: None,
+            history: Vec::new(),
+            history_index: None,
+            preview: None,
+        }
+    }
 }
 
 /// Decide how the save control behaves for a loaded file.
@@ -172,23 +195,21 @@ pub fn markdown_preview(file: &FileContent, editor_text: &str, requested: bool) 
         .then(|| editor_text.replace("![", "\\!["))
 }
 
-impl FileTabs {
+impl<K: Clone + PartialEq> FileTabs<K> {
     /// The paths in strip order.
-    pub fn paths(&self) -> &[String] {
+    pub fn paths(&self) -> &[K] {
         &self.paths
     }
 
     /// The path currently in front.
-    pub fn active(&self) -> Option<&str> {
-        self.active
-            .and_then(|index| self.paths.get(index))
-            .map(String::as_str)
+    pub fn active(&self) -> Option<&K> {
+        self.active.and_then(|index| self.paths.get(index))
     }
 
     /// Open `path` in the preview tab: shown as it is if already open,
     /// otherwise in place of the current preview, or as a new tab when there
     /// is none. Answers the path it displaced, whose buffer the caller drops.
-    pub fn open_preview(&mut self, path: impl Into<String>) -> Option<String> {
+    pub fn open_preview(&mut self, path: impl Into<K>) -> Option<K> {
         let path = path.into();
         if self.paths.contains(&path) {
             self.focus(&path);
@@ -210,20 +231,26 @@ impl FileTabs {
     }
 
     /// Keep a previewed tab: the next preview opens beside it.
-    pub fn pin(&mut self, path: &str) {
-        if self.preview.as_deref() == Some(path) {
+    pub fn pin<Q: ?Sized>(&mut self, path: &Q)
+    where
+        K: PartialEq<Q>,
+    {
+        if self.preview.as_ref().is_some_and(|open| open == path) {
             self.preview = None;
         }
     }
 
     /// Whether `path` is the reusable preview tab.
-    pub fn is_preview(&self, path: &str) -> bool {
-        self.preview.as_deref() == Some(path)
+    pub fn is_preview<Q: ?Sized>(&self, path: &Q) -> bool
+    where
+        K: PartialEq<Q>,
+    {
+        self.preview.as_ref().is_some_and(|open| open == path)
     }
 
     /// Open a path at the end, or bring its existing tab to the front.
     /// Opening the previewed file this way keeps it.
-    pub fn open(&mut self, path: impl Into<String>) {
+    pub fn open(&mut self, path: impl Into<K>) {
         let path = path.into();
         self.pin(&path);
         if let Some(index) = self.paths.iter().position(|open| open == &path) {
@@ -237,17 +264,24 @@ impl FileTabs {
     }
 
     /// Bring an existing tab to the front.
-    pub fn focus(&mut self, path: &str) {
+    pub fn focus<Q: ?Sized>(&mut self, path: &Q)
+    where
+        K: PartialEq<Q>,
+    {
         if let Some(index) = self.paths.iter().position(|open| open == path) {
             self.active = Some(index);
-            self.record_visit(path.to_string());
+            let path = self.paths[index].clone();
+            self.record_visit(path);
         }
     }
 
     /// Close a tab and choose the nearest remaining neighbour.
     ///
     /// Dirty buffers are refused because closing a view must not discard work.
-    pub fn close(&mut self, path: &str, state: SaveState) -> bool {
+    pub fn close<Q: ?Sized>(&mut self, path: &Q, state: SaveState) -> bool
+    where
+        K: PartialEq<Q>,
+    {
         if state == SaveState::Dirty {
             return false;
         }
@@ -289,7 +323,7 @@ impl FileTabs {
     }
 
     /// Move to the preceding visit, returning a path that may need reloading.
-    pub fn go_back(&mut self) -> Option<String> {
+    pub fn go_back(&mut self) -> Option<K> {
         let index = self.history_index?.checked_sub(1)?;
         self.history_index = Some(index);
         let path = self.history[index].clone();
@@ -298,7 +332,7 @@ impl FileTabs {
     }
 
     /// Move to the following visit, returning a path that may need reloading.
-    pub fn go_forward(&mut self) -> Option<String> {
+    pub fn go_forward(&mut self) -> Option<K> {
         let index = self.history_index? + 1;
         let path = self.history.get(index)?.clone();
         self.history_index = Some(index);
@@ -308,7 +342,7 @@ impl FileTabs {
 
     /// Show a history target after it has been reloaded, without recording a
     /// new visit and destroying the forward path.
-    pub fn restore(&mut self, path: impl Into<String>) {
+    pub fn restore(&mut self, path: impl Into<K>) {
         let path = path.into();
         if let Some(index) = self.paths.iter().position(|open| open == &path) {
             self.active = Some(index);
@@ -318,13 +352,13 @@ impl FileTabs {
         }
     }
 
-    fn activate_if_open(&mut self, path: &str) {
+    fn activate_if_open(&mut self, path: &K) {
         if let Some(index) = self.paths.iter().position(|open| open == path) {
             self.active = Some(index);
         }
     }
 
-    fn record_visit(&mut self, path: String) {
+    fn record_visit(&mut self, path: K) {
         if self.history_index.and_then(|index| self.history.get(index)) == Some(&path) {
             return;
         }
@@ -636,33 +670,33 @@ mod tests {
 
     #[test]
     fn opening_an_existing_file_focuses_one_tab_rather_than_duplicating_it() {
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         tabs.open("src/main.rs");
         tabs.open("src/lib.rs");
         tabs.open("src/main.rs");
 
         assert_eq!(tabs.paths(), &["src/main.rs", "src/lib.rs"]);
-        assert_eq!(tabs.active(), Some("src/main.rs"));
+        assert_eq!(tabs.active().map(String::as_str), Some("src/main.rs"));
     }
 
     #[test]
     fn closing_the_active_file_settles_on_its_left_neighbour() {
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         for path in ["one.rs", "two.rs", "three.rs"] {
             tabs.open(path);
         }
 
         tabs.close("three.rs", SaveState::Clean);
-        assert_eq!(tabs.active(), Some("two.rs"));
+        assert_eq!(tabs.active().map(String::as_str), Some("two.rs"));
         tabs.close("one.rs", SaveState::Clean);
-        assert_eq!(tabs.active(), Some("two.rs"));
+        assert_eq!(tabs.active().map(String::as_str), Some("two.rs"));
         tabs.close("two.rs", SaveState::Clean);
-        assert_eq!(tabs.active(), None);
+        assert_eq!(tabs.active().map(String::as_str), None);
     }
 
     #[test]
     fn closing_a_background_file_does_not_move_the_active_file() {
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         for path in ["one.rs", "two.rs", "three.rs"] {
             tabs.open(path);
         }
@@ -670,17 +704,34 @@ mod tests {
         tabs.close("one.rs", SaveState::Clean);
 
         assert_eq!(tabs.paths(), &["two.rs", "three.rs"]);
-        assert_eq!(tabs.active(), Some("two.rs"));
+        assert_eq!(tabs.active().map(String::as_str), Some("two.rs"));
+    }
+
+    #[test]
+    fn files_of_the_same_path_in_two_repositories_are_two_tabs() {
+        let place = |workspace: &str| FilePlace {
+            workspace: WorkspaceId(workspace.into()),
+            path: "README.md".into(),
+        };
+        let (web, api) = (place("shop/cart"), place("shop/cart@api"));
+        let mut tabs = FileTabs::<FilePlace>::default();
+        tabs.open(web.clone());
+        tabs.open(api.clone());
+        assert_eq!(tabs.paths(), &[web.clone(), api.clone()]);
+
+        tabs.close(&web, SaveState::Clean);
+        assert_eq!(tabs.active(), Some(&api));
+        assert_eq!(tabs.go_back(), Some(web));
     }
 
     #[test]
     fn leaving_a_workspace_clears_its_file_tabs() {
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         tabs.open("src/main.rs");
         tabs.clear();
 
         assert!(tabs.paths().is_empty());
-        assert_eq!(tabs.active(), None);
+        assert_eq!(tabs.active().map(String::as_str), None);
     }
 
     #[test]
@@ -730,7 +781,7 @@ mod tests {
     #[test]
     fn a_preview_tab_is_reused_until_it_is_kept() {
         // MonoCode's preview tabs: browsing does not leave a tab per click.
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         tabs.open("main.rs");
         assert_eq!(tabs.open_preview("a.rs"), None);
         assert!(tabs.is_preview("a.rs"));
@@ -740,7 +791,7 @@ mod tests {
             "the preview's place is taken, and the caller drops its buffer"
         );
         assert_eq!(tabs.paths(), ["main.rs", "b.rs"]);
-        assert_eq!(tabs.active(), Some("b.rs"));
+        assert_eq!(tabs.active().map(String::as_str), Some("b.rs"));
 
         // A file already open as a kept tab is just shown.
         assert_eq!(tabs.open_preview("main.rs"), None);
@@ -767,31 +818,31 @@ mod tests {
 
     #[test]
     fn a_dirty_tab_is_not_silently_closed() {
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         tabs.open("src/main.rs");
 
         assert!(!tabs.close("src/main.rs", SaveState::Dirty));
-        assert_eq!(tabs.active(), Some("src/main.rs"));
+        assert_eq!(tabs.active().map(String::as_str), Some("src/main.rs"));
     }
 
     #[test]
     fn editor_history_moves_back_and_forward_through_file_visits() {
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         for path in ["one.rs", "two.rs", "three.rs"] {
             tabs.open(path);
         }
 
         assert_eq!(tabs.go_back().as_deref(), Some("two.rs"));
-        assert_eq!(tabs.active(), Some("two.rs"));
+        assert_eq!(tabs.active().map(String::as_str), Some("two.rs"));
         assert_eq!(tabs.go_back().as_deref(), Some("one.rs"));
         assert!(!tabs.can_go_back());
         assert_eq!(tabs.go_forward().as_deref(), Some("two.rs"));
-        assert_eq!(tabs.active(), Some("two.rs"));
+        assert_eq!(tabs.active().map(String::as_str), Some("two.rs"));
     }
 
     #[test]
     fn a_new_visit_after_going_back_discards_the_forward_branch() {
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         for path in ["one.rs", "two.rs", "three.rs"] {
             tabs.open(path);
         }
@@ -804,25 +855,25 @@ mod tests {
 
     #[test]
     fn history_can_restore_a_tab_that_was_closed_without_losing_forward() {
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         tabs.open("one.rs");
         tabs.open("two.rs");
         tabs.close("one.rs", SaveState::Clean);
 
         assert_eq!(tabs.go_back().as_deref(), Some("one.rs"));
         assert_eq!(
-            tabs.active(),
+            tabs.active().map(String::as_str),
             Some("two.rs"),
             "the closed path needs loading"
         );
         tabs.restore("one.rs");
-        assert_eq!(tabs.active(), Some("one.rs"));
+        assert_eq!(tabs.active().map(String::as_str), Some("one.rs"));
         assert_eq!(tabs.go_forward().as_deref(), Some("two.rs"));
     }
 
     #[test]
     fn choosing_the_active_tab_twice_adds_no_duplicate_history_step() {
-        let mut tabs = FileTabs::default();
+        let mut tabs = FileTabs::<String>::default();
         tabs.open("one.rs");
         tabs.open("two.rs");
         tabs.focus("two.rs");

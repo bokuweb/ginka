@@ -1,8 +1,9 @@
 # Accounts: several logins per provider, and the headroom on each
 
-**Status:** design, agreed 2026-09-05; §12 landed in full on 2026-09-06 and
-the persistent active-account choice landed on 2026-09-22 (see the notes in
-§6 and §12), with Q9 still open. It is the
+**Status:** design, agreed 2026-09-05; §12 landed in full on 2026-09-06, the
+persistent active-account choice on 2026-09-22, and shared conversations
+(§4.1), switching in place (§5), the vendors' own CLIs (§5.1) and Claude's
+percentage (§6) on 2027-01-01. It is the
 shape M5's "plan usage meter" (roadmap §3.3 N12) takes once a provider can
 have more than one login, and it adds one requirement of its own (N17). Read
 roadmap §4.4, §4.5 and §6.3 first; this document extends them and does not
@@ -115,7 +116,10 @@ Rules that fall out of this:
   provider. It is where a user who wants an API-key account puts the key, in a
   file they own with their own permissions — Ginka does not offer to hold it
   anywhere else, and the wire type never carries the values (§8).
-- **The directory is `~/.ginka/accounts/<id>/`**, a daemon-host path (roadmap
+- **A directory the user already has can be the account's** (`home`), such as
+  the `~/.claude_personal` an alias points at. Ginka never deletes one it did
+  not make, and refuses one another account already uses.
+- **Otherwise the directory is `~/.ginka/accounts/<id>/`**, a daemon-host path (roadmap
   §4.1). It is created empty, mode `0700`, when the account is added, and the
   vendor fills it. Removing the account removes the entry; the directory is
   removed only when asked, because it holds the vendor's login and a login is
@@ -160,9 +164,36 @@ layer, which is what "nothing changes for one login" means mechanically.
 asked per account, and the composer's agent chip — which already says when the
 agent is signed out — says it for the account that is chosen.
 
+### 4.1 Logins that share their conversations
+
+A vendor keeps the login and the conversations in one directory, so two
+logins would otherwise never see each other's threads. An account is
+**shared** unless it is added `--isolated`: its directory keeps what
+identifies the login, and everything a conversation is made of is a symbolic
+link into the provider's default directory. Any thread — including one begun
+in a terminal — can then be resumed on any shared login.
+
+What is which is the vendor's business, so the driver describes it
+(`AgentDriver::shared_state`) and `ginka-core::account::share` only links:
+
+| | The login's own | Linked to the default directory |
+| --- | --- | --- |
+| Claude Code | everything else, the sign-in and settings included | `projects`, `file-history`, `plans`; `CLAUDE.md`, `skills`, `commands`, `agents` |
+| Codex | `auth.json`, the model cache, logs, memories, databases | everything else, configuration included; `CODEX_SQLITE_HOME` points at the default directory, because a linked database would have two journals |
+
+The links are checked before every process the account starts, since a vendor
+adds entries as it is updated. Ginka refuses rather than guesses: a sign-in
+file that is itself a link, a conversation directory that points elsewhere,
+or an account with conversations of its own. For the last,
+`ginka account share <id>` moves them into the shared directory first, and
+moves nothing if two files of one name differ. Accounts that existed before
+this stay isolated until that command is run.
+
+No file in either directory is opened, and no credential is copied or linked.
+
 ### Signing in
 
-Ginka never performs a login. `ginka account login <id>` (and the same action in
+Ginka never performs a login; an API key it passes on (§4.2). `ginka account login <id>` (and the same action in
 the window) opens a terminal owned by the daemon, with the account's
 environment applied, running the provider's own login command. The browser
 round-trip, the device code, the token file: all the vendor's, written into the
@@ -172,30 +203,88 @@ shell exits the daemon re-probes the account and pushes the result.
 The daemon already owns PTYs and the window already has a terminal dock
 (roadmap M3), so this is one request and no new surface.
 
+### 4.2 An API key
+
+An API key is the one sign-in that is a string rather than a round-trip, and
+the vendors' CLIs can be given one to keep. `SetAccountKey { id, key, replace }`
+does that (`ginka account api-key <id>`, *Use API key* in Settings → Logins).
+How a CLI takes it is the driver's to say (`AgentDriver::key_handover`):
+
+- **Codex** reads it from the standard input of `codex login --with-api-key`
+  and keeps it in the account's `auth.json`.
+- **OpenCode** has a terminal prompt only, but its local server takes the same
+  thing. Ginka starts `opencode serve` on this machine for the one request,
+  with a password of its own, and stops it.
+- **Ginka's own agent** reads it from the standard input of `ginka-agent login
+  --with-api-key`. It is a program of its own, and the key is its to keep: in
+  the login keychain on macOS, one item per login directory, and elsewhere in a
+  file of mode 0600 in that directory (`crates/ginka-agent/src/key.rs`). The
+  daemon never reads it back. Any program running as the user can, a command
+  the agent was allowed to run included. Removing a login with its directory
+  signs it out first, so that no key stays in the keychain.
+- **Claude Code** keeps no key given by another program; one goes in the
+  account's `env` (§3).
+
+The daemon is a pipe here. The key is in the request and in memory until the CLI
+has it. It is never an argument or a variable, never written to a file, the
+database or a log (`ApiKey` does not show itself when printed), and it is cut
+out of what the CLI says when it refuses. It is not offered over MCP: an agent
+has no business with a key. Nor is it checked; the vendor does that with the
+first message.
+
+A key takes the place of what the account was signed in with, so an account
+that is signed in is refused unless `replace` is set, and the window says so
+before it sets it. A ChatGPT sign-in and a key side by side are two accounts.
+
 ## 5. Sessions run on an account
 
 `SessionOptions` gains `account: AccountId`, next to the provider, model, effort
 and tier it already carries. A session records the id it started on, and every
 `usage_events` row it writes carries it too (§9).
 
-**Changing the account of a running session restarts it**, exactly as changing
-the provider does (roadmap §3.3 N2): the vendor's thread lives in the account's
-directory, and `resume` cannot cross directories. `apply_session_options`
-answers `OptionOutcome::Restart`, the Ginka session and its transcript
-continue, and the next turn starts a new vendor thread with no context of the
-old one. The composer says so before it happens, the way it does for a provider
-change. The hand-off — seeding the new thread with a digest of the old — is
-`ginka session fork --account` (and `--agent`), which copies the record and
-sends the digest in front of the new thread's first prompt
-(`ginka-core::handoff`, roadmap §4.4). It is a fork rather than a switch of
-the running session, so the original stays where it was.
+**An idle conversation can be carried on, in place, on another login**
+(`SwitchSession`; the account picker, `ginka session switch --account`, MCP
+`ginka_session_switch`). Between logins that share conversations (§4.1) the
+vendor's thread simply goes on. Otherwise — an isolated login, or another
+agent — the next turn starts a new thread with a digest of the transcript in
+front of its prompt (`ginka-core::handoff`, roadmap §4.4). A session that is
+still working is refused rather than restarted. A queue held by the old
+login's usage limit is let go, since the limit was that login's.
+
+`ginka session fork --account` does the same to a copy, and leaves the
+original where it was.
 
 Starting a chat is where the choice is normally made, and where it costs
 nothing. The daemon remembers the latest manual choice for that provider so
 every client starts future chats consistently. `StartSession.account` still
 wins when supplied; when it is absent the daemon resolves the provider's
-active account. Existing sessions keep the account recorded at creation and
-therefore keep resuming the same vendor thread.
+active account. Existing sessions keep the account they last ran on until a
+person switches them.
+
+### 5.1 The vendors' own CLIs
+
+A conversation is the vendor's thread, and `claude` and `codex` in a terminal
+see the same one. Ginka works in both directions:
+
+- **In.** `CliDirectories` lists every directory the CLIs have been run in,
+  over every login; `ImportCliSessions` brings a project's conversations in
+  and `AdoptCliSession` one. Each remembers the login it was found on.
+- **Out.** `ResumeCommand` is the line that carries a session on in the CLI,
+  and `OpenSessionInCli` runs it in the terminal dock. While that terminal is
+  open the session takes no messages from Ginka, so two processes never write
+  one thread.
+- **Back.** What was said in the CLI is read from the vendor's log into the
+  transcript when the session is next opened or sent to, when that terminal
+  closes, or on `SyncCliSession`. Nothing watches the files.
+
+Conversations are found in the vendors' `.jsonl` logs, including the rollouts
+Codex compresses (`.jsonl.zst`) once they have been left alone.
+
+One begun in a directory of a repository belongs to that repository's
+workspace, and the session keeps the directory (`sessions.subdirectory`): its
+agent runs there, as the CLI did. When the branch checked out does not have
+it, the agent runs at the top; either CLI finds a thread by its id. A nested
+checkout or worktree has its own conversations.
 
 ## 6. Headroom: what each provider can tell us
 
@@ -244,9 +333,25 @@ tests (R6). This is the on-demand refresh: run when the user asks, and when
 the account picker opens on an account whose reading is missing or older than
 the shortest window.
 
+The same answer counts the resets the login has earned
+(`rateLimitResetCredits`). `SpendResetCredit` spends one, through the app
+server's `account/rateLimitResetCredit/consume`, and reads the windows again.
+It cannot be undone, so the window asks twice and no MCP tool offers it: an
+agent does not decide to spend it. A request the vendor never answers is
+reported as unknown, not as unspent.
+
 ### Claude Code
 
-The stream-json output carries no percentage. The CLI learns its own position
+**Corrected 2027-01-01, from running 2.1.358:** a current Claude Code answers
+a `get_usage` control request on its stream-json input with every window's
+utilization and reset, and sends `rate_limit_event` while a turn runs. The
+CLI reads its own login; Ginka asks the CLI, as it asks Codex's app server.
+No credential is read and no endpoint is called, so the percentage needs no
+opt-in and Q9 is closed. A login without a subscription answers with no
+windows, which is shown as no reading. The rest of this section describes
+older versions, whose refusals are still read.
+
+The stream-json output of 1.0.124 carries no percentage. The CLI learns its own position
 from response headers (`anthropic-ratelimit-unified-status`, `-reset`, and
 which window is the binding one: five-hour, weekly, weekly Opus) and shows it
 only in its interactive interface. Headless, the one thing that reaches Ginka
@@ -275,8 +380,8 @@ Two levels, and only the first is in this design:
    credential the vendor's CLI stored — the keychain on macOS, a file elsewhere
    — and depending on an endpoint the vendor has not documented. That contradicts
    §3 (Ginka holds no credential) and roadmap R6 (formats change without
-   notice) at once, so it is not built on this document's say-so. It is roadmap
-   **Q9**, and stays open until decided.
+   notice) at once, so it was not built; roadmap **Q9** was closed by the
+   control request above instead.
 
 ### Refresh policy
 
@@ -292,22 +397,18 @@ local-first (rule 7).
 Ginka does not route. The question was asked — "can it pick the login with the
 most left?" — and the answer is no, for three reasons that are each sufficient:
 
-- **The signal is not there.** On Claude the gauge is a status, not a number,
-  until Q9 is decided; on Codex it is a number only for the account that ran
-  the last turn. A router that guesses from a stale gauge is worse than a
-  person reading the same gauge, because the person knows it is stale.
-- **A session cannot move.** The vendor's thread lives in the account's
-  directory (§5). Automatic switching would restart the agent mid-conversation
-  with no memory of it, at the moment the user least expects it.
+- **The signal is stale.** A reading is as old as the account's last turn or
+  last refresh. A router that guesses from it is worse than a person reading
+  the same gauge, because the person knows its age.
+- **It would be a surprise.** A conversation can move between logins (§5), but
+  whose quota and whose organisation it runs on is the person's to decide.
 - **It would be a limit-evasion tool.** §1 sets that boundary. A choice that a
   person makes, with the gauges in view, is the setup they have today made
   legible; a daemon that rotates logins is a different product.
 
 What Ginka does instead: puts the gauge next to the choice. A separate composer
 usage chip shows the tightest window even when there is only one login; the
-account picker shows the same for every account of the provider; the sidebar
-footer, which the UI spec already reserves for a plan label, shows the account
-in use and its headroom. The usage chip follows pushed readings after turns and
+account picker shows the same for every account of the provider. The usage chip follows pushed readings after turns and
 refreshes explicitly when clicked, never on a timer. A person
 who sees "5h · 92 % · resets in 40m" beside "Work" and "5h · 12 %" beside
 "Personal" needs no router.
@@ -327,6 +428,8 @@ pub struct Account {
     pub label: String,
     /// The directory the provider's CLI keeps this login in. A daemon-host path.
     pub home: PathBuf,
+    /// Whether it shares the provider's conversations (§4.1).
+    pub shared: bool,
     /// The provider's own default, which cannot be removed.
     pub is_default: bool,
     /// Whether future sessions of this provider use this account by default.
@@ -347,9 +450,10 @@ pub struct PlanSnapshot {
 }
 ```
 
-Requests: `Accounts`, `AddAccount { id, provider, label }`,
-`RemoveAccount { id, delete_home: bool }`, `LoginAccount { id }` (answers with
-the terminal it opened), `SelectAccount { id }`,
+Requests: `Accounts`, `AddAccount { id, provider, label, home, isolated }`,
+`ShareAccount { id }`, `SwitchSession { session, account, agent, model }`,
+`SpendResetCredit { account }`, `RemoveAccount { id, delete_home: bool }`, `LoginAccount { id }` (answers with
+the terminal it opened), `SetAccountKey { id, key, replace }`, `SelectAccount { id }`,
 `RefreshPlanUsage { account }`. `StartSession` gains
 `account: Option<AccountId>`; `None` means the provider's active account,
 which is its implicit default until a named login is selected. `Usage` gains a
@@ -364,9 +468,14 @@ CLI:
 ```
 ginka account list                       # id, provider, label, signed in, headroom, age
 ginka account add --provider codex work  # creates ~/.ginka/accounts/work, 0700
+ginka account add --provider claude me --home ~/.claude_personal
+ginka account share work                 # bring an isolated login's chats together
+ginka session switch <session> --account work
 ginka account login work                 # the vendor's login, in a daemon terminal
+ginka account api-key work               # run it on an OpenAI API key
 ginka account select work                # future Codex chats use this login
 ginka account remove work [--delete-home]
+ginka account reset codex                # spend an earned reset (Codex)
 ginka account refresh work               # on-demand headroom, where the provider has it
 ginka chat --account work "…"            # unchanged otherwise
 ginka usage --by account
@@ -396,7 +505,8 @@ swept.
 Extends roadmap §6.3:
 
 - Ginka holds no vendor credential and reads none. An account is a directory
-  the vendor writes into; sign-in is the vendor's command in a terminal.
+  the vendor writes into; sign-in is the vendor's command in a terminal. An API
+  key passes through once, on its way to the vendor's CLI (§4.2).
 - `~/.ginka/accounts/<id>/` is created `0700`. `settings.json` is the user's
   file at the user's permissions, as today; `accounts.<id>.env` is documented
   as the place a key goes *if* the user wants one there, with the same warning
@@ -417,10 +527,11 @@ Additions to `docs/ui.md`, recorded there too:
   reading exists, the tightest window as *percent · reset*. Its menu lists the
   provider's accounts with the same two facts and an *Add account…* entry.
   Choosing a row persists it as the provider's active account for every
-  client and future chat; a continuing chat still shows and uses the account
-  it started on.
-- **Sidebar footer** — the plan label the spec reserves becomes the account in
-  use and its headroom.
+  client and future chat, and carries the conversation on screen on there when
+  it is idle (§5).
+- **Settings → Logins** — every Claude and Codex login with who it is, its
+  headroom and its directory, and what can be done to it: sign in, share its
+  conversations, spend an earned reset, remove it (the directory stays).
 - **Reports surface** — a per-account section: every window with its
   percentage, reset and age, over the account's token and cost totals.
 - Nothing encodes headroom in colour alone (roadmap §6.4): the percentage is
@@ -434,7 +545,7 @@ the Reports surface (windows per login over the totals by login, agent and
 day), and an *Add a login…* row in the agent and account pickers that opens a
 small dialog — in the agent picker as well, because the account chip only
 exists once there is a choice, and the first second login has to be reachable
-from somewhere. Step 4 waits on Q9.
+from somewhere. Step 4 landed 2027-01-01 without the opt-in (§6).
 
 The 2026-09-22 follow-up made the manual choice persistent per provider after
 checking Orca's account-switching behaviour: new sessions follow the active
@@ -452,8 +563,7 @@ copy an external implementation.
 3. **Claude headroom as the CLI reports it.** The refused-turn and warning
    paths into the same event. On-demand refresh for Codex through
    `app-server`.
-4. **Q9**, if decided in favour: a percentage for Claude, behind an explicit
-   opt-in.
+4. **A percentage for Claude**, asked of its own CLI (§6).
 
 Tests come first in each (AGENTS.md conventions), and the cases with a decision
 in them are the ones to write: an account added for a provider with no

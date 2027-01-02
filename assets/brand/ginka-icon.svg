@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <title>Ginka</title>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#17171A"/>
+  <g fill="none" stroke="#F2F2F4" stroke-width="57.75" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M435 303L512 402L589 303"/>
+    <path d="M654.5 340.82L607.26 457L731.5 474.18"/>
+    <path d="M731.5 549.82L607.26 567L654.5 683.18"/>
+    <path d="M589 721L512 622L435 721"/>
+    <path d="M369.5 683.18L416.74 567L292.5 549.82"/>
+    <path d="M292.5 474.18L416.74 457L369.5 340.82"/>
+  </g>
+</svg>

@@ -14,18 +14,21 @@
 // protocol's shapes, printed by `--json`, are not: those are for programs.
 rust_i18n::i18n!("../../locales", fallback = "en");
 
+mod hosts;
+mod mcp;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ginka_client::{Client, Discovery};
 use ginka_core::{Paths, project, settings};
 use ginka_protocol::model::{
-    Account, AgentStatus, ChangeSource, Changes, Checkpoint, ConnectorState, PlanSnapshot, Project,
-    Session, SessionMatch, UsageRow, WorkspaceSummary,
+    Account, AgentStatus, ApiKey, ChangeSource, Changes, Checkpoint, ConnectorState, PlanSnapshot,
+    Project, Session, SessionMatch, UsageRow, WorkspaceSummary,
 };
 use ginka_protocol::provider::ProviderKind;
 use ginka_protocol::rpc::{Attempt, Request, Response};
 use ginka_protocol::{AccountId, CheckpointId, ProjectName, SessionId, TerminalId, WorkspaceId};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The command line as parsed: global flags and the one request to make.
 #[derive(Parser)]
@@ -38,6 +41,11 @@ struct Cli {
     /// Print the daemon's own response as JSON instead of a table.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Ask the daemon on another machine, registered with `ginka host add`.
+    /// Ids and paths are then that machine's.
+    #[arg(long, global = true, value_name = "NAME")]
+    host: Option<String>,
 
     /// What to do.
     #[command(subcommand)]
@@ -52,18 +60,34 @@ enum Command {
     /// Inspect and control the background daemon.
     #[command(subcommand)]
     Daemon(DaemonCommand),
+    /// Register the other machines to work on, each reached over ssh.
+    #[command(subcommand)]
+    Host(hosts::HostCommand),
+    /// Report what this machine has to work with: processors, memory, GPUs.
+    Machine,
     /// Manage registered projects.
     #[command(subcommand)]
     Project(ProjectCommand),
     /// Manage workspaces, which are git worktrees.
     #[command(subcommand)]
     Workspace(WorkspaceCommand),
-    /// Report which agent CLIs this machine has, and whether they are usable.
+    /// What agents may always do in a project without asking.
+    #[command(subcommand)]
+    Approval(ApprovalCommand),
+    /// Report which agent CLIs this machine has, and whether they are usable,
+    /// and install others from the ACP registry.
+    #[command(args_conflicts_with_subcommands = true)]
     Agents {
+        #[command(subcommand)]
+        command: Option<AgentsCommand>,
         /// Also ask npm whether a newer release of each is out, and print
         /// the command that updates it. Nothing is installed.
         #[arg(long)]
         check_updates: bool,
+        /// Print the models of each, as `--model` and `--reasoning-effort` take
+        /// them.
+        #[arg(long, conflicts_with = "check_updates")]
+        models: bool,
     },
     /// Manage logins: several per provider, each in a directory of its own.
     ///
@@ -74,6 +98,21 @@ enum Command {
     /// Start and steer agent sessions.
     #[command(subcommand)]
     Session(SessionCommand),
+    /// Bring in the conversations the agents' own CLIs keep on this machine.
+    ///
+    /// Without a directory, lists every one they have been run in. With one,
+    /// imports what is there — registering it as a project first when it is
+    /// not one — so each conversation can be carried on from Ginka.
+    Import {
+        /// The directory the CLIs were run in.
+        path: Option<PathBuf>,
+        /// Import every directory listed.
+        #[arg(long, conflicts_with = "path")]
+        all: bool,
+        /// Only conversations of the last this many days; 0 is all of them.
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+    },
     /// Store a file the daemon keeps, and print the reference a message
     /// refers to it by.
     ///
@@ -154,6 +193,10 @@ enum Command {
         #[arg(long)]
         text: Option<String>,
     },
+    /// Use a workspace's browser in the Ginka window. Page reads and DOM actions
+    /// print the resulting page. Other commands return images, logs or status.
+    #[command(subcommand)]
+    Browser(BrowserCommand),
     /// The skills the agents can load, and whether each is on.
     #[command(subcommand)]
     Skills(SkillsCommand),
@@ -171,6 +214,9 @@ enum Command {
         /// How many days back to look.
         #[arg(long, default_value_t = 30)]
         days: u32,
+        /// Count only this model; repeat it for several.
+        #[arg(long = "model", value_name = "MODEL")]
+        models: Vec<String>,
     },
     /// Show what has changed in a workspace.
     Changes {
@@ -278,8 +324,9 @@ enum Command {
         #[arg(long)]
         out_dir: Option<std::path::PathBuf>,
     },
-    /// The MCP servers Claude Code and Codex are configured with outside
-    /// Ginka, and with `--workspace` that repository's own.
+    /// The MCP servers Ginka hands to every agent, those Claude Code and Codex
+    /// are configured with outside Ginka, and with `--workspace` that
+    /// repository's own.
     McpServers {
         /// A workspace id: its repository's servers are listed too, and a
         /// project or local scope refers to its project.
@@ -302,6 +349,61 @@ enum Command {
         #[arg(long, requires = "fix")]
         agent: Option<String>,
     },
+    /// Print a `ginka://` link: to a conversation, or to a prompt that whoever
+    /// opens it reads in the composer and sends themselves.
+    Link {
+        /// Link to this conversation, which only this machine has.
+        #[arg(long, required_unless_present = "prompt")]
+        session: Option<String>,
+        /// What to put in the composer, at most 8000 characters.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Name this workspace's repository in it.
+        #[arg(long, conflicts_with_all = ["project", "session"])]
+        workspace: Option<String>,
+        /// Name this project's repository in it.
+        #[arg(long, conflicts_with = "session")]
+        project: Option<String>,
+        /// Ask for this agent.
+        #[arg(long, conflicts_with = "session")]
+        agent: Option<String>,
+        /// Ask for this model.
+        #[arg(long, conflicts_with = "session")]
+        model: Option<String>,
+    },
+    /// Find a repository's pull requests by number, title, branch or author,
+    /// read with `gh`. The newest without a query, open ones first.
+    Prs {
+        /// The workspace id, as shown by `workspace list`.
+        #[arg(required_unless_present = "project", conflicts_with = "project")]
+        workspace: Option<String>,
+        /// Look in this project's repository instead.
+        #[arg(long)]
+        project: Option<String>,
+        /// What to look for.
+        #[arg(long, short)]
+        query: Option<String>,
+        /// At most this many.
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Watch the pull request open from a workspace's branch, and send its
+    /// conversation a message when checks fail or all pass, someone who can
+    /// push reviews or comments, or it comes to conflict with its base.
+    WatchPr {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// Stop watching.
+        #[arg(long)]
+        off: bool,
+        /// Tell this conversation instead of the workspace's latest one.
+        #[arg(long, conflicts_with = "off")]
+        session: Option<String>,
+    },
+    /// Build a change as a stack of branches, each reviewed against the one
+    /// under it.
+    #[command(subcommand)]
+    Stack(StackCommand),
     /// Hand a stopped merge, rebase or cherry-pick's conflicts to an agent
     /// to resolve and finish.
     Resolve {
@@ -321,6 +423,10 @@ enum Command {
         /// Commit only what is already staged.
         #[arg(long)]
         staged: bool,
+        /// Commit complete contents of this literal file; repeat to select more.
+        /// Preserves unrelated staged work.
+        #[arg(long = "path", conflicts_with_all = ["staged", "amend", "fix_with_agent"])]
+        paths: Vec<String>,
         /// If git or a hook refuses the commit, hand what it said, the
         /// staged files and the message to the workspace's agent to fix.
         #[arg(long, conflicts_with = "generate")]
@@ -414,6 +520,11 @@ enum DaemonCommand {
     Start,
     /// Ask the running daemon to exit. Agents it is running are stopped.
     Stop,
+    /// Carry a connection to this machine's daemon over stdin and stdout.
+    ///
+    /// What `--host` and the window run here over ssh. It starts the daemon
+    /// if there is none, and is not meant to be typed.
+    Stdio,
 }
 
 /// `ginka project …`.
@@ -426,6 +537,29 @@ enum ProjectCommand {
         /// Reader-facing name; the stable project key still follows the folder.
         #[arg(long)]
         label: Option<String>,
+    },
+    /// Clone a repository and register it.
+    Clone {
+        /// What `git clone` takes, or `owner/name` for one on GitHub.
+        url: String,
+        /// The directory to make for it; one named after the repository in
+        /// the current directory when omitted.
+        path: Option<PathBuf>,
+        /// Reader-facing name; the stable project key still follows the folder.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Make a GitHub repository for a project that has no `origin` and push
+    /// its current branch there, with `gh`. Private unless `--public`.
+    Publish {
+        /// The project's name, as shown by `project list`.
+        project: String,
+        /// `name`, or `owner/name`; the folder's name when omitted.
+        #[arg(long)]
+        name: Option<String>,
+        /// Let anyone read it.
+        #[arg(long)]
+        public: bool,
     },
     /// List registered projects.
     List,
@@ -451,6 +585,30 @@ enum ProjectCommand {
         /// The new label.
         label: String,
     },
+    /// The other folders a project's agents may read and change, and have in
+    /// each new worktree. A new workspace gets a worktree of every one that
+    /// is a repository; any other folder is changed where it is.
+    Folders {
+        /// The project's name, as shown by `project list`.
+        project: String,
+        /// A folder to add; repeat for several.
+        #[arg(long, value_name = "FOLDER")]
+        add: Vec<PathBuf>,
+        /// A folder to take out again; its files are left alone.
+        #[arg(long, value_name = "FOLDER")]
+        remove: Vec<PathBuf>,
+    },
+    /// What each of a project's repositories wants done in a new worktree, by
+    /// its `.ginka/config.json`. Its commands run only once you allow them,
+    /// and a changed file is asked about again.
+    Setup {
+        /// The project's name, as shown by `project list`.
+        project: String,
+        /// Let the commands run: now in the workspaces that wait for them,
+        /// and from here on in every new worktree.
+        #[arg(long)]
+        allow: bool,
+    },
     /// Put a project at a position in the order, 0 first.
     Move {
         /// The project's name, as shown by `project list`.
@@ -462,7 +620,57 @@ enum ProjectCommand {
 
 /// `ginka workspace …`.
 #[derive(Subcommand)]
+enum StackCommand {
+    /// Create a worktree on a new branch cut from another workspace's.
+    New {
+        /// The workspace to build on, as shown by `workspace list`.
+        on: String,
+        /// The branch to create. Also becomes the workspace's immutable name.
+        branch: String,
+    },
+    /// Say that a workspace's branch is stacked on another's. Changes no
+    /// branch.
+    Set {
+        /// The workspace on top.
+        workspace: String,
+        /// The workspace under it.
+        on: String,
+    },
+    /// Take a workspace out of its stack. Changes no branch.
+    Unset {
+        /// The workspace's id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Rebase every branch of a workspace's stack onto the one under it, past
+    /// any whose pull request was merged.
+    Restack {
+        /// Any workspace of the stack.
+        workspace: String,
+        /// Also push the branches `origin` has, replacing their history there,
+        /// and point their pull requests at the branches they are on now.
+        #[arg(long)]
+        push: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum WorkspaceCommand {
+    /// List assigned sidebar folders with active and archived member counts.
+    Folders {
+        /// The project's name, as shown by `project list`.
+        project: String,
+    },
+    /// Leave a workspace without the setup it waits for.
+    SkipSetup {
+        /// The workspace's id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Say what the cleanup rule would do with each archived workspace's
+    /// folder, and why one stays. Removes nothing.
+    Cleanup {
+        /// Limit to one project.
+        project: Option<String>,
+    },
     /// List workspaces, reconciling against git first.
     List {
         /// Limit to one project.
@@ -529,6 +737,37 @@ enum WorkspaceCommand {
         /// The workspace id, as shown by `workspace list`.
         workspace: String,
     },
+    /// Group a workspace in a sidebar folder without moving its files.
+    Folder {
+        /// The immutable workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// Folder name; omit it to return the workspace to the ungrouped list.
+        name: Option<String>,
+    },
+    /// Move several project workspaces into a sidebar folder atomically.
+    FolderMany {
+        /// All workspace ids must belong to this project.
+        project: String,
+        /// Between 1 and 256 immutable workspace ids.
+        #[arg(required = true, num_args = 1..)]
+        workspaces: Vec<String>,
+        /// Destination folder; omit to ungroup every target.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Put a workspace aside for a while. It leaves the active list, its
+    /// agent goes on working, and a question, a failure or a message brings
+    /// it back early.
+    Snooze {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// For how long: `30m`, `3h`, `2d`. Without it, until it is woken.
+        #[arg(long = "for", value_name = "TIME", conflicts_with = "off")]
+        for_: Option<String>,
+        /// Wake it now.
+        #[arg(long)]
+        off: bool,
+    },
     /// Pin a workspace so it sorts first.
     Pin {
         /// The workspace id, as shown by `workspace list`.
@@ -536,6 +775,28 @@ enum WorkspaceCommand {
         /// Unpin instead.
         #[arg(long)]
         off: bool,
+    },
+    /// Pin or unpin several project workspaces atomically.
+    PinMany {
+        /// All workspace ids must belong to this project.
+        project: String,
+        /// Between 1 and 256 immutable workspace ids.
+        #[arg(required = true, num_args = 1..)]
+        workspaces: Vec<String>,
+        /// Unpin every target instead.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Archive or restore several project workspaces atomically.
+    ArchiveMany {
+        /// All workspace ids must belong to this project.
+        project: String,
+        /// Between 1 and 256 immutable workspace ids.
+        #[arg(required = true, num_args = 1..)]
+        workspaces: Vec<String>,
+        /// Restore every target instead.
+        #[arg(long)]
+        restore: bool,
     },
     /// Archive a workspace without removing its worktree or conversation.
     Archive {
@@ -564,7 +825,9 @@ enum AccountCommand {
     /// Add a login for a provider.
     ///
     /// Makes a private directory for the provider's CLI to sign into; nothing
-    /// is signed in until `account login`.
+    /// is signed in until `account login`. The login shares conversations
+    /// with the provider's default one, so any of them can be carried on
+    /// from either.
     Add {
         /// A slug, unique across providers: `claude-work`, `codex-personal`.
         id: String,
@@ -574,6 +837,19 @@ enum AccountCommand {
         /// What the account is called in the window. The id otherwise.
         #[arg(long)]
         label: Option<String>,
+        /// A directory that already holds a login, such as the one an alias
+        /// points the CLI at: `~/.claude_personal`.
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Keep this login's conversations to itself.
+        #[arg(long)]
+        isolated: bool,
+    },
+    /// Let an isolated login share the provider's conversations, moving the
+    /// ones it has over to them.
+    Share {
+        /// The login's id, as shown by `account list`.
+        id: String,
     },
     /// Forget a login. Its directory — the vendor's sign-in — is kept unless
     /// asked otherwise.
@@ -594,8 +870,27 @@ enum AccountCommand {
         /// The login's id, as shown by `account list`.
         id: String,
     },
+    /// Run a login on an OpenAI API key, which its own CLI keeps.
+    ///
+    /// For Ginka's own agent (`ginka`), Codex and OpenCode. The key is asked for here, or read from a
+    /// pipe; it is never an argument, which other programs could see. Ginka
+    /// passes it on and keeps no copy.
+    ApiKey {
+        /// The login's id, as shown by `account list`.
+        id: String,
+        /// Go ahead although the login is signed in: the key takes the place
+        /// of that sign-in.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Ask the provider how much of a login's rate-limit windows is left.
     Refresh {
+        /// The login's id, as shown by `account list`.
+        id: String,
+    },
+    /// Spend one of the resets a login has earned, opening its rate-limit
+    /// windows early (Codex). It cannot be taken back.
+    Reset {
         /// The login's id, as shown by `account list`.
         id: String,
     },
@@ -661,10 +956,58 @@ enum QuickCommand {
     },
 }
 
+/// `ginka agents …`.
+#[derive(Subcommand)]
+enum AgentsCommand {
+    /// List the agents of the public ACP registry, and which are installed.
+    Registry {
+        /// Only those with this in their name or description.
+        query: Option<String>,
+    },
+    /// Install an agent from the ACP registry into Ginka's own directory, or
+    /// update it. What is run is its maker's; Ginka has not tested it.
+    Install {
+        /// Its id in the registry.
+        id: String,
+    },
+    /// Take out an agent that was installed from the ACP registry. Its
+    /// conversations stay.
+    Remove {
+        /// Its id in the registry.
+        id: String,
+    },
+    /// Sign in to an agent installed from the ACP registry, in this terminal.
+    Login {
+        /// Its id in the registry.
+        id: String,
+        /// Which of its ways to sign in, when it has several.
+        #[arg(long)]
+        method: Option<String>,
+        /// Wait for Return at the end, for a terminal that closes with this.
+        #[arg(long, hide = true)]
+        hold: bool,
+    },
+}
+
+/// `ginka approval …`.
+#[derive(Subcommand)]
+enum ApprovalCommand {
+    /// List what agents may always do without asking.
+    List {
+        /// Only this project's.
+        project: Option<String>,
+    },
+    /// Take one back; the agent asks again next time.
+    Forget {
+        /// The id `approval list` shows.
+        id: i64,
+    },
+}
+
 /// `ginka settings …`.
 #[derive(Subcommand)]
 enum SettingsCommand {
-    /// Print the daemon's settings as JSON, environment values hidden.
+    /// Print the daemon's settings as JSON, environment and header values hidden.
     Show,
     /// List the shipped providers and their enabled state and executable override.
     Providers,
@@ -684,6 +1027,52 @@ enum SettingsCommand {
         /// Forget the executable override and use the driver's default.
         #[arg(long)]
         clear_program: bool,
+    },
+    /// Say what a model costs, in US dollars per million tokens, for the
+    /// turns its vendor does not price. `settings show` lists what was said.
+    Price {
+        /// The model, as `ginka usage` names it.
+        model: String,
+        /// Fresh input tokens.
+        #[arg(long, requires = "output")]
+        input: Option<f64>,
+        /// Output tokens.
+        #[arg(long, requires = "input")]
+        output: Option<f64>,
+        /// Tokens read from the cache; the input price when left out.
+        #[arg(long, requires = "input")]
+        cache_read: Option<f64>,
+        /// Tokens written to the cache; the input price when left out.
+        #[arg(long, requires = "input")]
+        cache_write: Option<f64>,
+        /// Count and price it as this model instead.
+        #[arg(long = "as", value_name = "MODEL", conflicts_with = "input")]
+        same_as: Option<String>,
+        /// Forget what was said about the model.
+        #[arg(long, conflicts_with_all = ["input", "same_as"], required_unless_present_any = ["input", "same_as"])]
+        clear: bool,
+    },
+    /// Add a model Claude, Codex or Gemini takes but does not list, to choose
+    /// it like any other. `agents --models` marks the ones added.
+    Model {
+        /// The agent, as `ginka agents` names it.
+        agent: String,
+        /// The model, as the agent's own CLI takes it.
+        model: String,
+        /// Forget one that was added.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Mark a model as a favorite: the window offers those first, whichever
+    /// agent runs them. `agents --models` marks them.
+    Favorite {
+        /// The agent, as `ginka agents` names it.
+        agent: String,
+        /// The model's id, as `agents --models` prints it.
+        model: String,
+        /// Take the mark away.
+        #[arg(long)]
+        remove: bool,
     },
     /// Change one top-level setting. The value is JSON — `false`, `7`,
     /// `["codex"]` — and anything that is not is taken as a string.
@@ -913,6 +1302,257 @@ enum TicketsCommand {
     },
 }
 
+/// `ginka browser …`.
+#[derive(Subcommand)]
+enum BrowserCommand {
+    /// Ask the user to start a recording in the browser.
+    RequestRecording { workspace: String },
+    /// Stop recording and leave the result for user review.
+    StopRecording { workspace: String },
+    /// Capture the visible page and remember it for comparison.
+    Screenshot {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Return the last screenshot and a new one, in that order.
+    Compare {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Recent console messages and exceptions for this page.
+    Console {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Recent request outcomes without headers or bodies.
+    Network {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Click a point in the viewport.
+    ClickAt {
+        /// The workspace id.
+        workspace: String,
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+    },
+    /// Move the pointer to a point in the viewport.
+    Hover {
+        /// The workspace id.
+        workspace: String,
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+    },
+    /// Drag between two points in the viewport.
+    Drag {
+        /// The workspace id.
+        workspace: String,
+        /// Starting horizontal coordinate in CSS pixels.
+        x: u32,
+        /// Starting vertical coordinate in CSS pixels.
+        y: u32,
+        /// Final horizontal coordinate in CSS pixels.
+        to_x: u32,
+        /// Final vertical coordinate in CSS pixels.
+        to_y: u32,
+    },
+    /// List open tabs and the active tab.
+    Tabs {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Open a web address in a new tab.
+    NewTab {
+        /// The workspace id.
+        workspace: String,
+        /// An HTTP or HTTPS address.
+        url: String,
+    },
+    /// Select a tab by its stable number.
+    SwitchTab {
+        /// The workspace id.
+        workspace: String,
+        /// Tab number from the tab list.
+        tab: u32,
+    },
+    /// Close the active tab, keeping at least one.
+    CloseTab {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Stop agent control and return the browser to the user.
+    Handoff {
+        /// The workspace id.
+        workspace: String,
+    },
+    /// Open a web page.
+    Open {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The address, such as `localhost:3000`.
+        url: String,
+    },
+    /// Read the page that is open.
+    Read {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Click something on the page.
+    Click {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// A number from the last output, or a CSS selector.
+        target: String,
+    },
+    /// Put text in a field, or choose an option by its label.
+    Type {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// A number from the last output, or a CSS selector.
+        target: String,
+        /// What the field is to hold, in place of what it holds.
+        text: String,
+        /// Press Enter afterwards.
+        #[arg(long)]
+        submit: bool,
+    },
+    /// Press a key, such as `Enter`, `Escape` or `ArrowDown`.
+    Press {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The key, as `KeyboardEvent.key` names it.
+        key: String,
+        /// What has it; whatever is focused when omitted.
+        target: Option<String>,
+    },
+    /// Scroll most of a screen, or to something.
+    Scroll {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// A number from the last output, or a CSS selector.
+        target: Option<String>,
+        /// Up rather than down.
+        #[arg(long, conflicts_with = "target")]
+        up: bool,
+    },
+    /// Wait until the page shows some text.
+    Wait {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The text.
+        text: String,
+    },
+    /// Run a JavaScript expression in the page and print what it gives.
+    Evaluate {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// The expression, awaited if it is a promise.
+        script: String,
+    },
+    /// Go back one page.
+    Back {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Go forward one page.
+    Forward {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Load the page again.
+    Reload {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+    },
+    /// Show the page at a size, or at the panel's own when none is given.
+    Resize {
+        /// The workspace id, as shown by `workspace list`.
+        workspace: String,
+        /// Width in CSS pixels.
+        #[arg(requires = "height")]
+        width: Option<u32>,
+        /// Height in CSS pixels.
+        height: Option<u32>,
+    },
+}
+
+impl BrowserCommand {
+    fn request(self) -> Request {
+        use ginka_protocol::model::BrowserAction;
+        let (workspace, action) = match self {
+            Self::RequestRecording { workspace } => (workspace, BrowserAction::RequestRecording),
+            Self::StopRecording { workspace } => (workspace, BrowserAction::StopRecording),
+            Self::Screenshot { workspace } => (workspace, BrowserAction::Screenshot),
+            Self::Compare { workspace } => (workspace, BrowserAction::Compare),
+            Self::Console { workspace } => (workspace, BrowserAction::Console),
+            Self::Network { workspace } => (workspace, BrowserAction::Network),
+            Self::ClickAt { workspace, x, y } => (workspace, BrowserAction::ClickAt { x, y }),
+            Self::Hover { workspace, x, y } => (workspace, BrowserAction::Hover { x, y }),
+            Self::Drag {
+                workspace,
+                x,
+                y,
+                to_x,
+                to_y,
+            } => (workspace, BrowserAction::Drag { x, y, to_x, to_y }),
+            Self::Tabs { workspace } => (workspace, BrowserAction::Tabs),
+            Self::NewTab { workspace, url } => (workspace, BrowserAction::NewTab { url }),
+            Self::SwitchTab { workspace, tab } => (workspace, BrowserAction::SwitchTab { tab }),
+            Self::CloseTab { workspace } => (workspace, BrowserAction::CloseTab),
+            Self::Handoff { workspace } => (workspace, BrowserAction::Handoff),
+            Self::Open { workspace, url } => (workspace, BrowserAction::Open { url }),
+            Self::Read { workspace } => (workspace, BrowserAction::Read),
+            Self::Click { workspace, target } => (workspace, BrowserAction::Click { target }),
+            Self::Type {
+                workspace,
+                target,
+                text,
+                submit,
+            } => (
+                workspace,
+                BrowserAction::Type {
+                    target,
+                    text,
+                    submit,
+                },
+            ),
+            Self::Press {
+                workspace,
+                key,
+                target,
+            } => (workspace, BrowserAction::Press { key, target }),
+            Self::Scroll {
+                workspace,
+                target,
+                up,
+            } => (workspace, BrowserAction::Scroll { target, up }),
+            Self::Wait { workspace, text } => (workspace, BrowserAction::Wait { text }),
+            Self::Evaluate { workspace, script } => (workspace, BrowserAction::Evaluate { script }),
+            Self::Back { workspace } => (workspace, BrowserAction::Back),
+            Self::Forward { workspace } => (workspace, BrowserAction::Forward),
+            Self::Reload { workspace } => (workspace, BrowserAction::Reload),
+            Self::Resize {
+                workspace,
+                width,
+                height,
+            } => (
+                workspace,
+                BrowserAction::Resize {
+                    size: width.zip(height),
+                },
+            ),
+        };
+        Request::UseBrowser {
+            workspace: WorkspaceId(workspace),
+            action,
+        }
+    }
+}
+
 /// `ginka skills …`.
 #[derive(Subcommand)]
 enum SkillsCommand {
@@ -921,6 +1561,9 @@ enum SkillsCommand {
         /// Only this project's skills, plus the user's own.
         #[arg(long)]
         project: Option<String>,
+        /// Only what an agent in this workspace finds.
+        #[arg(long, conflicts_with = "project")]
+        workspace: Option<String>,
     },
     /// Create a shared skill under the user or a registered project.
     Create {
@@ -967,6 +1610,25 @@ enum SkillsCommand {
 /// `ginka session …`.
 #[derive(Subcommand)]
 enum SessionCommand {
+    /// Wait until an agent stops working, and print what it ended on.
+    ///
+    /// An agent that is asking something has stopped too. Exits with an error
+    /// when the time runs out first.
+    Wait {
+        /// The session's id, as shown by `session list`.
+        session: String,
+        /// The most seconds to wait.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
+    /// Print what you might say next, as the session's agent sees it.
+    ///
+    /// Asks a cheap model once, on the session's login. Prints nothing when
+    /// nothing clearly follows, and sends nothing.
+    Suggest {
+        /// The session's id, as shown by `session list`.
+        session: String,
+    },
     /// List sessions, most recently active first.
     List {
         /// Limit to one workspace, by id.
@@ -994,8 +1656,8 @@ enum SessionCommand {
         #[arg(long)]
         account: Option<String>,
         /// What the agent may touch: read-only, ask (edit freely, and be
-        /// asked before a command runs) or auto (edit and run). Defaults to
-        /// ask.
+        /// asked about anything outside the worktree), auto (never ask) or
+        /// full (never ask, and no sandbox). Defaults to ask.
         #[arg(long, value_parser = parse_access)]
         access: Option<ginka_protocol::AccessMode>,
     },
@@ -1122,6 +1784,15 @@ enum SessionCommand {
         #[arg(long)]
         service_tier: Option<String>,
     },
+    /// Change what a conversation's agent may do without asking, from its next
+    /// turn on.
+    Access {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// `read-only`, `ask`, `auto` or `full`.
+        #[arg(value_parser = parse_access)]
+        mode: ginka_protocol::AccessMode,
+    },
     /// Stop an agent's process tree.
     Cancel {
         /// The session id, as shown by `session list`.
@@ -1160,6 +1831,51 @@ enum SessionCommand {
         #[arg(long)]
         account: Option<String>,
     },
+    /// Carry a conversation on, in place, on another login or agent.
+    ///
+    /// Between logins that share conversations the agent keeps its own
+    /// thread. Otherwise it is handed a digest of the transcript with its
+    /// next prompt.
+    Switch {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// The login to go on with, by id.
+        #[arg(long)]
+        account: Option<String>,
+        /// The agent to go on with: claude, codex.
+        #[arg(long)]
+        agent: Option<String>,
+        /// The model for later turns.
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Carry a conversation on, in place, in another workspace.
+    ///
+    /// The workspace may be of another project. What the agent changed stays
+    /// where it is; with its next prompt the agent is handed a digest of the
+    /// transcript.
+    Move {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// The workspace to go on in, as `project/name`.
+        workspace: String,
+    },
+    /// Carry a session on in the agent's own CLI.
+    ///
+    /// Prints the command; `--run` runs it here. What is said there comes
+    /// back to Ginka with the session's next message, or with `session sync`.
+    Resume {
+        /// The session id, as shown by `session list`.
+        session: String,
+        /// Run the command in this terminal instead of printing it.
+        #[arg(long)]
+        run: bool,
+    },
+    /// Read what the agent's own CLI has added to a session's thread.
+    Sync {
+        /// The session id, as shown by `session list`.
+        session: String,
+    },
     /// List conversations an agent's own CLI started in a workspace's
     /// directory, which Ginka can adopt.
     Cli {
@@ -1194,30 +1910,38 @@ enum SessionCommand {
     },
 }
 
-/// Changing the MCP servers an agent CLI is configured with, through that
-/// CLI.
+/// Changing the MCP servers every agent is handed, or those an agent CLI is
+/// configured with, through that CLI.
 #[derive(Subcommand)]
 enum McpServersAction {
     /// Add a server: `--url <URL>`, or the command after `--`.
     Add {
-        /// claude or codex.
+        /// all, for every agent Ginka starts, or claude or codex, for that
+        /// CLI's own configuration.
         provider: String,
-        /// What the server is called in the agent's configuration.
+        /// What the server is called.
         name: String,
         /// user (every project), project (the workspace's `.mcp.json`) or
-        /// local (this project, for you only). Codex has user only.
+        /// local (this project, for you only). Codex and all have user only.
         #[arg(long, default_value = "user")]
         scope: String,
         /// The address of a server reached over HTTP.
         #[arg(long, conflicts_with = "command")]
         url: Option<String>,
+        /// Ask for a key for the server, or read it from standard input. It is
+        /// sent as a bearer token. Only with `all`.
+        #[arg(long, requires = "url")]
+        key: bool,
+        /// Send the key as it is, in this header.
+        #[arg(long, value_name = "HEADER", requires = "key")]
+        key_header: Option<String>,
         /// The program and its arguments, after `--`.
         #[arg(last = true, required_unless_present = "url")]
         command: Vec<String>,
     },
     /// Remove a server.
     Remove {
-        /// claude or codex.
+        /// all, claude or codex.
         provider: String,
         /// The server's configured name.
         name: String,
@@ -1272,6 +1996,12 @@ enum CheckpointCommand {
         /// The workspace id, as shown by `workspace list`.
         workspace: String,
     },
+    /// Undo a completed turn, preserving its initial files and staging.
+    /// Refuses later edits, changed HEAD and active overlapping agents.
+    Undo {
+        /// The completed turn's checkpoint id, from `checkpoint list`.
+        checkpoint: String,
+    },
     /// Put a workspace back to a checkpoint's state.
     ///
     /// What is there now is snapshotted first, so this is reversible.
@@ -1288,18 +2018,99 @@ fn main() -> Result<()> {
     let app: settings::AppSettings = settings::load(&paths.app_settings());
     ginka_core::i18n::init(app.locale.as_deref());
 
+    let host = cli
+        .host
+        .as_deref()
+        .map(|name| hosts::find(&paths, name))
+        .transpose()?;
+    if let Some(host) = &host {
+        if matches!(
+            cli.command,
+            Command::Host(_) | Command::Mcp | Command::Daemon(DaemonCommand::Stdio)
+        ) {
+            anyhow::bail!("--host does not go with this command");
+        }
+        // What runs here in this terminal has to run there in that one.
+        if matches!(
+            cli.command,
+            Command::Doctor
+                | Command::Account(AccountCommand::Login { .. })
+                | Command::Agents {
+                    command: Some(AgentsCommand::Login { .. }),
+                    ..
+                }
+                | Command::Workspace(WorkspaceCommand::Index { .. })
+                | Command::Session(SessionCommand::Resume { run: true, .. })
+        ) {
+            return hosts::run_there(host);
+        }
+        if let Command::Project(ProjectCommand::Add { path, .. }) = &cli.command {
+            hosts::check_path(path.as_deref())?;
+        }
+        if let Command::Project(ProjectCommand::Clone {
+            path: Some(path), ..
+        }) = &cli.command
+        {
+            hosts::check_path(Some(path))?;
+        }
+        if let Command::Project(ProjectCommand::Folders { add, remove, .. }) = &cli.command {
+            for path in add.iter().chain(remove) {
+                hosts::check_path(Some(path))?;
+            }
+        }
+    }
+    // Left out, the folder is that machine's to choose, and the address is
+    // not read as a path of this one.
+    let clone_there = match &cli.command {
+        Command::Project(ProjectCommand::Clone { url, path, label }) if host.is_some() => {
+            Some(Request::CloneProject {
+                url: url.clone(),
+                into: path.clone(),
+                label: label.clone(),
+            })
+        }
+        _ => None,
+    };
+    let at = Discovery::new(paths.daemon_handshake())
+        .with_home(paths.root())
+        .on_host(host);
+
     match cli.command {
         Command::Doctor => doctor(&paths),
-        Command::Mcp => mcp(&paths),
-        Command::Daemon(command) => daemon(&paths, command, cli.json),
-        Command::Account(AccountCommand::Login { id }) => account_login(&paths, &id),
+        Command::Mcp => mcp::serve(&paths, &at),
+        Command::Daemon(command) => daemon(&paths, &at, command, cli.json),
+        Command::Host(command) => hosts::run(&paths, command, cli.json),
+        Command::Session(SessionCommand::Wait { session, timeout }) => {
+            session_wait(&at, &session, timeout, cli.json)
+        }
+        Command::Session(SessionCommand::Suggest { session }) => {
+            session_suggest(&at, &session, cli.json)
+        }
+        Command::Account(AccountCommand::Login { id }) => account_login(&at, &id),
+        Command::Account(AccountCommand::ApiKey { id, replace }) => {
+            account_api_key(&at, id, replace)
+        }
+        Command::Session(SessionCommand::Resume { session, run: true }) => {
+            resume_here(&at, &session)
+        }
+        Command::Import {
+            path: None,
+            all: true,
+            days,
+        } => import_all(&at, days, cli.json),
+        Command::Import {
+            path: Some(path),
+            days,
+            ..
+        } => import(&at, &path, days, cli.json),
         Command::Commit {
             workspace,
             generate: true,
             staged,
             agent,
+            paths: selected_paths,
             ..
-        } => commit_generated(&paths, &workspace, staged, agent, cli.json),
+        } => commit_generated(&at, &workspace, staged, agent, selected_paths, cli.json),
         Command::Commit {
             workspace,
             message: Some(message),
@@ -1307,18 +2118,39 @@ fn main() -> Result<()> {
             amend,
             fix_with_agent: true,
             ..
-        } => commit_or_hand_over(&paths, &workspace, message, staged, amend, cli.json),
+        } => commit_or_hand_over(&at, &workspace, message, staged, amend, cli.json),
         Command::Agents {
             check_updates: true,
-        } => agent_updates(&paths, cli.json),
+            ..
+        } => agent_updates(&at, cli.json),
+        Command::Agents {
+            command: Some(AgentsCommand::Registry { query }),
+            ..
+        } => registry_agents(&at, query.as_deref(), cli.json),
+        Command::Agents {
+            command: Some(AgentsCommand::Login { id, method, hold }),
+            ..
+        } => {
+            let ended = registry_agent_login(&paths, &id, method.as_deref());
+            if !hold {
+                return ended;
+            }
+            if let Err(error) = ended {
+                eprintln!("{error:#}");
+            }
+            println!("{}", rust_i18n::t!("cli.registry.login.close"));
+            std::io::stdin().read_line(&mut String::new())?;
+            Ok(())
+        }
+        Command::Agents { models: true, .. } if !cli.json => agent_models(&at),
         Command::Pr {
             workspace,
             draft,
             generate: true,
             agent,
-        } => pull_request_generated(&paths, &workspace, draft, agent, cli.json),
+        } => pull_request_generated(&at, &workspace, draft, agent, cli.json),
         Command::Workspace(WorkspaceCommand::Index { workspace }) => {
-            workspace_index(&paths, &workspace)
+            workspace_index(&at, &workspace)
         }
         command => {
             // Read before the command is consumed: how a diff is printed is
@@ -1337,9 +2169,19 @@ fn main() -> Result<()> {
                 ),
                 _ => None,
             };
-            let request = request_for(command)?;
+            let allowing = matches!(
+                command,
+                Command::Project(ProjectCommand::Setup { allow: true, .. })
+            );
+            let mut request = match clone_there {
+                Some(request) => request,
+                None => request_for(command)?,
+            };
             let response = smol::block_on(async {
-                let client = connect(&paths).await?;
+                let client = connect(&at).await?;
+                if let (true, Request::ProjectSetup { project }) = (allowing, &request) {
+                    request = allow_setups(&client, project.clone()).await?;
+                }
                 client
                     .request(request)
                     .await
@@ -1375,10 +2217,19 @@ fn main() -> Result<()> {
                 }
                 (_, response) => response,
             };
+            // A script has to be able to tell a stack left half done.
+            let unfinished = matches!(
+                &response,
+                Response::Restacked { outcome }
+                    if outcome.stopped.is_some() || outcome.problem.is_some()
+            );
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&response)?);
             } else {
                 print(response, patch);
+            }
+            if unfinished {
+                std::process::exit(1);
             }
             Ok(())
         }
@@ -1411,116 +2262,9 @@ fn write_image_sides(
     Ok(())
 }
 
-/// Speak MCP on stdin and stdout until the agent closes them.
-///
-/// Line-delimited JSON, one message per line, which is the stdio transport the
-/// spec describes. Every tool call becomes a daemon request, so an agent has
-/// exactly the capabilities a person does (`AGENTS.md` rule 3).
-///
-/// The daemon is connected to lazily, on the first call rather than at start:
-/// an agent that lists the tools and never uses one should not have started a
-/// daemon by asking.
-fn mcp(paths: &Paths) -> Result<()> {
-    use ginka_core::mcp;
-    use std::io::{BufRead as _, Write as _};
-
-    let input = std::io::stdin();
-    let mut output = std::io::stdout();
-    let mut client: Option<Client> = None;
-    // Set by the daemon when it started this bridge for a session: what signs
-    // this agent's tickets and messages.
-    let caller = std::env::var(ginka_core::tools::SESSION_ENV)
-        .ok()
-        .filter(|id| !id.trim().is_empty())
-        .map(ginka_protocol::SessionId);
-
-    for line in input.lock().lines() {
-        let line = line.context("reading the agent's message")?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let message: serde_json::Value = match serde_json::from_str(&line) {
-            Ok(message) => message,
-            Err(error) => {
-                // Nothing to answer to: a message that did not parse has no id
-                // to reply against, so the error carries a null one.
-                let reply =
-                    mcp::error(serde_json::Value::Null, mcp::PARSE_ERROR, error.to_string());
-                writeln!(output, "{reply}")?;
-                output.flush()?;
-                continue;
-            }
-        };
-        let method = message
-            .get("method")
-            .and_then(|method| method.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let id = message.get("id").cloned();
-        // A notification has no id and takes no answer -- writing one back is
-        // how a client ends up waiting for a reply to nothing.
-        let Some(id) = id else {
-            continue;
-        };
-
-        let reply = match method.as_str() {
-            "initialize" => mcp::reply(id, mcp::server_info_as(caller.as_ref())),
-            "tools/list" => mcp::reply(id, mcp::tool_list()),
-            "ping" => mcp::reply(id, serde_json::json!({})),
-            "tools/call" => {
-                let empty = serde_json::json!({});
-                let params = message.get("params").unwrap_or(&empty);
-                let name = params
-                    .get("name")
-                    .and_then(|name| name.as_str())
-                    .unwrap_or_default();
-                let arguments = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
-                match mcp::request_as(name, &arguments, caller.as_ref()) {
-                    Err(error) => mcp::reply(id, mcp::tool_failure(error.to_string())),
-                    Ok(request) => {
-                        let answered = smol::block_on(async {
-                            if client.is_none() {
-                                client = Some(connect(paths).await?);
-                            }
-                            let daemon = client.as_ref().expect("just connected");
-                            daemon
-                                .request(request)
-                                .await
-                                .map_err(|error| anyhow::anyhow!("{error}"))
-                        });
-                        match answered {
-                            Ok(response) => {
-                                mcp::reply(id, mcp::tool_result(serde_json::to_string(&response)?))
-                            }
-                            Err(error) => {
-                                // The daemon may have gone; the next call
-                                // reconnects rather than failing forever.
-                                client = None;
-                                mcp::reply(id, mcp::tool_failure(error.to_string()))
-                            }
-                        }
-                    }
-                }
-            }
-            other => mcp::error(
-                id,
-                mcp::METHOD_NOT_FOUND,
-                format!("no method called {other}"),
-            ),
-        };
-        writeln!(output, "{reply}")?;
-        output.flush()?;
-    }
-    Ok(())
-}
-
 /// Find the daemon, starting one if there is none.
-async fn connect(paths: &Paths) -> Result<Client> {
-    Discovery::new(paths.daemon_handshake())
-        .with_home(paths.root())
+async fn connect(daemon: &Discovery) -> Result<Client> {
+    daemon
         .connect(None)
         .await
         .context("could not reach the daemon")
@@ -1544,11 +2288,35 @@ fn body_or_stdin(body: Option<String>) -> Result<String> {
 fn request_for(command: Command) -> Result<Request> {
     Ok(match command {
         Command::Project(ProjectCommand::Add { path, label }) => Request::AddProject {
-            path: match path {
-                Some(path) => path,
-                None => std::env::current_dir()?,
-            },
+            // From here: the daemon would read `.` from where it was started.
+            path: std::env::current_dir()?.join(path.unwrap_or_default()),
             label,
+        },
+        Command::Project(ProjectCommand::Clone { url, path, label }) => {
+            let here = std::env::current_dir()?;
+            let into = match path {
+                Some(path) => here.join(path),
+                None => here.join(ginka_core::clone::folder_for(&url)?),
+            };
+            // A path names a repository here, not where the daemon runs.
+            let url = match std::path::Path::new(&url).canonicalize() {
+                Ok(path) => path.display().to_string(),
+                Err(_) => url,
+            };
+            Request::CloneProject {
+                url,
+                into: Some(into),
+                label,
+            }
+        }
+        Command::Project(ProjectCommand::Publish {
+            project,
+            name,
+            public,
+        }) => Request::PublishProject {
+            project: ProjectName(project),
+            repository: name,
+            public,
         },
         Command::Project(ProjectCommand::List) => Request::ListProjects,
         Command::Project(ProjectCommand::Search {
@@ -1567,11 +2335,39 @@ fn request_for(command: Command) -> Result<Request> {
             project: ProjectName(project),
             label,
         },
+        Command::Project(ProjectCommand::Folders {
+            project,
+            add,
+            remove,
+        }) => {
+            let here = std::env::current_dir()?;
+            let from_here =
+                |paths: Vec<PathBuf>| paths.into_iter().map(|path| here.join(path)).collect();
+            Request::EditProjectFolders {
+                project: ProjectName(project),
+                add: from_here(add),
+                remove: from_here(remove),
+            }
+        }
+        Command::Project(ProjectCommand::Setup { project, .. }) => Request::ProjectSetup {
+            project: ProjectName(project),
+        },
+        Command::Workspace(WorkspaceCommand::SkipSetup { workspace }) => Request::SkipSetup {
+            workspace: WorkspaceId(workspace),
+        },
         Command::Project(ProjectCommand::Move { project, index }) => Request::MoveProject {
             project: ProjectName(project),
             index,
         },
 
+        Command::Workspace(WorkspaceCommand::Folders { project }) => {
+            Request::ListWorkspaceFolders {
+                project: ProjectName(project),
+            }
+        }
+        Command::Workspace(WorkspaceCommand::Cleanup { project }) => Request::PreviewCleanup {
+            project: project.map(ProjectName),
+        },
         Command::Workspace(WorkspaceCommand::List { project }) => Request::ListWorkspaces {
             project: project.map(ProjectName),
         },
@@ -1595,9 +2391,54 @@ fn request_for(command: Command) -> Result<Request> {
             workspace: WorkspaceId::new(&ProjectName(project), &name),
             force,
         },
+        Command::Workspace(WorkspaceCommand::Folder { workspace, name }) => {
+            Request::SetWorkspaceFolder {
+                workspace: WorkspaceId(workspace),
+                folder: name,
+            }
+        }
+        Command::Workspace(WorkspaceCommand::FolderMany {
+            project,
+            workspaces,
+            name,
+        }) => Request::SetWorkspaceFolders {
+            project: ProjectName(project),
+            workspaces: workspaces.into_iter().map(WorkspaceId).collect(),
+            folder: name,
+        },
+        Command::Workspace(WorkspaceCommand::Snooze {
+            workspace,
+            for_,
+            off,
+        }) => Request::SnoozeWorkspace {
+            workspace: WorkspaceId(workspace),
+            until: match for_ {
+                _ if off => None,
+                None => Some(ginka_protocol::model::SNOOZED_INDEFINITELY),
+                Some(time) => Some(now() + seconds_in(&time)?),
+            },
+        },
         Command::Workspace(WorkspaceCommand::Pin { workspace, off }) => Request::PinWorkspace {
             workspace: WorkspaceId(workspace),
             pinned: !off,
+        },
+        Command::Workspace(WorkspaceCommand::PinMany {
+            project,
+            workspaces,
+            off,
+        }) => Request::PinWorkspaces {
+            project: ProjectName(project),
+            workspaces: workspaces.into_iter().map(WorkspaceId).collect(),
+            pinned: !off,
+        },
+        Command::Workspace(WorkspaceCommand::ArchiveMany {
+            project,
+            workspaces,
+            restore,
+        }) => Request::ArchiveWorkspaces {
+            project: ProjectName(project),
+            workspaces: workspaces.into_iter().map(WorkspaceId).collect(),
+            archived: !restore,
         },
         Command::Workspace(WorkspaceCommand::Archive { workspace, restore }) => {
             Request::ArchiveWorkspace {
@@ -1613,6 +2454,15 @@ fn request_for(command: Command) -> Result<Request> {
             }
         }
 
+        Command::Machine => Request::Machine,
+        Command::Agents {
+            command: Some(AgentsCommand::Install { id }),
+            ..
+        } => Request::InstallRegistryAgent { id },
+        Command::Agents {
+            command: Some(AgentsCommand::Remove { id }),
+            ..
+        } => Request::RemoveRegistryAgent { id },
         Command::Agents { .. } => Request::ListAgents,
         Command::Slack(SlackCommand::Status) | Command::Slack(SlackCommand::Bindings) => {
             Request::ListConnectors
@@ -1630,6 +2480,8 @@ fn request_for(command: Command) -> Result<Request> {
             id,
             provider,
             label,
+            home,
+            isolated,
         }) => Request::AddAccount {
             provider: ProviderKind::parse(&provider).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -1643,6 +2495,39 @@ fn request_for(command: Command) -> Result<Request> {
             })?,
             label: label.unwrap_or_else(|| id.clone()),
             id: AccountId(id),
+            // The daemon has no idea what this shell's directory is.
+            home: home
+                .map(|home| {
+                    std::path::absolute(&home)
+                        .with_context(|| format!("reading {}", home.display()))
+                })
+                .transpose()?,
+            isolated,
+        },
+        Command::Account(AccountCommand::Share { id }) => {
+            Request::ShareAccount { id: AccountId(id) }
+        }
+        Command::Import { .. } => Request::CliDirectories,
+        Command::Session(SessionCommand::Switch {
+            session,
+            account,
+            agent,
+            model,
+        }) => Request::SwitchSession {
+            session: SessionId(session),
+            account: account.map(AccountId),
+            agent,
+            model,
+        },
+        Command::Session(SessionCommand::Move { session, workspace }) => Request::MoveSession {
+            session: SessionId(session),
+            workspace: WorkspaceId(workspace),
+        },
+        Command::Session(SessionCommand::Resume { session, .. }) => Request::ResumeCommand {
+            session: SessionId(session),
+        },
+        Command::Session(SessionCommand::Sync { session }) => Request::SyncCliSession {
+            session: SessionId(session),
         },
         Command::Account(AccountCommand::Remove { id, delete_home }) => Request::RemoveAccount {
             id: AccountId(id),
@@ -1654,10 +2539,19 @@ fn request_for(command: Command) -> Result<Request> {
         Command::Account(AccountCommand::Refresh { id }) => Request::RefreshPlanUsage {
             account: AccountId(id),
         },
+        Command::Account(AccountCommand::Reset { id }) => Request::SpendResetCredit {
+            account: AccountId(id),
+        },
         Command::Account(AccountCommand::Login { .. }) => {
             unreachable!("a login is run here, not asked of the daemon")
         }
-        Command::Usage { days } => Request::Usage { days: Some(days) },
+        Command::Account(AccountCommand::ApiKey { .. }) => {
+            unreachable!("the key is asked for first")
+        }
+        Command::Usage { days, models } => Request::Usage {
+            days: Some(days),
+            models,
+        },
         Command::Workspace(WorkspaceCommand::Branches { workspace }) => Request::ListBranches {
             workspace: WorkspaceId(workspace),
         },
@@ -1679,11 +2573,14 @@ fn request_for(command: Command) -> Result<Request> {
             into,
             message,
         },
+        Command::Browser(command) => command.request(),
         Command::Skills(SkillsCommand::Install { force }) => {
             Request::InstallBundledSkills { force }
         }
-        Command::Skills(SkillsCommand::List { project }) => Request::ListSkills {
+        Command::Skills(SkillsCommand::List { project, workspace }) => Request::ListSkills {
             project: project.map(ProjectName),
+            workspace: workspace.map(WorkspaceId),
+            query: None,
         },
         Command::Skills(SkillsCommand::Create {
             name,
@@ -1888,16 +2785,34 @@ fn request_for(command: Command) -> Result<Request> {
                     name,
                     scope,
                     url,
+                    key,
+                    key_header,
                     command,
                 }),
         } => Request::AddMcpServer {
             workspace: workspace.map(WorkspaceId),
             spec: ginka_protocol::model::McpServerSpec {
-                name,
-                provider,
-                scope: mcp_scope(&scope)?,
                 target: match url {
-                    Some(url) => ginka_protocol::model::McpTarget::Url { url },
+                    Some(url) => ginka_protocol::model::McpTarget::Url {
+                        url,
+                        headers: if key {
+                            let asked = rust_i18n::t!("cli.mcp_servers.key.ask", server = name);
+                            let key = ask_key(&asked)?;
+                            let key = key.trim();
+                            let (header, value) = match key_header {
+                                Some(header) => (header, key.to_string()),
+                                None => ("Authorization".into(), format!("Bearer {key}")),
+                            };
+                            anyhow::ensure!(
+                                !key.is_empty(),
+                                "{}",
+                                rust_i18n::t!("cli.mcp_servers.key.none")
+                            );
+                            [(header, ApiKey::new(value))].into()
+                        } else {
+                            Default::default()
+                        },
+                    },
                     None => {
                         let mut command = command.into_iter();
                         ginka_protocol::model::McpTarget::Command {
@@ -1906,6 +2821,9 @@ fn request_for(command: Command) -> Result<Request> {
                         }
                     }
                 },
+                name,
+                provider,
+                scope: mcp_scope(&scope)?,
             },
         },
         Command::McpServers {
@@ -1922,6 +2840,32 @@ fn request_for(command: Command) -> Result<Request> {
             name,
             scope: scope.as_deref().map(mcp_scope).transpose()?,
         },
+        Command::Link {
+            session,
+            prompt,
+            workspace,
+            project,
+            agent,
+            model,
+        } => Request::MakeLink {
+            session: session.map(SessionId),
+            prompt,
+            workspace: workspace.map(WorkspaceId),
+            project: project.map(ProjectName),
+            agent,
+            model,
+        },
+        Command::Prs {
+            workspace,
+            project,
+            query,
+            limit,
+        } => Request::FindPullRequests {
+            workspace: workspace.map(WorkspaceId),
+            project: project.map(ProjectName),
+            query: query.unwrap_or_default(),
+            limit: Some(limit),
+        },
         Command::Checks {
             workspace,
             fix: false,
@@ -1937,6 +2881,31 @@ fn request_for(command: Command) -> Result<Request> {
             workspace: WorkspaceId(workspace),
             agent,
         },
+        Command::WatchPr {
+            workspace,
+            off,
+            session,
+        } => Request::WatchPullRequest {
+            workspace: WorkspaceId(workspace),
+            watch: !off,
+            session: session.map(SessionId),
+        },
+        Command::Stack(StackCommand::New { on, branch }) => Request::StackWorkspace {
+            on: WorkspaceId(on),
+            branch,
+        },
+        Command::Stack(StackCommand::Set { workspace, on }) => Request::SetStackedOn {
+            workspace: WorkspaceId(workspace),
+            on: Some(WorkspaceId(on)),
+        },
+        Command::Stack(StackCommand::Unset { workspace }) => Request::SetStackedOn {
+            workspace: WorkspaceId(workspace),
+            on: None,
+        },
+        Command::Stack(StackCommand::Restack { workspace, push }) => Request::Restack {
+            workspace: WorkspaceId(workspace),
+            push,
+        },
         Command::Resolve { workspace, agent } => Request::ResolveConflicts {
             workspace: WorkspaceId(workspace),
             agent,
@@ -1950,6 +2919,7 @@ fn request_for(command: Command) -> Result<Request> {
             message,
             staged,
             amend,
+            paths,
             ..
         } => Request::Commit {
             workspace: WorkspaceId(workspace),
@@ -1960,6 +2930,7 @@ fn request_for(command: Command) -> Result<Request> {
             },
             all: !staged,
             amend,
+            paths,
         },
         Command::Push {
             workspace,
@@ -2074,6 +3045,44 @@ fn request_for(command: Command) -> Result<Request> {
             },
             program,
             clear_program,
+        },
+        Command::Settings(SettingsCommand::Price {
+            model,
+            input,
+            output,
+            cache_read,
+            cache_write,
+            same_as,
+            clear: _,
+        }) => Request::SetModelPrice {
+            model,
+            price: input
+                .zip(output)
+                .map(|(input, output)| ginka_protocol::model::ModelPrice {
+                    input,
+                    output,
+                    cache_read,
+                    cache_write,
+                }),
+            same_as,
+        },
+        Command::Settings(SettingsCommand::Model {
+            agent,
+            model,
+            remove,
+        }) => Request::SetAddedModel {
+            agent,
+            model,
+            added: !remove,
+        },
+        Command::Settings(SettingsCommand::Favorite {
+            agent,
+            model,
+            remove,
+        }) => Request::SetFavoriteModel {
+            agent,
+            model,
+            favorite: !remove,
         },
         Command::Settings(SettingsCommand::Set { key, value }) => Request::UpdateDaemonSettings {
             key,
@@ -2332,6 +3341,10 @@ fn request_for(command: Command) -> Result<Request> {
             reasoning_effort,
             service_tier,
         },
+        Command::Session(SessionCommand::Access { session, mode }) => Request::SetSessionAccess {
+            session: SessionId(session),
+            access_mode: mode,
+        },
         Command::Session(SessionCommand::Cancel { session }) => Request::CancelSession {
             session: SessionId(session),
         },
@@ -2378,8 +3391,15 @@ fn request_for(command: Command) -> Result<Request> {
             limit: None,
         },
 
+        Command::Approval(ApprovalCommand::List { project }) => Request::ListApprovals {
+            project: project.map(ProjectName),
+        },
+        Command::Approval(ApprovalCommand::Forget { id }) => Request::ForgetApproval { id },
         Command::Checkpoint(CheckpointCommand::List { workspace }) => Request::ListCheckpoints {
             workspace: WorkspaceId(workspace),
+        },
+        Command::Checkpoint(CheckpointCommand::Undo { checkpoint }) => Request::UndoTurn {
+            checkpoint: CheckpointId(checkpoint),
         },
         Command::Checkpoint(CheckpointCommand::Restore { checkpoint }) => {
             Request::RestoreCheckpoint {
@@ -2392,6 +3412,9 @@ fn request_for(command: Command) -> Result<Request> {
         Command::Doctor
         | Command::Daemon(_)
         | Command::Mcp
+        | Command::Host(_)
+        | Command::Session(SessionCommand::Wait { .. })
+        | Command::Session(SessionCommand::Suggest { .. })
         | Command::Workspace(WorkspaceCommand::Index { .. }) => unreachable!("handled in main"),
     })
 }
@@ -2414,7 +3437,7 @@ fn mcp_scope(word: &str) -> Result<ginka_protocol::model::McpScope> {
 /// `ginka commit --fix-with-agent`: commit, and if git or a hook refuses,
 /// hand the refusal to the workspace's agent instead of only printing it.
 fn commit_or_hand_over(
-    paths: &Paths,
+    daemon: &Discovery,
     workspace: &str,
     message: String,
     staged: bool,
@@ -2423,13 +3446,14 @@ fn commit_or_hand_over(
 ) -> Result<()> {
     let workspace = WorkspaceId(workspace.to_string());
     let response = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client
             .request(Request::Commit {
                 workspace: workspace.clone(),
                 message: message.clone(),
                 all: !staged,
                 amend,
+                paths: Vec::new(),
             })
             .await
         {
@@ -2464,9 +3488,53 @@ fn commit_or_hand_over(
 
 /// `ginka agents --check-updates`: ask, wait for the pushed answer, and
 /// print each agent's installed and latest version and how to update.
-fn agent_updates(paths: &Paths, json: bool) -> Result<()> {
+/// Print the models each installed agent offers, one per line.
+fn agent_models(daemon: &Discovery) -> Result<()> {
+    let response = smol::block_on(async {
+        let client = connect(daemon).await?;
+        client
+            .request(Request::ListAgents)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    })?;
+    let Response::Agents { agents } = response else {
+        anyhow::bail!("the daemon did not list the agents");
+    };
+    for agent in agents.iter().filter(|agent| agent.installed) {
+        if agent.models.is_empty() {
+            println!("{}\t{}", agent.id, rust_i18n::t!("cli.agents.no_models"));
+        }
+        for model in &agent.models {
+            let efforts: Vec<&str> = model
+                .reasoning_efforts
+                .iter()
+                .map(|effort| effort.id.as_str())
+                .collect();
+            let note = [
+                (model.is_default, "cli.agents.default_model"),
+                (model.added, "cli.agents.added_model"),
+                (model.favorite, "cli.agents.favorite_model"),
+            ]
+            .into_iter()
+            .filter(|(applies, _)| *applies)
+            .map(|(_, key)| rust_i18n::t!(key).to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+            println!(
+                "{}\t{}\t{}\t{}\t{note}",
+                agent.id,
+                model.id,
+                model.label,
+                efforts.join(",")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn agent_updates(daemon: &Discovery, json: bool) -> Result<()> {
     let updates = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         let events = client.events();
         client
             .request(Request::CheckAgentUpdates)
@@ -2509,7 +3577,7 @@ fn agent_updates(paths: &Paths, json: bool) -> Result<()> {
 /// `ginka pr --generate`: ask, then wait for the pushed outcome and print
 /// the pull request's address.
 fn pull_request_generated(
-    paths: &Paths,
+    daemon: &Discovery,
     workspace: &str,
     draft: bool,
     agent: Option<String>,
@@ -2517,7 +3585,7 @@ fn pull_request_generated(
 ) -> Result<()> {
     let workspace = WorkspaceId(workspace.to_string());
     let url = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         let events = client.events();
         client
             .request(Request::CreateGeneratedPullRequest {
@@ -2554,41 +3622,19 @@ fn pull_request_generated(
 }
 
 fn commit_generated(
-    paths: &Paths,
+    daemon: &Discovery,
     workspace: &str,
     staged: bool,
     agent: Option<String>,
+    selected_paths: Vec<String>,
     json: bool,
 ) -> Result<()> {
     let workspace = WorkspaceId(workspace.to_string());
     let response = smol::block_on(async {
-        let client = connect(paths).await?;
-        let events = client.events();
-        client
-            .request(Request::GenerateCommitMessage {
-                workspace: workspace.clone(),
-                agent,
-                staged,
-            })
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let message = loop {
-            let event = events
-                .recv()
-                .await
-                .context("the daemon closed the connection before answering")?;
-            if let ginka_protocol::event::DaemonEvent::CommitMessageGenerated {
-                workspace: done,
-                message,
-                error,
-            } = event.payload
-                && done == workspace
-            {
-                break message.ok_or_else(|| {
-                    anyhow::anyhow!(error.unwrap_or_else(|| "no message was written".into()))
-                })?;
-            }
-        };
+        let client = connect(daemon).await?;
+        let message = client
+            .generate_commit_message(workspace.clone(), agent, staged, selected_paths.clone())
+            .await?;
         eprintln!("{}", message.trim_end());
         client
             .request(Request::Commit {
@@ -2596,6 +3642,7 @@ fn commit_generated(
                 message,
                 all: !staged,
                 amend: false,
+                paths: selected_paths,
             })
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))
@@ -2610,9 +3657,9 @@ fn commit_generated(
 
 /// Run `zg index` in a workspace, here, so the next agent started in it is
 /// handed zvec-grep's server (`ginka-core::tools`).
-fn workspace_index(paths: &Paths, workspace: &str) -> Result<()> {
+fn workspace_index(daemon: &Discovery, workspace: &str) -> Result<()> {
     let worktree = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client
             .request(Request::ListWorkspaces { project: None })
             .await
@@ -2638,11 +3685,11 @@ fn workspace_index(paths: &Paths, workspace: &str) -> Result<()> {
     Ok(())
 }
 
-/// `--access` as clap reads it: the three words, with the vendors' nearest
+/// `--access` as clap reads it: the four words, with the vendors' nearest
 /// spellings accepted and the rest named in the refusal.
 fn parse_access(text: &str) -> Result<ginka_protocol::AccessMode, String> {
     ginka_protocol::AccessMode::parse(text)
-        .ok_or_else(|| format!("expected read-only, ask or auto, not {text:?}"))
+        .ok_or_else(|| format!("expected read-only, ask, auto or full, not {text:?}"))
 }
 
 /// Where state lives and whether it is healthy.
@@ -2696,9 +3743,26 @@ fn doctor(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn daemon(paths: &Paths, command: DaemonCommand, json: bool) -> Result<()> {
-    let discovery = Discovery::new(paths.daemon_handshake()).with_home(paths.root());
+fn daemon(paths: &Paths, discovery: &Discovery, command: DaemonCommand, json: bool) -> Result<()> {
     match command {
+        DaemonCommand::Stdio => stdio(discovery),
+        // Another machine's handshake file cannot be read from here, and
+        // connecting to ask starts a daemon, so this says how that went.
+        DaemonCommand::Status if !discovery.location().allows_local_paths() => {
+            let client = smol::block_on(discovery.connect_existing(None))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"version": client.daemon_version()})
+                );
+            } else {
+                println!(
+                    "{}",
+                    rust_i18n::t!("cli.daemon.listening", version = client.daemon_version())
+                );
+            }
+            Ok(())
+        }
         DaemonCommand::Status => {
             if json {
                 println!("{}", serde_json::to_string_pretty(&discovery.published())?);
@@ -2741,6 +3805,91 @@ fn daemon(paths: &Paths, command: DaemonCommand, json: bool) -> Result<()> {
     }
 }
 
+/// Join stdin and stdout to this machine's daemon.
+///
+/// The far end of `ginka-client::ssh`: one line with the handshake, then the
+/// socket's bytes as they are. Two plain threads, because that is all it is.
+fn stdio(discovery: &Discovery) -> Result<()> {
+    use std::io::{Read as _, Write as _};
+    // Connecting is what starts a daemon, or replaces one from an older build.
+    drop(smol::block_on(discovery.connect(None))?);
+    let handshake = discovery
+        .published()
+        .context("the daemon withdrew before it could be reached")?;
+    let mut socket = std::net::TcpStream::connect(("127.0.0.1", handshake.port))?;
+    let mut output = std::io::stdout().lock();
+    writeln!(
+        output,
+        "{}{}",
+        ginka_client::ssh::STDIO_PREFIX,
+        serde_json::to_string(&handshake)?
+    )?;
+    output.flush()?;
+
+    let mut upstream = socket.try_clone()?;
+    std::thread::spawn(move || {
+        std::io::copy(&mut std::io::stdin().lock(), &mut upstream).ok();
+        // The client has gone; closing the socket ends the other half too.
+        upstream.shutdown(std::net::Shutdown::Both).ok();
+    });
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = match socket.read(&mut buffer) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(read) => read,
+        };
+        // Flushed every time: stdout holds back what has no newline in it.
+        if output
+            .write_all(&buffer[..read])
+            .and_then(|()| output.flush())
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+}
+
+/// Wait for an agent to stop working, and print its last words.
+fn session_wait(daemon: &Discovery, session: &str, timeout: u64, json: bool) -> Result<()> {
+    let outcome = smol::block_on(async {
+        connect(daemon)
+            .await?
+            .wait_for_session(
+                &SessionId(session.to_string()),
+                std::time::Duration::from_secs(timeout),
+            )
+            .await
+    })?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+    } else {
+        println!("{}", outcome.session.state.as_str());
+        if let Some(reply) = &outcome.reply {
+            println!("\n{reply}");
+        }
+    }
+    if !outcome.done {
+        anyhow::bail!("{}", rust_i18n::t!("cli.session.still_working"));
+    }
+    Ok(())
+}
+
+/// Print what the user might say next in a session.
+fn session_suggest(daemon: &Discovery, session: &str, json: bool) -> Result<()> {
+    let text = smol::block_on(async {
+        connect(daemon)
+            .await?
+            .suggest_prompt(SessionId(session.to_string()))
+            .await
+    })?;
+    if json {
+        println!("{}", serde_json::json!({ "text": text }));
+    } else if let Some(text) = text {
+        println!("{text}");
+    }
+    Ok(())
+}
+
 /// Note a connection that ended while the daemon was stopping.
 ///
 /// Not an error: the daemon is meant to be gone, and whether its last frame
@@ -2763,17 +3912,93 @@ fn describe_daemon(paths: &Paths) -> String {
 }
 
 /// Print a response as a person reads it.
+/// What the cleanup rule is set to, and what it makes of each workspace.
+fn print_cleanup(days: u32, workspaces: &[ginka_protocol::model::CleanupCandidate]) {
+    if days == 0 {
+        println!("{}", rust_i18n::t!("cli.cleanup.off"));
+    } else {
+        println!("{}", rust_i18n::t!("cli.cleanup.on", days = days));
+    }
+    let now = chrono::Utc::now().timestamp();
+    for found in workspaces {
+        let verdict = match (&found.kept, found.due_at) {
+            (Some(reason), _) => rust_i18n::t!("cli.cleanup.kept", reason = reason),
+            (None, None) => rust_i18n::t!("cli.cleanup.could_go"),
+            (None, Some(due)) if due <= now => rust_i18n::t!("cli.cleanup.due"),
+            (None, Some(due)) => {
+                let days = (due - now + 24 * 60 * 60 - 1) / (24 * 60 * 60);
+                rust_i18n::t!("cli.cleanup.goes_in", days = days)
+            }
+        };
+        println!("{:<32} {verdict}", found.workspace.0);
+    }
+}
+
 fn print(response: Response, patch: bool) {
     match response {
         Response::Ack => println!("{}", rust_i18n::t!("cli.done")),
+        Response::RegistryAgents { agents, .. } => print_registry_agents(&agents),
         Response::Projects { projects } => print_projects(&projects),
         Response::Project { project } => print_projects(std::slice::from_ref(&project)),
+        Response::ProjectSetup { setups } => print_setups(&setups),
         Response::Workspaces { workspaces } => print_workspaces(&workspaces),
+        Response::WorkspaceFolders { folders } => {
+            if folders.is_empty() {
+                println!("{}", rust_i18n::t!("cli.folders.empty"));
+            }
+            for folder in folders {
+                println!(
+                    "{}",
+                    rust_i18n::t!(
+                        "cli.folders.row",
+                        name = folder.name,
+                        active = folder.active,
+                        archived = folder.archived
+                    )
+                );
+            }
+        }
+        Response::Cleanup { days, workspaces } => print_cleanup(days, &workspaces),
         Response::Workspace { workspace } => print_workspaces(std::slice::from_ref(&workspace)),
         Response::Agents { agents } => print_agents(&agents),
+        Response::Machine { machine } => println!("{}", machine.summary()),
         Response::Accounts { accounts } => print_accounts(&accounts, &[]),
         Response::Connectors { connectors } => print_connectors(&connectors),
-        Response::PullRequest { url } => println!("{url}"),
+        Response::PullRequest { url } | Response::Published { url } => println!("{url}"),
+        Response::Restacked { outcome } => {
+            if outcome == Default::default() {
+                println!("{}", rust_i18n::t!("cli.restacked.level"));
+            }
+            for moved in &outcome.moved {
+                println!(
+                    "{}",
+                    rust_i18n::t!(
+                        "cli.restacked.moved",
+                        workspace = moved.workspace,
+                        onto = moved.onto
+                    )
+                );
+            }
+            for pushed in &outcome.pushed {
+                println!(
+                    "{}",
+                    rust_i18n::t!("cli.restacked.pushed", workspace = pushed)
+                );
+            }
+            if let Some(stopped) = &outcome.stopped {
+                println!(
+                    "{}",
+                    rust_i18n::t!(
+                        "cli.restacked.stopped",
+                        workspace = stopped.workspace,
+                        files = stopped.paths.join(", ")
+                    )
+                );
+            }
+            if let Some(problem) = outcome.problem {
+                println!("{problem}");
+            }
+        }
         Response::Synced { pulled, pushed } => match (pulled, pushed) {
             (false, false) => println!("already in step with the remote"),
             (true, false) => println!("pulled"),
@@ -2845,6 +4070,18 @@ fn print(response: Response, patch: bool) {
                 );
             }
         }
+        Response::BrowserPage { page } if !page.images.is_empty() => {
+            for image in page.images {
+                println!("data:{};base64,{}", image.media_type, image.data_base64);
+            }
+        }
+        Response::BrowserPage { page } => match page.value {
+            Some(value) => println!("{value}"),
+            None => println!(
+                "{}\n{}\n{}×{}\n\n{}",
+                page.title, page.url, page.width, page.height, page.text
+            ),
+        },
         Response::BrowserSuggestions { pages } => {
             for page in pages {
                 println!(
@@ -2881,9 +4118,25 @@ fn print(response: Response, patch: bool) {
             Some(snapshot) => print_plans(std::slice::from_ref(&snapshot)),
             None => println!("{}", rust_i18n::t!("cli.plan.unanswered")),
         },
+        Response::ResetCredit { outcome, snapshot } => {
+            use ginka_protocol::model::ResetOutcome;
+            let said = match outcome {
+                ResetOutcome::Reset => rust_i18n::t!("account.reset.done"),
+                ResetOutcome::NothingToReset => rust_i18n::t!("account.reset.nothing"),
+                ResetOutcome::NoCredit => rust_i18n::t!("account.reset.none"),
+            };
+            println!("{said}");
+            print_plans(snapshot.as_slice());
+        }
         Response::Sessions { sessions } => print_sessions(&sessions),
         Response::SessionMatches { matches } => print_matches(&matches),
         Response::CliSessions { sessions } => print_cli_sessions(&sessions),
+        Response::CliDirectories { directories } => print_cli_directories(&directories),
+        Response::CliImported { sessions, failed } => print_imported(sessions.len(), failed),
+        Response::CliSynced { added } => {
+            println!("{}", rust_i18n::t!("cli.session.synced", count = added))
+        }
+        Response::ResumeCommand { command } => println!("{}", command.shell_line()),
         Response::Session { session } => print_sessions(std::slice::from_ref(&session)),
         Response::SessionOptionsApplied { session, outcome } => {
             print_sessions(std::slice::from_ref(&session));
@@ -2934,6 +4187,27 @@ fn print(response: Response, patch: bool) {
                 );
             }
         }
+        Response::Link { link } => println!("{link}"),
+        // Only a window asks for this.
+        Response::LinkTarget { target } => println!("{}", target.prompt.unwrap_or_default()),
+        Response::PullRequests { found } => {
+            if found.is_empty() {
+                println!("{}", rust_i18n::t!("cli.prs.none"));
+            }
+            for entry in found {
+                use ginka_protocol::model::PullRequestState;
+                let state = match entry.pull_request.state {
+                    PullRequestState::Open => "open",
+                    PullRequestState::Draft => "draft",
+                    PullRequestState::Merged => "merged",
+                    PullRequestState::Closed => "closed",
+                };
+                println!(
+                    "#{}\t{state}\t{}\t{}\t{}",
+                    entry.pull_request.number, entry.title, entry.branch, entry.author
+                );
+            }
+        }
         Response::Checks { checks } => {
             if checks.is_empty() {
                 println!("{}", rust_i18n::t!("cli.checks.none"));
@@ -2970,6 +4244,14 @@ fn print(response: Response, patch: bool) {
             }
         }
         Response::Draft { text } => println!("{text}"),
+        Response::Approvals { approvals } => {
+            for one in approvals {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    one.id, one.project, one.agent, one.subject
+                );
+            }
+        }
         // The reference and nothing else, so it can be interpolated straight
         // into the next command.
         Response::Attachment { attachment } => println!("{}", attachment.reference),
@@ -3007,7 +4289,7 @@ fn print(response: Response, patch: bool) {
         // Escapes and all: what a terminal printed is only meaningful to
         // something that renders a terminal, and rewriting it here would be
         // guessing at a screen this end does not have.
-        Response::TerminalHistory { data } => {
+        Response::TerminalHistory { data, .. } => {
             print!("{}", ginka_core::terminal::plain_text(&data))
         }
         Response::Usage {
@@ -3016,11 +4298,20 @@ fn print(response: Response, patch: bool) {
             by_account,
             plans,
             rates_fetched_at: _,
-            by_model,
+            mut by_model,
             by_project,
+            models,
         } => {
-            print_usage(&by_day, &by_agent, &by_account, &plans);
-            print_usage_rows(&by_project);
+            if by_day.is_empty() && !by_model.is_empty() {
+                // Only the models asked for can leave the days empty then.
+                println!("{}", rust_i18n::t!("cli.usage.no_such_model"));
+            } else {
+                print_usage(&by_day, &by_agent, &by_account, &plans);
+                print_usage_rows(&by_project);
+            }
+            if !models.is_empty() {
+                by_model.retain(|row| models.contains(&row.label));
+            }
             print_usage_rows(&by_model);
         }
         Response::ReviewComments { comments } => {
@@ -3150,12 +4441,72 @@ fn print(response: Response, patch: bool) {
             }
             for (index, message) in messages.into_iter().enumerate() {
                 println!(
-                    "{}\t{}\t{}",
+                    "{}\t{}\t{}{}",
                     index,
                     message.id,
-                    message.text.replace(['\r', '\n'], " ")
+                    message.text.replace(['\r', '\n'], " "),
+                    if message.sent {
+                        format!("\t{}", rust_i18n::t!("cli.queue.sent"))
+                    } else {
+                        String::new()
+                    }
                 );
             }
+        }
+    }
+}
+
+/// Allow every setup of a project that is not allowed yet, and ask for them
+/// again.
+async fn allow_setups(client: &Client, project: ProjectName) -> Result<Request> {
+    let asked = Request::ProjectSetup {
+        project: project.clone(),
+    };
+    let answer = client.request(asked.clone()).await;
+    let Response::ProjectSetup { setups } = answer.map_err(|error| anyhow::anyhow!("{error}"))?
+    else {
+        anyhow::bail!("unexpected answer");
+    };
+    for setup in setups {
+        if setup.problem.is_some() || (setup.allowed && setup.waiting.is_empty()) {
+            continue;
+        }
+        client
+            .request(Request::AllowSetup {
+                project: project.clone(),
+                folder: setup.folder,
+                commands: setup.commands,
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    Ok(asked)
+}
+
+fn print_setups(setups: &[ginka_protocol::model::FolderSetup]) {
+    for setup in setups {
+        println!("{}", setup.folder.display());
+        if let Some(problem) = &setup.problem {
+            println!("  {problem}");
+            continue;
+        }
+        if setup.commands.is_empty() && setup.copy.is_empty() {
+            println!("  {}", rust_i18n::t!("cli.setup.none"));
+        }
+        for path in &setup.copy {
+            println!("  {}", rust_i18n::t!("cli.setup.copy", path = path));
+        }
+        for command in &setup.commands {
+            println!("  $ {command}");
+        }
+        if !setup.allowed {
+            println!("  {}", rust_i18n::t!("cli.setup.asks"));
+        }
+        for workspace in &setup.waiting {
+            println!(
+                "  {}",
+                rust_i18n::t!("cli.setup.waiting", workspace = workspace.0)
+            );
         }
     }
 }
@@ -3177,6 +4528,9 @@ fn print_projects(projects: &[Project]) {
                 .map(|label| format!("  [{label}]"))
                 .unwrap_or_default()
         );
+        for folder in &project.folders {
+            println!("{:<31} + {}", "", folder.display());
+        }
     }
 }
 
@@ -3187,12 +4541,60 @@ fn print_workspaces(workspaces: &[WorkspaceSummary]) {
     }
     for summary in workspaces {
         println!(
-            "{:<32} {:<24} {:<10} {}",
+            "{:<32} {:<24} {:<10} {}{}",
             summary.id().0,
             summary.worktree.branch,
             ginka_cli_format::status_label(&summary.status),
-            summary.worktree.path.display()
+            summary.worktree.path.display(),
+            summary
+                .worktree
+                .folder
+                .as_ref()
+                .map(|folder| format!("  [{folder}]"))
+                .unwrap_or_default()
         );
+        if let Some(on) = &summary.stacked_on {
+            println!(
+                "  {}",
+                if on.merged {
+                    rust_i18n::t!("stack.on.merged", branch = on.branch)
+                } else if on.behind {
+                    rust_i18n::t!("stack.on.behind", branch = on.branch)
+                } else {
+                    rust_i18n::t!("stack.on", branch = on.branch)
+                }
+            );
+        }
+        for repository in &summary.repositories {
+            println!(
+                "  {:<30} {:<24} {:<10} {}{}",
+                format!("@{}", repository.name),
+                repository.branch,
+                ginka_cli_format::status_label(&repository.status),
+                repository.path.display(),
+                if repository.own {
+                    String::new()
+                } else {
+                    format!("  ({})", rust_i18n::t!("cli.workspace.shared_folder"))
+                }
+            );
+        }
+        if let Some(until) = summary.worktree.snoozed_until {
+            use chrono::TimeZone as _;
+            let until = (until != ginka_protocol::model::SNOOZED_INDEFINITELY)
+                .then(|| chrono::Local.timestamp_opt(until, 0).single())
+                .flatten();
+            match until {
+                Some(at) => println!(
+                    "  {}",
+                    rust_i18n::t!(
+                        "cli.workspace.snoozed_until",
+                        until = at.format("%Y-%m-%d %H:%M").to_string()
+                    )
+                ),
+                None => println!("  {}", rust_i18n::t!("cli.workspace.snoozed")),
+            }
+        }
     }
 }
 
@@ -3216,6 +4618,29 @@ fn print_agents(agents: &[AgentStatus]) {
             agent.version.clone().unwrap_or_default(),
             state,
             agent.detail.clone().unwrap_or_default()
+        );
+    }
+}
+
+fn print_registry_agents(agents: &[ginka_protocol::model::RegistryAgent]) {
+    for agent in agents {
+        let state = if let Some(driver) = &agent.covered_by {
+            rust_i18n::t!("cli.registry.covered", agent = driver)
+        } else if agent.update_available() {
+            rust_i18n::t!(
+                "cli.registry.update",
+                version = agent.installed.clone().unwrap_or_default()
+            )
+        } else if agent.installed.is_some() {
+            rust_i18n::t!("cli.registry.installed")
+        } else if agent.source.is_none() {
+            rust_i18n::t!("cli.registry.not_here")
+        } else {
+            "".into()
+        };
+        println!(
+            "{:<22} {:<22} {:<14} {state}",
+            agent.id, agent.name, agent.version
         );
     }
 }
@@ -3318,6 +4743,171 @@ fn print_cli_sessions(sessions: &[ginka_protocol::model::CliSession]) {
             session.agent, session.vendor_session_id, session.prompts, session.title
         );
     }
+}
+
+/// Where the CLIs have been run, one per line: what `import` takes.
+fn print_cli_directories(directories: &[ginka_protocol::model::CliDirectory]) {
+    if directories.is_empty() {
+        println!("{}", rust_i18n::t!("cli.import.empty"));
+        return;
+    }
+    for directory in directories {
+        println!(
+            "{:>4}  {:<5} {:<14} {:<16} {}",
+            directory.sessions,
+            age_label(now() - directory.updated_at),
+            directory.agents.join(","),
+            directory
+                .project
+                .as_ref()
+                .map_or("-", |project| project.0.as_str()),
+            directory.path.display()
+        );
+    }
+}
+
+/// What an import brought in, in one line.
+fn print_imported(count: usize, failed: u32) {
+    println!("{}", rust_i18n::t!("cli.import.done", count = count));
+    if failed > 0 {
+        println!("{}", rust_i18n::t!("cli.import.failed", count = failed));
+    }
+}
+
+/// Import what the CLIs keep for one directory, registering it first when it
+/// is not part of a project.
+fn import(daemon: &Discovery, path: &Path, days: u32, json: bool) -> Result<()> {
+    let path = std::fs::canonicalize(path)
+        .with_context(|| format!("no directory at {}", path.display()))?;
+    smol::block_on(async {
+        let client = connect(daemon).await?;
+        let (count, failed) = import_directory(&client, &path, days).await?;
+        report_import(count, failed, json);
+        Ok(())
+    })
+}
+
+/// Import every directory the CLIs have been run in.
+fn import_all(daemon: &Discovery, days: u32, json: bool) -> Result<()> {
+    smol::block_on(async {
+        let client = connect(daemon).await?;
+        let directories = match client.request(Request::CliDirectories).await {
+            Ok(Response::CliDirectories { directories }) => directories,
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        };
+        let since = match days {
+            0 => i64::MIN,
+            days => now() - i64::from(days) * 24 * 60 * 60,
+        };
+        let (mut count, mut failed) = (0, 0);
+        for directory in directories
+            .iter()
+            .filter(|directory| directory.updated_at >= since)
+        {
+            // One directory that cannot be a project does not stop the rest.
+            match import_directory(&client, &directory.path, days).await {
+                Ok((more, unread)) => {
+                    count += more;
+                    failed += unread;
+                }
+                Err(error) => eprintln!("{}: {error:#}", directory.path.display()),
+            }
+        }
+        report_import(count, failed, json);
+        Ok(())
+    })
+}
+
+fn report_import(count: usize, failed: u32, json: bool) {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"imported": count, "failed": failed})
+        );
+    } else {
+        print_imported(count, failed);
+    }
+}
+
+async fn import_directory(client: &Client, path: &Path, days: u32) -> Result<(usize, u32)> {
+    let ask = async |request| {
+        client
+            .request(request)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    };
+    let workspaces = match ask(Request::ListWorkspaces { project: None }).await? {
+        Response::Workspaces { workspaces } => workspaces,
+        other => anyhow::bail!("unexpected answer {other:?}"),
+    };
+    let project_at = |path: &Path| {
+        workspaces
+            .iter()
+            .find(|workspace| workspace.worktree.path == path)
+            .map(|workspace| workspace.worktree.project.clone())
+    };
+    // A directory of a repository is brought in with the repository.
+    let root = ginka_core::cli_sessions::repository_of(path);
+    let (held, path) = match (project_at(path), root) {
+        (None, Some(root)) => (project_at(&root), root),
+        (held, _) => (held, path.to_path_buf()),
+    };
+    let project = match held {
+        Some(project) => project,
+        None => match ask(Request::AddProject { path, label: None }).await? {
+            Response::Project { project } => project.name,
+            other => anyhow::bail!("unexpected answer {other:?}"),
+        },
+    };
+    match ask(Request::ImportCliSessions {
+        project,
+        days: Some(days),
+    })
+    .await?
+    {
+        Response::CliImported { sessions, failed } => Ok((sessions.len(), failed)),
+        other => anyhow::bail!("unexpected answer {other:?}"),
+    }
+}
+
+/// Run the vendor's own CLI on a session's thread, in this terminal, and read
+/// back what was said once it exits.
+fn resume_here(daemon: &Discovery, session: &str) -> Result<()> {
+    let id = SessionId(session.to_string());
+    let command = smol::block_on(async {
+        let client = connect(daemon).await?;
+        match client
+            .request(Request::ResumeCommand {
+                session: id.clone(),
+            })
+            .await
+        {
+            Ok(Response::ResumeCommand { command }) => Ok(command),
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    })?;
+    let status = std::process::Command::new(&command.program)
+        .args(&command.args)
+        .current_dir(&command.cwd)
+        .envs(command.env.iter().map(|(name, value)| (name, value)))
+        .status()
+        .with_context(|| format!("running {}", command.program))?;
+    let added = smol::block_on(async {
+        let client = connect(daemon).await?;
+        match client
+            .request(Request::SyncCliSession { session: id })
+            .await
+        {
+            Ok(Response::CliSynced { added }) => Ok(added),
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    })?;
+    println!("{}", rust_i18n::t!("cli.session.synced", count = added));
+    anyhow::ensure!(status.success(), "{} exited with {status}", command.program);
+    Ok(())
 }
 
 /// What the work cost, by day and by agent.
@@ -3485,6 +5075,9 @@ fn plan_line(snapshot: &PlanSnapshot, now: i64) -> String {
             format!("{} {:.0}% {reset}", window.label, window.used_percent)
         });
     }
+    if let Some(count) = snapshot.usage.reset_credits.filter(|count| *count > 0) {
+        parts.push(rust_i18n::t!("account.reset.held", count = count).to_string());
+    }
     parts.push(
         rust_i18n::t!("cli.plan.age", age = age_label(now - snapshot.observed_at)).to_string(),
     );
@@ -3505,6 +5098,26 @@ fn age_label(seconds: i64) -> String {
     }
 }
 
+/// `90s`, `30m`, `3h`, `2d` or `1w` in seconds.
+fn seconds_in(time: &str) -> Result<i64> {
+    let time = time.trim();
+    let number = time.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match &time[number.len()..] {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => anyhow::bail!("expected a time such as 30m, 3h or 2d, not {time:?}"),
+    };
+    number
+        .parse::<i64>()
+        .ok()
+        .filter(|count| *count > 0)
+        .and_then(|count| count.checked_mul(unit))
+        .with_context(|| format!("expected a time such as 30m, 3h or 2d, not {time:?}"))
+}
+
 /// Unix seconds, for the ages the account list shows.
 fn now() -> i64 {
     std::time::SystemTime::now()
@@ -3513,15 +5126,127 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// What the ACP registry has, narrowed to `query`.
+fn registry_agents(daemon: &Discovery, query: Option<&str>, json: bool) -> Result<()> {
+    let (mut agents, error) = smol::block_on(async {
+        let client = connect(daemon).await?;
+        match client.request(Request::ListRegistryAgents).await {
+            Ok(Response::RegistryAgents { agents, error }) => Ok((agents, error)),
+            Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
+            Err(error) => anyhow::bail!("{error}"),
+        }
+    })?;
+    if let Some(query) = query {
+        agents.retain(|agent| agent.matches(query));
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&agents)?);
+    } else {
+        print_registry_agents(&agents);
+    }
+    match error {
+        Some(error) => anyhow::bail!("{error}"),
+        None => Ok(()),
+    }
+}
+
+/// How long an agent is given to say how it is signed in to, and how long its
+/// user is given to do it in a browser.
+const SIGN_IN_ANSWER: std::time::Duration = std::time::Duration::from_secs(60);
+const SIGN_IN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Sign in to an agent installed from the ACP registry, in this terminal: the
+/// agent is asked which ways it has, and goes through the one chosen itself.
+fn registry_agent_login(paths: &ginka_core::Paths, id: &str, method: Option<&str>) -> Result<()> {
+    use ginka_core::acp_registry::{Connection, SignInStep, sign_ins};
+    use std::io::{IsTerminal as _, Write as _};
+    let daemon: settings::DaemonSettings = settings::load(&paths.daemon_settings());
+    let agent = daemon.acp_agents.get(id).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{id} is not installed from the ACP registry; `ginka agents registry` lists what is"
+        )
+    })?;
+    let command = agent.command();
+    // Somewhere without a project in it, whose settings are not this login's.
+    let place = paths.acp_agents();
+    let mut connection = Connection::open(&command, &place)?;
+    let hello = connection.initialize(SIGN_IN_ANSWER)?;
+    let mut ways = sign_ins(&hello, &command);
+    if ways.is_empty() {
+        anyhow::bail!("{} names no way to sign in", agent.name);
+    }
+    let chosen = match method {
+        Some(method) => ways.iter().position(|way| way.id == method),
+        None if ways.len() == 1 => Some(0),
+        None => {
+            for (number, way) in ways.iter().enumerate() {
+                let about = way.description.as_deref().unwrap_or_default();
+                println!("{}. {} ({})  {about}", number + 1, way.name, way.id);
+            }
+            if !std::io::stdin().is_terminal() {
+                anyhow::bail!("name one of these with --method");
+            }
+            print!("{} ", rust_i18n::t!("cli.registry.login.which"));
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            let number = answer.trim().parse::<usize>().ok();
+            number.and_then(|number| number.checked_sub(1))
+        }
+    };
+    let Some(way) = chosen
+        .filter(|at| *at < ways.len())
+        .map(|at| ways.remove(at))
+    else {
+        anyhow::bail!("{} has no such way to sign in", agent.name);
+    };
+    match way.how {
+        SignInStep::Agent => {
+            println!(
+                "{}",
+                rust_i18n::t!("cli.registry.login.wait", way = way.name)
+            );
+            connection.request(
+                "authenticate",
+                serde_json::json!({"methodId": way.id}),
+                SIGN_IN,
+            )?;
+        }
+        SignInStep::Terminal(command) => {
+            drop(connection);
+            let status = std::process::Command::new(&command.program)
+                .args(&command.args)
+                .envs(command.env.iter().map(|(key, value)| (key, value)))
+                .current_dir(&place)
+                .status()
+                .with_context(|| format!("running {}", command.program))?;
+            if !status.success() {
+                anyhow::bail!("{} exited with {status}", command.program);
+            }
+        }
+        SignInStep::Variables(names) => anyhow::bail!(
+            "{} is signed in to with {}; set it under `env` of `{id}` in {}",
+            agent.name,
+            names.join(", "),
+            paths.daemon_settings().display()
+        ),
+    }
+    println!(
+        "{}",
+        rust_i18n::t!("cli.registry.login.done", agent = agent.name)
+    );
+    Ok(())
+}
+
 /// Run the vendor's own sign-in for a login, in this terminal.
 ///
 /// The daemon says what to run and which directory to point it at; the
 /// browser round-trip and the token are the vendor's, and this terminal is
 /// where the user already is. Afterwards the daemon is asked again whether
 /// the login worked, which is how the answer reaches every window too.
-fn account_login(paths: &Paths, id: &str) -> Result<()> {
+fn account_login(daemon: &Discovery, id: &str) -> Result<()> {
     let accounts = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client.request(Request::Accounts).await {
             Ok(Response::Accounts { accounts }) => Ok(accounts),
             Ok(other) => anyhow::bail!("unexpected answer {other:?}"),
@@ -3532,6 +5257,9 @@ fn account_login(paths: &Paths, id: &str) -> Result<()> {
         .iter()
         .find(|account| account.id.0 == id)
         .ok_or_else(|| anyhow::anyhow!("no account named {id}; `ginka account list` names them"))?;
+    if account.login.is_none() && account.takes_api_key {
+        anyhow::bail!("{id} signs in with an API key: `ginka account api-key {id}`");
+    }
     let login = account.login.as_ref().ok_or_else(|| {
         anyhow::anyhow!(
             "{} has no sign-in command; sign in with the CLI itself",
@@ -3547,7 +5275,7 @@ fn account_login(paths: &Paths, id: &str) -> Result<()> {
         anyhow::bail!("{} exited with {status}", login.program);
     }
     let signed_in = smol::block_on(async {
-        let client = connect(paths).await?;
+        let client = connect(daemon).await?;
         match client.request(Request::Accounts).await {
             Ok(Response::Accounts { accounts }) => Ok(accounts
                 .into_iter()
@@ -3565,6 +5293,36 @@ fn account_login(paths: &Paths, id: &str) -> Result<()> {
             None => rust_i18n::t!("cli.account.login.unknown"),
         }
     );
+    Ok(())
+}
+
+/// A key, typed without being shown or read from standard input. Never an
+/// argument: every user of the machine can read those.
+fn ask_key(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal as _;
+    if std::io::stdin().is_terminal() {
+        Ok(rpassword::prompt_password(prompt)?)
+    } else {
+        body_or_stdin(None)
+    }
+}
+
+/// Ask for an API key and have the daemon pass it to the login's CLI.
+fn account_api_key(daemon: &Discovery, id: String, replace: bool) -> Result<()> {
+    let key = ask_key(&rust_i18n::t!("cli.account.key.ask", login = id))?;
+    let request = Request::SetAccountKey {
+        id: AccountId(id.clone()),
+        key: ApiKey::new(key),
+        replace,
+    };
+    smol::block_on(async {
+        let client = connect(daemon).await?;
+        client
+            .request(request)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    })?;
+    println!("{}", rust_i18n::t!("cli.account.key.done", login = id));
     Ok(())
 }
 
@@ -3755,6 +5513,9 @@ mod ginka_cli_format {
             },
             // Said out loud rather than dropped: a shape this build does not
             // know is how a vendor's format change first shows up.
+            AgentEvent::PreApproved { request } => {
+                format!("-- always allowed here: {} --", request.replace('\n', " "))
+            }
             AgentEvent::Unsupported { shape } => format!("-- not understood: {shape} --"),
             // Nothing a transcript reader needs to see.
             AgentEvent::Commands { .. }
@@ -3784,6 +5545,13 @@ mod ginka_cli_format {
         use super::*;
         use crate::{ChangeSource, Cli, Request, request_for};
         use clap::Parser;
+
+        #[test]
+        fn checkpoint_undo_uses_the_guarded_daemon_request() {
+            let cli = Cli::try_parse_from(["ginka", "checkpoint", "undo", "c-1"]).unwrap();
+            assert!(matches!(request_for(cli.command).unwrap(),
+                Request::UndoTurn { checkpoint } if checkpoint.0 == "c-1"));
+        }
 
         #[test]
         fn changes_turn_selects_one_completed_checkpoint() {

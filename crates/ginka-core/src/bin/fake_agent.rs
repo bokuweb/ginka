@@ -41,7 +41,9 @@ fn main() {
 
 /// Minimal Codex app server: one thread, one turn per process. A prompt that
 /// mentions "permission" asks to run a command first and says which
-/// decision came back; any other prompt is echoed.
+/// decision came back; one that says "wait for more" goes on until a message
+/// is sent into the turn, and opens only after a moment if it says "slowly";
+/// any other prompt is echoed.
 fn codex_app_server() {
     use serde_json::{Value, json};
     let mut output = std::io::stdout().lock();
@@ -51,6 +53,10 @@ fn codex_app_server() {
     };
     let said = |text: String| json!({"method": "item/completed", "params": {"item": {"type": "agentMessage", "id": "m1", "text": text}}});
     let done = json!({"method": "turn/completed", "params": {"threadId": "th-fake", "turn": {"id": "tu-1", "status": "completed"}}});
+    let given = |id: &Value| {
+        json!({"method": "item/completed", "params": {"turnId": "tu-1",
+        "item": {"type": "userMessage", "id": "u1", "clientId": id}}})
+    };
     let mut lines = std::io::stdin().lock().lines();
     while let Some(Ok(line)) = lines.next() {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -64,12 +70,24 @@ fn codex_app_server() {
             ),
             Some("thread/resume") => send(json!({"id": id, "result": {
                 "thread": {"id": message["params"]["threadId"]}, "model": "fake-model"}})),
+            Some("thread/fork") => send(json!({"id": id, "result": {
+                "thread": {"id": "th-branch"}, "model": "fake-model"}})),
             Some("turn/start") => {
                 send(json!({"id": id, "result": {"turn": {"id": "tu-1", "status": "inProgress"}}}));
                 let prompt = message["params"]["input"][0]["text"]
                     .as_str()
                     .unwrap_or_default()
                     .to_string();
+                if prompt.contains("slowly") {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                }
+                send(json!({"method": "turn/started", "params": {
+                    "threadId": message["params"]["threadId"], "turn": {"id": "tu-1"}}}));
+                send(given(&Value::Null));
+                if prompt.contains("wait for more") {
+                    send(said(format!("[codex:{prompt}]")));
+                    continue;
+                }
                 if !prompt.contains("permission") {
                     send(said(format!("[codex:{prompt}]")));
                     send(done.clone());
@@ -98,6 +116,27 @@ fn codex_app_server() {
                     }
                 }
             }
+            // Taken at once; given to the model only if it reads on, and
+            // refused once the turn is over.
+            Some("turn/steer") => {
+                let params = &message["params"];
+                let text = params["input"][0]["text"].as_str().unwrap_or_default();
+                let late = text.contains("late");
+                if late {
+                    send(done.clone());
+                }
+                if late || params["expectedTurnId"] != "tu-1" {
+                    send(json!({"id": id, "error": {"code": -32600,
+                        "message": "no active turn to steer"}}));
+                    continue;
+                }
+                send(json!({"id": id, "result": {"turnId": "tu-1"}}));
+                if !text.contains("unanswered") {
+                    send(given(&params["clientUserMessageId"]));
+                    send(said(format!("[steered:{text}]")));
+                    send(done.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -105,7 +144,8 @@ fn codex_app_server() {
 
 /// Minimal ACP agent: one session, reloadable, that echoes the prompt back.
 /// A prompt that mentions "permission" asks for one first and says which
-/// option came back.
+/// option came back; one that mentions "model" says what it runs on. It
+/// forgets what it was set to with the process, as an agent may.
 fn acp_agent() {
     use serde_json::{Value, json};
     let mut output = std::io::stdout().lock();
@@ -119,6 +159,21 @@ fn acp_agent() {
     };
     let mut lines = std::io::stdin().lock().lines();
     let mut pending_prompt: Option<(Value, String, String)> = None;
+    let (mut model, mut effort) = ("fast".to_string(), "low".to_string());
+    // Only the careful model has levels, as real agents say them.
+    let options = |model: &str, effort: &str| {
+        let mut options = vec![json!({"id": "model", "category": "model", "type": "select",
+            "currentValue": model, "options": [{"value": "fast", "name": "Fast"},
+                                               {"value": "careful", "name": "Careful"}]})];
+        if model == "careful" {
+            options.push(
+                json!({"id": "effort", "category": "thought_level", "type": "select",
+                "currentValue": effort, "options": [{"value": "low", "name": "Low"},
+                                                    {"value": "high", "name": "High"}]}),
+            );
+        }
+        json!(options)
+    };
     while let Some(Ok(line)) = lines.next() {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -126,14 +181,28 @@ fn acp_agent() {
         let id = message["id"].clone();
         match message["method"].as_str() {
             Some("initialize") => send(json!({"jsonrpc": "2.0", "id": id, "result": {
-                "protocolVersion": 1, "agentCapabilities": {"loadSession": true}}})),
-            Some("session/new") => {
-                send(json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": "acp-1"}}))
-            }
+                "protocolVersion": 1,
+                "authMethods": [{"id": "web", "name": "Browser"}],
+                // Some agents cannot open a conversation again.
+                "agentCapabilities": {
+                    "loadSession": std::env::var_os("GINKA_FAKE_AGENT_FORGETS").is_none()}}})),
+            Some("authenticate") => send(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
+            Some("session/new") => send(json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "sessionId": "acp-1", "configOptions": options(&model, &effort)}})),
             Some("session/load") => {
                 let session = message["params"]["sessionId"].as_str().unwrap_or_default();
                 send(chunk(session, "[replayed]"));
-                send(json!({"jsonrpc": "2.0", "id": id, "result": null}));
+                send(json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "configOptions": options(&model, &effort)}}));
+            }
+            Some("session/set_config_option") => {
+                let value = message["params"]["value"].as_str().unwrap_or_default();
+                match message["params"]["configId"].as_str() {
+                    Some("model") => model = value.to_string(),
+                    _ => effort = value.to_string(),
+                }
+                send(json!({"jsonrpc": "2.0", "id": id, "result": {
+                    "configOptions": options(&model, &effort)}}));
             }
             Some("session/prompt") => {
                 let session = message["params"]["sessionId"]
@@ -155,7 +224,36 @@ fn acp_agent() {
                     continue;
                 }
                 send(chunk(&session, &format!("[acp:{session}:{text}]")));
+                if text.contains("wait for more") {
+                    pending_prompt = Some((id, session, text));
+                    continue;
+                }
+                if text.contains("model") {
+                    send(chunk(&session, &format!("[on:{model}:{effort}]")));
+                }
                 send(json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}));
+            }
+            // The built-in agent's: taken, never answered, or too late.
+            Some("_ginka/steer") => {
+                let text = message["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                if text.contains("unanswered") {
+                    continue;
+                }
+                let Some((prompt, session, _)) = pending_prompt.take() else {
+                    continue;
+                };
+                let late = text.contains("late");
+                if !late {
+                    send(json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+                    send(chunk(&session, &format!("[steered:{text}]")));
+                }
+                send(json!({"jsonrpc": "2.0", "id": prompt, "result": {"stopReason": "end_turn"}}));
+                if late {
+                    send(json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32602, "message": "no turn is running"}}));
+                }
             }
             None => {
                 if let Some((prompt, session, _)) = pending_prompt.take() {

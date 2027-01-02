@@ -8,10 +8,22 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 mkdir -p "$work/built"
-for binary in ginka ginka-helper ginka-cli ginka-daemon; do
+for binary in ginka ginka-helper ginka-cli ginka-daemon ginka-agent; do
     printf '#!/bin/sh\necho %s\n' "$binary" >"$work/built/$binary"
     chmod +x "$work/built/$binary"
 done
+
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
+# dev-macos uses the bundler's plist directly. The release script replaces it.
+export CEF_PATH="${CEF_PATH:-$HOME/.local/share/cef}"
+cp "$work/built/ginka" "$work/built/ginka-app"
+dev=$(cd "$root" && cargo run -q -p ginka-bundle -- --binaries "$work/built" --out "$work/dev")
+[ "$(plutil -extract LSFileQuarantineEnabled raw "$dev/Contents/Info.plist")" = false ] ||
+    fail "local builds launched by the development app must not be quarantined"
+helper_plist="$dev/Contents/Frameworks/ginka-app Helper.app/Contents/Info.plist"
+[ "$(plutil -extract LSFileQuarantineEnabled raw "$helper_plist")" = true ] ||
+    fail "Chromium helpers keep their quarantine policy"
 
 image=$(sh "$root/scripts/package-macos" --bin-dir "$work/built" --out-dir "$work/out" --version 9.9.9)
 mkdir -p "$work/unzipped"
@@ -23,11 +35,11 @@ mount=$(mktemp -d)
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" "$image"
 trap 'hdiutil detach -quiet "$mount" 2>/dev/null; rm -rf "$work" "$mount"' EXIT
 app="$mount/Ginka.app"
-fail() { echo "FAIL: $1" >&2; exit 1; }
 
 [ "$("$app/Contents/MacOS/ginka-app")" = "ginka" ] || fail "the bundle's executable is the window"
 [ "$("$app/Contents/MacOS/ginka")" = "ginka-cli" ] || fail "ginka is the command line"
 [ "$("$app/Contents/MacOS/ginka-daemon")" = "ginka-daemon" ] || fail "the daemon is bundled beside them"
+[ "$("$app/Contents/MacOS/ginka-agent")" = "ginka-agent" ] || fail "and the built-in agent"
 # Chromium's framework, and its helper processes as apps of their own named
 # after the executable, which is how it finds them.
 [ -d "$app/Contents/Frameworks/Chromium Embedded Framework.framework" ] || fail "the browser's framework is bundled"
@@ -39,6 +51,9 @@ plist="$app/Contents/Info.plist"
 [ "$(plutil -extract CFBundleExecutable raw "$plist")" = "ginka-app" ] || fail "CFBundleExecutable"
 [ "$(plutil -extract CFBundleIdentifier raw "$plist")" = "io.github.bokuweb.ginka" ] || fail "CFBundleIdentifier"
 [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "9.9.9" ] || fail "the version"
+[ "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$plist")" = "ginka" ] || fail "ginka:// links"
+[ "$(plutil -extract CFBundleIconFile raw "$plist")" = "AppIcon" ] || fail "CFBundleIconFile"
+[ -s "$app/Contents/Resources/AppIcon.icns" ] || fail "the icon is bundled"
 codesign --verify --strict "$app" || fail "the signature holds"
 case "$image" in
 */Ginka-9.9.9.dmg) ;;

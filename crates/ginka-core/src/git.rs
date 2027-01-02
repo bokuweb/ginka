@@ -21,6 +21,9 @@ use ginka_protocol::model::{ChangeSource, FileChange, GitCommit, PullRequest, Pu
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod selected_commit;
+pub use selected_commit::{commit_selected, describe_selected};
+
 /// One entry of `git worktree list --porcelain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktree {
@@ -48,7 +51,7 @@ impl GitWorktree {
 }
 
 /// Run `git` in `repo` and return stdout, trimmed.
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -183,6 +186,20 @@ pub fn default_branch(repo: &Path) -> String {
 pub fn current_branch(repo: &Path) -> Option<String> {
     let branch = git(repo, &["symbolic-ref", "--short", "HEAD"]).ok()?;
     (!branch.is_empty()).then_some(branch)
+}
+
+/// The directory every worktree of `repo` shares, which tells whether two
+/// folders are of one repository.
+pub fn common_dir(repo: &Path) -> Result<PathBuf> {
+    let dir = git(repo, &["rev-parse", "--git-common-dir"])?;
+    let dir = repo.join(dir);
+    Ok(dir.canonicalize().unwrap_or(dir))
+}
+
+/// Delete a branch whose commits are all merged; git refuses any other.
+pub fn delete_merged_branch(repo: &Path, branch: &str) -> Result<()> {
+    git(repo, &["branch", "-d", branch])?;
+    Ok(())
 }
 
 /// Every worktree git knows about, the main one included.
@@ -383,9 +400,32 @@ pub fn add_worktree(repo: &Path, path: &Path, branch: &str, base: &str) -> Resul
     if branch_exists(repo, branch) {
         git(repo, &["worktree", "add", &path, branch])?;
     } else {
+        fetch_remote_base(repo, base);
         git(repo, &["worktree", "add", "-b", branch, &path, base])?;
     }
     Ok(())
+}
+
+/// Bring `base` up to date when it names a remote's branch, `origin/topic`.
+///
+/// What was fetched last is not what a caller who names a remote branch means:
+/// it is how work pushed from another machine is picked up here
+/// (`docs/hosts.md`). A remote that cannot be reached is not fatal, because
+/// the copy already here may do; if there is none, cutting the worktree is
+/// what says so.
+fn fetch_remote_base(repo: &Path, base: &str) {
+    let Some((remote, branch)) = base.split_once('/') else {
+        return;
+    };
+    let known = git(repo, &["remote"]).unwrap_or_default();
+    // Only ever a branch: `a:b` would write a ref of the caller's choosing.
+    if !known.lines().any(|name| name == remote) || branch.contains(':') {
+        return;
+    }
+    let branch = format!("refs/heads/{branch}");
+    if let Err(error) = git(repo, &["fetch", "--", remote, &branch]) {
+        tracing::warn!(%error, base, "could not fetch the base of a new worktree");
+    }
 }
 
 /// Remove a worktree. `force` is required for one that is dirty or locked.
@@ -411,6 +451,100 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// What is in a worktree and in no commit.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LooseFiles {
+    /// Changed, staged or untracked paths, and tracked ones git was told not
+    /// to look at.
+    pub changed: Vec<String>,
+    /// Ignored paths; a directory that is ignored whole ends in `/`.
+    pub ignored: Vec<String>,
+}
+
+/// Everything in `worktree` that no commit holds, whatever the user's git is
+/// set to show.
+pub fn loose_files(worktree: &Path) -> Result<LooseFiles> {
+    let mut found = LooseFiles::default();
+    let status = git_raw(
+        worktree,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=normal",
+            "--ignored=matching",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    for entry in status.split('\0').filter(|entry| !entry.is_empty()) {
+        let (state, path) = entry.split_at_checked(3).unwrap_or(("", entry));
+        if state == "!! " {
+            found.ignored.push(path.to_string());
+        } else {
+            found.changed.push(path.to_string());
+        }
+    }
+    // `status` passes over a file marked assume-unchanged (a lower-case
+    // letter) or skip-worktree (`S`), and over what was done to it. A sparse
+    // checkout marks what it leaves out the same way; that is not there.
+    for entry in git_raw(worktree, &["ls-files", "-v", "-z"])?.split('\0') {
+        let Some((mark, path)) = entry.split_once(' ') else {
+            continue;
+        };
+        let unseen = mark == "S" || mark.starts_with(|c: char| c.is_ascii_lowercase());
+        if unseen && worktree.join(path).symlink_metadata().is_ok() {
+            found.changed.push(path.to_string());
+        }
+    }
+    Ok(found)
+}
+
+/// The merge, rebase or the like that is halfway in `worktree`.
+pub fn operation_in_progress(worktree: &Path) -> Result<Option<&'static str>> {
+    let dir = PathBuf::from(git(worktree, &["rev-parse", "--absolute-git-dir"])?);
+    Ok([
+        ("MERGE_HEAD", "merge"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("sequencer", "cherry-pick"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    .into_iter()
+    .find(|(file, _)| dir.join(file).exists())
+    .map(|(_, operation)| operation))
+}
+
+/// Whether every commit of `branch`, checked out in `worktree`, is on a
+/// remote or in `default_branch`, or the branch would change nothing there
+/// any more — as after a squash merge. Goes by what was last fetched.
+pub fn is_pushed_or_merged(worktree: &Path, branch: &str, default_branch: &str) -> Result<bool> {
+    let local = format!("refs/heads/{default_branch}");
+    let remote = format!("refs/remotes/origin/{default_branch}");
+    let mut into = Vec::new();
+    if branch != default_branch && branch_exists(worktree, default_branch) {
+        into.push(local);
+    }
+    if git(worktree, &["rev-parse", "--verify", "--quiet", &remote]).is_ok() {
+        into.push(remote);
+    }
+    let mut args = vec!["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"];
+    args.extend(into.iter().map(String::as_str));
+    if git(worktree, &args)?.is_empty() {
+        return Ok(true);
+    }
+    Ok(into.iter().any(|base| {
+        let tree = git(worktree, &["rev-parse", &format!("{base}^{{tree}}")]);
+        // Fails on a conflict, and on a git too old to merge without a
+        // worktree; either way the commits count as not merged.
+        let merged = git(worktree, &["merge-tree", "--write-tree", base, "HEAD"]);
+        matches!((tree, merged), (Ok(tree), Ok(merged)) if tree == merged)
+    }))
+}
+
 /// Who a checkpoint is committed as.
 ///
 /// Not the user: these are the app's snapshots, and they should read as such
@@ -430,7 +564,7 @@ const CHECKPOINT_EMAIL: &str = "ginka@localhost";
 /// Untracked files are included; ignored ones are not, because that is where
 /// `node_modules` and `.env` live.
 pub fn snapshot(worktree: &Path, reference: &str, message: &str) -> Result<String> {
-    let tree = snapshot_tree(worktree)?;
+    let tree = crate::checkpoint::Checkpoints::new(worktree).snapshot_tree()?;
 
     // A checkpoint is Ginka's commit, not the user's: it is on no branch, it
     // was not asked for by name, and attributing it to whoever happens to be
@@ -485,67 +619,6 @@ pub fn head_commit(worktree: &Path) -> Option<String> {
     git(worktree, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .ok()
         .filter(|commit| !commit.is_empty())
-}
-
-/// Write the worktree's files as a tree object, leaving the user's index as it
-/// is: `HEAD`'s files as they are on disk, and untracked ones that are not
-/// ignored.
-pub(crate) fn snapshot_tree(worktree: &Path) -> Result<String> {
-    let git_dir = PathBuf::from(git(worktree, &["rev-parse", "--absolute-git-dir"])?);
-    let scratch = ScratchIndex::new(&git_dir);
-    let index = scratch.0.to_string_lossy().to_string();
-    let env = [("GIT_INDEX_FILE", index.as_str())];
-
-    if head_commit(worktree).is_some() {
-        // Started from the worktree's own index, whose record of each file's
-        // size and times is what lets `add` skip the files nobody touched.
-        // Reading `HEAD` into an empty index records none, and every file in
-        // the repository is then read and hashed again on every snapshot.
-        if !scratch.seed(worktree, &git_dir.join("index"), &env) {
-            std::fs::remove_file(&scratch.0).ok();
-        }
-        git_with_env(worktree, &["read-tree", "--reset", "HEAD"], &env)?;
-    }
-    git_with_env(worktree, &["add", "-A"], &env)?;
-    git_with_env(worktree, &["write-tree"], &env)
-}
-
-/// A private index file to build a snapshot in, removed when dropped.
-///
-/// It lives beside the worktree's own index — inside the git directory, which
-/// for a linked worktree is its own directory under `.git/worktrees/` — and is
-/// named for one snapshot, so two taken at once cannot write over each other.
-struct ScratchIndex(PathBuf);
-
-impl ScratchIndex {
-    fn new(git_dir: &Path) -> Self {
-        let name = format!("ginka-snapshot-index-{}", uuid::Uuid::new_v4().simple());
-        Self(git_dir.join(name))
-    }
-
-    /// Copy the worktree's index here. Answers whether it can be used: an
-    /// index that hides files from git (`--assume-unchanged`, a sparse
-    /// checkout) or holds a conflict would carry that into the snapshot, which
-    /// has to record what is on disk.
-    fn seed(&self, worktree: &Path, index: &Path, env: &[(&str, &str)]) -> bool {
-        let copy = || -> std::io::Result<()> {
-            let mut from = std::fs::File::open(index)?;
-            let mut to = std::fs::File::create(&self.0)?;
-            std::io::copy(&mut from, &mut to)?;
-            // Git compares an index's own time with its entries' to tell a
-            // file written in the same instant, so the copy keeps it.
-            to.set_modified(from.metadata()?.modified()?)
-        };
-        copy().is_ok()
-            && git_with_env(worktree, &["ls-files", "-v"], env)
-                .is_ok_and(|listed| listed.lines().all(|line| line.starts_with("H ")))
-    }
-}
-
-impl Drop for ScratchIndex {
-    fn drop(&mut self) {
-        std::fs::remove_file(&self.0).ok();
-    }
 }
 
 /// Run `git` with extra environment, and return stdout, trimmed.
@@ -651,12 +724,17 @@ pub fn changes_with_context(
 /// The patch is regenerated from the current repository state and selected by
 /// its complete `@@` header. If the view is stale, no other hunk is guessed:
 /// the operation fails before `git apply` can touch the index.
+/// The file path is literal, including wildcard characters and Git pathspec magic.
 pub fn stage_hunk(worktree: &Path, path: &str, header: &str, staged: bool) -> Result<()> {
     if staged {
         // Make a new file visible to `git diff` without staging its contents.
-        git(worktree, &["add", "--intent-to-add", "--", path]).ok();
+        git(
+            worktree,
+            &["--literal-pathspecs", "add", "--intent-to-add", "--", path],
+        )
+        .ok();
     }
-    let mut args = vec!["diff"];
+    let mut args = vec!["--literal-pathspecs", "diff"];
     if !staged {
         args.push("--cached");
     }
@@ -678,12 +756,25 @@ pub fn stage_hunk(worktree: &Path, path: &str, header: &str, staged: bool) -> Re
 /// The worktree-versus-index patch is regenerated immediately before the
 /// reverse apply. A header that disappeared or changed is refused so a stale
 /// review cannot discard a neighbouring edit.
+/// The file path is literal, including wildcard characters and Git pathspec magic.
 pub fn revert_hunk(worktree: &Path, path: &str, header: &str) -> Result<()> {
     // Make a new file visible without moving its contents into the index.
-    git(worktree, &["add", "--intent-to-add", "--", path]).ok();
+    git(
+        worktree,
+        &["--literal-pathspecs", "add", "--intent-to-add", "--", path],
+    )
+    .ok();
     let patch = git_raw(
         worktree,
-        &["diff", "--no-color", "--no-ext-diff", "-U3", "--", path],
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "-U3",
+            "--",
+            path,
+        ],
     )?;
     let selected = select_hunk_patch(&patch, header)
         .with_context(|| format!("hunk {header} no longer exists in {path}"))?;
@@ -1061,8 +1152,9 @@ fn unpublished(worktree: &Path, limit: usize) -> Result<std::collections::HashSe
 /// Per file rather than all-or-nothing, because a review that ends in "these
 /// three files are right and that one is not" has nowhere to put that answer
 /// otherwise.
+/// The path is literal; a directory includes only its descendants.
 pub fn stage(worktree: &Path, path: &str) -> Result<()> {
-    git(worktree, &["add", "--", path])?;
+    git(worktree, &["--literal-pathspecs", "add", "--", path])?;
     Ok(())
 }
 
@@ -1072,12 +1164,25 @@ pub fn stage(worktree: &Path, path: &str) -> Result<()> {
 /// repository whose first commit has not happened yet drops the entry instead.
 /// That is the same outcome — the file goes back to being untracked — reached
 /// the only way git offers before there is a HEAD.
+/// The path is literal; a directory includes only its descendants.
 pub fn unstage(worktree: &Path, path: &str) -> Result<()> {
     match head_commit(worktree) {
-        Some(_) => git(worktree, &["restore", "--staged", "--", path])?,
+        Some(_) => git(
+            worktree,
+            &["--literal-pathspecs", "restore", "--staged", "--", path],
+        )?,
         None => git(
             worktree,
-            &["rm", "--cached", "--force", "--quiet", "--", path],
+            &[
+                "--literal-pathspecs",
+                "rm",
+                "-r",
+                "--cached",
+                "--force",
+                "--quiet",
+                "--",
+                path,
+            ],
         )?,
     };
     Ok(())
@@ -1089,18 +1194,37 @@ pub fn unstage(worktree: &Path, path: &str) -> Result<()> {
 /// nothing to restore — so it is removed from the index and deleted, which is
 /// what "undo this file" means for a file the agent created. Destructive by
 /// definition: the caller is the one that has to have asked.
+/// The file path is literal, including wildcard characters and Git pathspec magic.
 pub fn revert_file(worktree: &Path, path: &str) -> Result<()> {
     let known = head_commit(worktree).is_some()
         && git(worktree, &["cat-file", "-e", &format!("HEAD:{path}")]).is_ok();
     if known {
-        git(worktree, &["restore", "--staged", "--worktree", "--", path])?;
+        git(
+            worktree,
+            &[
+                "--literal-pathspecs",
+                "restore",
+                "--staged",
+                "--worktree",
+                "--",
+                path,
+            ],
+        )?;
         return Ok(());
     }
     // Best-effort: the file may never have reached the index, and a path git
     // does not know is one there is nothing to remove.
     git(
         worktree,
-        &["rm", "--cached", "--force", "--quiet", "--", path],
+        &[
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "--force",
+            "--quiet",
+            "--",
+            path,
+        ],
     )
     .ok();
     let full = worktree.join(path);
@@ -1158,22 +1282,24 @@ pub fn is_object_name(text: &str) -> bool {
 /// open is not a failure — the reader wanted to get to it, and `gh` says where
 /// it is in its refusal — so that address is the answer too.
 pub fn create_pull_request(worktree: &Path, draft: bool) -> Result<String> {
-    create_pull_request_with(worktree, draft, None)
+    create_pull_request_with(worktree, draft, None, None)
 }
 
 /// [`create_pull_request`] with a title and body written beforehand (an
-/// agent's, `crate::pr_details`) instead of `--fill`.
+/// agent's, `crate::pr_details`) instead of `--fill`, and against `base`
+/// instead of the repository's default branch.
 pub fn create_pull_request_with(
     worktree: &Path,
     draft: bool,
     details: Option<(&str, &str)>,
+    base: Option<&str>,
 ) -> Result<String> {
     push(worktree)?;
     let mut command = Command::new("gh");
     crate::tool_path::apply(&mut command);
     command
         .current_dir(worktree)
-        .args(pr_create_args(draft, details));
+        .args(pr_create_args(draft, details, base));
     let output = command
         .output()
         .context("running gh: the GitHub CLI is what opens a pull request")?;
@@ -1191,7 +1317,11 @@ pub fn create_pull_request_with(
 /// The arguments `gh pr create` runs with. A written title and body go as
 /// the values of `--title` and `--body`, so text that happens to start with
 /// a dash is never read as an option; without them, `--fill`.
-pub fn pr_create_args(draft: bool, details: Option<(&str, &str)>) -> Vec<String> {
+pub fn pr_create_args(
+    draft: bool,
+    details: Option<(&str, &str)>,
+    base: Option<&str>,
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["pr".into(), "create".into()];
     match details {
         Some((title, body)) => {
@@ -1199,6 +1329,9 @@ pub fn pr_create_args(draft: bool, details: Option<(&str, &str)>) -> Vec<String>
             args.extend(["--body".into(), body.to_string()]);
         }
         None => args.push("--fill".into()),
+    }
+    if let Some(base) = base {
+        args.extend(["--base".into(), base.to_string()]);
     }
     if draft {
         args.push("--draft".into());
@@ -1240,7 +1373,7 @@ pub fn pull_requests(repo: &Path) -> Result<Vec<(String, PullRequest)>> {
             "--limit",
             "200",
             "--json",
-            "number,url,state,isDraft,headRefName,isCrossRepository",
+            "number,url,state,isDraft,headRefName,isCrossRepository,closedAt",
         ])
         .stdin(Stdio::null())
         .output()
@@ -1249,6 +1382,41 @@ pub fn pull_requests(repo: &Path) -> Result<Vec<(String, PullRequest)>> {
         bail!("gh pr list failed: {}", complaint(&output));
     }
     parse_pull_requests(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// A pull request's state as `gh` names it; `None` for one this build has not
+/// met.
+pub(crate) fn pull_request_state(state: &str, draft: bool) -> Option<PullRequestState> {
+    Some(match state {
+        "OPEN" if draft => PullRequestState::Draft,
+        "OPEN" => PullRequestState::Open,
+        "MERGED" => PullRequestState::Merged,
+        "CLOSED" => PullRequestState::Closed,
+        _ => return None,
+    })
+}
+
+/// When a pull request was merged or closed: the host dates both as closing.
+pub(crate) fn closed_at(said: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(said?)
+        .ok()
+        .map(|at| at.timestamp())
+}
+
+/// The addresses of a repository's remotes, `origin`'s first.
+pub fn remote_addresses(repo: &Path) -> Vec<String> {
+    let Ok(said) = git(repo, &["config", "--get-regexp", r"^remote\..*\.url$"]) else {
+        return Vec::new();
+    };
+    let mut remotes: Vec<(&str, &str)> = said
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .collect();
+    remotes.sort_by_key(|(name, _)| *name != "remote.origin.url");
+    remotes
+        .into_iter()
+        .map(|(_, address)| address.to_string())
+        .collect()
 }
 
 /// What `gh pr list --json` printed, as branch and pull request pairs.
@@ -1264,23 +1432,20 @@ pub fn parse_pull_requests(json: &str) -> Result<Vec<(String, PullRequest)>> {
         head_ref_name: String,
         #[serde(default)]
         is_cross_repository: bool,
+        #[serde(default)]
+        closed_at: Option<String>,
     }
     let listed: Vec<Listed> = serde_json::from_str(json).context("reading gh's pull requests")?;
     Ok(listed
         .into_iter()
         .filter(|listed| !listed.is_cross_repository)
         .filter_map(|listed| {
-            let state = match listed.state.as_str() {
-                "OPEN" if listed.is_draft => PullRequestState::Draft,
-                "OPEN" => PullRequestState::Open,
-                "MERGED" => PullRequestState::Merged,
-                "CLOSED" => PullRequestState::Closed,
-                _ => return None,
-            };
+            let state = pull_request_state(&listed.state, listed.is_draft)?;
             let pull_request = PullRequest {
                 number: listed.number,
                 url: listed.url,
                 state,
+                closed_at: closed_at(listed.closed_at.as_deref()),
             };
             Some((listed.head_ref_name, pull_request))
         })
@@ -1441,8 +1606,25 @@ pub fn merge_into(repo: &Path, branch: &str, into: &str) -> Result<MergeOutcome>
 }
 
 /// Whether `ancestor` is reachable from `descendant`.
-fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+pub(crate) fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
     git(repo, &["merge-base", "--is-ancestor", ancestor, descendant]).is_ok()
+}
+
+/// The commit of `branch`, here or else as last fetched from `origin`.
+pub(crate) fn resolve_branch(repo: &Path, branch: &str) -> Option<String> {
+    ["refs/heads", "refs/remotes/origin"]
+        .iter()
+        .find_map(|place| {
+            let name = format!("{place}/{branch}^{{commit}}");
+            git(repo, &["rev-parse", "--verify", "--quiet", &name]).ok()
+        })
+        .map(|commit| commit.trim().to_string())
+}
+
+/// Whether `origin` had `branch` when it was last asked.
+pub(crate) fn is_published(repo: &Path, branch: &str) -> bool {
+    let name = format!("refs/remotes/origin/{branch}");
+    git(repo, &["rev-parse", "--verify", "--quiet", &name]).is_ok()
 }
 
 /// Drop git's records of worktrees whose directories are gone.
@@ -1502,6 +1684,7 @@ pub mod tests {
             number,
             url: format!("u{number}"),
             state,
+            closed_at: None,
         };
         let listed = vec![
             ("x".to_string(), pr(9, PullRequestState::Closed)),
@@ -1657,6 +1840,39 @@ prunable
     }
 
     const REF: &str = "refs/ginka/checkpoints/test";
+
+    #[test]
+    fn a_worktree_cut_from_a_remotes_branch_has_what_was_just_pushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ours, theirs) = (dir.path().join("ours"), dir.path().join("theirs"));
+        repository(&ours);
+        let at = |path: &Path| path.to_string_lossy().to_string();
+        git(dir.path(), &["clone", &at(&ours), &at(&theirs)]).unwrap();
+        // Pushed from elsewhere since, on a branch the clone never saw.
+        git(&ours, &["switch", "-c", "feature/kernel"]).unwrap();
+        std::fs::write(ours.join("new.txt"), "fresh").unwrap();
+        git(&ours, &["add", "."]).unwrap();
+        git(&ours, &["commit", "-m", "second"]).unwrap();
+
+        let cut = dir.path().join("cut");
+        add_worktree(&theirs, &cut, "gpu", "origin/feature/kernel").unwrap();
+        assert!(cut.join("new.txt").exists());
+
+        // Neither an option nor a refspec is taken from a base.
+        let main = git(&theirs, &["rev-parse", "main"]).unwrap();
+        for base in [
+            "origin/feature/kernel:refs/heads/victim",
+            "origin/--upload-pack=touch${IFS}x",
+        ] {
+            assert!(add_worktree(&theirs, &dir.path().join("no"), "no", base).is_err());
+        }
+        assert!(git(&theirs, &["rev-parse", "--verify", "victim"]).is_err());
+        assert_eq!(git(&theirs, &["rev-parse", "main"]).unwrap(), main);
+        // A remote that is gone leaves what was fetched before.
+        std::fs::remove_dir_all(&ours).unwrap();
+        let again = dir.path().join("again");
+        add_worktree(&theirs, &again, "offline", "origin/feature/kernel").unwrap();
+    }
 
     #[test]
     fn a_snapshot_captures_modified_and_untracked_work() {
@@ -2097,20 +2313,20 @@ prunable
         git(&root, &["commit", "-q", "-m", "files"]).unwrap();
         // Written straight after the index was, at the same size.
         std::fs::write(root.join("same-size.txt"), "two\n").unwrap();
-        // Staged, then changed again; and removed from the index alone.
+        // Staged, then changed again.
         std::fs::write(root.join("staged.txt"), "staged\n").unwrap();
         git(&root, &["add", "staged.txt"]).unwrap();
         std::fs::write(root.join("staged.txt"), "on disk\n").unwrap();
         // Tracked, and ignored since.
         std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
-        git(&root, &["rm", "-q", "--cached", "ignored.txt"]).unwrap();
+        std::fs::write(root.join("ignored.txt"), "still kept\n").unwrap();
         std::fs::remove_file(root.join("gone.txt")).unwrap();
 
         let expected = |commit: &str| {
             let show = |name: &str| git(&root, &["show", &format!("{commit}:{name}")]);
             assert_eq!(show("same-size.txt").unwrap(), "two");
             assert_eq!(show("staged.txt").unwrap(), "on disk");
-            assert_eq!(show("ignored.txt").unwrap(), "one");
+            assert_eq!(show("ignored.txt").unwrap(), "still kept");
             assert!(show("gone.txt").is_err());
         };
         expected(&snapshot(&root, REF, "checkpoint").unwrap());
@@ -2311,9 +2527,16 @@ prunable
 
     #[test]
     fn written_details_replace_fill_and_are_passed_as_separate_arguments() {
-        assert_eq!(pr_create_args(false, None), ["pr", "create", "--fill"]);
         assert_eq!(
-            pr_create_args(true, Some(("--title is not an option", "body\n-x"))),
+            pr_create_args(false, None, None),
+            ["pr", "create", "--fill"]
+        );
+        assert_eq!(
+            pr_create_args(
+                true,
+                Some(("--title is not an option", "body\n-x")),
+                Some("feat/a")
+            ),
             [
                 "pr",
                 "create",
@@ -2321,6 +2544,8 @@ prunable
                 "--title is not an option",
                 "--body",
                 "body\n-x",
+                "--base",
+                "feat/a",
                 "--draft"
             ],
             "text that looks like a flag stays the value of the one before it"
@@ -2754,6 +2979,25 @@ impl Git {
                 bail!("git {} failed ({status}): {stderr}", describe(args))
             }
         }
+    }
+
+    /// Read NUL-delimited paths without trimming whitespace. Non-UTF-8 output
+    /// is refused so safety checks never inspect replacement-character paths.
+    pub(crate) fn run_paths(&self, args: &[&str]) -> Result<Vec<PathBuf>> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&self.cwd)
+            .output()
+            .context("reading Git paths")?;
+        if !output.status.success() {
+            bail!("git {} failed: {}", describe(args), complaint(&output));
+        }
+        let paths = String::from_utf8(output.stdout).context("Git paths are not UTF-8")?;
+        Ok(paths
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect())
     }
 
     /// Run git with extra environment — a temporary index, a fixed identity.

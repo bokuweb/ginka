@@ -15,7 +15,8 @@ use super::{
     ActivityItem, AgentDriver, CommandSpec, CompactionSpec, ModelCatalogueProbe, ParseState,
     PlanUsageProbe, ProviderModel, SessionSpec,
 };
-use ginka_protocol::model::{PlanUsage, PlanWindow, SessionState};
+use crate::account::share::{SharedRest, SharedState};
+use ginka_protocol::model::{PlanUsage, PlanWindow, ResetOutcome, SessionState};
 use ginka_protocol::provider::{OptionOutcome, ProviderOption, SessionOptions};
 use ginka_protocol::{AgentEvent, ContextUsage, Usage};
 use serde_json::Value;
@@ -37,6 +38,23 @@ impl Default for CodexDriver {
 }
 
 impl CodexDriver {
+    /// One request to a short-lived app server, answered as id 2.
+    fn ask_app_server(&self, method: &str, params: Value) -> PlanUsageProbe {
+        PlanUsageProbe {
+            command: CommandSpec::new(&self.program).arg("app-server"),
+            input: vec![
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"clientInfo": {"name": "ginka", "title": "Ginka", "version": env!("CARGO_PKG_VERSION")}}
+                })
+                .to_string(),
+                serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}).to_string(),
+                serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
+                    .to_string(),
+            ],
+        }
+    }
+
     /// A driver that runs `program` instead of whatever is on `PATH`.
     pub fn with_program(program: impl Into<String>) -> Self {
         Self {
@@ -81,23 +99,30 @@ impl CodexDriver {
         if let Some(tier) = &spec.service_tier {
             args.extend(["-c".to_string(), format!("service_tier=\"{tier}\"")]);
         }
-        // Our access modes in the vendor's vocabulary, only when they are
-        // not what `codex exec` does on its own.
-        match spec.access_mode {
-            ginka_protocol::provider::AccessMode::Ask => {}
-            ginka_protocol::provider::AccessMode::ReadOnly => {
-                args.push("--sandbox".to_string());
-                args.push("read-only".to_string());
-            }
-            ginka_protocol::provider::AccessMode::Auto => args.push("--full-auto".to_string()),
-        }
         args
+    }
+
+    /// Our access modes as `codex exec` sandboxes, only when they are not what
+    /// it does on its own. It never asks, so the sandbox is the whole mode.
+    fn sandbox(mode: ginka_protocol::provider::AccessMode) -> Option<&'static str> {
+        use ginka_protocol::provider::AccessMode;
+        match mode {
+            AccessMode::Ask => None,
+            AccessMode::ReadOnly => Some("read-only"),
+            // `--full-auto` said this until Codex dropped it.
+            AccessMode::Auto => Some("workspace-write"),
+            AccessMode::Full => Some("danger-full-access"),
+        }
     }
 }
 
 impl AgentDriver for CodexDriver {
     fn id(&self) -> &'static str {
         "codex"
+    }
+
+    fn takes_unlisted_models(&self) -> bool {
+        true
     }
 
     fn display_name(&self) -> &'static str {
@@ -238,7 +263,8 @@ impl AgentDriver for CodexDriver {
         if lowered.contains("not logged in") || lowered.contains("not authenticated") {
             return Some((false, None));
         }
-        if lowered.contains("logged in") {
+        // `API key configured - sk-proj-***abcde`: the CLI hides the key itself.
+        if lowered.contains("logged in") || lowered.contains("api key configured") {
             return Some((true, Some(said.lines().next()?.to_string())));
         }
         None
@@ -252,7 +278,8 @@ impl AgentDriver for CodexDriver {
             let mut command = CommandSpec::new(&self.program)
                 .arg("app-server")
                 .args(Self::mcp_args(spec));
-            for (key, value) in self.env.iter().chain(spec.env.iter()) {
+            let headers = crate::tools::header_env(&spec.mcp_servers);
+            for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
                 command = command.env(key, value);
             }
             return command;
@@ -262,8 +289,15 @@ impl AgentDriver for CodexDriver {
             .arg("--json")
             .args(Self::model_args(spec))
             .args(Self::mcp_args(spec));
+        if let Some(sandbox) = Self::sandbox(spec.access_mode) {
+            command = command.args(["--sandbox", sandbox]);
+        }
+        for folder in &spec.folders {
+            command = command.arg("--add-dir").arg(folder.display().to_string());
+        }
         command.args.push(spec.agent_prompt());
-        for (key, value) in self.env.iter().chain(spec.env.iter()) {
+        let headers = crate::tools::header_env(&spec.mcp_servers);
+        for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
             command = command.env(key, value);
         }
         command
@@ -281,8 +315,22 @@ impl AgentDriver for CodexDriver {
             .arg("--json")
             .args(Self::model_args(spec))
             .args(Self::mcp_args(spec));
+        // `exec resume` has no `--sandbox`, and refuses one.
+        if let Some(sandbox) = Self::sandbox(spec.access_mode) {
+            command = command.args(["-c".to_string(), format!("sandbox_mode=\"{sandbox}\"")]);
+        }
+        // Nor `--add-dir`. This takes the place of the user's own list, which
+        // the app server's way (`codex_app`) does not.
+        if !spec.folders.is_empty() {
+            let roots = serde_json::json!(spec.folders);
+            command = command.args([
+                "-c".to_string(),
+                format!("sandbox_workspace_write.writable_roots={roots}"),
+            ]);
+        }
         command.args.push(spec.agent_prompt());
-        for (key, value) in self.env.iter().chain(spec.env.iter()) {
+        let headers = crate::tools::header_env(&spec.mcp_servers);
+        for (key, value) in self.env.iter().chain(&spec.env).chain(&headers) {
             command = command.env(key, value);
         }
         command
@@ -294,8 +342,64 @@ impl AgentDriver for CodexDriver {
         Some("CODEX_HOME")
     }
 
+    /// Everything in Codex's home serves the conversations except the login
+    /// itself and what one process writes for itself. The databases are found
+    /// through their own variable.
+    fn skill_roots(&self) -> &'static [&'static str] {
+        &[".codex/skills", ".agents/skills"]
+    }
+
+    /// Codex reads `$name` itself, anywhere in a prompt.
+    fn skill_call(&self, prompt: &str, _name: &str, _at_start: bool) -> Option<String> {
+        Some(prompt.to_string())
+    }
+
+    fn shared_state(&self) -> Option<SharedState> {
+        Some(SharedState {
+            default_dir: ".codex",
+            threads: "sessions",
+            companions: &["archived_sessions"],
+            locks: &["thread-writer-locks"],
+            rest: SharedRest::AllBut {
+                // What the login may use is asked with the login, so the
+                // model cache goes with it.
+                private: |name| {
+                    matches!(name, "auth.json" | "auth.json.lock" | "auth.lock")
+                        || (name.starts_with("models_cache") && name.ends_with(".json"))
+                },
+                local: |name| {
+                    matches!(name, "log" | "memories" | "tmp" | ".DS_Store")
+                        || name.contains(".sqlite")
+                },
+            },
+            database_variable: Some("CODEX_SQLITE_HOME"),
+        })
+    }
+
+    /// Over the app server a thread can be branched; `codex exec` can only
+    /// carry one on.
+    fn branches_threads(&self) -> bool {
+        !self.exec
+    }
+
+    fn interactive_resume(&self, vendor_session_id: &str) -> Option<CommandSpec> {
+        Some(
+            CommandSpec::new(&self.program)
+                .arg("resume")
+                .arg(vendor_session_id),
+        )
+    }
+
     fn login_command(&self) -> Option<CommandSpec> {
         Some(CommandSpec::new(&self.program).arg("login"))
+    }
+
+    fn key_handover(&self) -> Option<crate::account::key::KeyHandover> {
+        Some(crate::account::key::KeyHandover::Stdin(
+            CommandSpec::new(&self.program)
+                .arg("login")
+                .arg("--with-api-key"),
+        ))
     }
 
     /// The app server answers `account/rateLimits/read` over stdio once it
@@ -303,26 +407,43 @@ impl AgentDriver for CodexDriver {
     /// the modern `exec --json` stream turned out to carry no rate limits:
     /// this is the way to a reading, not a fallback.
     fn plan_usage_probe(&self) -> Option<PlanUsageProbe> {
-        Some(PlanUsageProbe {
-            command: CommandSpec::new(&self.program).arg("app-server"),
-            input: vec![
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                    "params": {"clientInfo": {"name": "ginka", "title": "Ginka", "version": env!("CARGO_PKG_VERSION")}}
-                })
-                .to_string(),
-                serde_json::json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}).to_string(),
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}
-                })
-                .to_string(),
-            ],
-        })
+        Some(self.ask_app_server("account/rateLimits/read", serde_json::json!({})))
     }
 
     fn parse_plan_usage(&self, line: &str) -> Option<PlanUsage> {
         let value: Value = serde_json::from_str(line.trim()).ok()?;
-        plan_usage_from(value.get("result")?.get("rateLimits")?)
+        let result = value.get("result")?;
+        let mut usage = plan_usage_from(result.get("rateLimits")?)?;
+        usage.reset_credits = result["rateLimitResetCredits"]["availableCount"]
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok());
+        Some(usage)
+    }
+
+    /// Read from the protocol 0.180.0 generates; the exchange is the one the
+    /// windows are read with.
+    fn reset_credit_probe(&self, attempt: &str) -> Option<PlanUsageProbe> {
+        Some(self.ask_app_server(
+            "account/rateLimitResetCredit/consume",
+            serde_json::json!({"idempotencyKey": attempt}),
+        ))
+    }
+
+    fn parse_reset_credit(&self, line: &str) -> Option<Result<ResetOutcome, String>> {
+        let value: Value = serde_json::from_str(line.trim()).ok()?;
+        if value["id"] != 2 {
+            return None;
+        }
+        if let Some(error) = value.get("error") {
+            let said = error["message"].as_str().unwrap_or("codex refused");
+            return Some(Err(said.to_string()));
+        }
+        Some(match value["result"]["outcome"].as_str()? {
+            "reset" | "alreadyRedeemed" => Ok(ResetOutcome::Reset),
+            "nothingToReset" => Ok(ResetOutcome::NothingToReset),
+            "noCredit" => Ok(ResetOutcome::NoCredit),
+            other => Err(format!("codex answered {other}")),
+        })
     }
 
     fn begin(
@@ -339,6 +460,31 @@ impl AgentDriver for CodexDriver {
 
     fn supports_responses(&self) -> bool {
         !self.exec
+    }
+
+    fn confirms_steer(&self) -> bool {
+        !self.exec
+    }
+
+    fn encode_steer(
+        &self,
+        id: u64,
+        text: &str,
+        _attachments: Option<&std::path::Path>,
+        at: Option<&super::TurnAt>,
+    ) -> Option<String> {
+        if self.exec {
+            return None;
+        }
+        Some(crate::driver::codex_app::steer(id, text, at?))
+    }
+
+    fn standing_request(&self, request_id: &str) -> Option<crate::approval::Subject> {
+        crate::driver::codex_app::standing(request_id)
+    }
+
+    fn session_grants(&self, request_id: &str) -> Vec<String> {
+        crate::driver::codex_app::session_grants(request_id)
     }
 
     /// `request_id` is the card `codex_app` made for the server's request.
@@ -549,16 +695,33 @@ fn parse_item(item: &Value) -> Vec<AgentEvent> {
                 AgentEvent::ToolResult { activity: finished },
             ]
         }
-        "file_change" => vec![AgentEvent::ToolCall {
-            activity: ActivityItem::from_tool(
-                Some(id),
-                "edit",
-                &item.get("changes").cloned().unwrap_or(Value::Null),
-            ),
-        }],
+        "file_change" => {
+            // Reported once it is done, as a command is, so the call and its
+            // result go out together: a call alone reads as still running.
+            let call = ActivityItem::from_tool(Some(id), "edit", &changed_paths(item));
+            let mut finished = call.clone();
+            let failed = item.get("status").and_then(Value::as_str) == Some("failed");
+            finished.complete_with("", failed);
+            vec![
+                AgentEvent::ToolCall { activity: call },
+                AgentEvent::ToolResult { activity: finished },
+            ]
+        }
         "todo_list" => parse_live_item(item, true),
         _ => Vec::new(),
     }
+}
+
+/// Name a file change by the files it touched, as the other drivers' edits are.
+fn changed_paths(item: &Value) -> Value {
+    let paths = item
+        .get("changes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|change| change.get("path").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    serde_json::json!({ "path": paths.join(", ") })
 }
 
 /// Normalize the one modern item whose updates matter before completion.
@@ -726,6 +889,7 @@ pub(super) fn plan_usage_from(limits: &Value) -> Option<PlanUsage> {
         return None;
     }
     Some(PlanUsage {
+        reset_credits: None,
         plan: limits
             .get("plan_type")
             .or_else(|| limits.get("planType"))
@@ -828,12 +992,12 @@ mod tests {
     fn a_turn_runs_over_the_app_server_unless_exec_is_asked_for() {
         let driver = CodexDriver::default();
         let spec =
-            SessionSpec::new("/w", "hello").with_mcp_servers(vec![crate::tools::McpServer {
-                name: "ginka".into(),
-                command: "ginka".into(),
-                args: vec!["mcp".into()],
-                env: Vec::new(),
-            }]);
+            SessionSpec::new("/w", "hello").with_mcp_servers(vec![crate::tools::McpServer::stdio(
+                "ginka",
+                "ginka",
+                ["mcp"],
+                Vec::new(),
+            )]);
         let command = driver.start_command(&spec);
         assert_eq!(command.args[0], "app-server");
         assert!(
@@ -949,14 +1113,18 @@ mod tests {
         );
         // `ask` is what `codex exec` does on its own, so nothing is said.
         let ask = args_for(AccessMode::Ask);
-        assert!(
-            !ask.iter()
-                .any(|arg| arg == "--sandbox" || arg == "--full-auto")
-        );
+        assert!(!ask.iter().any(|arg| arg == "--sandbox"));
         let auto = args_for(AccessMode::Auto);
-        assert!(auto.contains(&"--full-auto".to_string()));
-        // Never the flag that drops the sandbox: that stays the user's call.
-        assert!(!auto.iter().any(|arg| arg.contains("dangerously")));
+        assert!(
+            auto.windows(2)
+                .any(|pair| pair == ["--sandbox", "workspace-write"])
+        );
+        // Only the mode that says so drops the sandbox.
+        assert!(
+            args_for(AccessMode::Full)
+                .windows(2)
+                .any(|pair| pair == ["--sandbox", "danger-full-access"])
+        );
         // And a resume runs under the same mode.
         let resumed = driver.resume_command(
             &SessionSpec::new("/tmp/wt", "go").with_access_mode(AccessMode::ReadOnly),
@@ -966,20 +1134,47 @@ mod tests {
             resumed
                 .args
                 .windows(2)
-                .any(|pair| pair == ["--sandbox", "read-only"])
+                .any(|pair| pair == ["-c", "sandbox_mode=\"read-only\""])
         );
+    }
+
+    #[test]
+    fn a_key_for_an_mcp_server_is_in_the_environment_and_no_argument() {
+        let spec = SessionSpec::new("/w", "go").with_mcp_servers(vec![crate::tools::McpServer {
+            name: "far".into(),
+            transport: crate::tools::McpTransport::Http {
+                url: "https://far.example/mcp".into(),
+                headers: vec![("Authorization".into(), "Bearer s3cret".into())],
+            },
+        }]);
+        for driver in [CodexDriver::default(), CodexDriver::default().with_exec()] {
+            for command in [
+                driver.start_command(&spec),
+                driver.resume_command(&spec, "t"),
+            ] {
+                assert!(command.args.iter().any(|arg| arg.contains("far.example")));
+                assert!(!command.args.iter().any(|arg| arg.contains("s3cret")));
+                assert!(
+                    command
+                        .env
+                        .iter()
+                        .any(|(_, value)| value == "Bearer s3cret")
+                );
+            }
+        }
     }
 
     #[test]
     fn mcp_servers_become_config_overrides_before_the_prompt() {
         let driver = CodexDriver::default().with_exec();
-        let spec =
-            SessionSpec::new("/tmp/wt", "hello").with_mcp_servers(vec![crate::tools::McpServer {
-                name: "ginka".into(),
-                command: "/opt/ginka".into(),
-                args: vec!["mcp".into()],
-                env: vec![("GINKA_HOME".into(), "/h".into())],
-            }]);
+        let spec = SessionSpec::new("/tmp/wt", "hello").with_mcp_servers(vec![
+            crate::tools::McpServer::stdio(
+                "ginka",
+                "/opt/ginka",
+                ["mcp"],
+                vec![("GINKA_HOME".into(), "/h".into())],
+            ),
+        ]);
         let command = driver.start_command(&spec);
         let overrides: Vec<&str> = command
             .args
@@ -1027,6 +1222,34 @@ mod tests {
     }
 
     #[test]
+    fn exec_is_let_into_the_other_folders() {
+        let driver = CodexDriver::default().with_exec();
+        let spec = SessionSpec::new("/w", "go").with_folders(vec!["/a b".into()]);
+        let args = driver.start_command(&spec).args;
+        assert!(args.windows(2).any(|pair| pair == ["--add-dir", "/a b"]));
+        let args = driver.resume_command(&spec, "th").args;
+        assert!(
+            args.windows(2).any(|pair| {
+                pair == ["-c", "sandbox_workspace_write.writable_roots=[\"/a b\"]"]
+            })
+        );
+    }
+
+    #[test]
+    fn a_resume_says_its_sandbox_the_way_the_vendor_takes_it() {
+        let driver = CodexDriver::default().with_exec();
+        let spec = SessionSpec::new("/tmp/wt", "go").with_access_mode(AccessMode::Auto);
+        let args = driver.resume_command(&spec, "01H").args;
+        // `codex exec resume` refuses `--sandbox`.
+        assert!(!args.iter().any(|arg| arg == "--sandbox"), "{args:?}");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "sandbox_mode=\"workspace-write\""]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
     fn a_resume_names_the_session_before_the_prompt() {
         let driver = CodexDriver::default().with_exec();
         let command = driver.resume_command(&SessionSpec::new("/tmp/wt", "carry on"), "01H");
@@ -1054,6 +1277,11 @@ mod tests {
         );
         assert_eq!(driver.parse_auth("Not logged in\n"), Some((false, None)));
         assert_eq!(driver.parse_auth("something else entirely"), None);
+        let keyed = "API key configured - sk-proj-***abcde";
+        assert_eq!(
+            driver.parse_auth(keyed),
+            Some((true, Some(keyed.to_string())))
+        );
     }
 
     #[test]
@@ -1065,7 +1293,8 @@ mod tests {
                     {"id":"gpt-next","displayName":"GPT Next","hidden":false,"isDefault":true,
                      "supportedReasoningEfforts":[
                        {"reasoningEffort":"low","description":"Fast"},
-                       {"reasoningEffort":"high","description":"Deep"}],
+                       {"reasoningEffort":"high","description":"Deep"},
+                       {"reasoningEffort":"persistent","description":"Persistent"}],
                      "serviceTiers":[{"id":"priority","name":"Fast","description":"Faster"}]},
                     {"id":"retired","displayName":"Retired","hidden":true,"isDefault":false,
                      "supportedReasoningEfforts":[],"serviceTiers":[]}
@@ -1078,6 +1307,7 @@ mod tests {
         assert_eq!(models[0].label, "GPT Next");
         assert!(models[0].is_default);
         assert!(models[0].supports_reasoning_effort("high"));
+        assert!(models[0].supports_reasoning_effort("persistent"));
         assert!(models[0].supports_service_tier("priority"));
     }
 
@@ -1182,6 +1412,18 @@ mod tests {
                 AgentEvent::ToolResult { activity: finished },
             ]
         );
+    }
+
+    #[test]
+    fn a_file_change_is_named_by_its_files() {
+        let (events, _) = parse(&[
+            r#"{"type":"item.completed","item":{"id":"i","item_type":"file_change","changes":[{"path":"src/a.rs","kind":"update"},{"path":"src/b.rs","kind":"add"}]}}"#,
+        ]);
+        assert!(matches!(
+            events.as_slice(),
+            [AgentEvent::ToolCall { activity }, AgentEvent::ToolResult { activity: done }]
+                if activity.title == "src/a.rs, src/b.rs" && done.complete && !done.failed
+        ));
     }
 
     #[test]
@@ -1392,6 +1634,35 @@ mod tests {
                 used_percent: 40.0,
                 resets_at: Some(1_789_141_311),
             }]
+        );
+    }
+
+    #[test]
+    fn earned_resets_are_counted_and_spending_one_says_what_became_of_it() {
+        let driver = CodexDriver::default();
+        let usage = driver
+            .parse_plan_usage(
+                r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":100}},"rateLimitResetCredits":{"availableCount":2,"credits":null}}}"#,
+            )
+            .unwrap();
+        assert_eq!(usage.reset_credits, Some(2));
+
+        let probe = driver.reset_credit_probe("attempt-1").unwrap();
+        let asked: Value = serde_json::from_str(&probe.input[2]).unwrap();
+        assert_eq!(asked["params"]["idempotencyKey"], "attempt-1");
+        let read = |line: &str| driver.parse_reset_credit(line);
+        assert_eq!(read(r#"{"id":1,"result":{}}"#), None);
+        assert_eq!(
+            read(r#"{"id":2,"result":{"outcome":"reset"}}"#),
+            Some(Ok(ResetOutcome::Reset))
+        );
+        assert_eq!(
+            read(r#"{"id":2,"result":{"outcome":"noCredit"}}"#),
+            Some(Ok(ResetOutcome::NoCredit))
+        );
+        assert_eq!(
+            read(r#"{"id":2,"error":{"code":-32600,"message":"sign in first"}}"#),
+            Some(Err("sign in first".into()))
         );
     }
 
