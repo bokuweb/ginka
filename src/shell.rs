@@ -1040,6 +1040,7 @@ impl Shell {
         let rows: Vec<SessionRow> = Vec::new();
         let link = crate::daemon::DaemonLink::new(&paths);
         let local_paths = link.allows_local_paths();
+        sync_native_appearance(settings.appearance, cx);
         // The window knows the real system appearance; the App-level default
         // applied at startup was a guess made before any window existed.
         apply_theme(
@@ -18896,6 +18897,7 @@ impl Shell {
     ) {
         self.settings.appearance = appearance;
         self.save_settings();
+        sync_native_appearance(appearance, cx);
         apply_theme(ginka_ui::Mode::resolve(appearance, window.appearance()), cx);
         window.refresh();
     }
@@ -18905,6 +18907,16 @@ impl Shell {
         let next = ginka_ui::theme::toggled(self.settings.appearance, window.appearance());
         self.set_appearance(next, window, cx);
     }
+}
+
+// The native glass and controls must use the same palette as the GPUI
+// content. Clear the override when returning to system appearance.
+fn sync_native_appearance(choice: settings::Appearance, cx: &App) {
+    cx.set_window_appearance(match choice {
+        settings::Appearance::System => None,
+        settings::Appearance::Light => Some(gpui::WindowAppearance::Light),
+        settings::Appearance::Dark => Some(gpui::WindowAppearance::Dark),
+    });
 }
 
 fn apply_theme(mode: ginka_ui::Mode, cx: &mut App) {

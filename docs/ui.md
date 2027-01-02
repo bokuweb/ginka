@@ -74,7 +74,7 @@ On macOS an active `NSVisualEffectView` with the menu material blends
 behind the window, underneath GPUI's transparent renderer. The renderer
 and backdrop share a layer-backed parent and resize together. Because the native material
 already has a tint, the window paint is reduced to 27 % dark and 33 % light.
-The sidebar fades from a subtle cool highlight at the top to a neutral tint.
+The sidebar highlight is cool in dark mode and neutral white in light mode.
 Other platforms use
 GPUI's blurred background, also the fallback if the native view is unavailable.
 
@@ -93,7 +93,7 @@ at least 60 % of the native material visible through the sidebar and
 hold paragraph text to AA over a white and over a black desktop.
 
 Depth is derived too, never stored (`Colors::{tray, lifted, tile, lit, wash,
-lift_shadow, float_shadow}`). A tray is a 3.5 % (dark) or 5 % (light) tint of
+lift_shadow, float_shadow}`). A tray is a 3.5 % (dark) or 2.6 % (light) tint of
 `text.primary`. A card is `bg.raised` on the dark theme and `bg.surface` on
 the light one, the lightest each has, at 94 % because its own shadow lies under
 it. Anything that floats, such as a menu, a picker or the palette, casts one
@@ -114,8 +114,11 @@ level for the whole system (`ginka_ui::theme::font_smoothing_override`): the
 toolkit thickens strokes by colour brightness whenever the setting is absent,
 which is how a Mac ships, and near-white text then reads as bold.
 
-A light theme ships with the same token names and WCAG AA contrast pairs. The
-schema, palette, 13 px toolkit base and 12 px mono base intentionally match e1;
+A light theme ships with the same token names and WCAG AA contrast pairs.
+The light sidebar uses a white search field and a flat neutral selection over
+frosted glass. The project group keeps its inset without a second tint. On macOS the native glass and window controls
+follow the selected theme. Choosing System clears the native override.
+The schema, 13 px toolkit base and 12 px mono base intentionally match e1;
 Kirikumo consumes the same token contract. Keeping these as serialized tokens,
 instead of view constants, leaves the three applications able to share a theme
 crate later without rewriting their views.
@@ -193,7 +196,9 @@ conversation in it. Where the reader is, and what else is waiting, are then
 the same glance.
 
 - **Search row** — the field, then *filter*, *select* (when a project is
-  selected) and *new chat* as icons, each named by its tooltip.
+  selected) and *new chat* as icons, each named by its tooltip. Clicking the
+  magnifier focuses the input. Clearing the query keeps it ready for typing.
+  In light mode a short divider separates the search field from the actions.
 - **Places** — **Agents**, **Inbox** and **Notes**, an icon and a word each. A
   place replaces the centre column and the right panel with columns of its own
   (§3.5–3.7), and picking a project or a conversation comes back. A lit place
