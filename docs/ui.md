@@ -45,7 +45,7 @@ Defined once in `assets/themes/*.json`, installed into GPUI's global context at 
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `bg.window` | `#0B0B0D` @ 72 % + blur | window base, translucent |
+| `bg.window` | `#0B0B0D` @ 52 % + blur | window base, 64 % in light mode |
 | `bg.sidebar` | `#FFFFFF` @ 4 % | sidebar |
 | `bg.surface` | `#17171A` @ 69 % | cards, composer, fields |
 | `bg.raised` | `#222225` @ 78 % | raised surfaces |
@@ -78,11 +78,10 @@ sidebar, the centre column and each card paint themselves once. Three coats of
 solved the same problem.)
 
 The one deliberate exception is where text is read at length: the conversation
-column and the right panel lay a second coat of `bg.window` at 75 % over the
-glass (50 % on the light theme, whose window is nearly opaque already;
-`Colors::reading`), so the desktop shows through the sidebar and not under a
-paragraph. A test holds text on that coat to AA over a white and over a black
-desktop.
+column and the right panel lay a second coat of the window colour at 75 %
+opacity in dark mode and 92 % in light mode (`Colors::reading`). Tests keep
+at least a third of the blurred backdrop visible through the sidebar and
+hold paragraph text to AA over a white and over a black desktop.
 
 A project's mark is its two-letter monogram in a hue derived from its name
 (`Colors::project_tint`): nobody chooses it, and it is the same every launch.
@@ -712,7 +711,8 @@ the rail, dimmed, and its list opens with a note to sign in — hiding it made
 the provider look absent when the fix is one login away. A live catalogue wins over the driver's static offline
 fallback. (Codex answers `model/list`; Claude lists its models in
 the answer to `initialize`, and each is labelled with the version its alias
-stands for.) The card hangs from the trailing end of the chip row at one fixed
+stands for.) The Claude driver also offers Opus 5.6 by its explicit ID
+`claude-opus-5-6` when the CLI omits it. The card hangs from the trailing end of the chip row at one fixed
 size, so changing provider moves neither it nor the rail. The last
 valid model chosen per provider is restored; when a
 later catalogue removes that id, the chip quietly returns to provider default.

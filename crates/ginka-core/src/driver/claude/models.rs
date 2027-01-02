@@ -13,6 +13,25 @@ use serde_json::{Value, json};
 /// The id the answer to the request carries.
 const MODELS: &str = "models";
 
+/// Keep an explicit version available even on CLIs with an older Opus alias.
+pub(super) fn with_opus_56(mut rows: Vec<ProviderModel>) -> Vec<ProviderModel> {
+    const ID: &str = "claude-opus-5-6";
+    if let Some(model) = rows.iter_mut().find(|row| row.id == ID) {
+        // Some CLIs give even a pinned version a family-only display name.
+        if !model.label.contains("5.6") {
+            model.label = "Opus 5.6".into();
+        }
+    } else {
+        let efforts = ["low", "medium", "high", "xhigh", "max"];
+        rows.insert(
+            0,
+            ProviderModel::new(ID, "Opus 5.6")
+                .with_reasoning_efforts(efforts.map(|level| ProviderOption::new(level, level))),
+        );
+    }
+    rows
+}
+
 /// What is written to the CLI to have it list its models.
 pub fn request() -> Vec<String> {
     vec![
@@ -76,6 +95,26 @@ mod tests {
                 .map(|model| (model.id, model.label))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn opus_56_is_selectable_even_when_opus_points_elsewhere() {
+        use crate::driver::AgentDriver;
+        let old = r#"{"type":"control_response","response":{"request_id":"models","response":{"models":[{"value":"opus","displayName":"Opus 4.8"}]}}}"#;
+        let current = r#"{"type":"control_response","response":{"request_id":"models","response":{"models":[{"value":"claude-opus-5-6","displayName":"Opus","supportedEffortLevels":["high"]}]}}}"#;
+        let driver = super::super::ClaudeDriver::default();
+        for rows in [
+            driver.models(),
+            driver.parse_model_catalogue(old).unwrap(),
+            driver.parse_model_catalogue(current).unwrap(),
+        ] {
+            let mut matches = rows.iter().filter(|row| row.id == "claude-opus-5-6");
+            assert_eq!(matches.next().unwrap().label, "Opus 5.6");
+            assert!(matches.next().is_none());
+        }
+        let listed = driver.parse_model_catalogue(current).unwrap();
+        assert_eq!(listed[0].reasoning_efforts.len(), 1);
+        assert!(listed[0].supports_reasoning_effort("high"));
     }
 
     #[test]

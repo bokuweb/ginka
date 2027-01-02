@@ -147,13 +147,12 @@ impl AgentDriver for ClaudeDriver {
 
     fn models(&self) -> Vec<ProviderModel> {
         // The fallback for a CLI that does not list its own (`models`).
-        // Aliases rather than dated ids: the CLI resolves them, so this list
-        // does not go stale every time a model ships. The labels carry no
-        // version for the same reason.
-        [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
-            .into_iter()
-            .map(|(id, label)| ProviderModel::new(id, label))
-            .collect()
+        models::with_opus_56(
+            [("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+                .into_iter()
+                .map(|(id, label)| ProviderModel::new(id, label))
+                .collect(),
+        )
     }
 
     fn apply_options(&self, _before: &SessionOptions, _after: &SessionOptions) -> OptionOutcome {
@@ -284,6 +283,8 @@ impl AgentDriver for ClaudeDriver {
 
     fn parse_model_catalogue(&self, line: &str) -> Option<Vec<ProviderModel>> {
         models::answer(line)
+            .filter(|rows| !rows.is_empty())
+            .map(models::with_opus_56)
     }
 
     fn plan_usage_probe(&self) -> Option<PlanUsageProbe> {
