@@ -13,10 +13,10 @@ use ginka_protocol::model::{
 };
 use ginka_protocol::{ProjectName, SessionId, WorkspaceId};
 use gpui::SharedString;
-use gpui_component::Icon;
+use gpui_component::{Icon, IconName};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The sidebar's rows, under the project they belong to.
 ///
@@ -73,6 +73,59 @@ impl ProjectRow {
             kind: project.kind,
         }
     }
+}
+
+/// What kind of folder a row's agents work in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checkout {
+    /// The repository's own folder, the one that was registered.
+    Project,
+    /// A worktree cut beside it.
+    Worktree,
+    /// A folder that is not a repository, which has no worktrees.
+    Plain,
+}
+
+impl Checkout {
+    /// Which one `row` is, given the project it hangs under.
+    ///
+    /// Without the project — its listing is a separate request and may not
+    /// have arrived — the row reads as a worktree, which most are.
+    pub fn of(row: &SessionRow, project: Option<&ProjectRow>) -> Self {
+        match project {
+            Some(project) if project.kind == ProjectKind::Plain => Self::Plain,
+            Some(project) if row.path == Path::new(project.path.as_ref()) => Self::Project,
+            _ => Self::Worktree,
+        }
+    }
+
+    /// The mark it is drawn with.
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::Worktree => Icon::empty().path(icon::WORKTREE),
+            Self::Project | Self::Plain => Icon::new(IconName::Folder),
+        }
+    }
+
+    /// What it is called, in the reader's language.
+    pub fn label(self) -> String {
+        match self {
+            Self::Project => rust_i18n::t!("sidebar.checkout.project"),
+            Self::Worktree => rust_i18n::t!("sidebar.checkout.worktree"),
+            Self::Plain => rust_i18n::t!("sidebar.checkout.plain"),
+        }
+        .to_string()
+    }
+}
+
+/// The branch a new worktree is cut on, from what was typed for it.
+///
+/// Spaces become hyphens, since a branch cannot hold one and a few words are
+/// what people type. Any other name git refuses is git's to explain. `None`
+/// when nothing was typed.
+pub fn branch_from_input(typed: &str) -> Option<String> {
+    let branch = typed.split_whitespace().collect::<Vec<_>>().join("-");
+    (!branch.is_empty()).then_some(branch)
 }
 
 /// A complete add-project dialog submission.
@@ -1377,6 +1430,35 @@ mod tests {
             workspace_for_new_chat(&[], &project_row("comet", "main")),
             None
         );
+    }
+
+    #[test]
+    fn a_row_says_whether_it_is_a_worktree_or_the_project_s_own_folder() {
+        let mut project = project_row("comet", "main");
+        let mut row = SessionRow::from_summary(&summary(None), 0);
+        assert_eq!(Checkout::of(&row, Some(&project)), Checkout::Worktree);
+
+        // Whatever branch is checked out there: the folder decides, so a
+        // repository sitting on a feature branch is not taken for a worktree.
+        row.path = PathBuf::from("/tmp/comet");
+        assert_eq!(Checkout::of(&row, Some(&project)), Checkout::Project);
+
+        project.kind = ProjectKind::Plain;
+        assert_eq!(Checkout::of(&row, Some(&project)), Checkout::Plain);
+        assert_eq!(Checkout::of(&row, None), Checkout::Worktree);
+    }
+
+    #[test]
+    fn a_typed_worktree_name_becomes_a_branch() {
+        assert_eq!(
+            branch_from_input("  fix the login ").as_deref(),
+            Some("fix-the-login")
+        );
+        assert_eq!(
+            branch_from_input("feat/login").as_deref(),
+            Some("feat/login")
+        );
+        assert_eq!(branch_from_input("   "), None);
     }
 
     #[test]

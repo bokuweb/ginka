@@ -1637,6 +1637,9 @@ impl Shell {
                             cx,
                         );
                     }
+                    SidebarEvent::CreateWorktree { project, branch } => {
+                        this.create_worktree(project.clone(), branch.clone(), cx)
+                    }
                     SidebarEvent::ToggleAppearance => this.toggle_appearance(window, cx),
                     SidebarEvent::NewChatRequested => {
                         sidebar.update(cx, |sidebar, cx| {
@@ -6140,6 +6143,45 @@ impl Shell {
                 this.update(cx, |this, cx| this.show_notice(error, cx)).ok();
             }
             pull_rows(&this, &link, cx).await.ok();
+        })
+        .detach();
+    }
+
+    /// Cut a worktree and open it, ready for its first message.
+    ///
+    /// Said before the daemon answers: a checkout takes as long as the
+    /// repository is large, and its row appears only once it is done.
+    fn create_worktree(&mut self, project: ProjectName, branch: String, cx: &mut Context<Self>) {
+        self.show_notice(
+            rust_i18n::t!("sidebar.worktree.creating", branch = branch).to_string(),
+            cx,
+        );
+        let link = self.link.clone();
+        let asked_from = self.session.as_ref().map(|row| row.workspace.clone());
+        cx.spawn(async move |this, cx| {
+            let creating = link.clone();
+            let made = cx
+                .background_spawn(async move { creating.create_workspace(&project, branch).await })
+                .await;
+            pull_rows(&this, &link, cx).await.ok();
+            this.update(cx, |this, cx| match made {
+                Ok(summary) => {
+                    this.notice = None;
+                    // Not if the reader has gone to another conversation
+                    // meanwhile: the new row is in the list either way.
+                    if this.session.as_ref().map(|row| &row.workspace) == asked_from.as_ref() {
+                        let workspace = summary.id();
+                        this.sidebar
+                            .update(cx, |sidebar, cx| sidebar.select_workspace(&workspace, cx));
+                    }
+                    cx.notify();
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "the daemon refused a new worktree");
+                    this.show_notice(error, cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }

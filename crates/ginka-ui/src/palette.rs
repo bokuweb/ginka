@@ -183,6 +183,8 @@ pub fn row_entries(row: Option<&SessionRow>) -> Vec<Entry> {
 /// project is left to the menu, whose second click is its confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectAction {
+    /// Name a branch and cut a worktree on it in the selected project.
+    NewWorktree,
     /// Show the selected project under another name.
     Rename,
     /// Put the selected project one place earlier in the sidebar.
@@ -204,6 +206,8 @@ pub struct ProjectPlace {
     pub count: usize,
     /// Whether its notifications are muted now.
     pub muted: bool,
+    /// Whether it is a git repository, and so can have worktrees.
+    pub git: bool,
 }
 
 /// The project actions that apply to the selected project: moving only
@@ -223,6 +227,13 @@ pub fn project_entries(project: Option<ProjectPlace>) -> Vec<Entry> {
         rust_i18n::t!("palette.project.rename").to_string(),
         ProjectAction::Rename,
     )];
+    if project.git {
+        entries.push(entry(
+            "new-worktree".into(),
+            rust_i18n::t!("palette.project.new_worktree").to_string(),
+            ProjectAction::NewWorktree,
+        ));
+    }
     if project.index > 0 {
         entries.push(entry(
             "up".into(),
@@ -699,7 +710,9 @@ mod tests {
             index: 0,
             count: 2,
             muted: false,
+            git: true,
         }));
+        assert!(first.contains(&Command::Project(ProjectAction::NewWorktree)));
         assert!(first.contains(&Command::Project(ProjectAction::Rename)));
         assert!(!first.contains(&Command::Project(ProjectAction::MoveUp)));
         assert!(first.contains(&Command::Project(ProjectAction::MoveDown)));
@@ -712,7 +725,9 @@ mod tests {
             index: 1,
             count: 2,
             muted: true,
+            git: false,
         }));
+        assert!(!last_muted.contains(&Command::Project(ProjectAction::NewWorktree)));
         assert!(last_muted.contains(&Command::Project(ProjectAction::MoveUp)));
         assert!(!last_muted.contains(&Command::Project(ProjectAction::MoveDown)));
         assert!(last_muted.contains(&Command::Project(ProjectAction::Unmute)));

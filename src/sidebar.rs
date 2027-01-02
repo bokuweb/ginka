@@ -78,6 +78,13 @@ pub enum SidebarEvent {
     /// The reader asked for a project to be registered. The sidebar does not
     /// know how to pick a folder or how to reach the daemon; the shell does.
     AddProjectRequested,
+    /// The reader named a branch for a new worktree in a project.
+    CreateWorktree {
+        /// The repository it is cut from.
+        project: ProjectName,
+        /// The branch to cut, or to check out when it exists.
+        branch: String,
+    },
     /// The reader asked to start a new conversation. Where it runs is whatever
     /// is selected — a project, or the project of the selected workspace, or
     /// nothing at all, which is a scratch worktree. What that costs is the
@@ -299,6 +306,9 @@ pub struct SessionSidebar {
     project_menu_for: Option<ProjectName>,
     /// The project being renamed, and the field its name is typed in.
     labelling: Option<(ProjectName, Entity<InputState>)>,
+    /// The project a worktree is being added to, and the field its branch is
+    /// typed in.
+    branching: Option<(ProjectName, Entity<InputState>)>,
     /// The conversation being renamed, and the field its title is typed in.
     renaming: Option<(WorkspaceId, SessionId, Entity<InputState>)>,
     /// The workspace whose status note is being written, and its field.
@@ -348,6 +358,7 @@ impl SessionSidebar {
             menu_for: None,
             project_menu_for: None,
             labelling: None,
+            branching: None,
             renaming: None,
             noting: None,
             foldering: None,
@@ -873,7 +884,23 @@ impl SessionSidebar {
         let menu = menu_open.then(|| {
             let (rename, up, down) = (project.clone(), project.clone(), project.clone());
             let current = label.clone();
-            let mut items = vec![
+            let mut items = Vec::new();
+            if self.has_worktrees(&project) {
+                let branch = project.clone();
+                items.push(
+                    menu_item(
+                        &tokens,
+                        format!("project-worktree:{}", project.0),
+                        Icon::empty().path(ginka_ui::assets::icon::WORKTREE),
+                        rust_i18n::t!("sidebar.worktree.new").to_string(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.start_branching(branch.clone(), window, cx)
+                    })),
+                );
+            }
+            items.push(
                 menu_item(
                     &tokens,
                     format!("project-rename:{}", project.0),
@@ -885,7 +912,7 @@ impl SessionSidebar {
                     this.project_menu_for = None;
                     this.start_labelling(rename.clone(), current.clone(), window, cx)
                 })),
-            ];
+            );
             if index > 0 {
                 items.push(
                     menu_item(
@@ -1013,9 +1040,21 @@ impl SessionSidebar {
             )
             .into_any_element()
         });
+        let branch_field = self
+            .branching
+            .as_ref()
+            .filter(|(branching, _)| branching == &project)
+            .map(|(_, field)| field.clone());
         v_flex()
             .w_full()
             .child(self.project_row(project, label, selected, sessions, menu, cx))
+            .children(branch_field.map(|field| {
+                div()
+                    .w_full()
+                    .px_1()
+                    .py_0p5()
+                    .child(ginka_ui::field::input(&field))
+            }))
             .into_any_element()
     }
 
@@ -1034,7 +1073,8 @@ impl SessionSidebar {
         let menu_open = menu.is_some();
         let collapsed = self.listing().is_closed(&project.0);
         let narrowed = self.listing().is_narrowed();
-        let (toggle, fold) = (project.clone(), project.clone());
+        let (toggle, fold, branch) = (project.clone(), project.clone(), project.clone());
+        let worktrees = self.has_worktrees(&project);
         h_flex()
             .id(SharedString::from(format!("project:{}", project.0)))
             .group(PROJECT_ROW)
@@ -1102,6 +1142,21 @@ impl SessionSidebar {
                     )
                     .children(menu),
             )
+            // Always drawn, unlike the `…`: the way to a second agent in a
+            // project should not have to be found with the pointer.
+            .when(worktrees, |this| {
+                this.child(
+                    Button::new(SharedString::from(format!("project-new:{}", branch.0)))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Plus).text_color(tokens.colors().text_muted))
+                        .tooltip(rust_i18n::t!("sidebar.worktree.new").to_string())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.start_branching(branch.clone(), window, cx);
+                        })),
+                )
+            })
             .child(
                 Button::new(SharedString::from(format!("project-fold:{}", fold.0)))
                     .ghost()
@@ -1161,6 +1216,58 @@ impl SessionSidebar {
         .detach();
         self.project_menu_for = None;
         self.labelling = Some((project, field));
+        cx.notify();
+    }
+
+    /// The project a row hangs under, once the daemon has listed it.
+    fn project(&self, name: &str) -> Option<&ProjectRow> {
+        self.projects.iter().find(|project| project.name.0 == name)
+    }
+
+    /// Whether a worktree can be cut in this project.
+    fn has_worktrees(&self, project: &ProjectName) -> bool {
+        self.project(&project.0)
+            .is_some_and(|project| project.kind == ginka_protocol::model::ProjectKind::Git)
+    }
+
+    /// Ask for the branch of a new worktree, in a focused field under the
+    /// project's heading.
+    fn start_branching(
+        &mut self,
+        project: ProjectName,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let field = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(rust_i18n::t!("sidebar.worktree.placeholder").to_string())
+        });
+        field.read(cx).focus_handle(cx).focus(window, cx);
+        cx.subscribe(&field, |this, field, event: &InputEvent, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                let branch = ginka_ui::workspace::branch_from_input(&field.read(cx).value());
+                if let Some((project, _)) = this.branching.take()
+                    && let Some(branch) = branch
+                {
+                    cx.emit(SidebarEvent::CreateWorktree { project, branch });
+                }
+                cx.notify();
+            }
+            // Only this field's own: opening another blurs this one.
+            InputEvent::Blur
+                if this
+                    .branching
+                    .as_ref()
+                    .is_some_and(|(_, open)| *open == field) =>
+            {
+                this.branching = None;
+                cx.notify();
+            }
+            _ => {}
+        })
+        .detach();
+        self.project_menu_for = None;
+        self.branching = Some((project, field));
         cx.notify();
     }
 
@@ -1278,6 +1385,8 @@ impl SessionSidebar {
         let menu_workspace = row.workspace.clone();
         let check_workspace = row.workspace.clone();
         let checked = self.batch.contains(&row.workspace);
+        let checkout = ginka_ui::workspace::Checkout::of(row, self.project(&row.origin));
+        let checkout_hint = format!("{} · {}", checkout.label(), row.path.display());
 
         v_flex().w_full().child(
             v_flex()
@@ -1346,6 +1455,23 @@ impl SessionSidebar {
                                         })),
                                 )
                             },
+                        )
+                        // What the row is, before what it is called: with no
+                        // conversation yet its title is only a folder's name.
+                        .child(
+                            div()
+                                .id(("session-checkout", index))
+                                .flex_shrink_0()
+                                .tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(checkout_hint.clone())
+                                        .build(window, cx)
+                                })
+                                .child(
+                                    checkout
+                                        .icon()
+                                        .size_3p5()
+                                        .text_color(tokens.colors().text_muted),
+                                ),
                         )
                         .child(match rename_field {
                             Some(field) => div()
@@ -1480,6 +1606,22 @@ impl SessionSidebar {
                                 .children(actions),
                         ),
                 )
+                .when(row.session.is_none(), |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(tokens.colors().text_muted)
+                            .truncate()
+                            .child(
+                                rust_i18n::t!(
+                                    "sidebar.checkout.empty",
+                                    checkout = checkout.label()
+                                )
+                                .to_string(),
+                            ),
+                    )
+                })
                 .when(branch || divergence.is_some(), |this| {
                     this.child(
                         h_flex()
@@ -1594,6 +1736,7 @@ impl SessionSidebar {
             index,
             count: self.projects.len(),
             muted: ginka_ui::notify::muted(&self.muted, &selected.0, now),
+            git: self.has_worktrees(selected),
         })
     }
 
@@ -1613,6 +1756,7 @@ impl SessionSidebar {
             return;
         };
         match action {
+            ProjectAction::NewWorktree => self.start_branching(project.name, window, cx),
             ProjectAction::Rename => self.start_labelling(project.name, project.label, window, cx),
             ProjectAction::MoveUp if place.index > 0 => cx.emit(SidebarEvent::MoveProject {
                 project: project.name,
